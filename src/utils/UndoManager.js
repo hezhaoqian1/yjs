@@ -464,6 +464,14 @@ const popStackItem = (undoManager, stack, eventType) => {
             }
           })
           const deletesToRedo = stackItem.inserts.isEmpty() ? stackItem.deletes : diffIdSet(stackItem.deletes, stackItem.inserts)
+          /**
+           * When multiple deleted map items target the same `(canonicalParent, parentSub)` in one
+           * `StackItem` (e.g. multiple remote overwrites deleted within `captureTimeout`), keep only
+           * the newest/rightmost item so redo order is independent of JS `Map` clientID order.
+           *
+           * @type {Map<YNode, Map<string, { item: Item, hops: number }>> | null}
+           */
+          let mapRedoByParent = null
           iterateStructsByIdSet(transaction, deletesToRedo, struct => {
             if (
               struct instanceof Item &&
@@ -476,13 +484,43 @@ const popStackItem = (undoManager, stack, eventType) => {
                 getItemCleanStart(transaction, struct.lastId)
                 return
               }
+              if (struct.parentSub !== null) {
+                const { type: canonParent, hops } = resolveParentRedone(store, /** @type {YNode} */ (struct.parent))
+                if (mapRedoByParent === null) {
+                  mapRedoByParent = new Map()
+                }
+                let bySub = mapRedoByParent.get(canonParent)
+                if (bySub === undefined) {
+                  bySub = new Map()
+                  mapRedoByParent.set(canonParent, bySub)
+                }
+                const prev = bySub.get(struct.parentSub)
+                if (prev !== undefined) {
+                  let structIsNewer = false
+                  if (hops !== prev.hops) {
+                    structIsNewer = hops < prev.hops
+                  } else {
+                    let cur = prev.item.right
+                    while (cur !== null && cur !== struct) {
+                      cur = cur.right
+                    }
+                    structIsNewer = cur === struct
+                  }
+                  if (!structIsNewer) {
+                    return
+                  }
+                  itemsToRedo.delete(prev.item)
+                  redoIds.delete(prev.item.id.client, prev.item.id.clock, prev.item.length)
+                }
+                bySub.set(struct.parentSub, { item: struct, hops })
+              }
               itemsToRedo.add(struct)
               redoIds.add(struct.id.client, struct.id.clock, struct.length)
             }
           })
           let mergeLenBefore = transaction._mergeStructs.length
           itemsToRedo.forEach(struct => {
-            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes) !== null || performedChange
           })
           // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
           // right-halves too so no deleted range in `redoIds` is silently dropped.
@@ -502,7 +540,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               break
             }
             for (let i = 0; i < splitRedos.length; i++) {
-              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes) !== null || performedChange
             }
           }
           /**
@@ -999,10 +1037,190 @@ export const undoContentIds = (ydoc, contentIds, opts = {}) => {
 }
 
 /**
- * @param {Array<StackItem>} stack
- * @param {ID} id
+ * Follow any existing `parent._item.redone` chain without mutating the store to identify
+ * the canonical target `YNode` and hop depth for comparing two map items in `itemsToRedo`.
+ *
+ * @param {StructStore} store
+ * @param {YNode} parent
+ * @return {{ type: YNode, hops: number }}
  */
-const isDeletedByUndoStack = (stack, id) => array.some(stack, /** @param {StackItem} s */ s => s.deletes.hasId(id))
+const resolveParentRedone = (store, parent) => {
+  let type = parent
+  let hops = 0
+  let parentItem = type._item
+  while (parentItem !== null && parentItem.redone !== null) {
+    const next = store.get(parentItem.redone)
+    if (!next.isItem || !(/** @type {Item} */ (next).content instanceof ContentType)) {
+      break
+    }
+    parentItem = /** @type {Item} */ (next)
+    type = /** @type {ContentType} */ (parentItem.content).type
+    hops++
+  }
+  return { type, hops }
+}
+
+/**
+ * @param {Array<StackItem>} stack
+ * @param {number} client
+ * @param {number} clock
+ */
+const isClockDeletedByUndoStack = (stack, client, clock) => array.some(stack, /** @param {StackItem} s */ s => s.deletes.has(client, clock))
+
+/**
+ * Check whether every clock of `item` (`[clock, clock + length)`) is contained in `idSet`.
+ *
+ * @param {IdSet} idSet
+ * @param {Item} item
+ * @return {boolean}
+ */
+const isMapItemCoveredByIdSet = (idSet, item) => item.length === 1
+  ? idSet.hasId(item.id)
+  : idSet.covers(item.id.client, item.id.clock, item.length)
+
+/**
+ * Check whether a single clock `(client, clock)` is authorized by `itemsToDelete`
+ * (`stackItem.inserts`) or by `um.undoStack`/`um.redoStack` deletes.
+ *
+ * @param {number} client
+ * @param {number} clock
+ * @param {IdSet} itemsToDelete
+ * @param {UndoManager} um
+ * @return {boolean}
+ */
+const isClockAuthorized = (client, clock, itemsToDelete, um) =>
+  itemsToDelete.has(client, clock) ||
+  isClockDeletedByUndoStack(um.undoStack, client, clock) ||
+  isClockDeletedByUndoStack(um.redoStack, client, clock)
+
+/**
+ * Check whether every clock of `item` (`[clock, clock + length)`) is authorized to be stepped
+ * past during `redoItem` under `ignoreRemoteAttributeChanges === false` — i.e., covered by
+ * `itemsToDelete` (`stackItem.inserts`) or by `um.undoStack`/`um.redoStack` deletes.
+ *
+ * @param {Item} item
+ * @param {IdSet} itemsToDelete
+ * @param {UndoManager} um
+ * @return {boolean}
+ */
+const isMapItemAuthorized = (item, itemsToDelete, um) => {
+  const client = item.id.client
+  const start = item.id.clock
+  if (item.length === 1) {
+    return isClockAuthorized(client, start, itemsToDelete, um)
+  }
+  if (itemsToDelete.covers(client, start, item.length)) {
+    return true
+  }
+  for (let c = start, end = start + item.length; c < end; c++) {
+    if (!isClockAuthorized(client, c, itemsToDelete, um)) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Check whether the winning clock (`item.lastId`) of a deleted map item was deleted by
+ * `stackItemDeletes`, `um.undoStack`, or `um.redoStack` (distinguishing tracked/local
+ * deletions from an untracked/remote `deleteAttr`).
+ *
+ * @param {UndoManager} um
+ * @param {Item} item
+ * @param {IdSet | null} stackItemDeletes
+ * @return {boolean}
+ */
+const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
+  const client = item.id.client
+  const lastClock = item.id.clock + item.length - 1
+  return (stackItemDeletes !== null && stackItemDeletes.has(client, lastClock)) ||
+    isClockDeletedByUndoStack(um.undoStack, client, lastClock) ||
+    isClockDeletedByUndoStack(um.redoStack, client, lastClock)
+}
+
+/**
+ * Check whether an unauthorized concurrent map sibling was integrated between `item.origin`
+ * and `item` (or recorded in `um._conflictedMapHeads`), catching remote writes that slid
+ * under a `.redone` hop on either the same parent or a restored parent `YNode`.
+ *
+ * @param {Item} item
+ * @param {IdSet} itemsToDelete
+ * @param {UndoManager} um
+ * @return {boolean}
+ */
+const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
+  if (!um._conflictedMapHeads.isEmpty() && um._conflictedMapHeads.has(item.id.client, item.id.clock)) {
+    return true
+  }
+  const origin = item.origin
+  let cur = item.left
+  while (cur !== null) {
+    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
+      for (let c = origin.clock + 1, end = cur.id.clock + cur.length; c < end; c++) {
+        if (!isClockAuthorized(cur.id.client, c, itemsToDelete, um)) {
+          return true
+        }
+      }
+      return false
+    }
+    if (!isMapItemAuthorized(cur, itemsToDelete, um)) {
+      return true
+    }
+    cur = cur.left
+  }
+  return false
+}
+
+/**
+ * Resolve any `.redone` chain starting at `cand` and verify that either some hop along
+ * `[cand, ..., target)` is in `itemsToDelete` (`stackItem.inserts`) or the terminal `target`
+ * is authorized by `itemsToDelete` / `um`'s stacks, that no unauthorized concurrent sibling
+ * integrated under any `.redone` hop, and that any trailing clocks merged onto `target` via
+ * `tryMerge` are also authorized. Returns the terminal `Item` if authorized, or `null` if
+ * conflicted or GC'd.
+ *
+ * @param {Transaction} transaction
+ * @param {Item} cand
+ * @param {IdSet} itemsToDelete
+ * @param {UndoManager} um
+ * @return {Item | null}
+ */
+const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
+  /** @type {Item | null} */
+  let target = cand
+  let inItemsToDelete = isMapItemCoveredByIdSet(itemsToDelete, cand)
+  while (target !== null && target.redone !== null) {
+    if (!inItemsToDelete && isMapItemCoveredByIdSet(itemsToDelete, target)) {
+      inItemsToDelete = true
+    }
+    target = getRedoneItem(transaction, target.redone)
+    if (target === null || hasUnauthorizedConcurrentSibling(target, itemsToDelete, um)) {
+      return null
+    }
+  }
+  if (target === null) {
+    return null
+  }
+  if (!inItemsToDelete) {
+    if (!isMapItemAuthorized(target, itemsToDelete, um)) {
+      return null
+    }
+  } else if (target !== cand && target.length > 1) {
+    // A 1-clock `.redone` hop authorizes `target.id.clock` only; verify any trailing
+    // clocks merged onto `target` via `tryMerge`.
+    const client = target.id.client
+    const tailStart = target.id.clock + 1
+    const tailLen = target.length - 1
+    if (!itemsToDelete.covers(client, tailStart, tailLen)) {
+      for (let c = tailStart, end = tailStart + tailLen; c < end; c++) {
+        if (!isClockAuthorized(client, c, itemsToDelete, um)) {
+          return null
+        }
+      }
+    }
+  }
+  return target
+}
 
 /**
  * Redoes the effect of this operation.
@@ -1013,12 +1231,13 @@ const isDeletedByUndoStack = (stack, id) => array.some(stack, /** @param {StackI
  * @param {IdSet} itemsToDelete
  * @param {boolean} ignoreRemoteAttributeChanges
  * @param {import('../utils/UndoManager.js').UndoManager} um
+ * @param {IdSet | null} [stackItemDeletes]
  *
  * @return {Item|null}
  *
  * @private
  */
-export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) => {
+export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes = null) => {
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
@@ -1049,7 +1268,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
     if (parentItem.deleted === true) {
       // try to undo parent if it will be undone anyway
-      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) === null) {
+      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes) === null) {
         return null
       }
       while (parentItem.redone !== null) {
@@ -1106,26 +1325,52 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
   } else {
     right = null
-    if (item.right && !ignoreRemoteAttributeChanges) {
+    if (!ignoreRemoteAttributeChanges) {
       left = item
-      // Iterate right while right is in itemsToDelete
-      // If it is intended to delete right while item is redone, we can expect that item should replace right.
-      while (left !== null && left.right !== null && (left.right.redone || itemsToDelete.hasId(left.right.id) || isDeletedByUndoStack(um.undoStack, left.right.id) || isDeletedByUndoStack(um.redoStack, left.right.id))) {
-        left = left.right
-        // follow redone
-        while (left !== null && left.redone) {
-          left = getRedoneItem(transaction, left.redone)
+      // Iterate right while every right sibling (following any redone chain) is authorized by
+      // `itemsToDelete` or `um`'s stacks (never jumping blindly over a remote item solely
+      // because `redone !== null`).
+      while (left !== null && left.right !== null) {
+        const target = resolveAuthorizedMapTarget(transaction, left.right, itemsToDelete, um)
+        if (target === null) {
+          // It is not possible to redo this item because it conflicts with a
+          // change from another client
+          return null
         }
+        left = target
       }
-      if (left === null || left.right !== null) {
-        // It is not possible to redo this item because it conflicts with a
-        // change from another client
+      if (left === null) {
         return null
       }
+      // If we stepped past an overwritten item whose winning head was already deleted by an
+      // untracked/remote `deleteAttr`, do not resurrect `item` over the remote deletion.
+      if (left !== item && left.deleted && !isMapHeadDeletedByUm(um, left, stackItemDeletes)) {
+        return null
+      }
+      // If `left` still lives on an old deleted parent (`parentType !== item.parent`), verify
+      // every item in `parentType`'s map chain for `item.parentSub` so we never clobber a
+      // remote/untracked write or deletion on the restored parent.
+      if (/** @type {YNode} */ (left.parent)._item !== parentItem) {
+        const head = parentType._map.get(item.parentSub) || null
+        if (head !== null) {
+          /** @type {Item|null} */
+          let cur = head
+          while (cur.left !== null) {
+            cur = cur.left
+          }
+          while (cur !== null) {
+            if (resolveAuthorizedMapTarget(transaction, cur, itemsToDelete, um) === null) {
+              return null
+            }
+            cur = cur.right
+          }
+          if (head.deleted && !isMapHeadDeletedByUm(um, head, stackItemDeletes)) {
+            return null
+          }
+        }
+        left = head
+      }
     } else {
-      left = parentType._map.get(item.parentSub) || null
-    }
-    if (left !== null && /** @type {YNode} */ (left.parent)._item !== parentItem) {
       left = parentType._map.get(item.parentSub) || null
     }
   }
