@@ -314,6 +314,13 @@ export const mergeStructsFrom = (structs, firstIdx) => {
  * @param {function(Item):boolean} gcFilter
  */
 export const tryGcDeleteSet = (tr, ds, gcFilter) => {
+  /**
+   * Lazily allocated memo of YNodes proven to have a protected descendant in this pass,
+   * preventing O(depth^2) rescans on deeply nested deleted ContentType chains.
+   *
+   * @type {Set<YNode>|null}
+   */
+  let protectedTypes = null
   for (const [client, _deleteItems] of ds.clients.entries()) {
     const deleteItems = _deleteItems.getIds()
     const structs = /** @type {Array<Item>} */ (tr.doc.store.clients.get(client))
@@ -331,8 +338,11 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
         si < structs.length && struct.id.clock < endDeleteItemClock;
         struct = structs[++si]
       ) {
-        if (struct.isItem && struct.deleted && !(struct).keep && gcFilter(/** @type {Item} */ (struct))) {
-          /** @type {Item} */ (struct).gc(tr, false)
+        if (struct.isItem && struct.deleted && !(struct).keep) {
+          if (protectedTypes === null && /** @type {Item} */ (struct).content.getRef() === 7) {
+            protectedTypes = new Set()
+          }
+          /** @type {Item} */ (struct).gc(tr, false, gcFilter, protectedTypes)
         }
       }
     }

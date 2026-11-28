@@ -4009,6 +4009,536 @@ export const REPRODUCERS = [
       runPartE()
       runPartF()
     }
+  },
+  {
+    id: 'BUG-UM-GC-REDONE-AND-FILTER',
+    title: 'ContentType GC bypasses gcFilter and wipes item.redone on descendants (breaking doc.gcFilter, Y.gcIdSet, and UndoManager)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A1: doc.gcFilter on gc:true doc must protect matching ContentType descendants (list + map)
+      // while still GCing unprotected deleted ContentType subtrees
+      const runPartA1 = () => {
+        const doc = new Y.Doc({
+          gc: true,
+          gcFilter: item => !(item.id.client === 1 && (item.id.clock === 1 || item.id.clock === 16))
+        })
+        doc.clientID = 1
+        try {
+          const root = doc.get('root')
+          const p = new Y.Node('p')
+          root.insert(0, [p]) // Item(1, 0) ContentType(p)
+          p.insert(0, 'secret-keep-me') // Item(1, 1..15) ContentString('secret-keep-me')
+          const box = new Y.Node('box')
+          root.insert(1, [box]) // Item(1, 15) ContentType(box)
+          box.setAttr('k', 'secret-attr') // Item(1, 16) ContentAny(['secret-attr'])
+          const drop = new Y.Node('drop')
+          root.insert(2, [drop]) // Item(1, 17) ContentType(drop)
+          drop.insert(0, 'bye') // Item(1, 18..21) ContentString('bye')
+
+          root.delete(0, 3)
+
+          const pStruct = doc.store.get(Y.createID(1, 0))
+          const secretChild = doc.store.get(Y.createID(1, 1))
+          assertInvariant(
+            secretChild instanceof Y.Item &&
+            secretChild.content instanceof Y.ContentString &&
+            secretChild.content.str === 'secret-keep-me',
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): doc.gcFilter bypassed on list descendant Item(1,1) -> ${secretChild.constructor.name}`
+          )
+          assertInvariant(
+            pStruct instanceof Y.Item && pStruct.content instanceof Y.ContentType,
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): parent Item(1,0) should remain ContentType while child is protected -> ${pStruct instanceof Y.Item ? pStruct.content.constructor.name : pStruct.constructor.name}`
+          )
+
+          const boxStruct = doc.store.get(Y.createID(1, 15))
+          const secretAttr = doc.store.get(Y.createID(1, 16))
+          assertInvariant(
+            secretAttr instanceof Y.Item &&
+            secretAttr.content instanceof Y.ContentAny &&
+            secretAttr.content.arr[0] === 'secret-attr',
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): doc.gcFilter bypassed on map descendant Item(1,16) -> ${secretAttr.constructor.name}`
+          )
+          assertInvariant(
+            boxStruct instanceof Y.Item && boxStruct.content instanceof Y.ContentType,
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): parent Item(1,15) should remain ContentType while map attr is protected -> ${boxStruct instanceof Y.Item ? boxStruct.content.constructor.name : boxStruct.constructor.name}`
+          )
+
+          const dropStruct = doc.store.get(Y.createID(1, 17))
+          const byeStruct = doc.store.get(Y.createID(1, 18))
+          assertInvariant(
+            dropStruct instanceof Y.Item && dropStruct.content instanceof Y.ContentDeleted,
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): unprotected ContentType Item(1,17) was not GCd -> ${dropStruct instanceof Y.Item ? dropStruct.content.constructor.name : dropStruct.constructor.name}`
+          )
+          assertInvariant(
+            byeStruct instanceof Y.GC,
+            `BUG-UM-GC-REDONE-AND-FILTER(A1): unprotected descendant Item(1,18) was not replaced with GC -> ${byeStruct.constructor.name}`
+          )
+
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:A1' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part A2: Y.gcIdSet(doc2, ds, customFilter) on gc:false doc must respect customFilter on descendants,
+      // not collect un-GCd descendants outside ids, and still collect unprotected subtrees inside ids
+      const runPartA2 = () => {
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 1
+        try {
+          const root2 = doc2.get('root')
+          const p = new Y.Node('p')
+          root2.insert(0, [p]) // Item(1, 0)
+          p.insert(0, 'secret-keep-me') // Item(1, 1..15)
+          const drop = new Y.Node('drop')
+          root2.insert(1, [drop]) // Item(1, 15)
+          drop.insert(0, 'bye') // Item(1, 16..19)
+
+          root2.delete(0, 2)
+
+          // Passing ONLY the parent ContentType ID (without its un-GCd descendant) must not wipe descendant
+          const onlyDropParent = Y.createIdSet()
+          onlyDropParent.add(1, 15, 1)
+          Y.gcIdSet(doc2, onlyDropParent)
+          const byeAfterPartial = doc2.store.get(Y.createID(1, 16))
+          assertInvariant(
+            byeAfterPartial instanceof Y.Item &&
+            byeAfterPartial.content instanceof Y.ContentString &&
+            byeAfterPartial.content.str === 'bye',
+            `BUG-UM-GC-REDONE-AND-FILTER(A2): Y.gcIdSet wiped descendant Item(1,16) not present in ids -> ${byeAfterPartial.constructor.name}`
+          )
+
+          // Full DeleteSet with customFilter rejecting Item(1,1) must protect Item(1,1) and still GC drop subtree
+          const ds = Y.createDeleteSetFromStructStore(doc2.store)
+          Y.gcIdSet(doc2, ds, item => !(item.id.client === 1 && item.id.clock === 1))
+
+          const secretChild = doc2.store.get(Y.createID(1, 1))
+          assertInvariant(
+            secretChild instanceof Y.Item &&
+            secretChild.content instanceof Y.ContentString &&
+            secretChild.content.str === 'secret-keep-me',
+            `BUG-UM-GC-REDONE-AND-FILTER(A2): Y.gcIdSet customFilter bypassed on descendant Item(1,1) -> ${secretChild.constructor.name}`
+          )
+          const pStruct = doc2.store.get(Y.createID(1, 0))
+          assertInvariant(
+            pStruct instanceof Y.Item && pStruct.content instanceof Y.ContentType,
+            `BUG-UM-GC-REDONE-AND-FILTER(A2): parent Item(1,0) should remain ContentType -> ${pStruct instanceof Y.Item ? pStruct.content.constructor.name : pStruct.constructor.name}`
+          )
+          const dropStruct = doc2.store.get(Y.createID(1, 15))
+          const byeStruct = doc2.store.get(Y.createID(1, 16))
+          assertInvariant(
+            dropStruct instanceof Y.Item && dropStruct.content instanceof Y.ContentDeleted,
+            `BUG-UM-GC-REDONE-AND-FILTER(A2): unprotected ContentType Item(1,15) was not GCd -> ${dropStruct instanceof Y.Item ? dropStruct.content.constructor.name : dropStruct.constructor.name}`
+          )
+          assertInvariant(
+            byeStruct instanceof Y.GC,
+            `BUG-UM-GC-REDONE-AND-FILTER(A2): unprotected descendant Item(1,16) was not replaced with GC -> ${byeStruct.constructor.name}`
+          )
+
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:A2' })
+        } finally {
+          doc2.destroy()
+        }
+      }
+
+      // Part B: Y.gcIdSet after UndoManager undo must preserve item.redone on ContentType descendants
+      // while downgrading their dead payload to ContentDeleted so string/binary memory is reclaimed
+      const runPartB = () => {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 1
+        const root = doc.get('root')
+        const um = new Y.UndoManager(root, { captureTimeout: 0 })
+        try {
+          const p = new Y.Node('p')
+          root.insert(0, [p]) // Item(1, 0) ContentType(p)
+          um.stopCapturing()
+          p.insert(0, 'hello') // Item(1, 1..6) ContentString('hello')
+          um.stopCapturing()
+          root.delete(0, 1) // deletes Item(1,0) & Item(1,1..6)
+          um.stopCapturing()
+
+          // 1st undo restores <p>hello</p>, sets redone on Item(1,0) & Item(1,1), and clears keep=false
+          um.undo()
+          const restoredP = root.get(0)
+          assertInvariant(
+            root.length === 1 && restoredP instanceof Y.Node && restoredP.toString() === '<p>hello</p>',
+            `BUG-UM-GC-REDONE-AND-FILTER(B): expected '<p>hello</p>' after 1st undo, got len=${root.length}`
+          )
+
+          // Retroactive GC (even repeated) must NOT replace Item(1,1) with GC (would destroy Item(1,1).redone),
+          // AND must reclaim its dead ContentString payload to ContentDeleted.
+          Y.gcIdSet(doc, Y.createDeleteSetFromStructStore(doc.store))
+          Y.gcIdSet(doc, Y.createDeleteSetFromStructStore(doc.store))
+
+          const childStruct = doc.store.get(Y.createID(1, 1))
+          assertInvariant(
+            childStruct instanceof Y.Item &&
+            childStruct.redone !== null &&
+            childStruct.content instanceof Y.ContentDeleted,
+            `BUG-UM-GC-REDONE-AND-FILTER(B): expected Item(redone!==null, ContentDeleted), got ${childStruct.constructor.name}(${childStruct instanceof Y.Item ? childStruct.content.constructor.name : 'n/a'})`
+          )
+
+          // 2nd undo must undo ONLY 'hello', leaving <p /> intact (not skip 'hello' and delete <p>!)
+          um.undo()
+          const afterSecondUndoP = root.get(0)
+          assertInvariant(
+            root.length === 1 &&
+            afterSecondUndoP instanceof Y.Node &&
+            afterSecondUndoP.name === 'p' &&
+            afterSecondUndoP.length === 0 &&
+            afterSecondUndoP.toString() === '<p />',
+            `BUG-UM-GC-REDONE-AND-FILTER(B): 2nd um.undo() corrupted document (root.length=${root.length}, child=${afterSecondUndoP instanceof Y.Node ? afterSecondUndoP.toString() : String(afterSecondUndoP)}, expected '<p />')`
+          )
+
+          // 3rd undo removes <p></p> cleanly
+          um.undo()
+          assertInvariant(
+            root.length === 0,
+            `BUG-UM-GC-REDONE-AND-FILTER(B): 3rd um.undo() expected empty root, got length=${root.length}`
+          )
+
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:B' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B2: Direct Item.prototype.gc(tr, true) must preserve this.redone !== null while reclaiming payload
+      const runPartB2 = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('text')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        try {
+          text.insert(0, 'abc')
+          um.stopCapturing()
+          text.delete(0, 3)
+          um.stopCapturing()
+          um.undo()
+          assertInvariant(text.toString() === 'abc', `BUG-UM-GC-REDONE-AND-FILTER(B2): expected 'abc', got '${text.toString()}'`)
+
+          doc.transact(tr => {
+            const it = doc.store.get(Y.createID(1, 0))
+            if (it instanceof Y.Item) {
+              it.gc(tr, true)
+            }
+          })
+          const structAfter = doc.store.get(Y.createID(1, 0))
+          assertInvariant(
+            structAfter instanceof Y.Item &&
+            structAfter.redone !== null &&
+            structAfter.content instanceof Y.ContentDeleted,
+            `BUG-UM-GC-REDONE-AND-FILTER(B2): Item.gc(tr, true) expected Item(redone!==null, ContentDeleted), got ${structAfter.constructor.name}(${structAfter instanceof Y.Item ? structAfter.content.constructor.name : 'n/a'})`
+          )
+          // Calling Item.gc(tr, true, whitelistFilter) again on already-ContentDeleted redone item must not invoke gcFilter
+          let filterCallsOnRedone = 0
+          doc.transact(tr => {
+            const it = doc.store.get(Y.createID(1, 0))
+            if (it instanceof Y.Item) {
+              it.gc(tr, true, () => { filterCallsOnRedone++; return false })
+            }
+          })
+          assertInvariant(
+            filterCallsOnRedone === 0 && doc.store.get(Y.createID(1, 0)) instanceof Y.Item,
+            `BUG-UM-GC-REDONE-AND-FILTER(B2:repeat): Item.gc(tr, true) must not call gcFilter on ContentDeleted redone item (calls=${filterCallsOnRedone})`
+          )
+          // Calling Item.gc(tr, true, whitelistFilter) on already-ContentDeleted non-redone item must replace with GC
+          const docGc = new Y.Doc({ gc: false })
+          docGc.clientID = 1
+          try {
+            const pGc = new Y.Node('p')
+            docGc.get('root').insert(0, [pGc]) // (1, 0)
+            pGc.insert(0, 'xyz') // (1, 1..4)
+            pGc.delete(0, 3)
+            docGc.transact(tr => {
+              const it = docGc.store.get(Y.createID(1, 1))
+              if (it instanceof Y.Item) {
+                it.gc(tr, false)
+                let calls = 0
+                it.gc(tr, true, item => { calls++; return item.content instanceof Y.ContentString })
+                assertInvariant(
+                  calls === 0,
+                  `BUG-UM-GC-REDONE-AND-FILTER(B2:parentGCdContentDeleted): must not re-filter already ContentDeleted item (calls=${calls})`
+                )
+              }
+            })
+            assertInvariant(
+              docGc.store.get(Y.createID(1, 1)) instanceof Y.GC,
+              `BUG-UM-GC-REDONE-AND-FILTER(B2:parentGCdContentDeleted): expected GC struct, got ${docGc.store.get(Y.createID(1, 1)).constructor.name}`
+            )
+          } finally {
+            docGc.destroy()
+          }
+          um.undo()
+          assertInvariant(
+            text.toString() === '',
+            `BUG-UM-GC-REDONE-AND-FILTER(B2): 2nd undo failed after Item.gc(tr, true), got '${text.toString()}'`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:B2' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part C: Automatic gc:true transaction deleting parent ContentType must preserve child item.redone
+      // while reclaiming ALL dead redone leaf payloads (multiple siblings, mixed !gcFilter + redone, and nested ContentType)
+      const runPartC = () => {
+        // C1: Multiple redone siblings (list + map) + !gcFilter sibling preceding a redone sibling
+        const doc = new Y.Doc({
+          gc: true,
+          gcFilter: item => !(item.id.client === 1 && item.id.clock === 1)
+        })
+        doc.clientID = 1
+        const root = doc.get('root')
+        const um = new Y.UndoManager(root, { captureTimeout: 0 })
+        try {
+          const p = new Y.Node('p')
+          root.insert(0, [p]) // (1, 0)
+          p.insert(0, 'X') // (1, 1) protected by !gcFilter
+          p.insert(1, [42]) // (1, 2) separator ContentAny so 'X' and 'hello' cannot merge
+          p.insert(2, 'hello') // (1, 3..8)
+          p.insert(7, [99]) // (1, 8) separator ContentAny so 'hello' and 'world' cannot merge
+          p.insert(8, 'world') // (1, 9..14)
+          p.setAttr('k', 'secret-map-payload') // (1, 14)
+          um.stopCapturing()
+          doc.transact(() => {
+            p.delete(2, 5) // deletes 'hello' (1, 3..8)
+            p.delete(3, 5) // deletes 'world' (1, 9..14)
+            p.deleteAttr('k') // deletes 'k' (1, 14)
+          })
+          um.stopCapturing()
+          um.undo() // sets redone on (1,3..8), (1,9..14), and (1,14), clears keep=false
+
+          doc.transact(() => {
+            root.delete(0, 1)
+          }, 'remote')
+
+          const keptByFilter = doc.store.get(Y.createID(1, 1))
+          const redone1 = doc.store.get(Y.createID(1, 3))
+          const redone2 = doc.store.get(Y.createID(1, 9))
+          const redoneMap = doc.store.get(Y.createID(1, 14))
+          assertInvariant(
+            keptByFilter instanceof Y.Item && keptByFilter.content instanceof Y.ContentString && keptByFilter.content.str === 'X',
+            'BUG-UM-GC-REDONE-AND-FILTER(C1): !gcFilter sibling (1,1) was unexpectedly collected'
+          )
+          assertInvariant(
+            redone1 instanceof Y.Item && redone1.redone !== null && redone1.content instanceof Y.ContentDeleted &&
+            redone2 instanceof Y.Item && redone2.redone !== null && redone2.content instanceof Y.ContentDeleted &&
+            redoneMap instanceof Y.Item && redoneMap.redone !== null && redoneMap.content instanceof Y.ContentDeleted,
+            'BUG-UM-GC-REDONE-AND-FILTER(C1): all redone siblings (list + map) after !gcFilter sibling must retain redone and reclaim payloads to ContentDeleted'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:C1' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+
+        // C2: Nested ContentType outer -> inner(redone) -> leaf(redone) must reclaim leaf payload on gc:true
+        const doc2 = new Y.Doc({ gc: true })
+        doc2.clientID = 1
+        const root2 = doc2.get('root')
+        const um2 = new Y.UndoManager(root2, { captureTimeout: 0 })
+        try {
+          const outer = new Y.Node('outer')
+          root2.insert(0, [outer]) // (1, 0)
+          const inner = new Y.Node('inner')
+          outer.insert(0, [inner]) // (1, 1)
+          inner.insert(0, 'HUGE-NESTED-PAYLOAD') // (1, 2..21)
+          um2.stopCapturing()
+          outer.delete(0, 1) // deletes inner & leaf
+          um2.stopCapturing()
+          um2.undo() // sets redone on inner (1,1) & leaf (1,2..21), clears keep=false
+
+          doc2.transact(() => {
+            root2.delete(0, 1)
+          }, 'remote')
+
+          const innerStruct = doc2.store.get(Y.createID(1, 1))
+          const leafStruct = doc2.store.get(Y.createID(1, 2))
+          assertInvariant(
+            innerStruct instanceof Y.Item && innerStruct.redone !== null &&
+            leafStruct instanceof Y.Item && leafStruct.redone !== null && leafStruct.content instanceof Y.ContentDeleted,
+            `BUG-UM-GC-REDONE-AND-FILTER(C2): nested redone ContentType leaf must retain redone and reclaim payload to ContentDeleted (leaf=${leafStruct.constructor.name}/${leafStruct instanceof Y.Item ? leafStruct.content.constructor.name : 'n/a'})`
+          )
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:C2' })
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+      }
+
+      // Part D: Content-inspecting whitelist gcFilter must be deterministic across multi-tx and
+      // fragmented deleteSets (must not re-filter already-collected ContentDeleted descendants)
+      const runPartD = () => {
+        /** @param {Y.Item} item */
+        const whitelistFilter = item => item.content instanceof Y.ContentString || item.content instanceof Y.ContentType
+        for (const mode of ['two-tx', 'one-tx-contiguous', 'one-tx-fragmented', 'gcIdSet-fragmented']) {
+          const doc = new Y.Doc({
+            gc: mode !== 'gcIdSet-fragmented',
+            gcFilter: whitelistFilter
+          })
+          doc.clientID = 1
+          try {
+            const root = doc.get('root')
+            const p = new Y.Node('p')
+            root.insert(0, [p]) // Item(1, 0)
+            if (mode === 'one-tx-fragmented' || mode === 'gcIdSet-fragmented') {
+              doc.get('other').insert(0, 'keep-alive') // Item(1, 1..11) splits deleteSet into 2 ranges
+            }
+            p.insert(0, 'hello') // Item(1, 1..6) or Item(1, 11..16)
+            if (mode === 'two-tx') {
+              p.delete(0, 5)
+            }
+            root.delete(0, 1)
+            if (mode === 'gcIdSet-fragmented') {
+              Y.gcIdSet(doc, Y.createDeleteSetFromStructStore(doc.store), whitelistFilter)
+            }
+            const pStruct = doc.store.get(Y.createID(1, 0))
+            const cClock = (mode === 'one-tx-fragmented' || mode === 'gcIdSet-fragmented') ? 11 : 1
+            const cStruct = doc.store.get(Y.createID(1, cClock))
+            assertInvariant(
+              pStruct instanceof Y.Item && pStruct.content instanceof Y.ContentDeleted,
+              `BUG-UM-GC-REDONE-AND-FILTER(D:${mode}): whitelist gcFilter failed to GC parent ContentType -> ${pStruct instanceof Y.Item ? pStruct.content.constructor.name : pStruct.constructor.name}`
+            )
+            assertInvariant(
+              cStruct instanceof Y.GC,
+              `BUG-UM-GC-REDONE-AND-FILTER(D:${mode}): whitelist gcFilter failed to replace child with GC -> ${cStruct.constructor.name}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-UM-GC-REDONE-AND-FILTER:D:${mode}` })
+          } finally {
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part E: Protected-ancestor memoization must keep sibling unprotected branches collectible
+      // and handle deep nested chains with a protected leaf without stack overflow
+      const runPartE = () => {
+        // Branching tree: p -> { a -> keep, b -> drop }
+        const docBranch = new Y.Doc({
+          gc: true,
+          gcFilter: item => !(item.id.client === 1 && item.id.clock === 2)
+        })
+        docBranch.clientID = 1
+        try {
+          const root = docBranch.get('root')
+          const p = new Y.Node('p') // (1, 0)
+          root.insert(0, [p])
+          const branchA = new Y.Node('a') // (1, 1)
+          p.insert(0, [branchA])
+          branchA.insert(0, 'keep') // (1, 2..6)
+          const branchB = new Y.Node('b') // (1, 6)
+          p.insert(1, [branchB])
+          branchB.insert(0, 'drop') // (1, 7..11)
+          root.delete(0, 1)
+
+          const pStruct = docBranch.store.get(Y.createID(1, 0))
+          const aStruct = docBranch.store.get(Y.createID(1, 1))
+          const keepStruct = docBranch.store.get(Y.createID(1, 2))
+          const bStruct = docBranch.store.get(Y.createID(1, 6))
+          const dropStruct = docBranch.store.get(Y.createID(1, 7))
+          assertInvariant(
+            pStruct instanceof Y.Item && pStruct.content instanceof Y.ContentType &&
+            aStruct instanceof Y.Item && aStruct.content instanceof Y.ContentType &&
+            keepStruct instanceof Y.Item && keepStruct.content instanceof Y.ContentString && keepStruct.content.str === 'keep',
+            'BUG-UM-GC-REDONE-AND-FILTER(E:branch): protected ancestor/leaf was unexpectedly GCd'
+          )
+          assertInvariant(
+            bStruct instanceof Y.Item && bStruct.content instanceof Y.ContentDeleted && dropStruct instanceof Y.GC,
+            `BUG-UM-GC-REDONE-AND-FILTER(E:branch): unprotected sibling branchB was not GCd (b=${bStruct instanceof Y.Item ? bStruct.content.constructor.name : bStruct.constructor.name}, drop=${dropStruct.constructor.name})`
+          )
+          verifyDocInvariants(docBranch, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:E:branch' })
+        } finally {
+          docBranch.destroy()
+        }
+
+        // Deep nested chain (depth 1000) via Y.gcIdSet with protected leaf
+        const depth = 1000
+        const docDeep = new Y.Doc({ gc: false })
+        docDeep.clientID = 1
+        try {
+          docDeep.transact(() => {
+            let cur = docDeep.get('root')
+            for (let i = 0; i < depth; i++) {
+              const n = new Y.Node('n')
+              cur.insert(0, [n])
+              cur = n
+            }
+            cur.insert(0, 'leaf') // clock === depth
+          })
+          docDeep.get('root').delete(0, 1)
+          Y.gcIdSet(docDeep, Y.createDeleteSetFromStructStore(docDeep.store), item => !(item.id.client === 1 && item.id.clock === depth))
+          const leaf = docDeep.store.get(Y.createID(1, depth))
+          assertInvariant(
+            leaf instanceof Y.Item && leaf.content instanceof Y.ContentString && leaf.content.str === 'leaf',
+            `BUG-UM-GC-REDONE-AND-FILTER(E:deep): deep protected leaf was GCd -> ${leaf.constructor.name}`
+          )
+          verifyDocInvariants(docDeep, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:E:deep' })
+        } finally {
+          docDeep.destroy()
+        }
+      }
+
+      // Part F: Partial middle-slice Y.gcIdSet on a child ContentString inside a deleted ContentType,
+      // plus explicit customFilter overriding doc.gcFilter = () => false
+      const runPartF = () => {
+        const doc = new Y.Doc({ gc: false, gcFilter: () => false })
+        doc.clientID = 1
+        try {
+          const root = doc.get('root')
+          const p = new Y.Node('p')
+          root.insert(0, [p]) // (1, 0)
+          p.insert(0, 'abcde') // (1, 1..6)
+          root.delete(0, 1)
+
+          // Collect parent + middle slice 'bc' only, overriding doc.gcFilter with () => true
+          const partialIds = Y.createIdSet()
+          partialIds.add(1, 0, 1)
+          partialIds.add(1, 2, 2)
+          Y.gcIdSet(doc, partialIds, () => true)
+
+          const p1 = doc.store.get(Y.createID(1, 0))
+          const left = doc.store.get(Y.createID(1, 1))
+          const mid = doc.store.get(Y.createID(1, 2))
+          const right = doc.store.get(Y.createID(1, 4))
+          assertInvariant(
+            p1 instanceof Y.Item && p1.content instanceof Y.ContentType &&
+            left instanceof Y.Item && left.content instanceof Y.ContentString && left.content.str === 'a' &&
+            mid instanceof Y.Item && mid.content instanceof Y.ContentDeleted &&
+            right instanceof Y.Item && right.content instanceof Y.ContentString && right.content.str === 'de',
+            'BUG-UM-GC-REDONE-AND-FILTER(F:partial): partial middle-slice gcIdSet failed to split/preserve uncovered slices'
+          )
+
+          // Second gcIdSet covering remaining slices + parent collects full subtree
+          const restIds = Y.createIdSet()
+          restIds.add(1, 0, 1)
+          restIds.add(1, 1, 1)
+          restIds.add(1, 4, 2)
+          Y.gcIdSet(doc, restIds, () => true)
+
+          const p2 = doc.store.get(Y.createID(1, 0))
+          const childGc = doc.store.get(Y.createID(1, 1))
+          assertInvariant(
+            p2 instanceof Y.Item && p2.content instanceof Y.ContentDeleted && childGc instanceof Y.GC && childGc.length === 5,
+            `BUG-UM-GC-REDONE-AND-FILTER(F:cleanup): expected parent ContentDeleted + merged GC(len=5), got p=${p2 instanceof Y.Item ? p2.content.constructor.name : p2.constructor.name}, child=${childGc.constructor.name}(len=${childGc.length})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-GC-REDONE-AND-FILTER:F' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      runPartA1()
+      runPartA2()
+      runPartB()
+      runPartB2()
+      runPartC()
+      runPartD()
+      runPartE()
+      runPartF()
+    }
   }
 ]
 

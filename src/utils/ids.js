@@ -545,7 +545,7 @@ export const gcIdSet = (doc, ids, gcFilter = doc.gcFilter) =>
     // Split structs exactly at the IdSet boundaries so that only the referenced content is
     // collected - an arbitrary IdSet need not align with struct boundaries.
     iterateStructsByIdSet(tr, ids, () => {})
-    tryGc(tr, ids, gcFilter)
+    tryGc(tr, ids, item => ids.hasId(item.id) && gcFilter(item))
   })
 
 /**

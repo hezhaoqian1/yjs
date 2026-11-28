@@ -416,19 +416,24 @@ export class Item extends AbstractStruct {
   /**
    * @param {Transaction} tr
    * @param {boolean} parentGCd
+   * @param {function(Item):boolean} [gcFilter]
+   * @param {Set<YNode>|null} [protectedTypes]
    */
-  gc (tr, parentGCd) {
+  gc (tr, parentGCd, gcFilter = tr.doc.gcFilter, protectedTypes = null) {
     if (!this.deleted) {
       throw error.unexpectedCase()
     }
-    if (this.keep || (this.content.constructor === ContentType && hasKeptDescendant(/** @type {ContentType} */ (this.content).type))) {
+    if ((!parentGCd || this.redone !== null) && this.content.constructor === ContentDeleted) {
+      return
+    }
+    if (this.keep || (this.content.constructor !== ContentDeleted && !gcFilter(this)) || (this.content.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (this.content).type, gcFilter, protectedTypes))) {
       return
     }
     this.content.gc(tr)
     if (this.marker && this.parent !== null) {
       clearParentSearchMarkers(/** @type {YNode} */ (this.parent))
     }
-    if (parentGCd) {
+    if (parentGCd && this.redone === null) {
       replaceStruct(tr, this, new GC(this.id, this.length))
     } else {
       this.content = new ContentDeleted(this.length)
@@ -1571,26 +1576,97 @@ export const YXmlHookRefID = 5
 export const YXmlTextRefID = 6
 
 /**
- * Iteratively check whether any descendant Item inside `rootType` is marked `keep === true`.
+ * Iteratively check whether any descendant Item inside `rootType` must be protected
+ * from being replaced with a `GC` struct (`keep === true`, `redone !== null`, or
+ * uncollected content rejected by `gcFilter`). When a non-kept, `gcFilter`-approved
+ * leaf item is retained solely for its `redone` pointer, its payload is downgraded to
+ * `ContentDeleted` so deleted data is not leaked in memory.
  *
+ * @param {Transaction} tr
  * @param {import('../ynode.js').YNode} rootType
+ * @param {function(Item):boolean} gcFilter
+ * @param {Set<import('../ynode.js').YNode>|null} [protectedTypes]
  * @return {boolean}
  */
-const hasKeptDescendant = rootType => {
+const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) => {
+  if (protectedTypes !== null && protectedTypes.has(rootType)) {
+    return true
+  }
+  let hasProtected = false
+  /**
+   * Mark `type` and its ancestors up to `rootType` as protected so sibling/nested
+   * `Item.gc` checks in the same pass run in O(1) instead of O(depth^2).
+   *
+   * @param {import('../ynode.js').YNode} type
+   */
+  const markProtectedAncestors = type => {
+    if (protectedTypes === null) {
+      return
+    }
+    /** @type {import('../ynode.js').YNode} */
+    let cur = type
+    while (true) {
+      if (protectedTypes.has(cur)) {
+        break
+      }
+      protectedTypes.add(cur)
+      if (cur === rootType || cur._item === null || cur._item.parent === null) {
+        break
+      }
+      cur = /** @type {import('../ynode.js').YNode} */ (cur._item.parent)
+    }
+  }
   /**
    * @type {Array<import('../ynode.js').YNode>}
    */
   const stack = [rootType]
+  /**
+   * @param {Item} item
+   * @param {import('../ynode.js').YNode} type
+   */
+  const inspectItem = (item, type) => {
+    const isContentType = item.content.constructor === ContentType
+    if (isContentType) {
+      const childType = /** @type {ContentType} */ (item.content).type
+      if (protectedTypes !== null && protectedTypes.has(childType)) {
+        hasProtected = true
+        markProtectedAncestors(type)
+        return
+      }
+    }
+    let itemProtected = false
+    let descendRedoneType = false
+    if (item.keep) {
+      itemProtected = true
+    } else if (item.redone !== null) {
+      if (item.deleted && item.content.constructor !== ContentDeleted && gcFilter(item)) {
+        if (isContentType) {
+          descendRedoneType = true
+        } else {
+          item.content.gc(tr)
+          if (item.marker) {
+            clearParentSearchMarkers(type)
+          }
+          item.content = new ContentDeleted(item.length)
+        }
+      }
+      itemProtected = true
+    } else if (item.content.constructor !== ContentDeleted && !gcFilter(item)) {
+      itemProtected = true
+    }
+    if (itemProtected) {
+      hasProtected = true
+      markProtectedAncestors(type)
+    }
+    if (isContentType && (!itemProtected || descendRedoneType)) {
+      stack.push(/** @type {ContentType} */ (item.content).type)
+    }
+  }
   while (stack.length > 0) {
     const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())
     let item = type._start
     while (item !== null) {
-      if (item.keep) {
-        return true
-      }
-      if (item.content.constructor === ContentType) {
-        stack.push(/** @type {ContentType} */ (item.content).type)
-      }
+      inspectItem(item, type)
       item = item.right
     }
     for (const mapHead of type._map.values()) {
@@ -1599,17 +1675,12 @@ const hasKeptDescendant = rootType => {
        */
       let mItem = mapHead
       while (mItem !== null) {
-        if (mItem.keep) {
-          return true
-        }
-        if (mItem.content.constructor === ContentType) {
-          stack.push(/** @type {ContentType} */ (mItem.content).type)
-        }
+        inspectItem(mItem, type)
         mItem = mItem.left
       }
     }
   }
-  return false
+  return hasProtected
 }
 
 /**
