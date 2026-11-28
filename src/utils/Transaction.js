@@ -1,6 +1,5 @@
 import * as error from 'lib0/error'
 import * as map from 'lib0/map'
-import * as math from 'lib0/math'
 import * as logging from 'lib0/logging'
 import { callAll } from 'lib0/function'
 
@@ -12,7 +11,7 @@ import { GC } from '../structs/GC.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
-import { findIndexSS, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, cleanupContextlessFormattingGap } from './transaction-helpers.js'
+import { findIndexSS, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
 export const generateNewClientId = random.uint53
@@ -306,11 +305,11 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         // on all affected store.clients props, try to merge
         transaction.insertSet.clients.forEach((ids, client) => {
           const firstClock = ids.getIds()[0].clock
-          const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
-          // we iterate from right to left so we can safely remove entries
-          const firstChangePos = math.max(findIndexSS(structs, firstClock), 1)
-          for (let j = structs.length - 1; j >= firstChangePos;) {
-            j -= 1 + tryToMergeWithLefts(structs, j)
+          const structs = store.clients.get(client)
+          if (structs == null || structs.length <= 1) return
+          const firstChangePos = findIndexSS(structs, firstClock)
+          if (mergeStructsFrom(structs, firstChangePos)) {
+            store.clients.set(client, structs.slice())
           }
         })
         // try to merge mergeStructs

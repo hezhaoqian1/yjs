@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
+import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
 import * as delta from 'lib0/delta'
@@ -1579,6 +1580,230 @@ const runDecoderBufferNonPinningOracle = () => {
 }
 
 /**
+ * Suite 7: `StructStore` single-pass compaction (`mergeStructsFrom`), bulk-GC array shrink
+ * (`tryMerge`), and `readUpdateV2` empty-store fast path & cold-load shrink parity.
+ */
+const runStructStoreCompactionOracle = () => {
+  // 7a. mergeStructsFrom single-pass compaction + >=25% array shrink + mixed unmergeable/map runs
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 701
+    try {
+      const text = doc.get('text')
+      /** @type {Array<Y.GC | Y.Item | Y.Skip> | undefined} */
+      let arrayDuringTx
+      doc.transact(() => {
+        for (let i = 0; i < 250; i++) {
+          text.insert(text.length, 'a')
+        }
+        arrayDuringTx = doc.store.clients.get(701)
+        assertInvariant(arrayDuringTx !== undefined && arrayDuringTx.length === 250, '7a: expected 250 unmerged items before tx cleanup')
+      })
+      const arrayAfterTx = doc.store.clients.get(701)
+      assertInvariant(arrayAfterTx !== undefined && arrayAfterTx.length === 1, `7a: expected 1 compacted struct, got ${arrayAfterTx?.length}`)
+      assertInvariant(arrayAfterTx !== arrayDuringTx, '7a: expected StructStore array to be replaced via .slice() after >=25% compaction')
+      assertInvariant(text.toString().length === 250, '7a: text length drifted after mergeStructsFrom')
+
+      // Interleaved unmergeable ContentFormat + mergeable text runs + YNode map attrs
+      doc.transact(() => {
+        for (let i = 0; i < 40; i++) {
+          text.insert(text.length, 'x', { bold: i % 2 === 0 ? true : null })
+          text.insert(text.length, 'y', { bold: i % 2 === 0 ? true : null })
+        }
+        const m = doc.get('map')
+        for (let i = 0; i < 20; i++) {
+          m.setAttr('k', i)
+        }
+        m.setAttr('k2', 'keep')
+        m.deleteAttr('k')
+      })
+      assertInvariant(doc.get('map').getAttr('k') === undefined && doc.get('map').getAttr('k2') === 'keep', '7a: map _map head pointer drifted')
+      verifyDocInvariants(doc, { expectNoPending: true, label: '7a-mergeStructsFrom' })
+
+      // Explicitly exercise mergeStructsFrom's _map head pointer fixup (lines 292-294):
+      // Construct an unmerged adjacent pair of deleted ContentDeleted map items where _map points to right.
+      const mDoc = new Y.Doc({ gc: false })
+      mDoc.clientID = 711
+      try {
+        const m = mDoc.get('map')
+        m.setAttr('k', 'v1')
+        m.setAttr('k', 'v2')
+        m.deleteAttr('k')
+        // Split the deleted/merged map item into two unmerged ContentDeleted items inside a non-merging helper check
+        const mStructs = /** @type {Array<Y.Item>} */ (mDoc.store.clients.get(711))
+        assertInvariant(mStructs !== undefined && mStructs.length >= 1, '7a: expected map structs')
+        const head = m._map.get('k')
+        if (head === undefined) {
+          throw new InvariantError('7a: expected _map head for deleted key')
+        }
+        // Force a 2-item mergeable deleted map pair where _map points to the right item
+        const baseClock = head.id.clock + head.length
+        const leftMapItem = new Y.Item(Y.createID(711, baseClock), head, head.lastId, null, null, m, 'k', new Y.ContentDeleted(1))
+        leftMapItem.deleted = true
+        const rightMapItem = new Y.Item(Y.createID(711, baseClock + 1), leftMapItem, leftMapItem.lastId, null, null, m, 'k', new Y.ContentDeleted(1))
+        rightMapItem.deleted = true
+        leftMapItem.right = rightMapItem
+        head.right = leftMapItem
+        m._map.set('k', rightMapItem)
+        const synthetic = [leftMapItem, rightMapItem]
+        mergeStructsFrom(synthetic, 1)
+        assertInvariant(synthetic.length === 1 && synthetic[0] === leftMapItem && leftMapItem.length === 2, '7a: mergeStructsFrom failed to compact adjacent deleted map items')
+        assertInvariant(m._map.get('k') === leftMapItem, '7a: mergeStructsFrom failed to repoint parent._map head from merged right item to left item')
+      } finally {
+        mDoc.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 7b. tryMerge bulk-GC compaction & backing array shrink (both root ContentDeleted and nested YNode true Y.GC)
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 702
+    try {
+      const text = doc.get('text')
+      // Create >= 200 distinct unmergeable items (alternating formatting prevents merge before delete)
+      for (let i = 0; i < 120; i++) {
+        text.insert(text.length, 'a', { bold: i % 2 === 0 ? true : null })
+      }
+      const beforeGc = doc.store.clients.get(702)
+      assertInvariant(beforeGc !== undefined && beforeGc.length >= 200, `7b: expected >=200 structs before GC, got ${beforeGc?.length}`)
+
+      // Delete entire text in one transaction so tryGcDeleteSet + tryMerge compacts all structs to 1 deleted Item
+      text.delete(0, text.length)
+      const afterGc = doc.store.clients.get(702)
+      assertInvariant(afterGc !== undefined && afterGc.length === 1 && afterGc[0] instanceof Y.Item && afterGc[0].deleted && afterGc[0].content instanceof Y.ContentDeleted, `7b: expected 1 compacted ContentDeleted Item after bulk delete, got len=${afterGc?.length}`)
+      assertInvariant(afterGc !== beforeGc, '7b: expected tryMerge to replace backing array via .slice() after >=25% GC compaction')
+      verifyDocInvariants(doc, { expectNoPending: true, label: '7b-tryMerge-root-shrink' })
+    } finally {
+      doc.destroy()
+    }
+
+    // Nested YNode deletion -> true Y.GC compaction & tryMerge .slice() shrink
+    const docNested = new Y.Doc({ gc: true })
+    docNested.clientID = 712
+    try {
+      const root = docNested.get('root')
+      const child = new Y.Node('child')
+      root.setAttr('child', child)
+      for (let i = 0; i < 120; i++) {
+        child.insert(child.length, 'b', { italic: i % 2 === 0 ? true : null })
+      }
+      const beforeNestedGc = docNested.store.clients.get(712)
+      assertInvariant(beforeNestedGc !== undefined && beforeNestedGc.length >= 200, `7b-nested: expected >=200 structs before GC, got ${beforeNestedGc?.length}`)
+      root.deleteAttr('child')
+      const afterNestedGc = docNested.store.clients.get(712)
+      assertInvariant(afterNestedGc !== undefined && afterNestedGc.length === 2 && afterNestedGc[1] instanceof Y.GC, `7b-nested: expected [deleted ContentDeleted Item, Y.GC], got len=${afterNestedGc?.length}`)
+      assertInvariant(afterNestedGc !== beforeNestedGc, '7b-nested: expected tryMerge to replace backing array via .slice() after >=25% true Y.GC compaction')
+      verifyDocInvariants(docNested, { expectNoPending: true, label: '7b-tryMerge-nested-gc-shrink' })
+    } finally {
+      docNested.destroy()
+    }
+  }
+
+  // 7c. readUpdateV2 empty-store fast path, cold-load shrink, nested transact, OOO pendingStructs, and beforeTransaction mutation
+  {
+    const src1 = new Y.Doc({ gc: false })
+    const src2 = new Y.Doc({ gc: false })
+    src1.clientID = 703
+    src2.clientID = 704
+    try {
+      // Build >=100 distinct unmergeable structs across 2 clients (exercises structs.length >= 64 shrink path)
+      const t1 = src1.get('text')
+      for (let i = 0; i < 80; i++) {
+        t1.insert(t1.length, `a${i % 10}`, { bold: i % 2 === 0 ? true : null })
+      }
+      const uPart1 = Y.encodeStateAsUpdateV2(src1)
+      Y.applyUpdateV2(src2, uPart1)
+      const sv1 = Y.encodeStateVector(src2)
+      const t2 = src2.get('text')
+      for (let i = 0; i < 80; i++) {
+        t2.insert(0, `b${i % 10}`, { italic: i % 2 === 0 ? true : null })
+      }
+      t2.delete(5, 10)
+      const uPart2 = Y.encodeStateAsUpdateV2(src2, sv1)
+      const uFullV1 = Y.encodeStateAsUpdate(src2)
+      const uFullV2 = Y.encodeStateAsUpdateV2(src2)
+
+      // Cold load V1 & V2 into empty docs (verify one-shot shrink actually replaces >=64 arrays post-transact)
+      const dV1 = new Y.Doc({ gc: false })
+      const dV2 = new Y.Doc({ gc: false })
+      // Cold load inside an outer nested transaction (ydoc._transaction !== null when inner returns)
+      const dNested = new Y.Doc({ gc: false })
+      // Out-of-order delivery: apply uPart2 first (pendingStructs !== null while clients.size === 0), then uPart1
+      const dOoo = new Y.Doc({ gc: false })
+      // Empty doc mutated inside beforeTransaction hook before readUpdateV2 callback runs
+      const dBeforeTx = new Y.Doc({ gc: false })
+      try {
+        /** @type {Array<Y.GC | Y.Item | Y.Skip> | undefined} */
+        let v1DuringTx
+        dV1.on('afterAllTransactions', () => { v1DuringTx = dV1.store.clients.get(703) })
+        Y.applyUpdate(dV1, uFullV1)
+        assertInvariant(v1DuringTx !== undefined && v1DuringTx.length >= 64, `7c-v1: expected >=64 structs for client 703, got ${v1DuringTx?.length}`)
+        assertInvariant(dV1.store.clients.get(703) !== v1DuringTx, '7c-v1: expected post-transact cold-load shrink to replace >=64 array via .slice()')
+
+        /** @type {Array<Y.GC | Y.Item | Y.Skip> | undefined} */
+        let v2DuringTx
+        dV2.on('afterAllTransactions', () => { v2DuringTx = dV2.store.clients.get(703) })
+        Y.applyUpdateV2(dV2, uFullV2)
+        assertInvariant(v2DuringTx !== undefined && v2DuringTx.length >= 64, `7c-v2: expected >=64 structs for client 703, got ${v2DuringTx?.length}`)
+        assertInvariant(dV2.store.clients.get(703) !== v2DuringTx, '7c-v2: expected post-transact cold-load shrink to replace >=64 array via .slice()')
+
+        let client703SetsDuringNested = 0
+        const origClientsSet = dNested.store.clients.set.bind(dNested.store.clients)
+        dNested.store.clients.set = (client, structs) => {
+          if (client === 703) client703SetsDuringNested++
+          return origClientsSet(client, structs)
+        }
+        try {
+          dNested.transact(() => {
+            Y.applyUpdateV2(dNested, uFullV2)
+          })
+        } finally {
+          dNested.store.clients.set = origClientsSet
+        }
+        const nestedAfterOuter = dNested.store.clients.get(703)
+        assertInvariant(nestedAfterOuter !== undefined && nestedAfterOuter.length >= 64, '7c-nested: expected >=64 structs after nested applyUpdateV2')
+        assertInvariant(client703SetsDuringNested === 1, `7c-nested: expected exactly 1 store.clients.set(703) call (no premature shrink while outer tx open), got ${client703SetsDuringNested}`)
+
+        Y.applyUpdateV2(dOoo, uPart2)
+        assertInvariant(dOoo.store.clients.size === 0 && dOoo.store.pendingStructs !== null, '7c-ooo: expected clients.size===0 and pendingStructs!==null before prerequisite update')
+        Y.applyUpdateV2(dOoo, uPart1)
+
+        dBeforeTx.once('beforeTransaction', () => {
+          Y.applyUpdateV2(dBeforeTx, uPart1)
+        })
+        Y.applyUpdateV2(dBeforeTx, uFullV2)
+
+        const docs = [
+          { d: dV1, label: '7c-cold-v1' },
+          { d: dV2, label: '7c-cold-v2' },
+          { d: dNested, label: '7c-nested-tx' },
+          { d: dOoo, label: '7c-out-of-order' },
+          { d: dBeforeTx, label: '7c-beforeTransaction-overlap' }
+        ]
+        for (let i = 0; i < docs.length; i++) {
+          const { d, label } = docs[i]
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(d), uFullV1), `${label}: V1 wire bytes mismatch`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d), uFullV2), `${label}: V2 wire bytes mismatch`)
+          verifyDocInvariants(d, { expectNoPending: true, label })
+        }
+      } finally {
+        dV1.destroy()
+        dV2.destroy()
+        dNested.destroy()
+        dOoo.destroy()
+        dBeforeTx.destroy()
+      }
+    } finally {
+      src1.destroy()
+      src2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -1615,7 +1840,8 @@ if (isMain) {
     { name: 'contentAny-cow-merge-and-aliasing', fn: () => runContentAnyCowOracle(args.seed, digests) },
     { name: 'v1-v2-wire-bijection-and-merge-diff', fn: () => runWireBijectionOracle(args.seed, digests) },
     { name: 'contentFormat-flyweight-safety-bounds', fn: () => runContentFormatFlyweightOracle() },
-    { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() }
+    { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() },
+    { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

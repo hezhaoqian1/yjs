@@ -262,6 +262,53 @@ export const tryToMergeWithLefts = (structs, pos) => {
 }
 
 /**
+ * Single-pass left-to-right compaction of mergeable adjacent structs starting from
+ * `max(firstIdx - 1, 0)`. Returns `true` when the array shrank significantly enough
+ * (`oldLen >= 64 && newLen <= oldLen * 0.75`) that the caller should shrink backing
+ * storage via `structs.slice()`.
+ *
+ * @param {Array<GC | Item | Skip>} structs
+ * @param {number} firstIdx
+ * @return {boolean}
+ */
+export const mergeStructsFrom = (structs, firstIdx) => {
+  const oldLen = structs.length
+  if (oldLen <= 1) {
+    return false
+  }
+  let writeIdx = math.max(firstIdx - 1, 0)
+  if (writeIdx >= oldLen - 1) {
+    return false
+  }
+  let left = structs[writeIdx]
+  for (let readIdx = writeIdx + 1; readIdx < oldLen; readIdx++) {
+    const right = structs[readIdx]
+    if (
+      left.deleted === right.deleted &&
+      left.constructor === right.constructor &&
+      left.id.clock + left.length === right.id.clock &&
+      left.mergeWith(/** @type {any} */ (right))
+    ) {
+      if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
+        /** @type {YNode} */ (right.parent)._map.set(right.parentSub, /** @type {Item} */ (left))
+      }
+    } else {
+      writeIdx++
+      if (writeIdx !== readIdx) {
+        structs[writeIdx] = right
+      }
+      left = right
+    }
+  }
+  const newLen = writeIdx + 1
+  if (newLen < oldLen) {
+    structs.length = newLen
+    return oldLen >= 64 && newLen <= oldLen * 0.75
+  }
+  return false
+}
+
+/**
  * @param {Transaction} tr
  * @param {IdSet} ds
  * @param {function(Item):boolean} gcFilter
@@ -303,6 +350,7 @@ export const tryMerge = (ds, store) => {
     const deleteItems = _deleteItems.getIds()
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
     if (structs == null || structs.length === 0) return
+    const oldLen = structs.length
     const firstClock = structs[0].id.clock
     const lastStruct = structs[structs.length - 1]
     const nextClock = lastStruct.id.clock + lastStruct.length
@@ -320,6 +368,9 @@ export const tryMerge = (ds, store) => {
       ) {
         si -= 1 + tryToMergeWithLefts(structs, si)
       }
+    }
+    if (oldLen >= 64 && structs.length <= oldLen * 0.75) {
+      store.clients.set(client, structs.slice())
     }
   })
 }

@@ -329,27 +329,31 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
       }
     }
   })
-  return ydoc.transact(transaction => {
+  let wasEmptyStore = false
+  ydoc.transact(transaction => {
     // force that transaction.local is set to non-local
     transaction.local = false
     let retry = false
     const doc = transaction.doc
     const store = doc.store
-    // let start = performance.now()
-    const knownState = createIdSet()
-    ss.clients.forEach((_, client) => {
-      const storeStructs = store.clients.get(client)
-      if (storeStructs) {
-        const last = storeStructs[storeStructs.length - 1]
-        knownState.add(client, 0, last.id.clock + last.length)
-        // remove known items from ss
-        store.skips.clients.get(client)?.getIds().forEach(idrange => {
-          knownState.delete(client, idrange.clock, idrange.len)
-        })
-      }
-    })
-    // remove known items from ss
-    ss.exclude(knownState)
+    wasEmptyStore = store.clients.size === 0 && store.pendingStructs === null
+    if (!wasEmptyStore) {
+      // let start = performance.now()
+      const knownState = createIdSet()
+      ss.clients.forEach((_, client) => {
+        const storeStructs = store.clients.get(client)
+        if (storeStructs) {
+          const last = storeStructs[storeStructs.length - 1]
+          knownState.add(client, 0, last.id.clock + last.length)
+          // remove known items from ss
+          store.skips.clients.get(client)?.getIds().forEach(idrange => {
+            knownState.delete(client, idrange.clock, idrange.len)
+          })
+        }
+      })
+      // remove known items from ss
+      ss.exclude(knownState)
+    }
     // console.log('time to read structs: ', performance.now() - start) // @todo remove
     // start = performance.now()
     // console.log('time to merge: ', performance.now() - start) // @todo remove
@@ -416,6 +420,13 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
       applyUpdateV2(transaction.doc, update)
     }
   }, transactionOrigin, false)
+  if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
+    ydoc.store.clients.forEach((structs, client) => {
+      if (structs.length >= 64) {
+        ydoc.store.clients.set(client, structs.slice())
+      }
+    })
+  }
 }
 
 /**
