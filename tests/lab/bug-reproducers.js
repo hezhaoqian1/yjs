@@ -2627,6 +2627,496 @@ export const REPRODUCERS = [
       runPartC()
       runPartD()
     }
+  },
+  {
+    id: 'BUG-DIFFRENDERER-REJECT-SUBTREE',
+    title: 'DiffRenderer.rejectChanges wipes deleted ContentType subtree (incl. concurrent prevDoc inserts) under gc:false/true and leaks suggested-insert subtree attributions (AUDIT-01)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A (gc:false) & Part B (gc:true): deleting a ContentType in nextDoc while another peer
+      // concurrently inserts children & updates attrs inside that ContentType in prevDoc, plus
+      // pre-existing deleted content in prevDoc that must NOT be resurrected.
+      /**
+       * @param {boolean} nextGc
+       * @param {string} tag
+       */
+      const runDeletedSubtreeCase = (nextGc, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        const peer3 = new Y.Doc({ gc: false })
+        peer3.clientID = 3
+        try {
+          const prevRoot = prevDoc.get('root')
+          const section = new Y.Node('section')
+          const p = new Y.Node('p')
+          section.insert(0, [p])
+          prevRoot.insert(0, [section])
+          p.setAttr('align', 'left')
+          p.setAttr('align', 'center')
+          p.setAttr('keep', 'yes')
+          p.insert(0, 'old')
+          p.insert(3, 'hello ', { bold: true })
+          p.insert(9, 'world', { italic: true })
+          const span = new Y.Node('span')
+          p.insert(p.length, [span])
+          span.setAttr('data-id', '7')
+          span.insert(0, 'inner')
+          // Delete 'old' in prevDoc BEFORE fork so rejecting <p>'s deletion must NOT resurrect 'old'
+          p.delete(0, 3)
+
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          Y.applyUpdate(peer3, Y.encodeStateAsUpdate(prevDoc))
+
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            // nextDoc deletes <p> (in gc:true, <p> becomes ContentDeleted(1) and children become GC)
+            const nextSection = nextDoc.get('root').get(0)
+            if (!(nextSection instanceof Y.Node)) {
+              throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected section in nextDoc`)
+            }
+            nextSection.delete(0, 1)
+
+            // Concurrently, Peer 3 inserts '!' into <p> and updates attr 'align' -> 'right' on prevDoc
+            const peer3Section = peer3.get('root').get(0)
+            if (!(peer3Section instanceof Y.Node)) {
+              throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected section in peer3`)
+            }
+            const peer3P = peer3Section.get(0)
+            if (!(peer3P instanceof Y.Node)) {
+              throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected p in peer3`)
+            }
+            peer3P.insert(peer3P.length, '!')
+            peer3P.setAttr('align', 'right')
+            Y.applyUpdate(prevDoc, Y.encodeStateAsUpdate(peer3))
+
+            const expectedDelta = prevDoc.get('root').toDeltaDeep()
+
+            // Reject the deletion of <p> (Item(1,1))
+            renderer.rejectChanges(Y.createID(1, 1))
+
+            const prevAfterDelta = prevDoc.get('root').toDeltaDeep()
+            const nextAfterDelta = nextDoc.get('root').toDeltaDeep()
+            assertInvariant(
+              prevAfterDelta.equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc subtree corrupted/wiped!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(prevAfterDelta.toJSON())}`
+            )
+            assertInvariant(
+              nextAfterDelta.equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): nextDoc subtree corrupted/wiped!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(nextAfterDelta.toJSON())}`
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): leftover attributions after rejectChanges`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          peer3.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part C: rejecting a suggested INSERT of a ContentType must clean up ALL descendant
+      // attributions in renderer.inserts & renderer.attributed under both gc:false and gc:true.
+      /**
+       * @param {boolean} nextGc
+       * @param {string} tag
+       */
+      const runRejectedInsertSubtreeCase = (nextGc, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        try {
+          prevDoc.get('root').insert(0, 'base')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            const p = new Y.Node('p')
+            p.setAttr('align', 'center')
+            const child = new Y.Node('span')
+            child.insert(0, 'suggested')
+            p.insert(0, [child])
+            nextDoc.get('root').insert(nextDoc.get('root').length, [p])
+
+            renderer.rejectChanges(Y.createID(2, 0))
+
+            const prevJson = JSON.stringify(prevDoc.get('root').toDeltaDeep().toJSON())
+            const nextJson = JSON.stringify(nextDoc.get('root').toDeltaDeep().toJSON())
+            assertInvariant(
+              prevJson === nextJson && prevDoc.get('root').toString() === 'base',
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): rejected suggested ContentType insert not cleanly removed (prev=${prevJson}, next=${nextJson})`
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): rejecting suggested ContentType insert leaked descendant attributions (inserts=${renderer.inserts.isEmpty()}, deletes=${renderer.deletes.isEmpty()}, attributed=${renderer.attributed.isEmpty()})`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part D: gc:true deleted ContentType containing a nested ContentDoc must NOT alias prevDoc's live subdoc
+      const runNestedContentDocIsolation = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        const sub = new Y.Doc({ guid: 'nested-sub-1' })
+        try {
+          const p = new Y.Node('p')
+          p.insert(0, [sub])
+          prevDoc.get('root').insert(0, [p])
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            nextDoc.get('root').delete(0, 1)
+            renderer.rejectChanges(Y.createID(1, 0))
+            const nextP = nextDoc.get('root').get(0)
+            if (!(nextP instanceof Y.Node)) {
+              throw new InvariantError('BUG-DIFFRENDERER-REJECT-SUBTREE(D): expected restored p in nextDoc')
+            }
+            const nextSub = nextP.get(0)
+            assertInvariant(
+              nextSub instanceof Y.Doc && nextSub.guid === 'nested-sub-1' && nextSub !== sub,
+              'BUG-DIFFRENDERER-REJECT-SUBTREE(D): nested ContentDoc inside restored ContentType aliased prevDoc live subdoc or was lost!'
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REJECT-SUBTREE:D:prevDoc' })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REJECT-SUBTREE:D:nextDoc' })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          sub.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part E (DiffReviewer Finding 1 & 3B, both gc:false & gc:true): nextDoc overwrites primitive
+      // & nested ContentType map attrs + inserts draft text & draft child node inside <p> BEFORE
+      // deleting <p>; rejectChanges must restore prevDoc's attrs/subtrees, never leak draft
+      // attributions, and leave prevDoc.store.skips empty (even when drafts were GC'd into GC).
+      /**
+       * @param {boolean} nextGc
+       * @param {string} tag
+       */
+      const runOverwrittenAttrAndDraftBeforeDelete = (nextGc, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        try {
+          const prevRoot = prevDoc.get('root')
+          const p = new Y.Node('p')
+          prevRoot.insert(0, [p])
+          p.setAttr('align', 'left')
+          const metaNode = new Y.Node('meta')
+          p.setAttr('meta', metaNode)
+          metaNode.insert(0, 'orig-meta')
+          p.insert(0, 'hello')
+
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            const nextP = nextDoc.get('root').get(0)
+            if (!(nextP instanceof Y.Node)) {
+              throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected p in nextDoc`)
+            }
+            // Overwrite primitive attr + ContentType attr + add draft text & draft nested span, then delete <p>
+            nextP.setAttr('align', 'center')
+            const draftMeta = new Y.Node('meta')
+            nextP.setAttr('meta', draftMeta)
+            draftMeta.insert(0, 'draft-meta')
+            nextP.insert(nextP.length, 'DRAFT')
+            const draftSpan = new Y.Node('span')
+            nextP.insert(nextP.length, [draftSpan])
+            draftSpan.insert(0, 'draft-span')
+            nextDoc.get('root').delete(0, 1)
+
+            const expectedDelta = prevDoc.get('root').toDeltaDeep()
+            renderer.rejectChanges(Y.createID(1, 0))
+
+            assertInvariant(
+              prevDoc.get('root').toDeltaDeep().equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc lost overwritten attr/meta!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(prevDoc.get('root').toDeltaDeep().toJSON())}`
+            )
+            assertInvariant(
+              nextDoc.get('root').toDeltaDeep().equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): nextDoc lost overwritten attr/meta!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(nextDoc.get('root').toDeltaDeep().toJSON())}`
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): leaked draft attributions after rejectChanges`
+            )
+            assertInvariant(
+              prevDoc.store.skips.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc.store.skips left permanent Skip gap`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part F (DiffReviewer Finding 2, both gc:false & gc:true): DiffRenderer constructed AFTER
+      // nextDoc inserted draft text inside <p> and deleted <p> must NOT resurrect the deleted draft
+      // into prevDoc and must leave zero attribution leaks / Skip gaps.
+      /**
+       * @param {boolean} nextGc
+       * @param {string} tag
+       */
+      const runPostInsertDeleteDiffRendererDraftNonResurrection = (nextGc, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        try {
+          const p = new Y.Node('p')
+          prevDoc.get('root').insert(0, [p])
+          p.insert(0, 'hello')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+
+          const nextP = nextDoc.get('root').get(0)
+          if (!(nextP instanceof Y.Node)) {
+            throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected p in nextDoc`)
+          }
+          nextP.insert(nextP.length, 'SECRET_DRAFT')
+          nextDoc.get('root').delete(0, 1)
+
+          // Construct DiffRenderer AFTER insert+delete (so deleteDiff initially overlaps insertDiff)
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            const expectedDelta = prevDoc.get('root').toDeltaDeep()
+            renderer.rejectChanges(Y.createID(1, 0))
+
+            assertInvariant(
+              prevDoc.get('root').toDeltaDeep().equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): resurrected SECRET_DRAFT into prevDoc!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(prevDoc.get('root').toDeltaDeep().toJSON())}`
+            )
+            assertInvariant(
+              nextDoc.get('root').toDeltaDeep().equals(expectedDelta),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): resurrected SECRET_DRAFT into nextDoc!\n  expected: ${JSON.stringify(expectedDelta.toJSON())}\n  actual:   ${JSON.stringify(nextDoc.get('root').toDeltaDeep().toJSON())}`
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): leaked attributions after rejectChanges`
+            )
+            assertInvariant(
+              prevDoc.store.skips.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc.store.skips left permanent Skip gap`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part G (DiffReviewer Finding 3A, both gc:false & gc:true, both rejectChanges & acceptChanges):
+      // suggested <section> containing an already-deleted child <p>draft</p> must clean up all
+      // descendants (even when GC'd into GC structs) without leaking attributions or Skip gaps.
+      /**
+       * @param {boolean} nextGc
+       * @param {boolean} accept
+       * @param {string} tag
+       */
+      const runSuggestedInsertWithDeletedChildType = (nextGc, accept, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        try {
+          prevDoc.get('root').insert(0, 'base')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            const sec = new Y.Node('section')
+            nextDoc.get('root').insert(nextDoc.get('root').length, [sec])
+            const deletedChild = new Y.Node('p')
+            sec.insert(0, [deletedChild])
+            deletedChild.setAttr('k', 'v')
+            deletedChild.insert(0, 'deleted-draft-child')
+            sec.delete(0, 1) // child <p> is now deleted (and GC'd under gc:true) inside live suggested <section>
+
+            if (accept) {
+              renderer.acceptChanges(Y.createID(2, 0))
+              assertInvariant(
+                prevDoc.get('root').toDeltaDeep().equals(nextDoc.get('root').toDeltaDeep()),
+                `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): accepted section drifted between prevDoc and nextDoc`
+              )
+            } else {
+              renderer.rejectChanges(Y.createID(2, 0))
+              assertInvariant(
+                prevDoc.get('root').toString() === 'base' && nextDoc.get('root').toString() === 'base',
+                `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): rejected section not cleanly removed`
+              )
+            }
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): leaked attributions for deleted child ContentType!`
+            )
+            assertInvariant(
+              prevDoc.store.skips.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc.store.skips left permanent Skip gap`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part H (Sign-Off Reviewer Finding 1): accepting Suggestion 2 (<section> with deleted child
+      // <p>draft</p>, gc:true) while earlier Suggestion 1 ('keep') from the same client remains
+      // pending must sweep Suggestion 2's contiguous tail GC without leaking it, and after accepting
+      // Suggestion 1 leave prevDoc.store.skips empty and all attribution sets empty.
+      const runAcceptSecondSuggestionWithPendingFirst = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        try {
+          prevDoc.get('root').insert(0, 'base')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            // Suggestion 1: 'keep' at (2, 0..4) before 'base'
+            nextDoc.get('root').insert(0, 'keep')
+            // Suggestion 2: <section> at (2, 4) after 'base' with a deleted child <p>draft</p>
+            const sec = new Y.Node('section')
+            nextDoc.get('root').insert(nextDoc.get('root').length, [sec])
+            const child = new Y.Node('p')
+            sec.insert(0, [child])
+            child.setAttr('k', 'v')
+            child.insert(0, 'deleted-draft-child')
+            sec.delete(0, 1)
+
+            // Accept ONLY Suggestion 2 while Suggestion 1 remains pending
+            renderer.acceptChanges(Y.createID(2, 4))
+            const remIns = renderer.inserts.clients.get(2)?.getIds() || []
+            assertInvariant(
+              remIns.length === 1 && remIns[0].clock === 0 && remIns[0].len === 4,
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(H): leaked tail GC after accepting Suggestion 2 (remaining=${JSON.stringify(remIns)})`
+            )
+
+            // Now accept Suggestion 1
+            renderer.acceptChanges(Y.createID(2, 0))
+            assertInvariant(
+              prevDoc.get('root').toDeltaDeep().equals(nextDoc.get('root').toDeltaDeep()),
+              'BUG-DIFFRENDERER-REJECT-SUBTREE(H): docs diverged after accepting both suggestions'
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              'BUG-DIFFRENDERER-REJECT-SUBTREE(H): leftover attributions after accepting both suggestions'
+            )
+            assertInvariant(
+              prevDoc.store.skips.isEmpty(),
+              'BUG-DIFFRENDERER-REJECT-SUBTREE(H): prevDoc.store.skips left Skip gap'
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REJECT-SUBTREE:H:prevDoc' })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REJECT-SUBTREE:H:nextDoc' })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part I (Sign-Off Reviewer Finding 2): acceptChanges on deleted prevDoc <p> containing
+      // nextDoc draft + subsequent accepted edit under both gc:false and gc:true must not leak
+      // draft attributions or create Skip gaps in prevDoc.store.
+      /**
+       * @param {boolean} nextGc
+       * @param {string} tag
+       */
+      const runAcceptDeletedNodeWithDraft = (nextGc, tag) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: nextGc })
+        nextDoc.clientID = 2
+        try {
+          const p = new Y.Node('p')
+          prevDoc.get('root').insert(0, [p])
+          p.insert(0, 'hello')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          try {
+            const nextP = nextDoc.get('root').get(0)
+            if (!(nextP instanceof Y.Node)) {
+              throw new InvariantError(`BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): expected p in nextDoc`)
+            }
+            nextP.insert(nextP.length, 'DRAFT')
+            nextDoc.get('root').delete(0, 1)
+            nextDoc.get('root').insert(0, 'after')
+
+            renderer.acceptChanges(Y.createID(1, 0))
+            assertInvariant(
+              prevDoc.get('root').toDeltaDeep().equals(nextDoc.get('root').toDeltaDeep()),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): docs diverged after acceptChanges`
+            )
+            assertInvariant(
+              renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): leaked draft attributions after acceptChanges`
+            )
+            assertInvariant(
+              prevDoc.store.skips.isEmpty(),
+              `BUG-DIFFRENDERER-REJECT-SUBTREE(${tag}): prevDoc.store.skips left permanent Skip gap`
+            )
+            verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:prevDoc` })
+            verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-DIFFRENDERER-REJECT-SUBTREE:${tag}:nextDoc` })
+          } finally {
+            renderer.destroy()
+          }
+        } finally {
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      runDeletedSubtreeCase(false, 'A:gc=false')
+      runDeletedSubtreeCase(true, 'B:gc=true')
+      runRejectedInsertSubtreeCase(false, 'C1:insert-gc=false')
+      runRejectedInsertSubtreeCase(true, 'C2:insert-gc=true')
+      runNestedContentDocIsolation()
+      runOverwrittenAttrAndDraftBeforeDelete(false, 'E1:gc=false')
+      runOverwrittenAttrAndDraftBeforeDelete(true, 'E2:gc=true')
+      runPostInsertDeleteDiffRendererDraftNonResurrection(false, 'F1:gc=false')
+      runPostInsertDeleteDiffRendererDraftNonResurrection(true, 'F2:gc=true')
+      runSuggestedInsertWithDeletedChildType(false, false, 'G1:reject-gc=false')
+      runSuggestedInsertWithDeletedChildType(true, false, 'G2:reject-gc=true')
+      runSuggestedInsertWithDeletedChildType(true, true, 'G3:accept-gc=true')
+      runAcceptSecondSuggestionWithPendingFirst()
+      runAcceptDeletedNodeWithDraft(false, 'I1:accept-del-gc=false')
+      runAcceptDeletedNodeWithDraft(true, 'I2:accept-del-gc=true')
+    }
   }
 ]
 

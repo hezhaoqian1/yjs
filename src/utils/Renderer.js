@@ -2,8 +2,9 @@ import { ObservableV2 } from 'lib0/observable'
 import * as encoding from 'lib0/encoding'
 import * as binary from 'lib0/binary'
 
-import { getItemCleanStart } from './transaction-helpers.js'
+import { findIndexSS, getItemCleanStart } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange } from './ids.js'
+import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentType, Item } from '../structs/Item.js'
 import { createID } from './ID.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
@@ -253,18 +254,221 @@ const getItemContent = (store, client, clock, len) => {
  */
 const collectSubtree = (type, inserts, deletes) => {
   /**
-   * @type {Array<Item|null>}
+   * @type {Array<import('../ynode.js').YNode>}
    */
-  const chains = [type._start]
-  type._map.forEach(item => { chains.push(item) })
-  for (const chain of chains) {
-    // list items chain to the right, map entries to the left (their overwritten values)
-    for (let item = chain; item != null; item = item.parentSub != null ? item.left : item.right) {
-      inserts.add(item.id.client, item.id.clock, item.length)
-      if (item.deleted) {
-        deletes.add(item.id.client, item.id.clock, item.length)
-      } else if (item.content instanceof ContentType) {
-        collectSubtree(item.content.type, inserts, deletes)
+  const stack = [type]
+  while (stack.length > 0) {
+    const currType = /** @type {import('../ynode.js').YNode} */ (stack.pop())
+    /**
+     * @type {Array<Item|null>}
+     */
+    const chains = [currType._start]
+    currType._map.forEach(item => { chains.push(item) })
+    for (let ci = 0; ci < chains.length; ci++) {
+      // list items chain to the right, map entries to the left (their overwritten values)
+      for (let item = chains[ci]; item != null; item = item.parentSub != null ? item.left : item.right) {
+        inserts.add(item.id.client, item.id.clock, item.length)
+        if (item.deleted) {
+          deletes.add(item.id.client, item.id.clock, item.length)
+        }
+        if (item.content instanceof ContentType) {
+          stack.push(item.content.type)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Deeply clone all live list children and map attributes from `srcType` (e.g. `prevDoc`) into an
+ * empty integrated `dstType` (e.g. a newly redone `YNode` in `nextDoc`) using `item.content.copy()`
+ * so every content type is preserved with zero cross-document aliasing.
+ *
+ * @param {Transaction} tr
+ * @param {import('../ynode.js').YNode} srcType
+ * @param {import('../ynode.js').YNode} dstType
+ */
+const cloneTypeSubtree = (tr, srcType, dstType) => {
+  const doc = tr.doc
+  const store = doc.store
+  const ownClientID = doc.clientID
+  /** @type {Array<[import('../ynode.js').YNode, import('../ynode.js').YNode]>} */
+  const stack = [[srcType, dstType]]
+  while (stack.length > 0) {
+    const pair = /** @type {[import('../ynode.js').YNode, import('../ynode.js').YNode]} */ (stack.pop())
+    const src = pair[0]
+    const dst = pair[1]
+    /** @type {Item | null} */
+    let left = null
+    for (let srcItem = src._start; srcItem !== null; srcItem = srcItem.right) {
+      if (srcItem.deleted) continue
+      const content = srcItem.content.copy()
+      /** @type {Item} */
+      const newItem = new Item(
+        createID(ownClientID, store.getClock(ownClientID)),
+        left, left && left.lastId,
+        null, null,
+        dst,
+        null,
+        content
+      )
+      newItem.integrate(tr, 0)
+      left = newItem
+      if (srcItem.content instanceof ContentType && content instanceof ContentType) {
+        stack.push([srcItem.content.type, content.type])
+      }
+    }
+    src._map.forEach((srcItem, key) => {
+      if (srcItem.deleted) return
+      const content = srcItem.content.copy()
+      const newItem = new Item(
+        createID(ownClientID, store.getClock(ownClientID)),
+        null, null,
+        null, null,
+        dst,
+        key,
+        content
+      )
+      newItem.integrate(tr, 0)
+      if (srcItem.content instanceof ContentType && content instanceof ContentType) {
+        stack.push([srcItem.content.type, content.type])
+      }
+    })
+  }
+}
+
+/**
+ * Rehydrate a deleted attributed clock slice `[sClock, sClock + sLen)` in `nextDoc` from
+ * `renderer._prevDocStore`. Records non-GC'd `ContentType` subtrees in `deletedTypesStack`
+ * (for recursive descendant delete collection) and GC'd `ContentType`s in `rehydratedTypes`
+ * (for post-redo subtree cloning from `prevDoc`).
+ *
+ * @param {Transaction} tr
+ * @param {DiffRenderer} renderer
+ * @param {number} itemClient
+ * @param {number} sClock
+ * @param {number} sLen
+ * @param {Array<import('../ynode.js').YNode>} deletedTypesStack
+ * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
+ */
+const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTypesStack, rehydratedTypes) => {
+  let cClock = sClock
+  const endClock = sClock + sLen
+  while (cClock < endClock) {
+    const splicedItem = getItemCleanStart(tr, createID(itemClient, cClock))
+    if (!(splicedItem.content instanceof ContentDeleted)) {
+      if (splicedItem.content instanceof ContentType) {
+        deletedTypesStack.push(splicedItem.content.type)
+      }
+      cClock += splicedItem.length
+      continue
+    }
+    const content = getItemContent(renderer._prevDocStore, itemClient, cClock, splicedItem.length)
+    if (content === null) {
+      break
+    }
+    const clen = content.getLength()
+    if (clen <= 0) {
+      break
+    }
+    if (clen < splicedItem.length) {
+      // prevDoc split this item into smaller fragments; split splicedItem to preserve length === content.getLength()
+      getItemCleanStart(tr, createID(itemClient, cClock + clen))
+    }
+    splicedItem.content = content
+    if (content instanceof ContentType) {
+      content.type._integrate(tr.doc, splicedItem)
+      if (rehydratedTypes !== null) {
+        const prevItem = renderer._prevDocStore.get(createID(itemClient, cClock))
+        if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+          rehydratedTypes.push({ item: splicedItem, prevType: prevItem.content.type })
+        }
+      }
+    }
+    if (content.isCountable()) {
+      splicedItem.info |= binary.BIT2
+    } else {
+      splicedItem.info &= ~binary.BIT2
+    }
+    cClock += clen
+  }
+}
+
+/**
+ * Process a deleted `Item` during rejection (`tr != null`):
+ * - Sub-ranges present in `renderer.inserts` are deleted `nextDoc`-only suggestions: record them
+ *   in `inserts` (so `UndoManager.redoItem` steps past overwritten map attributes) and in
+ *   `rejectedDeletedInserts` (so `rejectChanges` ships them as deleted to `prevDoc`), and never
+ *   add them to `deletes` or rehydrate them (preventing draft resurrection when `DiffRenderer` is
+ *   constructed after insert+delete).
+ * - Remaining sub-ranges present in `renderer.deletes` are `prevDoc` deletions to undo: add them
+ *   to `deletes` and rehydrate via `rehydrateDeletedSlice`.
+ *
+ * @param {Transaction} tr
+ * @param {DiffRenderer} renderer
+ * @param {Item} item
+ * @param {IdSet} inserts
+ * @param {IdSet} deletes
+ * @param {Array<import('../ynode.js').YNode>} deletedTypesStack
+ * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
+ * @param {IdSet | null} rejectedDeletedInserts
+ */
+const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts) => {
+  const itemClient = item.id.client
+  const insSlice = renderer.inserts.slice(itemClient, item.id.clock, item.length)
+  for (let ii = insSlice.length - 1; ii >= 0; ii--) {
+    const insSeg = insSlice[ii]
+    if (insSeg.attrs != null) {
+      inserts.add(itemClient, insSeg.clock, insSeg.len)
+      if (rejectedDeletedInserts !== null) {
+        rejectedDeletedInserts.add(itemClient, insSeg.clock, insSeg.len)
+      }
+      const splitIns = getItemCleanStart(tr, createID(itemClient, insSeg.clock))
+      if (splitIns.content instanceof ContentType) {
+        deletedTypesStack.push(splitIns.content.type)
+      }
+    } else {
+      const delSlice = renderer.deletes.slice(itemClient, insSeg.clock, insSeg.len)
+      for (let di = delSlice.length - 1; di >= 0; di--) {
+        const ds = delSlice[di]
+        if (ds.attrs != null) {
+          deletes.add(itemClient, ds.clock, ds.len)
+          rehydrateDeletedSlice(tr, renderer, itemClient, ds.clock, ds.len, deletedTypesStack, rehydratedTypes)
+        } else {
+          getItemCleanStart(tr, createID(itemClient, ds.clock))
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Iteratively collect attributed deleted descendants of deleted `ContentType`s in `nextDoc`
+ * (e.g. under `gc: false`) into `deletes`, recording deleted `nextDoc`-only draft descendants in
+ * `inserts` / `rejectedDeletedInserts` and rehydrating any individually GC'd descendants.
+ *
+ * @param {Transaction} tr
+ * @param {DiffRenderer} renderer
+ * @param {Array<import('../ynode.js').YNode>} deletedTypesStack
+ * @param {IdSet} inserts
+ * @param {IdSet} deletes
+ * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
+ * @param {IdSet | null} rejectedDeletedInserts
+ */
+const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts) => {
+  while (deletedTypesStack.length > 0) {
+    const type = /** @type {import('../ynode.js').YNode} */ (deletedTypesStack.pop())
+    /** @type {Array<Item | null>} */
+    const chains = [type._start]
+    type._map.forEach(mItem => { chains.push(mItem) })
+    for (let ci = 0; ci < chains.length; ci++) {
+      let item = chains[ci]
+      while (item !== null) {
+        const nextItem = item.parentSub !== null ? item.left : item.right
+        if (item.deleted) {
+          processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts)
+        }
+        item = nextItem
       }
     }
   }
@@ -277,11 +481,16 @@ const collectSubtree = (type, inserts, deletes) => {
  * @param {ID} end
  * @param {boolean} collectAll - collect as many items as possible. Accept adding redundant changes.
  *   An accepted node insert then also collects its subtree (see {@link collectSubtree}).
+ * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} [rehydratedTypes]
+ * @param {Array<{ item: Item, inserts: IdSet, deletes: IdSet }> | null} [rejectedInsertSubtrees]
+ * @param {IdSet | null} [rejectedDeletedInserts]
  */
-const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
+const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydratedTypes = null, rejectedInsertSubtrees = null, rejectedDeletedInserts = null) => {
   const inserts = createIdSet()
   const deletes = createIdSet()
   const store = renderer._nextDoc.store
+  /** @type {Array<import('../ynode.js').YNode>} */
+  const deletedTypesStack = []
   /**
    * make sure to collect suggestions until all formats are closed
    * @type {Set<string>}
@@ -307,8 +516,15 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
           const s = slice[i]
           if (s.attrs == null) break
           inserts.add(item.id.client, s.clock, s.len)
-          if (collectAll && item.content instanceof ContentType) {
-            collectSubtree(item.content.type, inserts, deletes)
+          if (item.content instanceof ContentType) {
+            if (collectAll) {
+              collectSubtree(item.content.type, inserts, deletes)
+            } else if (rejectedInsertSubtrees !== null) {
+              const subInserts = createIdSet()
+              const subDeletes = createIdSet()
+              collectSubtree(item.content.type, subInserts, subDeletes)
+              rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
+            }
           }
         }
         item = item.right
@@ -321,59 +537,37 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
   itemLoop: while (item != null) {
     const itemClient = item.id.client
     const nextRight = item.right
-    const slice = (item.deleted ? renderer.deletes : renderer.inserts).slice(itemClient, item.id.clock, item.length)
     foundEndItem ||= item === endItem
     if (item.deleted) {
-      // item probably gc'd content. Need to split item and fill with content again
-      for (let i = slice.length - 1; i >= 0; i--) {
-        const s = slice[i]
-        if (s.attrs != null || collectAll) {
-          deletes.add(itemClient, s.clock, s.len)
-          if (collectAll) {
-            // in case item has been added and deleted this might be necessary. the forked document
-            // will automatically filter this if it doesn't have it already.
-            inserts.add(itemClient, s.clock, s.len)
+      if (tr != null && !collectAll) {
+        processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts)
+      } else {
+        const slice = renderer.deletes.slice(itemClient, item.id.clock, item.length)
+        // item probably gc'd content. Need to split item and fill with content again
+        for (let i = slice.length - 1; i >= 0; i--) {
+          const s = slice[i]
+          if (s.attrs != null || collectAll) {
+            deletes.add(itemClient, s.clock, s.len)
+            if (collectAll) {
+              // in case item has been added and deleted this might be necessary. the forked document
+              // will automatically filter this if it doesn't have it already.
+              inserts.add(itemClient, s.clock, s.len)
+            }
+          }
+          if (tr != null) {
+            if (s.attrs != null) {
+              rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes)
+            } else {
+              getItemCleanStart(tr, createID(itemClient, s.clock))
+            }
           }
         }
-        if (tr != null) {
-          if (s.attrs != null) {
-            let cClock = s.clock
-            const endClock = s.clock + s.len
-            while (cClock < endClock) {
-              const splicedItem = getItemCleanStart(tr, createID(itemClient, cClock))
-              if (!(splicedItem.content instanceof ContentDeleted)) {
-                cClock += splicedItem.length
-                continue
-              }
-              const content = getItemContent(renderer._prevDocStore, itemClient, cClock, splicedItem.length)
-              if (content === null) {
-                break
-              }
-              const clen = content.getLength()
-              if (clen <= 0) {
-                break
-              }
-              if (clen < splicedItem.length) {
-                // prevDoc split this item into smaller fragments; split splicedItem to preserve length === content.getLength()
-                getItemCleanStart(tr, createID(itemClient, cClock + clen))
-              }
-              splicedItem.content = content
-              if (content instanceof ContentType) {
-                content.type._integrate(tr.doc, splicedItem)
-              }
-              if (content.isCountable()) {
-                splicedItem.info |= binary.BIT2
-              } else {
-                splicedItem.info &= ~binary.BIT2
-              }
-              cClock += clen
-            }
-          } else {
-            getItemCleanStart(tr, createID(itemClient, s.clock))
-          }
+        if (collectAll && item.content instanceof ContentType) {
+          collectSubtree(item.content.type, inserts, deletes)
         }
       }
     } else {
+      const slice = renderer.inserts.slice(itemClient, item.id.clock, item.length)
       if (item.content instanceof ContentFormat) {
         const { key, value } = item.content
         if (value == null) {
@@ -386,8 +580,15 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
         const s = slice[i]
         if (s.attrs != null) {
           inserts.add(itemClient, s.clock, s.len)
-          if (collectAll && item.content instanceof ContentType) {
-            collectSubtree(item.content.type, inserts, deletes)
+          if (item.content instanceof ContentType) {
+            if (collectAll) {
+              collectSubtree(item.content.type, inserts, deletes)
+            } else if (rejectedInsertSubtrees !== null) {
+              const subInserts = createIdSet()
+              const subDeletes = createIdSet()
+              collectSubtree(item.content.type, subInserts, subDeletes)
+              rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
+            }
           }
         } else if (foundEndItem && openedCollectedFormats.size === 0) {
           // eslint-disable-next-line
@@ -397,7 +598,70 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
     }
     item = nextRight
   }
+  if (tr != null && deletedTypesStack.length > 0) {
+    collectDeletedSubtree(tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts)
+  }
   return { inserts, deletes }
+}
+
+/**
+ * Sweep `GC` structs in `nextDoc` whose IDs belong to `renderer.inserts` (unreachable from
+ * `YNode._start`/`_map` once `ContentType.gc` collects deleted draft descendants under `gc: true`)
+ * whenever they lie before `maxShippedEnd` or contiguously extend `prevDoc`'s prefix, preventing
+ * permanent `prevDoc.store.skips` gaps and leaked `renderer.inserts`/`attributed` entries without
+ * ever creating a `Skip` over pending live suggestions.
+ *
+ * @param {DiffRenderer} renderer
+ * @param {IdSet} inserts
+ * @param {IdSet} deletes
+ */
+const collectGcInsertsForPrevDoc = (renderer, inserts, deletes) => {
+  const nextStore = renderer._nextDoc.store
+  const prevStore = renderer._prevDocStore
+  renderer.inserts.clients.forEach((attrRanges, client) => {
+    const structs = nextStore.clients.get(client)
+    if (structs == null || structs.length === 0) return
+    const firstClock = structs[0].id.clock
+    const lastStruct = structs[structs.length - 1]
+    const storeEnd = lastStruct.id.clock + lastStruct.length
+    let highWater = prevStore.getClock(client)
+    const shippedRanges = inserts.clients.get(client)
+    if (shippedRanges !== undefined) {
+      const sids = shippedRanges.getIds()
+      if (sids.length > 0) {
+        const last = sids[sids.length - 1]
+        const end = last.clock + last.len
+        if (end > highWater) {
+          highWater = end
+        }
+      }
+    }
+    const insRanges = attrRanges.getIds()
+    for (let ri = 0; ri < insRanges.length; ri++) {
+      const r = insRanges[ri]
+      const rStart = r.clock < firstClock ? firstClock : r.clock
+      const rEnd = r.clock + r.len > storeEnd ? storeEnd : r.clock + r.len
+      if (rStart >= rEnd) continue
+      if (rStart > highWater) break
+      let si = findIndexSS(structs, rStart)
+      for (; si < structs.length; si++) {
+        const s = structs[si]
+        const sStart = s.id.clock
+        if (sStart >= rEnd || sStart > highWater) break
+        if (s instanceof GC) {
+          const segStart = sStart < rStart ? rStart : sStart
+          const sEnd = sStart + s.length
+          const segEnd = sEnd > rEnd ? rEnd : sEnd
+          const segLen = segEnd - segStart
+          inserts.add(client, segStart, segLen)
+          deletes.add(client, segStart, segLen)
+          if (segEnd > highWater) {
+            highWater = segEnd
+          }
+        }
+      }
+    }
+  })
 }
 
 /**
@@ -565,6 +829,7 @@ export class DiffRenderer extends ObservableV2 {
    */
   acceptChanges (start, end = start) {
     const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true)
+    collectGcInsertsForPrevDoc(this, inserts, deletes)
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
     writeIdSet(encoder, deletes)
@@ -576,18 +841,52 @@ export class DiffRenderer extends ObservableV2 {
    * @param {ID} end
    */
   rejectChanges (start, end = start) {
+    /** @type {Array<{ item: Item, inserts: IdSet, deletes: IdSet }>} */
+    const rejectedInsertSubtrees = []
+    const rejectedDeletedInserts = createIdSet()
     this._nextDoc.transact(tr => {
-      const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false)
+      /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
+      const rehydratedTypes = []
+      const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
       const um = new UndoManager(this._nextDoc)
       try {
         um.undoStack.push(new StackItem(inserts, deletes))
         um.undo()
+        for (let i = 0; i < rehydratedTypes.length; i++) {
+          const { item, prevType } = rehydratedTypes[i]
+          /** @type {Item | null} */
+          let target = item
+          while (target !== null && target.redone !== null) {
+            const next = tr.doc.store.get(target.redone)
+            target = next instanceof Item ? next : null
+          }
+          if (target !== null && !target.deleted && target.content instanceof ContentType) {
+            cloneTypeSubtree(tr, prevType, target.content.type)
+          }
+        }
       } finally {
         um.clear()
         um.destroy()
       }
     })
-    this.acceptChanges(start, end)
+    const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true)
+    if (!rejectedDeletedInserts.isEmpty()) {
+      insertIntoIdSet(inserts, rejectedDeletedInserts)
+      insertIntoIdSet(deletes, rejectedDeletedInserts)
+    }
+    for (let i = 0; i < rejectedInsertSubtrees.length; i++) {
+      const entry = rejectedInsertSubtrees[i]
+      if (entry.item.deleted) {
+        insertIntoIdSet(inserts, entry.inserts)
+        insertIntoIdSet(deletes, entry.inserts)
+        insertIntoIdSet(deletes, entry.deletes)
+      }
+    }
+    collectGcInsertsForPrevDoc(this, inserts, deletes)
+    const encoder = new UpdateEncoderV1()
+    writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
+    writeIdSet(encoder, deletes)
+    applyUpdate(this._prevDoc, encoder.toUint8Array())
   }
 
   /**
