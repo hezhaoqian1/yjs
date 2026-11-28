@@ -17,6 +17,7 @@ import {
   sliceStruct,
   getDecoderReadPos,
   getDecoderRemainingBytes,
+  isTrustedV2Decoder,
   maxV2BlocksBase,
   maxV2BlocksPerByte,
   maxV2BlocksHard,
@@ -67,8 +68,12 @@ export const readBlockSet = (decoder) => {
     throw error.create('Unexpected end of array')
   }
   const isV1 = decoder instanceof UpdateDecoderV1
-  const maxBlocks = isV1 ? 0 : math.min(maxV2BlocksHard, maxV2BlocksBase + getDecoderRemainingBytes(decoder) * maxV2BlocksPerByte)
-  let lastReadPos = isV1 ? 0 : getDecoderReadPos(decoder)
+  const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
+  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+  const maxBlocks = enforceV2Limit
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    : 0
+  let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
   let totalBlocks = 0
   let decodedBlocks = 0
   let v2Budget = maxV2BlocksBase
@@ -83,7 +88,7 @@ export const readBlockSet = (decoder) => {
       if (numberOfBlocks * 2 > restDecoder.arr.length - restDecoder.pos) {
         throw error.create('Unexpected end of array')
       }
-    } else {
+    } else if (enforceV2Limit) {
       totalBlocks += numberOfBlocks
       if (!(totalBlocks <= maxBlocks)) {
         throw error.create('Update exceeds maximum block limit')
@@ -98,7 +103,7 @@ export const readBlockSet = (decoder) => {
     const refs = []
     clientRefs.clients.set(client, new BlockRange(refs))
     for (let j = 0; j < numberOfBlocks; j++) {
-      if (!isV1) {
+      if (enforceV2Limit) {
         decodedBlocks++
         if ((decodedBlocks & v2BlockBudgetCheckMask) === 0) {
           const readPos = getDecoderReadPos(decoder)

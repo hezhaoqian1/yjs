@@ -32,11 +32,33 @@ import {
 } from '../ynode.js'
 import { Skip } from '../structs/Skip.js'
 
-export const maxV2BlocksBase = 16384
+export const maxV2BlocksBase = 65536
 export const maxV2BlocksPerByte = 16
 export const maxV2BlocksHard = 2000000
 export const v2BlockBudgetCheckMask = 1023
 export const v2BlockBudgetCheckStep = v2BlockBudgetCheckMask + 1
+
+/**
+ * Internal set of `UpdateDecoderV2` instances created exclusively for trusted in-memory
+ * roundtrips (such as `cloneDoc` and internal `pendingStructs` retries/merges) that must
+ * never be rejected by untrusted-input DoS block caps. Not exported from `src/index.js`.
+ *
+ * @type {WeakSet<UpdateDecoderV2>}
+ */
+const trustedV2Decoders = new WeakSet()
+
+/**
+ * @param {UpdateDecoderV2} decoder
+ */
+export const markTrustedV2Decoder = decoder => {
+  trustedV2Decoders.add(decoder)
+}
+
+/**
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @return {boolean}
+ */
+export const isTrustedV2Decoder = decoder => decoder instanceof UpdateDecoderV2 && trustedV2Decoders.has(decoder)
 
 /**
  * Sum the current byte/character read cursors across `restDecoder` and, for `UpdateDecoderV2`,
@@ -104,8 +126,12 @@ function * lazyStructReaderGenerator (decoder) {
     throw error.create('Unexpected end of array')
   }
   const isV1 = decoder instanceof UpdateDecoderV1
-  const maxStructs = isV1 ? 0 : math.min(maxV2BlocksHard, maxV2BlocksBase + getDecoderRemainingBytes(decoder) * maxV2BlocksPerByte)
-  let lastReadPos = isV1 ? 0 : getDecoderReadPos(decoder)
+  const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
+  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+  const maxStructs = enforceV2Limit
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    : 0
+  let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
   let totalStructs = 0
   let decodedStructs = 0
   let v2Budget = maxV2BlocksBase
@@ -124,7 +150,7 @@ function * lazyStructReaderGenerator (decoder) {
       if (numberOfStructs * 2 > restDecoder.arr.length - restDecoder.pos) {
         throw error.create('Unexpected end of array')
       }
-    } else {
+    } else if (enforceV2Limit) {
       totalStructs += numberOfStructs
       if (!(totalStructs <= maxStructs)) {
         throw error.create('Update exceeds maximum block limit')
@@ -135,7 +161,7 @@ function * lazyStructReaderGenerator (decoder) {
     }
     seenClients.add(client)
     for (let j = 0; j < numberOfStructs; j++) {
-      if (!isV1) {
+      if (enforceV2Limit) {
         decodedStructs++
         if ((decodedStructs & v2BlockBudgetCheckMask) === 0) {
           const readPos = getDecoderReadPos(decoder)

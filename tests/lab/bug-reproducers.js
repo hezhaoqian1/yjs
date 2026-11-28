@@ -6250,6 +6250,160 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-V2-LEGIT-YNODE-BUDGET',
+    title: 'V2 sliding-window block budget false-rejects legitimate unnamed Y.Node() docs (>=17,401 populated / >=16,769 empty), breaking cloneDoc and V2 APIs (BUG-1)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: 17,401 populated unnamed Y.Node()s (78.8 KB V2 update) must pass all 9 V2 APIs + cloneDoc
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        try {
+          doc.transact(() => {
+            const arr = Array.from({ length: 17401 }, () => new Y.Node())
+            doc.get('r').insert(0, arr)
+            for (let i = 0; i < 17401; i++) arr[i].setAttr('x', i)
+          })
+          const u2 = Y.encodeStateAsUpdateV2(doc)
+          const emptyDoc = new Y.Doc()
+          const emptyU2 = Y.encodeStateAsUpdateV2(emptyDoc)
+          emptyDoc.destroy()
+
+          const cloned = Y.cloneDoc(doc)
+          try {
+            assertInvariant(
+              cloned.get('r').length === 17401 && cloned.get('r').get(17400).getAttr('x') === 17400,
+              `BUG-V2-LEGIT-YNODE-BUDGET(A:cloneDoc): expected 17401 populated nodes, got len=${cloned.get('r').length}`
+            )
+          } finally {
+            cloned.destroy()
+          }
+
+          const dst = new Y.Doc({ gc: false })
+          try {
+            Y.applyUpdateV2(dst, u2)
+            assertInvariant(
+              dst.get('r').length === 17401 && dst.get('r').get(0).getAttr('x') === 0 && dst.get('r').get(17400).getAttr('x') === 17400,
+              `BUG-V2-LEGIT-YNODE-BUDGET(A:applyUpdateV2): expected 17401 populated nodes, got len=${dst.get('r').length}`
+            )
+          } finally {
+            dst.destroy()
+          }
+
+          assertInvariant(
+            Y.decodeUpdateV2(u2).structs.length === 34802,
+            'BUG-V2-LEGIT-YNODE-BUDGET(A:decodeUpdateV2): expected 34802 structs'
+          )
+          const merged = Y.mergeUpdatesV2([u2, emptyU2])
+          assertInvariant(merged.byteLength > 0, 'BUG-V2-LEGIT-YNODE-BUDGET(A:mergeUpdatesV2): empty merge')
+          const diffed = Y.diffUpdateV2(u2, new Uint8Array([0]))
+          assertInvariant(diffed.byteLength > 0, 'BUG-V2-LEGIT-YNODE-BUDGET(A:diffUpdateV2): empty diff')
+          const convV1 = Y.convertUpdateFormatV2ToV1(u2)
+          const dstV1 = new Y.Doc({ gc: false })
+          try {
+            Y.applyUpdate(dstV1, convV1)
+            assertInvariant(dstV1.get('r').length === 17401, 'BUG-V2-LEGIT-YNODE-BUDGET(A:convertV2ToV1): length mismatch')
+          } finally {
+            dstV1.destroy()
+          }
+          const sv = Y.decodeStateVector(Y.encodeStateVectorFromUpdateV2(u2))
+          assertInvariant(sv.get(1) === 34802, `BUG-V2-LEGIT-YNODE-BUDGET(A:sv): expected clock 34802, got ${sv.get(1)}`)
+          const cids = Y.createContentIdsFromUpdateV2(u2)
+          assertInvariant(cids.inserts.has(1, 34801), 'BUG-V2-LEGIT-YNODE-BUDGET(A:createContentIds): missing last clock')
+          const inter = Y.intersectUpdateWithContentIdsV2(u2, cids)
+          assertInvariant(inter.byteLength > 0, 'BUG-V2-LEGIT-YNODE-BUDGET(A:intersect): empty intersection')
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part B: 20,000 empty unnamed Y.Node()s (exceeding old 16,768 limit) must roundtrip through V2 APIs
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        try {
+          doc.get('r').insert(0, Array.from({ length: 20000 }, () => new Y.Node()))
+          const u2 = Y.encodeStateAsUpdateV2(doc)
+          const dst = new Y.Doc({ gc: false })
+          try {
+            Y.applyUpdateV2(dst, u2)
+            assertInvariant(
+              dst.get('r').length === 20000 && Y.decodeUpdateV2(u2).structs.length === 20000,
+              `BUG-V2-LEGIT-YNODE-BUDGET(B:empty20k): expected 20000 empty nodes, got ${dst.get('r').length}`
+            )
+          } finally {
+            dst.destroy()
+          }
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part C: Y.cloneDoc() on 70,000 empty unnamed Y.Node()s (exceeding even the 65,536 untrusted burst limit)
+      // must succeed via trusted internal V2 roundtrip.
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        try {
+          doc.get('r').insert(0, Array.from({ length: 70000 }, () => new Y.Node()))
+          const cloned = Y.cloneDoc(doc)
+          try {
+            assertInvariant(
+              cloned.get('r').length === 70000,
+              `BUG-V2-LEGIT-YNODE-BUDGET(C:cloneDoc70k): expected 70000 nodes, got ${cloned.get('r').length}`
+            )
+          } finally {
+            cloned.destroy()
+          }
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part D: V1-accepted deferred pendingStructs retry containing 70,000 empty unnamed Y.Node()s
+      // must not fail when re-decoded internally from pendingStructs.update.
+      {
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 1
+        const dst = new Y.Doc({ gc: false })
+        try {
+          const container = new Y.Node('box')
+          src.get('r').insert(0, [container]) // (1,0)
+          const u1Head = Y.encodeStateAsUpdate(src)
+          const svHead = Y.encodeStateVector(src)
+          container.insert(0, Array.from({ length: 70000 }, () => new Y.Node())) // (1,1..70000)
+          const u1Tail = Y.encodeStateAsUpdate(src, svHead)
+          // Deliver tail first (deferred into V2 pendingStructs.update), verify V1 & V2 state export
+          // while pendingStructs holds 70,000 empty unnamed Y.Node()s, then deliver head to trigger retry
+          Y.applyUpdate(dst, u1Tail)
+          assertInvariant(dst.store.pendingStructs !== null, 'BUG-V2-LEGIT-YNODE-BUDGET(D:pending): expected deferred pendingStructs')
+          const exportedV1WhilePending = Y.encodeStateAsUpdate(dst)
+          const exportedV2WhilePending = Y.encodeStateAsUpdateV2(dst)
+          assertInvariant(exportedV2WhilePending.byteLength > 0, 'BUG-V2-LEGIT-YNODE-BUDGET(D:exportV2Pending): expected non-empty V2 export')
+          const dstFromExportedV1 = new Y.Doc({ gc: false })
+          try {
+            Y.applyUpdate(dstFromExportedV1, exportedV1WhilePending)
+            Y.applyUpdate(dstFromExportedV1, u1Head)
+            assertInvariant(
+              dstFromExportedV1.store.pendingStructs === null && dstFromExportedV1.get('r').length === 1 && dstFromExportedV1.get('r').get(0).length === 70000,
+              `BUG-V2-LEGIT-YNODE-BUDGET(D:exportV1Pending): expected 70000 nodes after V1 pending export + head, got len=${dstFromExportedV1.get('r').get(0)?.length}`
+            )
+          } finally {
+            dstFromExportedV1.destroy()
+          }
+          Y.applyUpdate(dst, u1Head)
+          assertInvariant(
+            dst.store.pendingStructs === null && dst.get('r').length === 1 && dst.get('r').get(0).length === 70000,
+            `BUG-V2-LEGIT-YNODE-BUDGET(D:retry): expected 70000 nodes after pending retry, got pending=${dst.store.pendingStructs !== null}, len=${dst.get('r').get(0)?.length}`
+          )
+        } finally {
+          src.destroy()
+          dst.destroy()
+        }
+      }
+    }
   }
 ]
 

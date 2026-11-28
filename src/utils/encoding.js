@@ -28,13 +28,28 @@ import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet,
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1 } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
-import { convertUpdateFormatV2ToV1, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting } from './updates.js'
+import { convertUpdateFormat, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { readBlockSet, writeBlockSet } from './BlockSet.js'
 import { Skip } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
 import { Doc } from './Doc.js'
 import { writeStructs } from './encoding-helpers.js'
+
+/**
+ * Internal `UpdateDecoderV2` subclass for trusted in-memory V2 roundtrips (`cloneDoc`,
+ * internal `pendingStructs` retries/merges) that must not be rejected by untrusted-input
+ * V2 RLE DoS caps.
+ */
+class TrustedUpdateDecoderV2 extends UpdateDecoderV2 {
+  /**
+   * @param {decoding.Decoder} decoder
+   */
+  constructor (decoder) {
+    super(decoder)
+    markTrustedV2Decoder(this)
+  }
+}
 
 /**
  * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
@@ -383,7 +398,7 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
             pending.missing.set(client, clock)
           }
         }
-        pending.update = mergeUpdatesV2([pending.update, restStructs.update])
+        pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
       }
     } else {
       store.pendingStructs = restStructs
@@ -417,7 +432,7 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
     if (retry) {
       const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
       store.pendingStructs = null
-      applyUpdateV2(transaction.doc, update)
+      applyUpdateV2(transaction.doc, update, undefined, TrustedUpdateDecoderV2)
     }
   }, transactionOrigin, false)
   if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
@@ -509,13 +524,13 @@ export const encodeStateAsUpdateV2 = (doc, encodedTargetStateVector = new Uint8A
     updates.push(doc.store.pendingDs)
   }
   if (doc.store.pendingStructs) {
-    updates.push(diffUpdateV2(doc.store.pendingStructs.update, encodedTargetStateVector))
+    updates.push(diffUpdateV2(doc.store.pendingStructs.update, encodedTargetStateVector, TrustedUpdateDecoderV2))
   }
   if (updates.length > 1) {
     if (encoder.constructor === UpdateEncoderV1) {
-      return mergeUpdates(updates.map((update, i) => i === 0 ? update : convertUpdateFormatV2ToV1(update)))
+      return mergeUpdates(updates.map((update, i) => i === 0 ? update : convertUpdateFormat(update, x => x, TrustedUpdateDecoderV2, UpdateEncoderV1)))
     } else if (encoder.constructor === UpdateEncoderV2) {
-      return mergeUpdatesV2(updates)
+      return mergeUpdatesV2(updates, TrustedUpdateDecoderV2)
     }
   }
   return updates[0]
@@ -812,7 +827,7 @@ export const cloneDoc = (ydoc, opts) => {
   const clone = new Doc(opts)
   const encoder = new UpdateEncoderV2()
   writeStateAsUpdate(encoder, ydoc)
-  applyUpdateV2(clone, encoder.toUint8Array())
+  applyUpdateV2(clone, encoder.toUint8Array(), undefined, TrustedUpdateDecoderV2)
   const { pendingStructs, pendingDs } = ydoc.store
   // the pending updates are never mutated, only replaced — share them; `missing` is mutated
   if (pendingStructs !== null) clone.store.pendingStructs = { missing: new Map(pendingStructs.missing), update: pendingStructs.update }
