@@ -123,6 +123,14 @@ export class Transaction {
      * @type {boolean}
      */
     this._needFormattingCleanup = false
+    /**
+     * Whether an incoming remote update integrated or deferred a non-Skip struct with
+     * `doc.clientID` during this transaction (accurately detecting real clientID collisions
+     * even when `applyUpdate` is nested inside a local transaction with local edits).
+     *
+     * @type {boolean}
+     */
+    this._clientIdCollision = false
     this._done = false
   }
 
@@ -328,7 +336,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
             tryToMergeWithLefts(structs, replacedStructPos)
           }
         }
-        if (!transaction.local && transaction.insertSet.clients.has(doc.clientID)) {
+        if (transaction._clientIdCollision) {
           logging.print(logging.ORANGE, logging.BOLD, '[yjs] ', logging.UNBOLD, logging.RED, 'Changed the client-id because another client seems to be using it.')
           doc.clientID = generateNewClientId()
         }

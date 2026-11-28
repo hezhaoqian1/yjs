@@ -108,6 +108,16 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
   if (clientsStructRefsIds.length === 0) {
     return null
   }
+  const docClientRefs = clientsStructRefs.clients.get(transaction.doc.clientID)
+  if (docClientRefs !== undefined) {
+    const refs = docClientRefs.refs
+    for (let i = docClientRefs.i; i < refs.length; i++) {
+      if (refs[i].constructor !== Skip) {
+        transaction._clientIdCollision = true
+        break
+      }
+    }
+  }
   const getNextStructTarget = () => {
     while (clientsStructRefsIds.length > 0) {
       const nextStructsTarget = /** @type {{i:number,refs:Array<GC|Item|Skip>}} */ (clientsStructRefs.clients.get(clientsStructRefsIds[clientsStructRefsIds.length - 1]))

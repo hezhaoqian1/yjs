@@ -8018,6 +8018,226 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-NT1-NESTED-APPLYUPDATE-CLIENTID',
+    title: 'Nested applyUpdate inside local doc.transact (including DiffRenderer.rejectAllChanges) falsely randomizes doc.clientID (NT-1)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Nested applyUpdate / applyUpdateV2 mixed with local edits (both orders & echo) must NOT change doc.clientID
+      const runPartA = () => {
+        for (const useV2 of [false, true]) {
+          for (const order of ['applyFirst', 'localFirst']) {
+            const dA = new Y.Doc({ gc: false })
+            dA.clientID = 1
+            const dB = new Y.Doc({ gc: false })
+            dB.clientID = 2
+            try {
+              dA.get('t').insert(0, 'base')
+              const baseU = useV2 ? Y.encodeStateAsUpdateV2(dA) : Y.encodeStateAsUpdate(dA)
+              if (useV2) Y.applyUpdateV2(dB, baseU)
+              else Y.applyUpdate(dB, baseU)
+
+              dB.get('t').insert(4, '-remote')
+              // Include dA's own echoed structs alongside dB's new structs
+              const remoteU = useV2 ? Y.encodeStateAsUpdateV2(dB) : Y.encodeStateAsUpdate(dB)
+
+              dA.transact(() => {
+                if (order === 'applyFirst') {
+                  if (useV2) Y.applyUpdateV2(dA, remoteU, 'remote')
+                  else Y.applyUpdate(dA, remoteU, 'remote')
+                  dA.get('t').insert(0, 'local-')
+                } else {
+                  dA.get('t').insert(0, 'local-')
+                  if (useV2) Y.applyUpdateV2(dA, remoteU, 'remote')
+                  else Y.applyUpdate(dA, remoteU, 'remote')
+                }
+              })
+
+              assertInvariant(
+                dA.clientID === 1,
+                `BUG-NT1(A:v2=${useV2}:${order}): nested applyUpdate falsely changed doc.clientID from 1 to ${dA.clientID}`
+              )
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                dA.get('t').toString() === dB.get('t').toString(),
+                `BUG-NT1(A:v2=${useV2}:${order}): peers diverged A='${dA.get('t').toString()}' B='${dB.get('t').toString()}'`
+              )
+              verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-NT1:A:dA:${useV2}:${order}` })
+              verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-NT1:A:dB:${useV2}:${order}` })
+            } finally {
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+        }
+      }
+
+      // Part B: DiffRenderer.rejectAllChanges() must NOT falsely randomize prevDoc.clientID
+      const runPartB = () => {
+        const prev = new Y.Doc({ gc: true })
+        prev.clientID = 1
+        const next = new Y.Doc({ gc: true, isSuggestionDoc: true })
+        next.clientID = 2
+        prev.get('t').insert(0, 'hello')
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev), 'init')
+        const dr = Y.createDiffRenderer(prev, next)
+        try {
+          next.get('t').delete(0, 5)
+          next.get('t').insert(0, 'draft')
+          dr.rejectAllChanges()
+          assertInvariant(
+            prev.clientID === 1 && prev.get('t').toString() === 'hello' && next.get('t').toString() === 'hello',
+            `BUG-NT1(B:rejectAll): prev.clientID=${prev.clientID} (expected 1), prev='${prev.get('t').toString()}', next='${next.get('t').toString()}'`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-NT1:B:prev' })
+          verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-NT1:B:next' })
+        } finally {
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part C: Genuine remote clientID collisions (top-level V1/V2, GC-only, nested, and deferred pendingStructs) MUST still regenerate doc.clientID
+      const runPartC = () => {
+        // C1: top-level Item & GC collisions (V1 and V2)
+        for (const useV2 of [false, true]) {
+          for (const gcOnly of [false, true]) {
+            const evil = new Y.Doc({ gc: true })
+            evil.clientID = 42
+            const victim = new Y.Doc({ gc: true })
+            victim.clientID = 42
+            try {
+              if (gcOnly) {
+                const p = new Y.Node('p')
+                evil.get('r').push([p]) // (42, 0)
+                p.insert(0, 'secret') // (42, 1..7)
+                evil.get('r').delete(0, 1) // child becomes GC(42, 1, 6)
+                const sv = Y.encodeStateVector(new Map([[42, 1]]))
+                const gcDiff = useV2 ? Y.encodeStateAsUpdateV2(evil, sv) : Y.encodeStateAsUpdate(evil, sv)
+                if (useV2) Y.applyUpdateV2(victim, gcDiff)
+                else Y.applyUpdate(victim, gcDiff)
+              } else {
+                evil.get('t').insert(0, 'boom')
+                const u = useV2 ? Y.encodeStateAsUpdateV2(evil) : Y.encodeStateAsUpdate(evil)
+                if (useV2) Y.applyUpdateV2(victim, u)
+                else Y.applyUpdate(victim, u)
+              }
+              assertInvariant(
+                victim.clientID !== 42,
+                `BUG-NT1(C1:v2=${useV2}:gcOnly=${gcOnly}): real collision failed to change clientID!`
+              )
+            } finally {
+              evil.destroy()
+              victim.destroy()
+            }
+          }
+        }
+
+        // C2: nested collision in both orders
+        for (const order of ['applyFirst', 'localFirst']) {
+          const evil = new Y.Doc({ gc: false })
+          evil.clientID = 77
+          const victim = new Y.Doc({ gc: false })
+          victim.clientID = 77
+          try {
+            evil.get('t').insert(0, 'XY') // (77, 0..2)
+            const evilU = Y.encodeStateAsUpdate(evil)
+            victim.transact(() => {
+              if (order === 'applyFirst') {
+                Y.applyUpdate(victim, evilU, 'remote')
+                victim.get('t').insert(0, 'a')
+              } else {
+                victim.get('t').insert(0, 'a') // (77, 0) -> evil's (77, 1) still collides!
+                Y.applyUpdate(victim, evilU, 'remote')
+              }
+            })
+            assertInvariant(
+              victim.clientID !== 77,
+              `BUG-NT1(C2:${order}): nested real collision failed to change clientID!`
+            )
+          } finally {
+            evil.destroy()
+            victim.destroy()
+          }
+        }
+
+        // C3: deferred pendingStructs collision (missing dependency from client 99) must regenerate clientID immediately
+        {
+          const peer99 = new Y.Doc({ gc: false })
+          peer99.clientID = 99
+          const evil = new Y.Doc({ gc: false })
+          evil.clientID = 88
+          const victim = new Y.Doc({ gc: false })
+          victim.clientID = 88
+          try {
+            peer99.get('t').insert(0, 'A') // (99, 0)
+            Y.applyUpdate(evil, Y.encodeStateAsUpdate(peer99))
+            const svBefore = Y.encodeStateVector(evil)
+            evil.get('t').insert(1, 'B') // (88, 0) depends on origin=(99, 0)
+            const uDeferred = Y.encodeStateAsUpdate(evil, svBefore)
+
+            // Deliver uDeferred to victim WITHOUT (99, 0): (88, 0) is deferred in pendingStructs!
+            Y.applyUpdate(victim, uDeferred)
+            assertInvariant(
+              victim.clientID !== 88,
+              `BUG-NT1(C3:deferredCollision): deferred colliding struct failed to change clientID immediately! clientID=${victim.clientID}`
+            )
+          } finally {
+            peer99.destroy()
+            evil.destroy()
+            victim.destroy()
+          }
+        }
+      }
+
+      // Part D: Non-collision negative cases (self-echo, remote delete-only, Skip-only) must preserve doc.clientID
+      const runPartD = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 55
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 66
+        try {
+          dA.get('t').insert(0, 'hello')
+          const selfU = Y.encodeStateAsUpdate(dA)
+          Y.applyUpdate(dA, selfU) // idempotent self-echo
+          assertInvariant(dA.clientID === 55, `BUG-NT1(D1:echo): clientID changed to ${dA.clientID}`)
+
+          Y.applyUpdate(dB, selfU)
+          const svB = Y.encodeStateVector(dB)
+          dB.get('t').delete(0, 5) // delete-only update deleting client 55's items
+          const delU = Y.encodeStateAsUpdate(dB, svB)
+          Y.applyUpdate(dA, delU)
+          assertInvariant(dA.clientID === 55, `BUG-NT1(D2:deleteOnly): clientID changed to ${dA.clientID}`)
+
+          // D3: Skip-only update for doc.clientID must NOT trigger clientID collision
+          const skipDoc = new Y.Doc({ gc: false })
+          skipDoc.clientID = 55
+          try {
+            const enc = new Y.UpdateEncoderV1()
+            encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+            encoding.writeVarUint(enc.restEncoder, 1) // 1 struct
+            encoding.writeVarUint(enc.restEncoder, 55) // clientID
+            encoding.writeVarUint(enc.restEncoder, 0) // clock
+            new Y.Skip(Y.createID(55, 0), 3).write(enc, 0)
+            Y.writeIdSet(enc, Y.createIdSet())
+            Y.applyUpdate(skipDoc, enc.toUint8Array())
+            assertInvariant(skipDoc.clientID === 55, `BUG-NT1(D3:skipOnly): clientID changed to ${skipDoc.clientID}`)
+          } finally {
+            skipDoc.destroy()
+          }
+        } finally {
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+    }
   }
 ]
 
