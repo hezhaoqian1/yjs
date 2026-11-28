@@ -1,0 +1,103 @@
+# Yjs Hardening Lab — Human Decisions Log
+
+Records all architectural, prioritization, and engineering decisions from human check-ins. Every new entry here MUST immediately be synchronized to all 3 persistent subagents (`crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`) via `send_message`.
+
+| Date / Time (+08:00) | Decision ID | Topic | Human Decision | Synced to Subagents |
+| :--- | :---: | :--- | :--- | :---: |
+| 2026-11-27 12:14 | D-000 | Lab Kickoff & Iron Rules | Execute on isolated branch `ai-lab/yjs-hardening`; maintain 100% Yjs v1/v2 wire compatibility & zero dep bloat; enforce red-team `reviewer-agent` `APPROVE` + full green tests/lint/types before every commit; update `HOURLY_BRIEF.md` every ~1h or 3–4 commits. | Yes (Initial System Prompts & Round 1 Briefs) |
+| 2026-11-27 13:06 | D-001 | Host Resource Cap & Heavy-Task Serialization | Machine running 10 concurrent projects (~93% commit RAM, 100% CPU). Mandatory throughout session: (1) Cap all test/build concurrency (workers/threads ≤ 2; at most ONE `tsc` or `standard`/eslint process at a time). (2) Strict project-wide mutex: ONLY ONE heavy task (full `tests/index.js`, `benchmarks/lab/bench.js`, `tsc`, `standard`, `dist` build) may run at any moment — subagents MUST queue with Main Thread before running any heavy task (prefer Main Thread running serialized verification gates). (3) Zero lingering servers/watch/browsers; scale benchmarks down to small/lightweight parameters to keep RAM & CPU footprint minimal. | Yes (Synced via `send_message` to all 3 subagents @ 13:06) |
+| 2026-11-27 13:16 | D-002 | Hour 1 Inspection & Hour 2 Focus | Strictly uphold 100% Yjs v1/v2 wire-format compatibility and CRDT algebraic invariants (commutativity / associativity / idempotency). In Hour 2, prioritize: (1) intensifying **10+ client disconnect/out-of-order + duplicate delivery + UndoManager interleaved with GC** fuzzing (within D-001 resource mutex & lightweight batches); and (2) quantifiable memory & throughput optimizations on **`YNode` / `StructStore` / `mergeUpdates`** hot paths, plus landing PR #1 (after red-team `readSafeAny` rework) and targeted bug-fix PRs. | Yes (Synced via `send_message` to all 3 subagents @ 13:16) |
+| 2026-11-27 16:03 | D-003 | Anti-Slop Spot-Check & Hour 2 Re-Alignment (Post-429 Recovery) | (1) Present exact real diffs of top 2 core changes + matching security/convergence tests; (2) Have `reviewer-agent` complete PR #1 final review AND line-by-line audit targeting ≥3 deep CRDT/GC/Item/binary hazards (`BUG-1b` `UndoManager` `followRedone` split under-deletion, `BUG-2` `UndoManager` + `gc:true` `keep` clobber + `ContentType.gc` tombstone destruction, `BUG-11` `Item.mergeWith` doubly-linked list / `_searchMarker` `BIT4` corruption, plus `BUG-3`/`BUG-4`/`BUG-7` & PR #1 binary edge cases); (3) Lock minimal counterexample reproducer tests (`tests/lab/bug-reproducers.js`) and thoroughly fix them, passing red-team `APPROVE` before moving on; (4) Continue intensifying 10+ client out-of-order/duplicate/Undo+GC fuzzing and `YNode`/`StructStore`/`mergeUpdates` memory & throughput optimization under D-001 resource mutex & 100% v1/v2 wire compatibility. | Yes (Synced @ 16:03; Commit #1 `e6126fd` landed @ 16:17) |
+| 2026-11-27 16:24 | D-004 | Director Guidance: Fast Atomic Commits, User-Value Priority & Full-Throttle Quality | (1) **Fast Atomic Commit Cadence**: Stop bundling large multi-bug PRs; Commit #1 (`e6126fd`) is already landed. Keep each PR/commit small, surgical, and reviewable (**1 real bug / 1 perf target per commit** + reproducer `FAIL → PASS`). `reviewer-agent` does deep line-by-line review but blocks ONLY on P0/P1 defects; P2 suggestions are logged as follow-ups and NEVER block merge. (2) **User-Value Priority Order**: ① Fix real convergence/data-corruption bugs first (`BUG-11` `_searchMarker`/`Item.mergeWith`, `BUG-1a/1b` `followRedone`, `BUG-2/5/6` GC+UndoManager tombstone safety, `BUG-13-STACK`, `BUG-3`/`BUG-4`/`BUG-7`/`ID-COPY-1`, plus any new fuzzer-caught bug like seed `20260202`); ② Immediately attack the **2 verified user-visible O(N²) cliffs**: `text_random_edit` (`20k = 21s`) and `ContentAny.mergeWith` `concat`, targeting **≥5x speedup** with **byte-for-byte identical v1/v2 binary wire output**; ③ Maintain 100% wire compat & zero new deps. (3) **Full-Throttle Depth**: Do NOT skimp on thinking/tokens/parallel archaeology/red-team depth/fuzz rounds — ONLY hard constraint remains **D-001** (at most 1 heavy process at a time, concurrency ≤ 2). | Yes (Synced via `send_message` to all 3 subagents @ 16:24) |
+| 2026-11-27 16:54 | D-005 | Finish ALL Reproducible Core Bugs (1 Commit Each) Before Perf + Upstream v14-rc.30 Report | (1) **All Real Core Bugs First (1 Atomic Commit per Bug)**: Keep `wire-compat-oracle.js` ready for the perf phase later, and FIRST fix **every single remaining failing core bug in `tests/lab/bug-reproducers.js`** one atomic commit at a time (`FAIL → PASS` + deep `reviewer-agent` `APPROVE`): `BUG-DELTA-LEN1` (Commit #4) → `BUG-PENDING-STUCK` (Commit #5) → `TX-1`/`TX-2` (Commit #6) → `DOC-1`/`DOC-2` (Commit #7) → `R-1` (Commit #8) → `R-2` (Commit #9) → `META-1` (Commit #10), plus any newly reproduced P0/P1 core bugs (`TX-3`, `R-3`, `P-1`, `P-3`). ONLY AFTER all reproduced core bugs are fixed, return to the 2 headline O(N²) performance PRs (`text_random_edit` 20k=21s + `ContentAny.mergeWith`). (2) **Upstream Pre-GA Contribution (`UPSTREAM_REPORT.md`)**: Search upstream `github.com/yjs/yjs` Issues & PRs for every bug we found on `14.0.0-rc.30`; compile all unreported bugs with exact `file:line`, minimal reproducers, and fixes into root `UPSTREAM_REPORT.md`. (3) Keep `HOURLY_BRIEF.md` continuously accurate; go full-throttle on deep red-team review & fuzzing (respecting only D-001 host RAM mutex). | Yes (Synced via `send_message` to all 3 subagents @ 16:55) |
+
+---
+
+## D-006 (2026-11-27 17:25 +08:00) — Latest-`main` Upstream Audit + 10× Fuzz Scale-Up + Rich-Text Fuzzer
+- **Source**: User Director Guidance (`17:24`).
+- **Decisions**: Cross-check `UPSTREAM_REPORT.md` against latest `origin/main` (`15b0a62`) in 3 sections; 10× fuzz scale-up + new `richtext-fuzzer.js`; finish all core bugs before O(N²) perf.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-007 (2026-11-27 21:12 +08:00) — Push Every Commit to `github` + Rich-Text/Attribution Bugs First + Split Uncommitted Lab Diffs
+- **Source**: User Director Guidance (`21:11`).
+- **Decisions**: Push `git push github ai-lab/yjs-hardening` after every approved commit; split lab diffs cleanly; prioritize `BUG-ATTR-STALE-INSERT`, `BUG-RT-1`, `BUG-RT-3` + 10× rich-text fuzzer before remaining bugs & O(N²) perf.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-008 (2026-11-27 21:42 +08:00) — Rich-Text 10× Green Gate + Realistic 100-Page Long-Document Benchmark Before O(N²) Perf
+- **Source**: User Director Guidance (`21:41`).
+- **Decisions**: Run 10× `richtext-fuzzer.js` to 100% green, finish remaining bugs, then run realistic 100-page collaborative long-doc benchmark (`benchmarks/lab/longdoc-bench.js`) capturing V1/V2 wire size, encode, cold load, heap/RSS, and catch-up sync to guide O(N²) perf.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-009 (2026-11-27 22:12 +08:00) — 10× Rich-Text Verified, BUG-RT-2 Tracking, Long-Doc Pain-Point Scaling & Atomic #16–#20 Execution
+- **Context**: `richtext-fuzzer.js` passed **40 / 40 (0 FAIL)** across 720 clients.
+- **Decisions**: Keep `BUG-RT-2` (`#830`) unaltered due to proven `#828` commutativity break; execute Commits #16–#20 atomically and push each; escalate long-doc scale if neither O(N²) hurts at 100 pages.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-010 (2026-11-27 22:42 +08:00) — Dedicated Upstream Analysis Section for BUG-RT-2 (`#830`/`#828`), Complete #19–#20 & Run Long-Doc Benchmark
+- **Decisions**: Add standalone technical Section 4 in `UPSTREAM_REPORT.md` proving why naive `#830` breaks 2-peer commutativity (`#828`) + native `testRepeatGenerateQuillChanges2Repeat` + safe alternatives; finish #19–#20 and run `longdoc-bench.js --scale realistic`.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-011 (2026-11-27 23:12 +08:00) — Merge #20 -> Run Realistic 100-Page Long-Doc Benchmark Immediately (Full V1+V2 Table) & Refresh HOURLY_BRIEF.md
+- **Decisions**: Finish Commit #20 (`ids.js` -> 38/39 PASS), immediately publish full V1 + V2 realistic 100-page benchmark table into `HOURLY_BRIEF.md`, then optimize both O(N²) cliffs.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-012 (2026-11-28 03:13 +08:00) — `<= 5%` Perf Regression Gate, Per-Struct Cold-Load Heap Reduction (46 MB / 30×+ Inflation), & O(N²) Benchmarks in `UPSTREAM_REPORT.md`
+- **Praise**: Long-doc realistic benchmark wins confirmed (`43×` faster build `19.9s -> 0.46s`, `25×` faster live random formatted edits & `-57%` heap, `20k` text edit `21s -> 0.36s`, `13/13` SHA-256 bit-identical).
+- **Decisions**:
+  1. Build fixed repeatable `<= 5%` performance & memory regression gate (`benchmarks/lab/perf-gate.js` + `perf-baseline.json`) using multi-run medians across V1/V2 encode, cold-load latency, and memory.
+  2. Profile exact per-struct heap breakdown via real V8 heap snapshot (`benchmarks/lab/heap-profile.js`) and optimize the biggest contributors with 100% bit-identical V1/V2 wire format and zero new dependencies.
+  3. Add both O(N²) fixes + benchmark tables to `UPSTREAM_REPORT.md`; push every approved commit to `github`.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-013 (2026-11-28 03:43 +08:00) — Director Check-In: Confirm `<= 5%` Median Perf Gate -> Exact V8 Heap Snapshot Breakdown -> Data-Driven Memory Optimization
+- **Confirmed**: 10× soak green after Bugs #40 & #41 (`503cebe`, `f7268ac`); `UPSTREAM_REPORT.md` updated with #40/#41 minimal reproducers + Section 5 O(N²) benchmarks.
+- **Exact Sequence Confirmed**:
+  1. Lock repeatable `<= 5%` multi-run median regression gate (`benchmarks/lab/perf-gate.js` + `perf-baseline.json`) first.
+  2. Capture artifact-free V8 heap snapshot breakdown (`benchmarks/lab/heap-profile.js`) splitting cold-load heap across `Item`, `ID`, `Content*`, arrays, strings, and DeleteSet before touching `src/` for memory optimization.
+  3. Optimize highest-impact buckets based strictly on snapshot telemetry while keeping **100% bit-identical V1/V2 wire format (`13/13` SHA-256)** and pushing every approved commit to `github`.
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+## D-014 (2026-11-28 04:43–05:13 +08:00) — CRDT Strictness Spot-Check (Forced >=3 Deep Hazard Audit) + Wire/CRDT Iron Rules + Strict GitHub Push Hygiene
+- **Sources**: Director Check-Ins (`04:43` & `05:13` queued during API 400 outage).
+- **Decisions**:
+  1. **Immediate Core-Diff Transparency**: Present real diffs of the top 2 core kernel changes + their convergence/security tests, plus a concise ≤15-line sitrep (`git diff --stat`, native `353/353`, cumulative multi-client out-of-order fuzzer seeds, benchmark deltas).
+  2. **Forced Red-Team >=3 Deep-Hazard Audit (`reviewer-agent`)**: Line-by-line adversarial re-audit of recent commits & core kernel (`Item` split/merge doubly-linked list boundary pointers, `GC` + `UndoManager` tombstone collection races, malformed V1/V2 `update` OOM/pinning/infinite-loop/DoS, and V1/V2 binary compatibility) with exact `file:line` citations.
+  3. **Fix-First Discipline**: Before resuming the `StructStore`/`Item`/`ID` memory & throughput optimization wave (Commits #37/#38), write minimal `FAIL -> PASS` counterexample reproducers for every confirmed deep hazard, fix each atomically, re-pass `reviewer-agent` `APPROVE` + full gates (`<= 5%` perf gate + `13/13` SHA-256 + `353/353` native), and intensify 10+ client disconnect/out-of-order + duplicate replay + UndoManager+GC fuzzing.
+  4. **Strict Git Remote Hygiene**: Push EVERY approved commit to `github` (`hezhaoqian1/yjs`, `git push github ai-lab/yjs-hardening`); NEVER force push, NEVER bypass repository git hooks, NEVER push anything to upstream `origin` (`yjs/yjs`).
+- **Synced To**: `crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`.
+
+
+## D-015 (2026-11-28 18:38 +08:00) — 15-Min Silent Heartbeat, Ephemeral `DeepCoder`/`DeepInvestigator`/`DiffReviewer` Workflow & Heap-Driven Memory Wave
+- **Source**: User Director Guidance (`18:38`).
+- **Decisions**:
+  1. **15-Minute Silent Heartbeat**: Replaced old 5-min cron with 15-min daemon cron (`*/15 * * * *`). If nothing actionable exists on heartbeat wakeup, end turn immediately with ZERO tool calls and ZERO chat progress recaps. Update `HOURLY_BRIEF.md` ONLY on new commits, milestones, or new decisions.
+  2. **Ephemeral Subagents (`Model: 'inherit'`)**: Persist all retired persistent subagent (`crdt-core-agent`, `crdt-fuzz-agent`, `reviewer-agent`) state into `MEMORY.md` and stop reusing them. Spawn fresh per-task subagents via `invoke_subagent` with `Model: 'inherit'` (`DeepCoder` for code, `DeepInvestigator` for read-only investigation, `DiffReviewer` read-only for mandatory pre-commit `VERDICT: APPROVE` audit); parallelize independent tasks while upholding `D-001`.
+  3. **Memory Wave Execution**: Drive cold-load memory optimizations strictly from the V8 heap snapshot breakdown (`Item` 41.5%, `ID` 24.0%, strings, arrays, `ContentFormat` 99.94% duplicates), targeting ONLY the biggest buckets, keeping 100% bit-identical V1/V2 wire format (`13/13` SHA-256), passing `perf-gate.js` (`<= 5%`), and pushing every approved commit to `github` (`ai-lab/yjs-hardening`).
+
+## D-016 (2026-11-28 19:00 +08:00) — Surgical `ContentFormat` Sharing First, Defer `Item` Structural Changes
+- **Source**: User Director Guidance (`19:00`).
+- **Decisions**:
+  1. Isolate **`ContentFormat` sharing (bounded primitive flyweight)** + its mandatory safety prerequisites (`cleanupFormattingGap` `Map<string, Item>`, `createObfuscator` non-mutating replacement) as the **first standalone, lowest-risk commit** (`Commit #38`).
+  2. Measure exact before/after cold-load memory (peak & retained heap against the 46MB/36MB/18MB baseline), confirm 100% bit-identical V1/V2 wire format (`13/13` SHA-256), pass `perf-gate.js` (`<= 5%`), pass fresh read-only `DiffReviewer` `APPROVE`, commit, push to `github`, and report exact numbers.
+  3. Defer larger `Item` / `ID` / `StructStore` structural changes until after this commit is landed and reviewed.
+
+## D-017 (2026-11-28 19:34 +08:00) — Low-Risk `StructStore` Shrink + V2 Buffer Non-Pinning Next; Hold `Item`/`ID` Until Real Data Proves Net Win
+- **Source**: User Director Guidance (`19:34`).
+- **Decisions**:
+  1. Keep `HOURLY_BRIEF.md` updated with the exact drop from the 46MB cold-load baseline.
+  2. Next commit (`Commit #39`): implement ONLY the low-risk **`StructStore` single-pass compaction & array shrink-to-fit** + **V1/V2 `UpdateDecoder` `Uint8Array` non-pinning (`buffer.copyUint8Array`)** + targeted regression tests; pass `<= 5%` regression gate, `13/13` SHA-256 wire identity, and read-only `DiffReviewer` `APPROVE`, then push to `github`.
+  3. Keep `Item` / `ID` structural rewrites deferred; before ever touching `Item`/`ID`, verify real-world `uint53` clientID boxing behavior with empirical numbers and proceed ONLY if net savings are clearly worthwhile.
+
+## D-018 (2026-11-28 20:41 +08:00) — Wrap Low-Risk Memory Wave; Hold `Item`/`ID` Pending Clear Real-World Proof; Clear Remaining Core Bug Reproducers & `UPSTREAM_REPORT.md` Gaps
+- **Source**: User Director Guidance (`20:41`).
+- **Decisions**:
+  1. Low-risk memory wave (`#38` `ContentFormat` flyweight, `#39` V1/V2 `UpdateDecoder` `Uint8Array` non-pinning, `#40` `StructStore` single-pass compaction & shrink-to-fit) delivered solid verified wins (`~46 MB -> 20.7 MB`, V1/V2 peak `-22%/-24%`, retained `-7.4%/-9.1%`, 86 KB binary pinning `-> 16 B`, `13/13` SHA-256 bit-identical).
+  2. Keep `Item` / `ID` structural rewrite deferred unless real-world `uint53` end-to-end measurement justifies the invasive ~18-file diff (already archived full empirical `Tagged`-warmup blueprint in `MEMORY.md`).
+  3. Pivot back to clearing the **5 remaining confirmed P0/P1 core kernel bugs (#43–#47)** atomically (minimal `FAIL -> PASS` reproducer in `bug-reproducers.js` + surgical fix + `perf-gate` 13/13 + `DiffReviewer` `APPROVE`) and completing `UPSTREAM_REPORT.md` (adding Bug #42, Bugs #43–#47, and the verified low-risk memory/perf findings).
+
+## D-019 (2026-11-28 21:11 +08:00) — Quality Spot-Check: Top-2 Real Diffs + Tests & Forced Strict Read-Team Audit (>=3 Real Issues Fix-First)
+- **Source**: User Director Guidance (`21:11`).
+- **Decisions**:
+  1. Present real verbatim `git show` diffs and matching tests for the 2 most core recent changes (`f51ba9a` `ContentFormat` flyweight + `cleanupFormattingGap` `Item`-keying; `bdf5b65` `StructStore` `mergeStructsFrom` single-pass compaction + `readUpdateV2` empty-store fast path & cold-load shrink).
+  2. Spawn a fresh read-only auditor (`DeepInvestigator`, `Model: 'inherit'`) to strictly re-audit recent commits (`73a4709..bdf5b65` + uncommitted `Renderer.js:230`) and surrounding CRDT/UndoManager/GC/Decoder/Renderer kernel, finding **>= 3 real, concrete, verifiable issues** (multi-peer divergence, post-undo inconsistency, binary wire/DoS, perf/memory regressions) with exact `file:line`.
+  3. Hold new optimization features until every confirmed issue from the audit has a minimal `FAIL -> PASS` reproducer, surgical fix, full verification (`353/353`, `perf-gate` `13/13`, `wire-compat-oracle`), and fresh read-only `DiffReviewer` `VERDICT: APPROVE`.
