@@ -1,6 +1,8 @@
 import * as Y from '../../src/index.js'
 import { writeStructsFromIdSet } from '../../src/utils/encoding-helpers.js'
+import { BlockSet } from '../../src/utils/BlockSet.js'
 import * as encoding from 'lib0/encoding'
+import * as decoding from 'lib0/decoding'
 import * as delta from 'lib0/delta'
 import * as dpos from 'lib0/delta/position'
 import { assertInvariant, deepEqualValues, equalBytes, InvariantError, verifyDocInvariants } from './invariants.js'
@@ -3116,6 +3118,457 @@ export const REPRODUCERS = [
       runAcceptSecondSuggestionWithPendingFirst()
       runAcceptDeletedNodeWithDraft(false, 'I1:accept-del-gc=false')
       runAcceptDeletedNodeWithDraft(true, 'I2:accept-del-gc=true')
+    }
+  },
+  {
+    id: 'BUG-V2-OOM-PADDING',
+    title: 'V2 RLE trailing/substream/prefix padding bypasses arr.length block cap & BlockSet.toIdSet emits zero-len add',
+    targetPr: 'PR #5',
+    run: () => {
+      /**
+       * Encode a UintOptRle run repeating `val` `count` times (`count >= 2`).
+       *
+       * @param {number} val
+       * @param {number} count
+       * @return {Uint8Array<ArrayBuffer>}
+       */
+      const encodeUintOptRleRepeat = (val, count) => {
+        const enc = encoding.createEncoder()
+        encoding.writeVarInt(enc, val === 0 ? -0 : -val)
+        encoding.writeVarUint(enc, count - 2)
+        return encoding.toUint8Array(enc)
+      }
+
+      /**
+       * Build a valid origin-chained V2 ContentType RLE payload with optional padding vectors.
+       * With `count = 200000` and `trailingZeros = 746`, produces the exact 36B core + 746B padding = 782B bomb.
+       *
+       * @param {number} count
+       * @param {{ trailingZeros?: number, keyClockPad?: number, unreadStrPad?: number, binaryPrefixBytes?: number, dripTypeRefPeriod?: number }} [opts]
+       * @return {Uint8Array<ArrayBuffer>}
+       */
+      const buildV2ContentTypeBomb = (count, opts = {}) => {
+        const empty = new Uint8Array(0)
+        const hasBinaryPrefix = (opts.binaryPrefixBytes ?? 0) > 0
+        const totalCount = hasBinaryPrefix ? count + 1 : count
+        const clientBytes = encodeUintOptRleRepeat(1, totalCount)
+        const leftClockEnc = encoding.createEncoder()
+        encoding.writeVarInt(leftClockEnc, 0)
+        if (totalCount > 3) {
+          encoding.writeVarInt(leftClockEnc, 3) // diff=+1 with repeat count
+          encoding.writeVarUint(leftClockEnc, totalCount - 4)
+        } else if (totalCount === 3) {
+          encoding.writeVarInt(leftClockEnc, 2) // single diff=+1
+        }
+        // info: without binary prefix -> [7 (ContentType), 0 (count=1), 135 (ContentType|BIT8 forever)]
+        // with binary prefix -> [3 (ContentBinary), 0 (count=1), 135 (ContentType|BIT8 forever)]
+        const infoBytes = new Uint8Array([hasBinaryPrefix ? 3 : 7, 0, 135])
+        const strEnc = encoding.createEncoder()
+        encoding.writeVarString(strEnc, 'r' + 'x'.repeat(opts.unreadStrPad ?? 0))
+        encoding.writeVarInt(strEnc, 1) // read only 'r'
+        const parentInfoBytes = new Uint8Array([1])
+        /** @type {Uint8Array} */
+        let typeRefBytes
+        if ((opts.dripTypeRefPeriod ?? 0) > 0) {
+          // Periodic 4-byte drip in typeRefDecoder every `period` blocks: (period-1) zeros + 1 one.
+          const period = opts.dripTypeRefPeriod ?? 1024
+          const typeRefEnc = encoding.createEncoder()
+          let rem = count
+          while (rem > 0) {
+            if (rem >= period) {
+              encoding.writeVarInt(typeRefEnc, -0)
+              encoding.writeVarUint(typeRefEnc, period - 3)
+              encoding.writeVarInt(typeRefEnc, 1)
+              rem -= period
+            } else if (rem >= 2) {
+              encoding.writeVarInt(typeRefEnc, -0)
+              encoding.writeVarUint(typeRefEnc, rem - 2)
+              rem = 0
+            } else {
+              encoding.writeVarInt(typeRefEnc, 0)
+              rem = 0
+            }
+          }
+          typeRefBytes = encoding.toUint8Array(typeRefEnc)
+        } else {
+          typeRefBytes = encodeUintOptRleRepeat(0, count)
+        }
+        const restEnc = encoding.createEncoder()
+        encoding.writeVarUint(restEnc, 1) // numOfStateUpdates = 1
+        encoding.writeVarUint(restEnc, totalCount)
+        encoding.writeVarUint(restEnc, 0) // startClock = 0
+        if (hasBinaryPrefix) {
+          encoding.writeVarUint8Array(restEnc, new Uint8Array(opts.binaryPrefixBytes ?? 0))
+        }
+        encoding.writeVarUint(restEnc, 0) // empty deleteSet
+        if ((opts.trailingZeros ?? 0) > 0) {
+          encoding.writeUint8Array(restEnc, new Uint8Array(opts.trailingZeros ?? 0))
+        }
+        const enc = encoding.createEncoder()
+        encoding.writeVarUint(enc, 0) // feature flag
+        encoding.writeVarUint8Array(enc, (opts.keyClockPad ?? 0) > 0 ? new Uint8Array(opts.keyClockPad ?? 0) : empty)
+        encoding.writeVarUint8Array(enc, clientBytes)
+        encoding.writeVarUint8Array(enc, encoding.toUint8Array(leftClockEnc))
+        encoding.writeVarUint8Array(enc, empty)
+        encoding.writeVarUint8Array(enc, infoBytes)
+        encoding.writeVarUint8Array(enc, encoding.toUint8Array(strEnc))
+        encoding.writeVarUint8Array(enc, parentInfoBytes)
+        encoding.writeVarUint8Array(enc, typeRefBytes)
+        encoding.writeVarUint8Array(enc, empty)
+        encoding.writeUint8Array(enc, encoding.toUint8Array(restEnc))
+        return encoding.toUint8Array(enc)
+      }
+
+      /**
+       * Assert that `fn` throws the exact V2 block limit error.
+       *
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        /** @type {unknown} */
+        let caught = null
+        try {
+          fn()
+        } catch (err) {
+          caught = err
+        }
+        assertInvariant(
+          caught instanceof Error && caught.message === 'Update exceeds maximum block limit',
+          `${label}: expected Error('Update exceeds maximum block limit'), got ${caught === null ? 'no throw' : String(caught)}`
+        )
+      }
+
+      // Part A1: Exact 36-byte core V2 ContentType RLE payload + 746 trailing zero bytes (782B claiming 200,000 blocks)
+      // plus a 16 KB trailing-zero bomb that bypasses the upfront remaining-bytes ceiling to exercise inner-loop enforcement.
+      const core = buildV2ContentTypeBomb(200000)
+      assertInvariant(
+        core.byteLength === 36,
+        `BUG-V2-OOM-PADDING(A1): expected 36-byte core payload, got ${core.byteLength}`
+      )
+      const trailingZeroBomb = buildV2ContentTypeBomb(200000, { trailingZeros: 746 })
+      assertInvariant(
+        trailingZeroBomb.byteLength === 782,
+        `BUG-V2-OOM-PADDING(A1): expected 782-byte padded payload, got ${trailingZeroBomb.byteLength}`
+      )
+      const largeTrailingZeroBomb = buildV2ContentTypeBomb(200000, { trailingZeros: 16384 })
+      const emptyDoc = new Y.Doc()
+      const emptyV2 = Y.encodeStateAsUpdateV2(emptyDoc)
+      emptyDoc.destroy()
+      const targetDoc = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A1:applyUpdateV2)', () => {
+          Y.applyUpdateV2(targetDoc, trailingZeroBomb)
+        })
+        assertInvariant(
+          targetDoc.store.clients.size === 0,
+          'BUG-V2-OOM-PADDING(A1:applyUpdateV2): rejected bomb must not mutate targetDoc.store'
+        )
+        assertThrows('BUG-V2-OOM-PADDING(A1:mergeUpdatesV2)', () => {
+          Y.mergeUpdatesV2([trailingZeroBomb, emptyV2])
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A1:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(trailingZeroBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A1:diffUpdateV2)', () => {
+          Y.diffUpdateV2(trailingZeroBomb, new Uint8Array([0]))
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A1:convertUpdateFormatV2ToV1)', () => {
+          Y.convertUpdateFormatV2ToV1(trailingZeroBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A1:largePad:applyUpdateV2)', () => {
+          Y.applyUpdateV2(targetDoc, largeTrailingZeroBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A1:largePad:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(largeTrailingZeroBomb)
+        })
+      } finally {
+        targetDoc.destroy()
+      }
+
+      // Part A2: Sub-stream padding (16 KB unused keyClock bytes) and unread stringDecoder.str padding (16 KB)
+      // Sized above 200,000 / maxV2BlocksPerByte so the inner-loop consumed-bytes check is genuinely exercised.
+      const keyClockPaddedBomb = buildV2ContentTypeBomb(200000, { keyClockPad: 16384 })
+      const unreadStrPaddedBomb = buildV2ContentTypeBomb(200000, { unreadStrPad: 16384 })
+      const docA2 = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A2:keyClock:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA2, keyClockPaddedBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A2:keyClock:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(keyClockPaddedBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A2:unreadStr:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA2, unreadStrPaddedBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A2:unreadStr:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(unreadStrPaddedBomb)
+        })
+      } finally {
+        docA2.destroy()
+      }
+
+      // Part A3: Credit-laundering attack (16 KB ContentBinary prefix + 200,000 RLE ContentType tail)
+      // 16,384 * 16 = 262,144 > 200,000, so only the capped v2Budget token bucket rejects this attack.
+      const binaryPrefixBomb = buildV2ContentTypeBomb(200000, { binaryPrefixBytes: 16384 })
+      const docA3 = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A3:binaryPrefix:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA3, binaryPrefixBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A3:binaryPrefix:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(binaryPrefixBomb)
+        })
+      } finally {
+        docA3.destroy()
+      }
+
+      // Part A4: Periodic 4-byte-drip bypass (816B alternating typeRef every 1,024 blocks -> 200,000 YNodes)
+      // Both unpadded (upfront check) and 16 KB trailing-zero padded (inner-loop check) must be rejected.
+      const dripBomb = buildV2ContentTypeBomb(200000, { dripTypeRefPeriod: 1024 })
+      const dripBombPadded = buildV2ContentTypeBomb(200000, { dripTypeRefPeriod: 1024, trailingZeros: 16384 })
+      const docA4Drip = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A4:drip:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA4Drip, dripBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A4:drip:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(dripBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A4:dripPadded:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA4Drip, dripBombPadded)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A4:dripPadded:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(dripBombPadded)
+        })
+      } finally {
+        docA4Drip.destroy()
+      }
+
+      // Part A5: Streamed readUpdateV2 prefix isolation (100 KB already-consumed prefix before 36B bomb)
+      const framedBuf = new Uint8Array(100000 + core.byteLength)
+      framedBuf.set(core, 100000)
+      const docA5 = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A5:streamPrefix:readUpdateV2)', () => {
+          const streamDec = decoding.createDecoder(framedBuf)
+          streamDec.pos = 100000
+          Y.readUpdateV2(streamDec, docA5)
+        })
+      } finally {
+        docA5.destroy()
+      }
+
+      // Part A6: Hard absolute ceiling (>125 KB padded bomb claiming 2,000,001 blocks so maxV2BlocksHard binds) rejected upfront with zero decoded structs
+      const hugePaddedBomb = buildV2ContentTypeBomb(2000001, { trailingZeros: 131072 })
+      const docA6 = new Y.Doc({ gc: false })
+      try {
+        assertThrows('BUG-V2-OOM-PADDING(A6:hardCap:applyUpdateV2)', () => {
+          Y.applyUpdateV2(docA6, hugePaddedBomb)
+        })
+        assertThrows('BUG-V2-OOM-PADDING(A6:hardCap:decodeUpdateV2)', () => {
+          Y.decodeUpdateV2(hugePaddedBomb)
+        })
+        const decA6 = new Y.UpdateDecoderV2(decoding.createDecoder(hugePaddedBomb))
+        let a6Err = null
+        try {
+          Y.readUpdateV2(decA6.restDecoder, docA6, null, decA6)
+        } catch (err) {
+          a6Err = err
+        }
+        assertInvariant(
+          a6Err !== null && String(a6Err).includes('Update exceeds maximum block limit') && decA6.infoDecoder.pos === 0,
+          `BUG-V2-OOM-PADDING(A6:hardCap:upfront): expected upfront maxV2BlocksHard rejection with infoDecoder.pos===0, got err=${a6Err} pos=${decA6.infoDecoder.pos}`
+        )
+      } finally {
+        docA6.destroy()
+      }
+
+      // Part A7: Positive compatibility — legitimate high-compression V2 docs must remain accepted
+      const srcCompat1 = new Y.Doc({ gc: false })
+      srcCompat1.clientID = 1234
+      srcCompat1.get('table').insert(0, Array.from({ length: 4000 }, () => new Y.Node()))
+      const compatV2a = Y.encodeStateAsUpdateV2(srcCompat1)
+      srcCompat1.destroy()
+      const dstCompat1 = new Y.Doc({ gc: false })
+      try {
+        Y.applyUpdateV2(dstCompat1, compatV2a)
+        assertInvariant(
+          dstCompat1.get('table').length === 4000,
+          `BUG-V2-OOM-PADDING(A7:4000): expected 4000 nodes, got ${dstCompat1.get('table').length}`
+        )
+        assertInvariant(
+          Y.decodeUpdateV2(compatV2a).structs.length === 4000,
+          'BUG-V2-OOM-PADDING(A7:4000:decodeUpdateV2): expected 4000 structs'
+        )
+      } finally {
+        dstCompat1.destroy()
+      }
+
+      // Single-run 10,000 empty Y.Node()s + 100 KB text in BOTH creation orders (no order-dependent false rejection)
+      for (const tableFirst of [true, false]) {
+        const srcOrder = new Y.Doc({ gc: false })
+        srcOrder.clientID = tableFirst ? 1236 : 1237
+        if (tableFirst) {
+          srcOrder.get('table').insert(0, Array.from({ length: 10000 }, () => new Y.Node()))
+          srcOrder.get('text').insert(0, 'Hello world! '.repeat(8000))
+        } else {
+          srcOrder.get('text').insert(0, 'Hello world! '.repeat(8000))
+          srcOrder.get('table').insert(0, Array.from({ length: 10000 }, () => new Y.Node()))
+        }
+        const orderV2 = Y.encodeStateAsUpdateV2(srcOrder)
+        srcOrder.destroy()
+        const dstOrder = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(dstOrder, orderV2)
+          assertInvariant(
+            dstOrder.get('table').length === 10000 && dstOrder.get('text').length === 104000,
+            `BUG-V2-OOM-PADDING(A7:10k+100KB:tableFirst=${tableFirst}): legitimate V2 doc was falsely rejected`
+          )
+          assertInvariant(
+            Y.decodeUpdateV2(orderV2).structs.length === 10001,
+            `BUG-V2-OOM-PADDING(A7:10k+100KB:decodeUpdateV2:tableFirst=${tableFirst}): expected 10001 structs`
+          )
+        } finally {
+          dstOrder.destroy()
+        }
+      }
+
+      // Legitimate nested spreadsheet exceeding maxV2BlocksBase (200 rows x 100 empty Y.Node() cells = 20,200 structs)
+      /**
+       * @param {number} clientID
+       * @param {number} numRows
+       */
+      const makeNestedSheetV2 = (clientID, numRows) => {
+        const d = new Y.Doc({ gc: false })
+        d.clientID = clientID
+        const rows = Array.from({ length: numRows }, () => {
+          const row = new Y.Node()
+          row.insert(0, Array.from({ length: 100 }, () => new Y.Node()))
+          return row
+        })
+        d.get('sheet').insert(0, rows)
+        const u = Y.encodeStateAsUpdateV2(d)
+        d.destroy()
+        return u
+      }
+      /**
+       * @param {number} clientID
+       * @param {number} count
+       */
+      const makeEmptyNodesV2 = (clientID, count) => {
+        const d = new Y.Doc({ gc: false })
+        d.clientID = clientID
+        d.get('flat').insert(0, Array.from({ length: count }, () => new Y.Node()))
+        const u = Y.encodeStateAsUpdateV2(d)
+        d.destroy()
+        return u
+      }
+      const compatV2b = makeNestedSheetV2(1235, 200)
+      const dstCompat2 = new Y.Doc({ gc: false })
+      try {
+        Y.applyUpdateV2(dstCompat2, compatV2b)
+        assertInvariant(
+          dstCompat2.get('sheet').length === 200 && Y.decodeUpdateV2(compatV2b).structs.length === 20200,
+          'BUG-V2-OOM-PADDING(A7:200x100): legitimate 20,200-node nested spreadsheet V2 doc was falsely rejected'
+        )
+      } finally {
+        dstCompat2.destroy()
+      }
+
+      // Multi-client mergeUpdatesV2 round-trip in BOTH clientID orders (no order-dependent cliff above 16,384)
+      for (const [cidFlat, cidSheet, numRows] of [[100, 200, 200], [200, 100, 200], [100, 200, 100], [200, 100, 100]]) {
+        const uFlat = makeEmptyNodesV2(cidFlat, 10000)
+        const uSheet = makeNestedSheetV2(cidSheet, numRows)
+        const merged = Y.mergeUpdatesV2([uFlat, uSheet])
+        const expectedStructs = 10000 + numRows * 101
+        const dstMerged = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(dstMerged, merged)
+          assertInvariant(
+            dstMerged.get('flat').length === 10000 && dstMerged.get('sheet').length === numRows,
+            `BUG-V2-OOM-PADDING(A7:merge:${cidFlat}/${cidSheet}/rows=${numRows}): merged V2 update rejected or corrupted`
+          )
+          assertInvariant(
+            Y.decodeUpdateV2(merged).structs.length === expectedStructs,
+            `BUG-V2-OOM-PADDING(A7:merge:decode:${cidFlat}/${cidSheet}/rows=${numRows}): expected ${expectedStructs} structs`
+          )
+        } finally {
+          dstMerged.destroy()
+        }
+      }
+
+      // Part B (BUG-BLOCKSET-TOIDSET-ZEROLEN): BlockSet.prototype.toIdSet() must guard lastLen > 0
+      const bs = new BlockSet()
+      bs.clients.set(1, { i: 0, refs: [new Y.Skip(Y.createID(1, 0), 5)] })
+      bs.clients.set(2, { i: 0, refs: [] })
+      bs.clients.set(3, {
+        i: 0,
+        refs: [
+          new Y.Skip(Y.createID(3, 0), 2),
+          new Y.GC(Y.createID(3, 2), 4),
+          new Y.Skip(Y.createID(3, 6), 3)
+        ]
+      })
+      bs.clients.set(4, {
+        i: 0,
+        refs: [
+          new Y.Item(Y.createID(4, 0), null, null, null, null, 'text', null, new Y.ContentString('abc')),
+          new Y.Skip(Y.createID(4, 3), 2),
+          new Y.GC(Y.createID(4, 5), 2)
+        ]
+      })
+      bs.clients.set(5, {
+        i: 0,
+        refs: [
+          new Y.Item(Y.createID(5, 0), null, null, null, null, 'text', null, new Y.ContentString('xy')),
+          new Y.Skip(Y.createID(5, 2), 4)
+        ]
+      })
+
+      const origAdd = Y.IdSet.prototype.add
+      /** @type {Array<{ client: number, clock: number, len: number }>} */
+      const zeroLenAdds = []
+      /**
+       * @this {Y.IdSet}
+       * @param {number} client
+       * @param {number} clock
+       * @param {number} len
+       */
+      Y.IdSet.prototype.add = function (client, clock, len) {
+        if (len <= 0) {
+          zeroLenAdds.push({ client, clock, len })
+        }
+        return origAdd.call(this, client, clock, len)
+      }
+      /** @type {Y.IdSet} */
+      let idSet
+      try {
+        idSet = bs.toIdSet()
+      } finally {
+        Y.IdSet.prototype.add = origAdd
+      }
+      assertInvariant(
+        zeroLenAdds.length === 0,
+        `BUG-BLOCKSET-TOIDSET-ZEROLEN: BlockSet.toIdSet() called IdSet.add with len<=0: ${JSON.stringify(zeroLenAdds)}`
+      )
+      assertInvariant(
+        idSet.clients.size === 3 && !idSet.clients.has(1) && !idSet.clients.has(2),
+        `BUG-BLOCKSET-TOIDSET-ZEROLEN: expected only clients 3, 4 & 5, got ${Array.from(idSet.clients.keys()).join(',')}`
+      )
+      idSet.forEach((range, client) => {
+        assertInvariant(
+          range.len > 0,
+          `BUG-BLOCKSET-TOIDSET-ZEROLEN: emitted zero-length IdRange (${client}, ${range.clock}, ${range.len})`
+        )
+      })
+      assertInvariant(
+        !idSet.has(1, 0) &&
+        !idSet.has(3, 1) && idSet.has(3, 2) && idSet.has(3, 5) && !idSet.has(3, 6) &&
+        idSet.has(4, 0) && idSet.has(4, 2) && !idSet.has(4, 3) && !idSet.has(4, 4) && idSet.has(4, 5) && idSet.has(4, 6) && !idSet.has(4, 7) &&
+        idSet.has(5, 0) && idSet.has(5, 1) && !idSet.has(5, 2) && !idSet.has(5, 5),
+        'BUG-BLOCKSET-TOIDSET-ZEROLEN: toIdSet() failed exact has() membership checks'
+      )
     }
   }
 ]

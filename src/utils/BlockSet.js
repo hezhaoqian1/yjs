@@ -13,13 +13,19 @@ import { readItemContent } from '../ynode.js'
 import { findIndexCleanStart } from './transaction-helpers.js'
 import { Skip } from '../structs/Skip.js'
 import { createIdSet, IdRange } from './ids.js'
-import { sliceStruct } from './updates.js'
+import {
+  sliceStruct,
+  getDecoderReadPos,
+  getDecoderRemainingBytes,
+  maxV2BlocksBase,
+  maxV2BlocksPerByte,
+  maxV2BlocksHard,
+  v2BlockBudgetCheckMask,
+  v2BlockBudgetCheckStep
+} from './updates.js'
 import { GC } from '../structs/GC.js'
 import { writeStructs } from './encoding-helpers.js'
 import { UpdateDecoderV1 } from './UpdateDecoder.js'
-
-const maxV2BlocksBase = 16384
-const maxV2BlocksPerByte = 256
 
 /**
  * Strip leading and trailing `Skip` blocks from `blockRange.refs`; delete `client` from `clients`
@@ -61,8 +67,11 @@ export const readBlockSet = (decoder) => {
     throw error.create('Unexpected end of array')
   }
   const isV1 = decoder instanceof UpdateDecoderV1
-  const maxBlocks = isV1 ? 0 : math.max(maxV2BlocksBase, restDecoder.arr.length * maxV2BlocksPerByte)
+  const maxBlocks = isV1 ? 0 : math.min(maxV2BlocksHard, maxV2BlocksBase + getDecoderRemainingBytes(decoder) * maxV2BlocksPerByte)
+  let lastReadPos = isV1 ? 0 : getDecoderReadPos(decoder)
   let totalBlocks = 0
+  let decodedBlocks = 0
+  let v2Budget = maxV2BlocksBase
   for (let i = 0; i < numOfStateUpdates; i++) {
     const numberOfBlocks = decoding.readVarUint(restDecoder)
     const client = decoder.readClient()
@@ -76,7 +85,7 @@ export const readBlockSet = (decoder) => {
       }
     } else {
       totalBlocks += numberOfBlocks
-      if (totalBlocks > maxBlocks) {
+      if (!(totalBlocks <= maxBlocks)) {
         throw error.create('Update exceeds maximum block limit')
       }
     }
@@ -89,6 +98,18 @@ export const readBlockSet = (decoder) => {
     const refs = []
     clientRefs.clients.set(client, new BlockRange(refs))
     for (let j = 0; j < numberOfBlocks; j++) {
+      if (!isV1) {
+        decodedBlocks++
+        if ((decodedBlocks & v2BlockBudgetCheckMask) === 0) {
+          const readPos = getDecoderReadPos(decoder)
+          const deltaConsumed = readPos - lastReadPos
+          lastReadPos = readPos
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - v2BlockBudgetCheckStep)
+          if (!(v2Budget >= 0)) {
+            throw error.create('Update exceeds maximum block limit')
+          }
+        }
+      }
       const info = decoder.readInfo()
       switch (binary.BITS5 & info) {
         case 0: { // GC
@@ -196,7 +217,9 @@ export class BlockSet {
           lastLen = block.length
         }
       })
-      inserts.add(clientid, lastClock, lastLen)
+      if (lastLen > 0) {
+        inserts.add(clientid, lastClock, lastLen)
+      }
     })
     return inserts
   }

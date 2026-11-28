@@ -32,8 +32,67 @@ import {
 } from '../ynode.js'
 import { Skip } from '../structs/Skip.js'
 
-const maxV2StructsBase = 16384
-const maxV2StructsPerByte = 256
+export const maxV2BlocksBase = 16384
+export const maxV2BlocksPerByte = 16
+export const maxV2BlocksHard = 2000000
+export const v2BlockBudgetCheckMask = 1023
+export const v2BlockBudgetCheckStep = v2BlockBudgetCheckMask + 1
+
+/**
+ * Sum the current byte/character read cursors across `restDecoder` and, for `UpdateDecoderV2`,
+ * all 9 sub-decoders (including `stringDecoder.spos` for actually sliced characters).
+ * Subtracting the baseline snapshot captured prior to struct decoding yields only bytes
+ * actually consumed during struct decoding — immune to trailing zero padding in `restDecoder.arr`,
+ * unused sub-stream padding, and unread characters in `stringDecoder.str`.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @return {number}
+ */
+export const getDecoderReadPos = decoder => {
+  if (decoder instanceof UpdateDecoderV2) {
+    return (
+      decoder.restDecoder.pos +
+      decoder.keyClockDecoder.pos +
+      decoder.clientDecoder.pos +
+      decoder.leftClockDecoder.pos +
+      decoder.rightClockDecoder.pos +
+      decoder.infoDecoder.pos +
+      decoder.stringDecoder.decoder.pos +
+      decoder.stringDecoder.spos +
+      decoder.parentInfoDecoder.pos +
+      decoder.typeRefDecoder.pos +
+      decoder.lenDecoder.pos
+    )
+  }
+  return decoder.restDecoder.pos
+}
+
+/**
+ * Sum the maximum remaining readable bytes/characters across `restDecoder` and, for
+ * `UpdateDecoderV2`, all 9 sub-decoders (excluding already-consumed prefix bytes in
+ * streamed decoders and already-decoded sub-stream headers).
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @return {number}
+ */
+export const getDecoderRemainingBytes = decoder => {
+  if (decoder instanceof UpdateDecoderV2) {
+    return math.max(0,
+      (decoder.restDecoder.arr.length - decoder.restDecoder.pos) +
+      (decoder.keyClockDecoder.arr.length - decoder.keyClockDecoder.pos) +
+      (decoder.clientDecoder.arr.length - decoder.clientDecoder.pos) +
+      (decoder.leftClockDecoder.arr.length - decoder.leftClockDecoder.pos) +
+      (decoder.rightClockDecoder.arr.length - decoder.rightClockDecoder.pos) +
+      (decoder.infoDecoder.arr.length - decoder.infoDecoder.pos) +
+      (decoder.stringDecoder.decoder.arr.length - decoder.stringDecoder.decoder.pos) +
+      (decoder.stringDecoder.str.length - decoder.stringDecoder.spos) +
+      (decoder.parentInfoDecoder.arr.length - decoder.parentInfoDecoder.pos) +
+      (decoder.typeRefDecoder.arr.length - decoder.typeRefDecoder.pos) +
+      (decoder.lenDecoder.arr.length - decoder.lenDecoder.pos)
+    )
+  }
+  return math.max(0, decoder.restDecoder.arr.length - decoder.restDecoder.pos)
+}
 
 /**
  * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
@@ -45,8 +104,11 @@ function * lazyStructReaderGenerator (decoder) {
     throw error.create('Unexpected end of array')
   }
   const isV1 = decoder instanceof UpdateDecoderV1
-  const maxStructs = isV1 ? 0 : math.max(maxV2StructsBase, restDecoder.arr.length * maxV2StructsPerByte)
+  const maxStructs = isV1 ? 0 : math.min(maxV2BlocksHard, maxV2BlocksBase + getDecoderRemainingBytes(decoder) * maxV2BlocksPerByte)
+  let lastReadPos = isV1 ? 0 : getDecoderReadPos(decoder)
   let totalStructs = 0
+  let decodedStructs = 0
+  let v2Budget = maxV2BlocksBase
   /**
    * @type {Set<number>}
    */
@@ -64,7 +126,7 @@ function * lazyStructReaderGenerator (decoder) {
       }
     } else {
       totalStructs += numberOfStructs
-      if (totalStructs > maxStructs) {
+      if (!(totalStructs <= maxStructs)) {
         throw error.create('Update exceeds maximum block limit')
       }
     }
@@ -73,6 +135,18 @@ function * lazyStructReaderGenerator (decoder) {
     }
     seenClients.add(client)
     for (let j = 0; j < numberOfStructs; j++) {
+      if (!isV1) {
+        decodedStructs++
+        if ((decodedStructs & v2BlockBudgetCheckMask) === 0) {
+          const readPos = getDecoderReadPos(decoder)
+          const deltaConsumed = readPos - lastReadPos
+          lastReadPos = readPos
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - v2BlockBudgetCheckStep)
+          if (!(v2Budget >= 0)) {
+            throw error.create('Update exceeds maximum block limit')
+          }
+        }
+      }
       const info = decoder.readInfo()
       switch (binary.BITS5 & info) {
         case 0: { // GC
