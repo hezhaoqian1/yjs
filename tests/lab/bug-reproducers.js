@@ -3570,6 +3570,445 @@ export const REPRODUCERS = [
         'BUG-BLOCKSET-TOIDSET-ZEROLEN: toIdSet() failed exact has() membership checks'
       )
     }
+  },
+  {
+    id: 'BUG-UM-SPLIT-AND-NESTED-TX',
+    title: 'UndoManager corrupts stacks on nested doc.transact undo/redo (AUDIT-03) and leaks split right-half after redoItem (AUDIT-07)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A (AUDIT-03 undo): doc.transact(() => um.undo()) must not wipe redoStack or push inverse onto undoStack
+      const runPartA = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('text')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        let poppedCount = 0
+        let poppedChangedSize = 0
+        let poppedHadCurrStackItem = false
+        /** @type {Array<string>} */
+        const poppedTypes = []
+        um.on('stack-item-popped', event => {
+          poppedCount++
+          poppedChangedSize = event.changedParentTypes.size
+          poppedHadCurrStackItem = um.currStackItem === event.stackItem
+          poppedTypes.push(event.type)
+        })
+        try {
+          text.insert(0, 'A')
+          um.stopCapturing()
+          text.insert(1, 'B')
+          um.stopCapturing()
+          doc.transact(() => {
+            um.undo()
+          })
+          assertInvariant(
+            text.toString() === 'A',
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected text "A" after nested undo, got "${text.toString()}"`
+          )
+          assertInvariant(
+            um.undoStack.length === 1 && um.redoStack.length === 1,
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected undoStack=1, redoStack=1 after nested undo, got undoStack=${um.undoStack.length}, redoStack=${um.redoStack.length}`
+          )
+          assertInvariant(
+            poppedCount === 1 && poppedChangedSize > 0 && poppedTypes[0] === 'undo' && poppedHadCurrStackItem && um.currStackItem === null,
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected stack-item-popped with non-empty changedParentTypes and matching currStackItem (count=${poppedCount}, changedSize=${poppedChangedSize}, type=${String(poppedTypes[0])}, hadCurr=${poppedHadCurrStackItem})`
+          )
+          um.undo()
+          assertInvariant(
+            text.toString() === '',
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected text "" after 2nd undo, got "${text.toString()}"`
+          )
+          um.redo()
+          assertInvariant(
+            text.toString() === 'A',
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected text "A" after 1st redo, got "${text.toString()}"`
+          )
+          um.redo()
+          assertInvariant(
+            text.toString() === 'AB',
+            `BUG-UM-SPLIT-AND-NESTED-TX(A): expected text "AB" after 2nd redo, got "${text.toString()}"`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-SPLIT-AND-NESTED-TX:A' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B (AUDIT-03 redo): doc.transact(() => um.redo()) must not wipe remaining redoStack
+      const runPartB = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('text')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        let poppedChangedSize = 0
+        let poppedType = ''
+        um.on('stack-item-popped', event => {
+          poppedChangedSize = event.changedParentTypes.size
+          poppedType = event.type
+        })
+        try {
+          text.insert(0, 'A')
+          um.stopCapturing()
+          text.insert(1, 'B')
+          um.stopCapturing()
+          um.undo()
+          um.undo()
+          assertInvariant(
+            text.toString() === '' && um.undoStack.length === 0 && um.redoStack.length === 2,
+            `BUG-UM-SPLIT-AND-NESTED-TX(B): setup expected "", undo=0, redo=2; got "${text.toString()}", undo=${um.undoStack.length}, redo=${um.redoStack.length}`
+          )
+          poppedChangedSize = 0
+          poppedType = ''
+          doc.transact(() => {
+            um.redo()
+          })
+          assertInvariant(
+            text.toString() === 'A',
+            `BUG-UM-SPLIT-AND-NESTED-TX(B): expected text "A" after nested redo, got "${text.toString()}"`
+          )
+          assertInvariant(
+            um.undoStack.length === 1 && um.redoStack.length === 1,
+            `BUG-UM-SPLIT-AND-NESTED-TX(B): expected undoStack=1, redoStack=1 after nested redo (remaining redo must not be wiped), got undoStack=${um.undoStack.length}, redoStack=${um.redoStack.length}`
+          )
+          assertInvariant(
+            poppedChangedSize > 0 && poppedType === 'redo',
+            `BUG-UM-SPLIT-AND-NESTED-TX(B): expected stack-item-popped for redo with non-empty changedParentTypes (changedSize=${poppedChangedSize}, type=${poppedType})`
+          )
+          um.redo()
+          assertInvariant(
+            text.toString() === 'AB',
+            `BUG-UM-SPLIT-AND-NESTED-TX(B): expected text "AB" after 2nd redo, got "${text.toString()}"`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-SPLIT-AND-NESTED-TX:B' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part C (AUDIT-07): popStackItem must delete split right-half after redoItem -> getItemCleanStart splits an item queued for deletion
+      const runPartC = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('text')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        try {
+          text.insert(0, 'ab')
+          um.stopCapturing()
+          text.delete(0, 2)
+          um.stopCapturing()
+          um.undo()
+          assertInvariant(
+            text.toString() === 'ab',
+            `BUG-UM-SPLIT-AND-NESTED-TX(C): setup expected "ab", got "${text.toString()}"`
+          )
+          const inserts = Y.createIdSet()
+          inserts.add(1, 2, 2)
+          const deletes = Y.createIdSet()
+          deletes.add(1, 1, 1)
+          Y.undoContentIds(doc, { inserts, deletes })
+          assertInvariant(
+            text.toString() === '',
+            `BUG-UM-SPLIT-AND-NESTED-TX(C): popStackItem leaked split right-half after redoItem! Expected "", got "${text.toString()}"`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-SPLIT-AND-NESTED-TX:C' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+
+        // Part C2 (AUDIT-07 sibling): popStackItem must also redo split right-half when redoItem splits an item queued in itemsToRedo
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 1
+        const text2 = doc2.get('text')
+        const um2 = new Y.UndoManager(text2, { captureTimeout: 0 })
+        try {
+          text2.insert(0, 'ab')
+          um2.stopCapturing()
+          text2.delete(0, 2)
+          um2.stopCapturing()
+          um2.undo()
+          text2.delete(0, 2)
+          assertInvariant(
+            text2.toString() === '',
+            `BUG-UM-SPLIT-AND-NESTED-TX(C2): setup expected "", got "${text2.toString()}"`
+          )
+          const deletes2 = Y.createIdSet()
+          deletes2.add(1, 1, 1)
+          deletes2.add(1, 2, 2)
+          Y.undoContentIds(doc2, { inserts: Y.createIdSet(), deletes: deletes2 })
+          assertInvariant(
+            text2.toString() === 'ab',
+            `BUG-UM-SPLIT-AND-NESTED-TX(C2): popStackItem dropped split right-half in itemsToRedo! Expected "ab", got "${text2.toString()}"`
+          )
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-UM-SPLIT-AND-NESTED-TX:C2' })
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+      }
+
+      // Part D (AUDIT-03 edge cases): nested clear() inside transact + deleteFilter throw cleanup (no currStackItem or keep leak)
+      const runPartD = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('text')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        try {
+          text.insert(0, 'A')
+          um.stopCapturing()
+          text.insert(1, 'B')
+          um.stopCapturing()
+          doc.transact(() => {
+            um.undo()
+            um.clear(false, true)
+          })
+          assertInvariant(
+            text.toString() === 'A' && um.undoStack.length === 1 && um.redoStack.length === 0,
+            `BUG-UM-SPLIT-AND-NESTED-TX(D:nestedClear): expected "A", undo=1, redo=0; got "${text.toString()}", undo=${um.undoStack.length}, redo=${um.redoStack.length}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+
+        const doc2 = new Y.Doc({ gc: true })
+        doc2.clientID = 1
+        const text2 = doc2.get('text')
+        let shouldThrow = false
+        const um2 = new Y.UndoManager(text2, {
+          captureTimeout: 0,
+          deleteFilter: () => {
+            if (shouldThrow) {
+              throw new Error('boom-deleteFilter')
+            }
+            return true
+          }
+        })
+        try {
+          text2.insert(0, 'X')
+          um2.stopCapturing()
+          text2.delete(0, 1)
+          text2.insert(0, 'Y')
+          um2.stopCapturing()
+          shouldThrow = true
+          let threwDeleteFilter = false
+          try {
+            um2.undo()
+          } catch (err) {
+            threwDeleteFilter = String(err).includes('boom-deleteFilter')
+          }
+          assertInvariant(
+            threwDeleteFilter,
+            'BUG-UM-SPLIT-AND-NESTED-TX(D:deleteFilterThrow): expected deleteFilter throw to propagate'
+          )
+          shouldThrow = false
+          assertInvariant(
+            um2.currStackItem === null && !um2.undoing && !um2.redoing,
+            'BUG-UM-SPLIT-AND-NESTED-TX(D:deleteFilterThrow): leaked currStackItem/undoing/redoing state'
+          )
+          // Subsequent undo/redo must still work cleanly
+          um2.redo()
+          assertInvariant(
+            text2.toString() === 'Y',
+            `BUG-UM-SPLIT-AND-NESTED-TX(D:deleteFilterThrow:recovery): expected "Y", got "${text2.toString()}"`
+          )
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-UM-SPLIT-AND-NESTED-TX:D' })
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+      }
+
+      // Part E (AUDIT-03 reviewer P1 #1): observer-triggered um.undo() under gc:true must not be poisoned by prior tx's redo clear
+      const runPartE = () => {
+        for (const docScope of [false, true]) {
+          const doc = new Y.Doc({ gc: true })
+          doc.clientID = 1
+          const text = doc.get('text')
+          const um = new Y.UndoManager(docScope ? doc : text, { captureTimeout: 0 })
+          try {
+            text.insert(0, 'A')
+            um.stopCapturing()
+            text.insert(1, 'B')
+            um.stopCapturing()
+            // Also seed a pre-existing redoStack entry so txC's clearStacks creates a housekeeping tx
+            text.insert(2, 'X')
+            um.stopCapturing()
+            um.undo()
+            assertInvariant(
+              text.toString() === 'AB' && um.undoStack.length === 2 && um.redoStack.length === 1,
+              `BUG-UM-SPLIT-AND-NESTED-TX(E:setup:docScope=${docScope}): expected "AB", undo=2, redo=1; got "${text.toString()}", undo=${um.undoStack.length}, redo=${um.redoStack.length}`
+            )
+            let once = true
+            text.observe(() => {
+              if (once) {
+                once = false
+                um.undo()
+              }
+            })
+            text.insert(2, 'C')
+            assertInvariant(
+              text.toString() === 'AC' && um.undoStack.length === 2 && um.redoStack.length === 1,
+              `BUG-UM-SPLIT-AND-NESTED-TX(E:observerUndo:docScope=${docScope}): expected "AC", undo=2, redo=1; got "${text.toString()}", undo=${um.undoStack.length}, redo=${um.redoStack.length}`
+            )
+            um.redo()
+            assertInvariant(
+              text.toString() === 'ABC',
+              `BUG-UM-SPLIT-AND-NESTED-TX(E:observerUndo:redo:docScope=${docScope}): expected "ABC" (Item B must not be prematurely GCd), got "${text.toString()}"`
+            )
+            um.clear()
+            assertInvariant(
+              um.undoStack.length === 0 && um.redoStack.length === 0,
+              `BUG-UM-SPLIT-AND-NESTED-TX(E:clear:docScope=${docScope}): clear() must not push phantom StackItems (undo=${um.undoStack.length}, redo=${um.redoStack.length})`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-UM-SPLIT-AND-NESTED-TX:E:${docScope}` })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part F (AUDIT-03 reviewer P1 #2): reentrant undo/redo flag isolation, stack-item-popped reentrancy, and side-effect edit routing
+      const runPartF = () => {
+        // F1: Dual-flag stack inversion & doc-scoped no-op undo preserving redoStack
+        for (const docScope of [false, true]) {
+          const doc1 = new Y.Doc({ gc: false })
+          doc1.clientID = 1
+          const text1 = doc1.get('text')
+          const um1 = new Y.UndoManager(docScope ? doc1 : text1, { captureTimeout: 0 })
+          try {
+            text1.insert(0, 'A')
+            um1.stopCapturing()
+            um1.undo()
+            // No-op undo on empty undoStack must neither wipe redoStack nor push phantom undoStack entry
+            um1.undo()
+            assertInvariant(
+              text1.toString() === '' && um1.undoStack.length === 0 && um1.redoStack.length === 1,
+              `BUG-UM-SPLIT-AND-NESTED-TX(F1:noopUndo:docScope=${docScope}): expected "", undo=0, redo=1; got "${text1.toString()}", undo=${um1.undoStack.length}, redo=${um1.redoStack.length}`
+            )
+            let once = true
+            doc1.on('afterAllTransactions', () => {
+              if (once) {
+                once = false
+                um1.redo()
+              }
+            })
+            um1.undo()
+            assertInvariant(
+              text1.toString() === 'A' && um1.undoStack.length === 1 && um1.redoStack.length === 0,
+              `BUG-UM-SPLIT-AND-NESTED-TX(F1:dualFlag:docScope=${docScope}): expected "A", undo=1, redo=0; got "${text1.toString()}", undo=${um1.undoStack.length}, redo=${um1.redoStack.length}`
+            )
+          } finally {
+            um1.destroy()
+            doc1.destroy()
+          }
+        }
+
+        // F2: Reentrant um.undo() inside stack-item-popped must not silently no-op
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 1
+        const text2 = doc2.get('text')
+        const um2 = new Y.UndoManager(text2, { captureTimeout: 0 })
+        try {
+          text2.insert(0, 'A')
+          um2.stopCapturing()
+          text2.insert(1, 'B')
+          um2.stopCapturing()
+          let done = false
+          um2.on('stack-item-popped', () => {
+            if (!done) {
+              done = true
+              um2.undo()
+            }
+          })
+          um2.undo()
+          assertInvariant(
+            text2.toString() === '' && um2.undoStack.length === 0 && um2.redoStack.length === 2 && um2.currStackItem === null,
+            `BUG-UM-SPLIT-AND-NESTED-TX(F2:poppedReentrantUndo): expected "", undo=0, redo=2; got "${text2.toString()}", undo=${um2.undoStack.length}, redo=${um2.redoStack.length}`
+          )
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+
+        // F3: Normal edit inside stack-item-popped during top-level um.undo() must go onto undoStack with clean flags
+        const doc3 = new Y.Doc({ gc: false })
+        doc3.clientID = 1
+        const text3 = doc3.get('text')
+        const um3 = new Y.UndoManager(text3, { captureTimeout: 0 })
+        try {
+          text3.insert(0, 'A')
+          um3.stopCapturing()
+          let done = false
+          let sawCleanAddState = false
+          um3.on('stack-item-added', ev => {
+            if (done && ev.type === 'undo') {
+              sawCleanAddState = !um3.undoing && !um3.redoing && um3.currStackItem === null
+            }
+          })
+          um3.on('stack-item-popped', () => {
+            if (!done) {
+              done = true
+              text3.insert(0, 'Z')
+            }
+          })
+          um3.undo()
+          assertInvariant(
+            text3.toString() === 'Z' && um3.undoStack.length === 1 && um3.redoStack.length === 0 && sawCleanAddState,
+            `BUG-UM-SPLIT-AND-NESTED-TX(F3:poppedEdit): expected "Z", undo=1, redo=0, cleanState=true; got "${text3.toString()}", undo=${um3.undoStack.length}, redo=${um3.redoStack.length}, cleanState=${sawCleanAddState}`
+          )
+          um3.undo()
+          assertInvariant(
+            text3.toString() === '',
+            `BUG-UM-SPLIT-AND-NESTED-TX(F3:poppedEdit:undoZ): expected "", got "${text3.toString()}"`
+          )
+        } finally {
+          um3.destroy()
+          doc3.destroy()
+        }
+
+        // F4: Normal edit inside type.observe during top-level um.undo() must go onto undoStack with clean flags
+        const doc4 = new Y.Doc({ gc: false })
+        doc4.clientID = 1
+        const text4 = doc4.get('text')
+        const um4 = new Y.UndoManager(text4, { captureTimeout: 0 })
+        try {
+          text4.insert(0, 'A')
+          um4.stopCapturing()
+          let done = false
+          let sawCleanAddState = false
+          um4.on('stack-item-added', ev => {
+            if (done && ev.type === 'undo') {
+              sawCleanAddState = !um4.undoing && !um4.redoing && um4.currStackItem === null
+            }
+          })
+          text4.observe(ev => {
+            if (!done && ev.transaction.origin === um4) {
+              done = true
+              text4.insert(0, 'Z')
+            }
+          })
+          um4.undo()
+          assertInvariant(
+            text4.toString() === 'Z' && um4.undoStack.length === 1 && um4.redoStack.length === 0 && sawCleanAddState,
+            `BUG-UM-SPLIT-AND-NESTED-TX(F4:observeEdit): expected "Z", undo=1, redo=0, cleanState=true; got "${text4.toString()}", undo=${um4.undoStack.length}, redo=${um4.redoStack.length}, cleanState=${sawCleanAddState}`
+          )
+        } finally {
+          um4.destroy()
+          doc4.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+      runPartF()
+    }
   }
 ]
 

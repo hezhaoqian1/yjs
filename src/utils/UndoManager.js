@@ -4,7 +4,7 @@ import * as logging from 'lib0/logging'
 import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
-import { mergeIdSets, iterateStructsByIdSet, diffIdSet } from './ids.js'
+import { createIdSet, mergeIdSets, iterateStructsByIdSet, diffIdSet } from './ids.js'
 import { Item, ContentType } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
@@ -133,6 +133,66 @@ const getRedoneItem = (transaction, id) => {
 }
 
 /**
+ * Internal non-null origin used by housekeeping stack-clearing transactions so `clear()` and
+ * `destroy()` never pollute global `Doc`-scoped UndoManagers or wipe sibling `redoStack`s.
+ */
+const clearOrigin = Symbol('yjs-undomanager-clear')
+
+/**
+ * Clear undo and/or redo stacks, optionally suppressing inverse capture for matching pending
+ * deferred transactions in `doc._transactionCleanups`.
+ *
+ * @param {UndoManager} um
+ * @param {boolean} clearUndoStack
+ * @param {boolean} clearRedoStack
+ * @param {boolean} clearPending
+ */
+const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
+  /**
+   * @type {Array<{ ops: Array<{ mode: 'undo'|'redo', stackItem: StackItem }>, clearUndo: boolean, clearRedo: boolean }>}
+   */
+  const pendingEntries = []
+  let hasPendingUndo = false
+  let hasPendingRedo = false
+  if (clearPending) {
+    const txCleanups = um.doc._transactionCleanups
+    for (let i = 0; i < txCleanups.length; i++) {
+      const entry = um._nestedTxOps.get(txCleanups[i])
+      if (entry !== undefined && entry.ops.length > 0) {
+        pendingEntries.push(entry)
+        const lastOp = entry.ops[entry.ops.length - 1]
+        if (!entry.clearUndo && lastOp.mode === 'redo') {
+          hasPendingUndo = true
+        }
+        if (!entry.clearRedo && lastOp.mode === 'undo') {
+          hasPendingRedo = true
+        }
+      }
+    }
+  }
+  if ((clearUndoStack && (um.canUndo() || hasPendingUndo)) || (clearRedoStack && (um.canRedo() || hasPendingRedo))) {
+    um.doc.transact(tr => {
+      if (clearUndoStack) {
+        um.undoStack.forEach(item => clearUndoManagerStackItem(tr, um, item))
+        um.undoStack = []
+        for (let i = 0; i < pendingEntries.length; i++) {
+          pendingEntries[i].clearUndo = true
+        }
+      }
+      if (clearRedoStack) {
+        um.redoStack.forEach(item => clearUndoManagerStackItem(tr, um, item))
+        um.redoStack = []
+        for (let i = 0; i < pendingEntries.length; i++) {
+          pendingEntries[i].clearRedo = true
+        }
+      }
+      rekeepDocUndoManagers(tr, um.doc)
+    }, clearOrigin)
+    um.emit('stack-cleared', [{ undoStackCleared: clearUndoStack, redoStackCleared: clearRedoStack }])
+  }
+}
+
+/**
  * @param {UndoManager} undoManager
  * @param {Array<StackItem>} stack
  * @param {'undo'|'redo'} eventType
@@ -146,88 +206,182 @@ const popStackItem = (undoManager, stack, eventType) => {
   let _tr = null
   const doc = undoManager.doc
   const scope = undoManager.scope
-  transact(doc, transaction => {
-    while (stack.length > 0 && undoManager.currStackItem === null) {
-      const store = doc.store
-      const stackItem = /** @type {StackItem} */ (stack.pop())
+  // When called inside an enclosing `doc.transact(...)` or inside an observer callback during
+  // `cleanupTransactions`, `transact` defers `afterTransaction` until after `popStackItem` returns
+  // (and `undo()`/`redo()`'s `finally` has already reset `undoing`/`redoing`). Track the op on
+  // `transaction` so `afterTransactionHandler` handles stack updates and emits `stack-item-popped`
+  // once `changedParentTypes` is populated.
+  const isDeferred = doc._transaction !== null || doc._transactionCleanups.length > 0
+  const prevCurrStackItem = undoManager.currStackItem
+  const prevActiveTx = undoManager._activeTx
+  /**
+   * Mutable state holder so TypeScript control-flow narrowing stays accurate across the
+   * `transact` callback and `finally` still observes the popped item if `transact` throws.
+   *
+   * @type {{ stackItem: StackItem|null, deferred: boolean }}
+   */
+  const popState = { stackItem: null, deferred: isDeferred }
+  try {
+    transact(doc, transaction => {
       /**
-       * @type {Set<Item>}
+       * @type {StackItem|null}
        */
-      const itemsToRedo = new Set()
-      /**
-       * @type {Array<Item>}
-       */
-      const itemsToDelete = []
+      let activeStackItem = null
       let performedChange = false
-      iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
-        if (struct instanceof Item) {
-          if (struct.redone !== null) {
-            const origClient = struct.id.client
-            const origClock = struct.id.clock
-            const origLen = struct.length
-            let offset = 0
-            while (offset < origLen) {
-              const { item, diff, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
-              if (item.isItem && !item.deleted) {
-                let target = /** @type {Item} */ (item)
-                if (diff > 0) {
-                  target = getItemCleanStart(transaction, createID(target.id.client, target.id.clock + diff))
+      try {
+        while (stack.length > 0 && popState.stackItem === null) {
+          const store = doc.store
+          const stackItem = /** @type {StackItem} */ (stack.pop())
+          activeStackItem = stackItem
+          /**
+           * @type {Set<Item>}
+           */
+          const itemsToRedo = new Set()
+          /**
+           * Capture redo ranges by ID as well so that if `redoItem` (via `getRedoneItem` ->
+           * `getItemCleanStart`) splits an `Item` already queued in `itemsToRedo`, the newly
+           * split right-half is also redone instead of being dropped.
+           *
+           * @type {IdSet}
+           */
+          const redoIds = createIdSet()
+          /**
+           * Capture resolved live delete ranges by ID before `stackItem.deletes` or `redoItem`
+           * (via `getItemCleanStart`) can split any of those items in `StructStore`.
+           *
+           * @type {IdSet}
+           */
+          const deleteIds = createIdSet()
+          performedChange = false
+          iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
+            if (struct instanceof Item) {
+              if (struct.redone !== null) {
+                const origClient = struct.id.client
+                const origClock = struct.id.clock
+                const origLen = struct.length
+                let offset = 0
+                while (offset < origLen) {
+                  const { item, diff, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
+                  if (item.isItem && !item.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), /** @type {Item} */ (item)))) {
+                    deleteIds.add(item.id.client, item.id.clock + diff, len)
+                  }
+                  offset += len
                 }
-                if (len < target.length) {
-                  getItemCleanStart(transaction, createID(target.id.client, target.id.clock + len))
-                }
-                if (scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), target))) {
-                  itemsToDelete.push(target)
-                }
+              } else if (!struct.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))) {
+                deleteIds.add(struct.id.client, struct.id.clock, struct.length)
               }
-              offset += len
             }
-          } else if (!struct.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))) {
-            itemsToDelete.push(struct)
+          })
+          iterateStructsByIdSet(transaction, stackItem.deletes, struct => {
+            if (
+              struct instanceof Item &&
+              scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct)) &&
+              // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
+              !stackItem.inserts.hasId(struct.id)
+            ) {
+              itemsToRedo.add(struct)
+              redoIds.add(struct.id.client, struct.id.clock, struct.length)
+            }
+          })
+          let mergeLenBefore = transaction._mergeStructs.length
+          itemsToRedo.forEach(struct => {
+            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+          })
+          // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
+          // right-halves too so no deleted range in `redoIds` is silently dropped.
+          while (!redoIds.isEmpty() && transaction._mergeStructs.length > mergeLenBefore) {
+            mergeLenBefore = transaction._mergeStructs.length
+            /**
+             * @type {Array<Item>}
+             */
+            const splitRedos = []
+            iterateStructsByIdSet(transaction, redoIds, struct => {
+              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null) {
+                itemsToRedo.add(struct)
+                splitRedos.push(struct)
+              }
+            })
+            if (splitRedos.length === 0) {
+              break
+            }
+            for (let i = 0; i < splitRedos.length; i++) {
+              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+            }
+          }
+          /**
+           * @type {Array<Item>}
+           */
+          const itemsToDelete = []
+          if (!deleteIds.isEmpty()) {
+            iterateStructsByIdSet(transaction, deleteIds, struct => {
+              if (struct instanceof Item && !struct.deleted) {
+                itemsToDelete.push(struct)
+              }
+            })
+          }
+          // We want to delete in reverse order so that children are deleted before
+          // parents, so we have more information available when items are filtered.
+          for (let i = itemsToDelete.length - 1; i >= 0; i--) {
+            const item = itemsToDelete[i]
+            if (!item.deleted && undoManager.deleteFilter(item)) {
+              item.delete(transaction)
+              performedChange = true
+            }
+          }
+          clearUndoManagerStackItem(transaction, undoManager, stackItem)
+          rekeepDocUndoManagers(transaction, doc)
+          if (performedChange) {
+            undoManager.currStackItem = stackItem
+            popState.stackItem = stackItem
+          }
+          activeStackItem = null
+        }
+      } finally {
+        if (activeStackItem !== null) {
+          clearUndoManagerStackItem(transaction, undoManager, activeStackItem)
+          rekeepDocUndoManagers(transaction, doc)
+          if (popState.stackItem === null && performedChange) {
+            undoManager.currStackItem = activeStackItem
+            popState.stackItem = activeStackItem
           }
         }
-      })
-      iterateStructsByIdSet(transaction, stackItem.deletes, struct => {
-        if (
-          struct instanceof Item &&
-          scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct)) &&
-          // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
-          !stackItem.inserts.hasId(struct.id)
-        ) {
-          itemsToRedo.add(struct)
-        }
-      })
-      itemsToRedo.forEach(struct => {
-        performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
-      })
-      // We want to delete in reverse order so that children are deleted before
-      // parents, so we have more information available when items are filtered.
-      for (let i = itemsToDelete.length - 1; i >= 0; i--) {
-        const item = itemsToDelete[i]
-        if (undoManager.deleteFilter(item)) {
-          item.delete(transaction)
-          performedChange = true
+        if (popState.stackItem !== null) {
+          if (isDeferred || undoManager._nestedTxOps.has(transaction)) {
+            popState.deferred = true
+            let entry = undoManager._nestedTxOps.get(transaction)
+            if (entry === undefined) {
+              entry = { ops: [], clearUndo: false, clearRedo: false }
+              undoManager._nestedTxOps.set(transaction, entry)
+            }
+            entry.ops.push({ mode: eventType, stackItem: popState.stackItem })
+            if (eventType === 'undo') {
+              entry.clearRedo = false
+            } else {
+              entry.clearUndo = false
+            }
+          } else {
+            undoManager._activeTx = transaction
+          }
         }
       }
-      clearUndoManagerStackItem(transaction, undoManager, stackItem)
-      rekeepDocUndoManagers(transaction, doc)
-      undoManager.currStackItem = performedChange ? stackItem : null
+      transaction.changed.forEach((subProps, type) => {
+        // destroy search marker if necessary
+        if (subProps.has(null) && type._searchMarker) {
+          clearSearchMarkers(type._searchMarker)
+        }
+      })
+      _tr = transaction
+    }, undoManager)
+    undoManager._activeTx = prevActiveTx
+    if (popState.stackItem !== null && !popState.deferred) {
+      const changedParentTypes = _tr.changedParentTypes
+      undoManager.emit('stack-item-popped', [{ stackItem: popState.stackItem, type: eventType, changedParentTypes, origin: undoManager }, undoManager])
     }
-    transaction.changed.forEach((subProps, type) => {
-      // destroy search marker if necessary
-      if (subProps.has(null) && type._searchMarker) {
-        clearSearchMarkers(type._searchMarker)
-      }
-    })
-    _tr = transaction
-  }, undoManager)
-  const res = undoManager.currStackItem
-  if (res != null) {
-    const changedParentTypes = _tr.changedParentTypes
-    undoManager.emit('stack-item-popped', [{ stackItem: res, type: eventType, changedParentTypes, origin: undoManager }, undoManager])
-    undoManager.currStackItem = null
+  } finally {
+    undoManager._activeTx = prevActiveTx
+    undoManager.currStackItem = prevCurrStackItem
   }
-  return res
+  return popState.stackItem
 }
 
 /**
@@ -305,6 +459,21 @@ export class UndoManager extends ObservableV2 {
      * @type {StackItem|null}
      */
     this.currStackItem = null
+    /**
+     * Per-transaction undo/redo operations deferred when `undo()`/`redo()` executes inside an
+     * enclosing `doc.transact(...)` or during `cleanupTransactions`.
+     *
+     * @type {WeakMap<Transaction, { ops: Array<{ mode: 'undo'|'redo', stackItem: StackItem }>, clearUndo: boolean, clearRedo: boolean }>}
+     */
+    this._nestedTxOps = new WeakMap()
+    /**
+     * Active non-deferred transaction created by top-level `popStackItem` so `afterTransactionHandler`
+     * only treats that exact transaction (never side-effect edits triggered inside observers or
+     * `stack-item-popped`) as an undo/redo inverse.
+     *
+     * @type {Transaction|null}
+     */
+    this._activeTx = null
     this.lastChange = 0
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
@@ -312,53 +481,89 @@ export class UndoManager extends ObservableV2 {
      * @param {Transaction} transaction
      */
     this.afterTransactionHandler = transaction => {
+      const nestedEntry = this._nestedTxOps.get(transaction)
+      if (nestedEntry !== undefined) {
+        this._nestedTxOps.delete(transaction)
+      }
+      const nestedOps = nestedEntry !== undefined ? nestedEntry.ops : undefined
       // Only track certain transactions
-      if (
-        !this.captureTransaction(transaction) ||
-        !this.scope.some(type => transaction.changedParentTypes.has(/** @type {YNode} */ (type)) || type === this.doc) ||
-        (!this.trackedOrigins.has(transaction.origin) && (!transaction.origin || !this.trackedOrigins.has(transaction.origin.constructor)))
-      ) {
+      const shouldCapture =
+        this.captureTransaction(transaction) &&
+        this.scope.some(type => transaction.changedParentTypes.has(/** @type {YNode} */ (type)) || (type === this.doc && transaction.changedParentTypes.size > 0)) &&
+        (nestedOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor)))
+      if (!shouldCapture && nestedOps === undefined) {
         return
       }
-      const undoing = this.undoing
-      const redoing = this.redoing
-      const stack = undoing ? this.redoStack : this.undoStack
-      if (undoing) {
-        this.stopCapturing() // next undo should not be appended to last stack item
-      } else if (!redoing) {
-        // neither undoing nor redoing: delete redoStack
-        this.clear(false, true)
+      const prevUndoing = this.undoing
+      const prevRedoing = this.redoing
+      const prevCurrStackItem = this.currStackItem
+      const lastNestedOp = nestedOps !== undefined && nestedOps.length > 0 ? nestedOps[nestedOps.length - 1] : undefined
+      const isActiveTx = transaction === this._activeTx
+      const undoing = lastNestedOp !== undefined ? lastNestedOp.mode === 'undo' : (isActiveTx && prevUndoing)
+      const redoing = lastNestedOp !== undefined ? lastNestedOp.mode === 'redo' : (isActiveTx && prevRedoing)
+      const clearedTarget = nestedEntry !== undefined && (undoing ? nestedEntry.clearRedo : nestedEntry.clearUndo)
+      const syncState = lastNestedOp !== undefined || !isActiveTx
+      if (syncState) {
+        this.undoing = undoing
+        this.redoing = redoing
+        this.currStackItem = lastNestedOp !== undefined ? lastNestedOp.stackItem : null
       }
-      const insertions = transaction.insertSet
-      const now = time.getUnixTime()
-      let didAdd = false
-      if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
-        // append change to last stack op
-        const lastOp = stack[stack.length - 1]
-        lastOp.deletes = mergeIdSets([lastOp.deletes, transaction.deleteSet])
-        lastOp.inserts = mergeIdSets([lastOp.inserts, insertions])
-      } else {
-        // create a new stack op
-        stack.push(new StackItem(insertions, transaction.deleteSet))
-        didAdd = true
-      }
-      if (!undoing && !redoing) {
-        this.lastChange = now
-      }
-      // make sure that deleted structs are not gc'd
-      iterateStructsByIdSet(transaction, transaction.deleteSet, /** @param {Item|GC} item */ item => {
-        if (item instanceof Item && this.scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), item))) {
-          keepItem(item, true)
+      try {
+        if (shouldCapture && !clearedTarget) {
+          const stack = undoing ? this.redoStack : this.undoStack
+          if (undoing) {
+            this.stopCapturing() // next undo should not be appended to last stack item
+          } else if (!redoing) {
+            // neither undoing nor redoing: delete redoStack (do not poison future pending ops queued by observers)
+            clearStacks(this, false, true, false)
+          }
+          const insertions = transaction.insertSet
+          const now = time.getUnixTime()
+          let didAdd = false
+          if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
+            // append change to last stack op
+            const lastOp = stack[stack.length - 1]
+            lastOp.deletes = mergeIdSets([lastOp.deletes, transaction.deleteSet])
+            lastOp.inserts = mergeIdSets([lastOp.inserts, insertions])
+          } else {
+            // create a new stack op
+            stack.push(new StackItem(insertions, transaction.deleteSet))
+            didAdd = true
+          }
+          if (!undoing && !redoing) {
+            this.lastChange = now
+          }
+          // make sure that deleted structs are not gc'd
+          iterateStructsByIdSet(transaction, transaction.deleteSet, /** @param {Item|GC} item */ item => {
+            if (item instanceof Item && this.scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), item))) {
+              keepItem(item, true)
+            }
+          })
+          /**
+           * @type {[StackItemEvent, UndoManager]}
+           */
+          const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
+          if (didAdd) {
+            this.emit('stack-item-added', changeEvent)
+          } else {
+            this.emit('stack-item-updated', changeEvent)
+          }
         }
-      })
-      /**
-       * @type {[StackItemEvent, UndoManager]}
-       */
-      const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
-      if (didAdd) {
-        this.emit('stack-item-added', changeEvent)
-      } else {
-        this.emit('stack-item-updated', changeEvent)
+        if (nestedOps !== undefined) {
+          for (let i = 0; i < nestedOps.length; i++) {
+            const op = nestedOps[i]
+            this.undoing = op.mode === 'undo'
+            this.redoing = op.mode === 'redo'
+            this.currStackItem = op.stackItem
+            this.emit('stack-item-popped', [{ stackItem: op.stackItem, type: op.mode, changedParentTypes: transaction.changedParentTypes, origin: transaction.origin }, this])
+          }
+        }
+      } finally {
+        if (syncState) {
+          this.undoing = prevUndoing
+          this.redoing = prevRedoing
+          this.currStackItem = prevCurrStackItem
+        }
       }
     }
     this.destroy = this.destroy.bind(this)
@@ -404,20 +609,7 @@ export class UndoManager extends ObservableV2 {
   }
 
   clear (clearUndoStack = true, clearRedoStack = true) {
-    if ((clearUndoStack && this.canUndo()) || (clearRedoStack && this.canRedo())) {
-      this.doc.transact(tr => {
-        if (clearUndoStack) {
-          this.undoStack.forEach(item => clearUndoManagerStackItem(tr, this, item))
-          this.undoStack = []
-        }
-        if (clearRedoStack) {
-          this.redoStack.forEach(item => clearUndoManagerStackItem(tr, this, item))
-          this.redoStack = []
-        }
-        rekeepDocUndoManagers(tr, this.doc)
-        this.emit('stack-cleared', [{ undoStackCleared: clearUndoStack, redoStackCleared: clearRedoStack }])
-      })
-    }
+    clearStacks(this, clearUndoStack, clearRedoStack, true)
   }
 
   /**
@@ -450,12 +642,16 @@ export class UndoManager extends ObservableV2 {
    * @return {StackItem?} Returns StackItem if a change was applied
    */
   undo () {
+    const prevUndoing = this.undoing
+    const prevRedoing = this.redoing
     this.undoing = true
+    this.redoing = false
     let res
     try {
       res = popStackItem(this, this.undoStack, 'undo')
     } finally {
-      this.undoing = false
+      this.undoing = prevUndoing
+      this.redoing = prevRedoing
     }
     return res
   }
@@ -466,12 +662,16 @@ export class UndoManager extends ObservableV2 {
    * @return {StackItem?} Returns StackItem if a change was applied
    */
   redo () {
+    const prevUndoing = this.undoing
+    const prevRedoing = this.redoing
+    this.undoing = false
     this.redoing = true
     let res
     try {
       res = popStackItem(this, this.redoStack, 'redo')
     } finally {
-      this.redoing = false
+      this.undoing = prevUndoing
+      this.redoing = prevRedoing
     }
     return res
   }
@@ -512,7 +712,7 @@ export class UndoManager extends ObservableV2 {
         this.undoStack = []
         this.redoStack = []
         rekeepDocUndoManagers(tr, this.doc)
-      })
+      }, clearOrigin)
     } else {
       this.undoStack = []
       this.redoStack = []
