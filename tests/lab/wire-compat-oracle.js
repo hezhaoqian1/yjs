@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
+import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
 import * as delta from 'lib0/delta'
+import * as decoding from 'lib0/decoding'
 import {
   assertInvariant,
   compareStructStores,
@@ -1804,6 +1806,423 @@ const runStructStoreCompactionOracle = () => {
 }
 
 /**
+ * Suite 8: V2 `UpdateDecoderV2.readString()` flat-string detaching (`A-Packed`), bit-exact
+ * UTF-16 roundtrip across pooled/chunked length boundaries, and multi-MB post-delete non-pinning.
+ */
+const runV2ReadStringNonPinningOracle = () => {
+  // 8a. Bit-exact UTF-16 roundtrip across lengths 0, 1, 12, 13, 64, 65, 1024, 1025, 1037, 1089, 4096
+  {
+    const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?'
+    /**
+     * @param {number} len
+     * @return {string}
+     */
+    const makeAscii = len => {
+      let out = ''
+      while (out.length < len) {
+        out += alphabet
+      }
+      return out.slice(0, len)
+    }
+
+    const special = '\uFEFF\u0000中文日本語한국어🚀👨‍👩‍👧‍👦'
+    assertInvariant(special.length === 23, `8a: expected special.length===23, got ${special.length}`)
+
+    /** @type {Array<{ label: string, len: number, value: string }>} */
+    const cases = [
+      { label: 'ascii-1', len: 1, value: makeAscii(1) },
+      { label: 'bom-1', len: 1, value: '\uFEFF' },
+      { label: 'nul-1', len: 1, value: '\u0000' },
+      { label: 'cjk-1', len: 1, value: '中' },
+      { label: 'ascii-12', len: 12, value: makeAscii(12) },
+      { label: 'unicode-12', len: 12, value: '\uFEFF\u0000中文日本語한국어🚀' },
+      { label: 'ascii-13', len: 13, value: makeAscii(13) },
+      { label: 'emoji-13', len: 13, value: '🚀👨‍👩‍👧‍👦' },
+      { label: 'unicode-13', len: 13, value: '\uFEFF\u0000中文日本語한국어a🚀' },
+      { label: 'ascii-64', len: 64, value: makeAscii(64) },
+      { label: 'unicode-64', len: 64, value: special + '中'.repeat(64 - special.length) },
+      { label: 'ascii-65', len: 65, value: makeAscii(65) },
+      { label: 'unicode-65', len: 65, value: special + '日'.repeat(65 - special.length) },
+      { label: 'ascii-1024', len: 1024, value: makeAscii(1024) },
+      { label: 'unicode-1024', len: 1024, value: special + '한'.repeat(1024 - special.length) },
+      { label: 'ascii-1025', len: 1025, value: makeAscii(1025) },
+      // Surrogate pair straddling 1024-char chunk boundary -> tail rem < 13
+      { label: 'surrogate-split-1025', len: 1025, value: 'a'.repeat(1023) + '🚀' },
+      { label: 'unicode-1025', len: 1025, value: special + 'x'.repeat(1025 - special.length) },
+      // Surrogate pair straddling 1024-char chunk boundary -> pooled tail 13..64
+      { label: 'ascii-1037', len: 1037, value: makeAscii(1037) },
+      { label: 'surrogate-split-1037', len: 1037, value: 'a'.repeat(1023) + '🚀👨‍👩‍👧‍👦' + 'z' },
+      // Surrogate pair straddling 1024-char chunk boundary -> unpooled tail 65..1023
+      { label: 'ascii-1089', len: 1089, value: makeAscii(1089) },
+      { label: 'surrogate-split-1089', len: 1089, value: 'a'.repeat(1023) + '🚀' + 'b'.repeat(64) },
+      { label: 'ascii-4096', len: 4096, value: makeAscii(4096) },
+      { label: 'unicode-4096', len: 4096, value: special.repeat(178) + '🚀' }
+    ]
+
+    for (let i = 0; i < cases.length; i++) {
+      assertInvariant(
+        cases[i].value.length === cases[i].len,
+        `8a: test vector ${cases[i].label} length ${cases[i].value.length} !== ${cases[i].len}`
+      )
+    }
+
+    const src = new Y.Doc({ gc: false })
+    const dst = new Y.Doc({ gc: false })
+    src.clientID = 801
+    try {
+      const list = src.get('strings')
+      const map = src.get('map')
+      // Length 0 via empty parentSub key, empty root key, and empty ContentFormat key
+      map.setAttr('', 'empty-parentSub-value')
+      src.get('').insert(0, 'empty-root-key-value')
+      src.get('fmt').insert(0, 'x', { '': true })
+
+      for (let i = 0; i < cases.length; i++) {
+        // Put each test string in its own unnamed Y.Node so adjacent ContentStrings never merge
+        const child = new Y.Node()
+        child.insert(0, cases[i].value)
+        list.insert(list.length, [child])
+        map.setAttr(cases[i].value, i)
+      }
+
+      const u1 = Y.encodeStateAsUpdate(src)
+      const u2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdateV2(dst, u2)
+
+      const dstList = dst.get('strings').toArray()
+      assertInvariant(dstList.length === cases.length, `8a: child node count mismatch (${dstList.length} !== ${cases.length})`)
+      const dstMap = dst.get('map')
+      assertInvariant(dstMap.getAttr('') === 'empty-parentSub-value', '8a: length-0 parentSub key mismatch')
+      assertInvariant(dst.get('').toString() === 'empty-root-key-value', '8a: length-0 doc.share root key mismatch')
+      assertInvariant(
+        dst.get('fmt').toDelta().equals(delta.create().insert('x', { '': true }).done()),
+        '8a: length-0 ContentFormat key mismatch'
+      )
+
+      for (let i = 0; i < cases.length; i++) {
+        const expected = cases[i].value
+        const node = dstList[i]
+        assertInvariant(node instanceof Y.Node, `8a: expected Y.Node at index ${i}`)
+        const actual = node.toString()
+        assertInvariant(
+          actual === expected && actual.length === expected.length,
+          `8a: ContentString mismatch for ${cases[i].label} (len=${actual.length} vs ${expected.length})`
+        )
+        for (let j = 0; j < expected.length; j++) {
+          if (actual.charCodeAt(j) !== expected.charCodeAt(j)) {
+            throw new InvariantError(`8a: UTF-16 code unit mismatch in ${cases[i].label} at index ${j}: 0x${actual.charCodeAt(j).toString(16)} !== 0x${expected.charCodeAt(j).toString(16)}`)
+          }
+        }
+        assertInvariant(
+          dstMap.getAttr(expected) === i,
+          `8a: parentSub map key mismatch for ${cases[i].label}`
+        )
+      }
+
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dst), u2), '8a: V2 encode->decode->re-encode byte mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dst), u1), '8a: V2 decode->V1 re-encode byte mismatch')
+      verifyDocInvariants(dst, { expectNoPending: true, label: '8a-utf16-roundtrip' })
+    } finally {
+      src.destroy()
+      dst.destroy()
+    }
+
+    // Exact full-buffer slice path (spos === 0 && end === strDec.str.length with len >= 13)
+    const singleSrc = new Y.Doc({ gc: false })
+    const singleDst = new Y.Doc({ gc: false })
+    singleSrc.clientID = 802
+    try {
+      singleSrc.get('only-root-key-16').insert(0, [42])
+      const singleU2 = Y.encodeStateAsUpdateV2(singleSrc)
+      Y.applyUpdateV2(singleDst, singleU2)
+      assertInvariant(singleDst.get('only-root-key-16').get(0) === 42, '8a-single: value mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(singleDst), singleU2), '8a-single: V2 wire mismatch')
+      verifyDocInvariants(singleDst, { expectNoPending: true, label: '8a-single-full-slice' })
+    } finally {
+      singleSrc.destroy()
+      singleDst.destroy()
+    }
+
+    // Direct UpdateDecoderV2.readString() edge cases: length 0, EOF check, and lone-surrogate code units
+    {
+      const enc = new Y.UpdateEncoderV2()
+      const directStrings = ['', 'a', makeAscii(12), makeAscii(13), makeAscii(64), makeAscii(65), makeAscii(1024), makeAscii(1025), makeAscii(4096)]
+      for (let i = 0; i < directStrings.length; i++) {
+        enc.writeString(directStrings[i])
+      }
+      const encoded = enc.toUint8Array()
+      const dec = new Y.UpdateDecoderV2(decoding.createDecoder(encoded))
+      for (let i = 0; i < directStrings.length; i++) {
+        const got = dec.readString()
+        assertInvariant(got === directStrings[i], `8a-direct: string[${i}] mismatch`)
+      }
+      let threwEof = false
+      try {
+        dec.readString()
+      } catch (e) {
+        threwEof = e instanceof Error && e.message === 'Unexpected end of array'
+      }
+      assertInvariant(threwEof, '8a-direct: expected Unexpected end of array on readString() past EOF')
+
+      // Bounds check when end > strDec.str.length must throw without mutating strDec.spos
+      const truncEnc = new Y.UpdateEncoderV2()
+      truncEnc.writeString('abcdefghijklmnop')
+      const truncDec = new Y.UpdateDecoderV2(decoding.createDecoder(truncEnc.toUint8Array()))
+      truncDec.stringDecoder.str = 'short'
+      let threwTrunc = false
+      try {
+        truncDec.readString()
+      } catch (e) {
+        threwTrunc = e instanceof Error && e.message === 'Unexpected end of array'
+      }
+      assertInvariant(threwTrunc && truncDec.stringDecoder.spos === 0, '8a-direct: truncated stringDecoder.str must throw and leave spos unchanged')
+
+      // Direct lone-surrogate preservation across all copyFlatStringSlice paths:
+      // pooled (16), medium chunk-slice (70), exact chunk (1024), chunk + tail < 13 (1030),
+      // chunk + pooled tail 13..64 (1040), and chunk + chunk-slice tail 65..1023 (1100)
+      const loneEnc = new Y.UpdateEncoderV2()
+      const exp16 = 'x' + '\uD800' + 'a'.repeat(12) + '\uDFFF' + 'y'
+      const exp70 = '\uD800' + 'b'.repeat(68) + '\uDFFF'
+      const exp1024 = 'm'.repeat(1022) + '\uD800' + '\uDFFF'
+      const exp1030 = 'c'.repeat(1023) + '\uD800' + 'd'.repeat(5) + '\uDFFF'
+      const exp1040 = 'e'.repeat(1023) + '\uD800' + 'f'.repeat(15) + '\uDFFF'
+      const exp1100 = 'g'.repeat(1023) + '\uD800' + 'h'.repeat(75) + '\uDFFF'
+      const loneExpected = [exp16, exp70, exp1024, exp1030, exp1040, exp1100]
+      const loneLens = [16, 70, 1024, 1030, 1040, 1100]
+      for (let i = 0; i < loneExpected.length; i++) {
+        assertInvariant(loneExpected[i].length === loneLens[i], `8a-lone: expected len ${loneLens[i]}, got ${loneExpected[i].length}`)
+        loneEnc.writeString('z'.repeat(loneLens[i]))
+      }
+      const loneDec = new Y.UpdateDecoderV2(decoding.createDecoder(loneEnc.toUint8Array()))
+      loneDec.stringDecoder.str = loneExpected.join('')
+      for (let i = 0; i < loneExpected.length; i++) {
+        assertInvariant(loneDec.readString() === loneExpected[i], `8a-lone: len=${loneLens[i]} lone surrogate mismatch`)
+      }
+
+      // readContentJSON compatibility: strDec.str / strDec.spos contract & EOF guard (src/ynode.js:3029-3032)
+      const cjEnc = new Y.UpdateEncoderV2()
+      const cjObj = { longKeyNameForV2: 'value-longer-than-13-chars', emoji: '🚀👨‍👩‍👧‍👦' }
+      const cjLongStr = 'j'.repeat(1050) + '中文'
+      cjEnc.writeLen(3)
+      cjEnc.writeString(JSON.stringify(cjObj))
+      cjEnc.writeString('undefined')
+      cjEnc.writeString(JSON.stringify(cjLongStr))
+      const cjDec = new Y.UpdateDecoderV2(decoding.createDecoder(cjEnc.toUint8Array()))
+      const cjDecoded = readContentJSON(cjDec)
+      assertInvariant(cjDecoded.arr.length === 3, `8a-json: expected 3 elements, got ${cjDecoded.arr.length}`)
+      assertInvariant(deepEqualValues(cjDecoded.arr[0], cjObj, '8a-json[0]').equal, '8a-json: element[0] object mismatch')
+      assertInvariant(cjDecoded.arr[1] === undefined, '8a-json: element[1] expected undefined')
+      assertInvariant(cjDecoded.arr[2] === cjLongStr, '8a-json: element[2] long UTF-16 string mismatch')
+      assertInvariant(
+        cjDec.stringDecoder.spos === cjDec.stringDecoder.str.length,
+        '8a-json: stringDecoder.spos did not advance to end of str'
+      )
+
+      const cjEofEnc = new Y.UpdateEncoderV2()
+      cjEofEnc.writeLen(50)
+      cjEofEnc.writeString('short')
+      const cjEofDec = new Y.UpdateDecoderV2(decoding.createDecoder(cjEofEnc.toUint8Array()))
+      let threwJsonEof = false
+      try {
+        readContentJSON(cjEofDec)
+      } catch (e) {
+        threwJsonEof = e instanceof Error && e.message === 'Unexpected end of array'
+      }
+      assertInvariant(threwJsonEof && cjEofDec.stringDecoder.spos === 0, '8a-json: readContentJSON EOF guard failed')
+    }
+  }
+
+  // 8b. Multi-MB off-heap ExternalString + sub-1MiB on-heap SeqTwoByteString V2 post-delete non-pinning
+  // (ASCII + 2-byte Unicode + doc.share key >= 13 chars + ContentDoc UUID
+  // + uncached ContentFormat object-value key >= 13 chars + parentSub >= 13 chars + YNode.name >= 13 chars)
+  {
+    const rootKey = 'collaborative-root-text'
+    const keepText = 'keep-this-short-text-item'
+    const fmtKey = 'custom-link-attr'
+    const mapAttrKey = 'surviving-map-attribute'
+    const mapAttrVal = 'surviving-map-value-entry'
+    const childName = 'surviving-child-element'
+    const childText = 'keep-nested-child-text'
+
+    /**
+     * Build a V2 update containing an ephemeral large paragraph alongside surviving >= 13-char
+     * strings across every UpdateDecoderV2.readString()/readKey() call site, apply to a fresh
+     * gc:true Doc, and delete the large paragraph inside an isolated frame so `src`, the large
+     * payload, and the V2 update buffer are all unreachable upon return.
+     *
+     * @param {number} payloadChars
+     * @param {boolean} withUnicode
+     * @param {number} clientID
+     * @param {string} subdocGuid
+     * @param {string} label
+     */
+    const runPostDeleteScenario = (payloadChars, withUnicode, clientID, subdocGuid, label) => {
+      const src = new Y.Doc({ gc: true })
+      src.clientID = clientID
+      /** @type {Uint8Array<ArrayBuffer>} */
+      let u2
+      /** @type {Uint8Array<ArrayBuffer>} */
+      let expectedV1
+      /** @type {Uint8Array<ArrayBuffer>} */
+      let expectedV2
+      /** @type {any} */
+      let expectedDeltaJson
+      try {
+        const root = src.get(rootKey)
+        root.insert(0, keepText, { [fmtKey]: { href: 'https://example.com/non-pinning', scenario: label } })
+        const subdoc = new Y.Doc({ guid: subdocGuid })
+        root.insert(root.length, [subdoc])
+        const keepChild = new Y.Node(childName)
+        keepChild.insert(0, childText)
+        root.insert(root.length, [keepChild])
+        root.setAttr(mapAttrKey, mapAttrVal)
+
+        const bigPara = new Y.Node('ephemeral-2mb-paragraph')
+        bigPara.insert(0, withUnicode ? 'a'.repeat(payloadChars) + '🚀' : 'b'.repeat(payloadChars))
+        root.insert(root.length, [bigPara])
+
+        u2 = Y.encodeStateAsUpdateV2(src)
+
+        // Apply the exact same deletion on src to capture tiny canonical post-delete expectations
+        root.delete(root.length - 1, 1)
+        expectedV1 = Y.encodeStateAsUpdate(src)
+        expectedV2 = Y.encodeStateAsUpdateV2(src)
+        expectedDeltaJson = root.toDeltaDeep().toJSON()
+      } finally {
+        src.destroy()
+      }
+
+      const dst = new Y.Doc({ gc: true })
+      dst.clientID = clientID + 100
+      Y.applyUpdateV2(dst, u2)
+      const dstRoot = dst.get(rootKey)
+      assertInvariant(
+        dstRoot.length === keepText.length + 3,
+        `${label}: unexpected pre-delete root length (${dstRoot.length})`
+      )
+      dstRoot.delete(dstRoot.length - 1, 1)
+      return { dst, expectedV1, expectedV2, expectedDeltaJson, subdocGuid, label }
+    }
+
+    // Warm up JIT & scratch pools before capturing heap baseline so heapDelta reflects only retained data
+    runPostDeleteScenario(32, true, 810, '00000000-0000-4000-8000-000000000000', '8b-warmup').dst.destroy()
+
+    const runGc = typeof globalThis.gc === 'function' ? globalThis.gc : null
+    if (runGc !== null) {
+      runGc()
+      runGc()
+    }
+    const memBefore = runGc !== null ? process.memoryUsage() : null
+
+    const scenarios = [
+      // Off-heap ExternalTwoByteString (4 MB) & ExternalOneByteString (2 MB) -> tests `external` non-pinning
+      runPostDeleteScenario(2 * 1024 * 1024, true, 811, '12345678-1234-4123-8123-123456789abc', '8b-v2-2byte-unicode-4mb'),
+      runPostDeleteScenario(2 * 1024 * 1024, false, 812, 'abcdef12-3456-4789-8abc-def012345678', '8b-v2-1byte-ascii-2mb'),
+      // Sub-1MiB on-heap SeqTwoByteString (4 x 800 KB = 3.2 MB) -> tests `heapUsed` non-pinning
+      runPostDeleteScenario(400 * 1024, true, 813, '11111111-1111-4111-8111-111111111111', '8b-v2-onheap-2byte-1'),
+      runPostDeleteScenario(400 * 1024, true, 814, '22222222-2222-4222-8222-222222222222', '8b-v2-onheap-2byte-2'),
+      runPostDeleteScenario(400 * 1024, true, 815, '33333333-3333-4333-8333-333333333333', '8b-v2-onheap-2byte-3'),
+      runPostDeleteScenario(400 * 1024, true, 816, '44444444-4444-4444-8444-444444444444', '8b-v2-onheap-2byte-4')
+    ]
+
+    try {
+      if (runGc !== null && memBefore !== null) {
+        runGc()
+        runGc()
+        runGc()
+        const memAfter = process.memoryUsage()
+        const heapDelta = memAfter.heapUsed - memBefore.heapUsed
+        const externalDelta = memAfter.external - memBefore.external
+        assertInvariant(
+          heapDelta < 1024 * 1024,
+          `8b: post-delete heapUsed retained ${(heapDelta / (1024 * 1024)).toFixed(2)} MB (>= 1 MB limit; V2 SlicedString pinned?)`
+        )
+        assertInvariant(
+          externalDelta < 1024 * 1024,
+          `8b: post-delete external retained ${(externalDelta / (1024 * 1024)).toFixed(2)} MB (>= 1 MB limit; V2 SlicedString pinned?)`
+        )
+      }
+
+      for (let i = 0; i < scenarios.length; i++) {
+        const { dst, expectedV1, expectedV2, expectedDeltaJson, subdocGuid, label } = scenarios[i]
+        assertInvariant(dst.share.has(rootKey), `${label}: missing surviving doc.share key`)
+        const dstRoot = dst.get(rootKey)
+        assertInvariant(dstRoot.getAttr(mapAttrKey) === mapAttrVal, `${label}: surviving map attr mismatch`)
+
+        let foundKeepText = false
+        let foundChildText = false
+        let foundUncachedFmt = false
+        let foundSubdoc = false
+        let foundChildNode = false
+        let foundMapAttr = false
+        dst.store.clients.forEach(structs => {
+          for (let j = 0; j < structs.length; j++) {
+            const s = structs[j]
+            if (!(s instanceof Y.Item)) continue
+            if (s.parentSub === mapAttrKey) foundMapAttr = true
+            if (s.content instanceof Y.ContentString) {
+              assertInvariant(
+                s.content.str.length <= 1000,
+                `${label}: unexpected large surviving ContentString (len=${s.content.str.length})`
+              )
+              if (s.content.str === keepText) foundKeepText = true
+              if (s.content.str === childText) foundChildText = true
+            } else if (s.content instanceof Y.ContentFormat && s.content.key === fmtKey) {
+              if (s.content.value !== null && typeof s.content.value === 'object') {
+                assertInvariant(!Object.isFrozen(s.content), `${label}: object-value ContentFormat must remain uncached/unfrozen`)
+                const val = /** @type {Record<string, any>} */ (s.content.value)
+                assertInvariant(
+                  val.href === 'https://example.com/non-pinning' && val.scenario === label,
+                  `${label}: uncached ContentFormat object value mismatch`
+                )
+                foundUncachedFmt = true
+              }
+            } else if (s.content instanceof Y.ContentDoc && s.content.guid === subdocGuid) {
+              foundSubdoc = true
+            } else if (s.content instanceof Y.ContentType && s.content.type.name === childName) {
+              foundChildNode = true
+            }
+          }
+        })
+        assertInvariant(foundKeepText, `${label}: missing surviving text item`)
+        assertInvariant(foundChildText, `${label}: missing surviving nested child text`)
+        assertInvariant(foundUncachedFmt, `${label}: missing surviving uncached ContentFormat`)
+        assertInvariant(foundSubdoc, `${label}: missing surviving ContentDoc UUID`)
+        assertInvariant(foundChildNode, `${label}: missing surviving YNode.name`)
+        assertInvariant(foundMapAttr, `${label}: missing surviving parentSub attribute item`)
+
+        const deltaCmp = deepEqualValues(dstRoot.toDeltaDeep().toJSON(), expectedDeltaJson, `${label}.delta`)
+        assertInvariant(deltaCmp.equal, `${label}: post-delete delta mismatch (${deltaCmp.reason})`)
+
+        const actualV1 = Y.encodeStateAsUpdate(dst)
+        const actualV2 = Y.encodeStateAsUpdateV2(dst)
+        assertInvariant(equalBytes(actualV1, expectedV1), `${label}: post-delete V1 wire bytes mismatch`)
+        assertInvariant(equalBytes(actualV2, expectedV2), `${label}: post-delete V2 wire bytes mismatch`)
+
+        const rt1 = new Y.Doc({ gc: true })
+        const rt2 = new Y.Doc({ gc: true })
+        try {
+          Y.applyUpdate(rt1, actualV1)
+          Y.applyUpdateV2(rt2, actualV2)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(rt1), expectedV1), `${label}: V1 roundtrip wire mismatch`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(rt2), expectedV2), `${label}: V2 roundtrip wire mismatch`)
+          verifyDocInvariants(rt1, { expectNoPending: true, label: `${label}:rt1` })
+          verifyDocInvariants(rt2, { expectNoPending: true, label: `${label}:rt2` })
+        } finally {
+          rt1.destroy()
+          rt2.destroy()
+        }
+        verifyDocInvariants(dst, { expectNoPending: true, label })
+      }
+    } finally {
+      for (let i = 0; i < scenarios.length; i++) {
+        scenarios[i].dst.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -1841,7 +2260,8 @@ if (isMain) {
     { name: 'v1-v2-wire-bijection-and-merge-diff', fn: () => runWireBijectionOracle(args.seed, digests) },
     { name: 'contentFormat-flyweight-safety-bounds', fn: () => runContentFormatFlyweightOracle() },
     { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() },
-    { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() }
+    { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() },
+    { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

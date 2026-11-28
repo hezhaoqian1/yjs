@@ -59,6 +59,106 @@ const readRleUint8 = dec => {
 }
 
 /**
+ * Lazily initialized `PACKED_SMI_ELEMENTS` scratch buffers indexed by exact length (`13..64`)
+ * so `UpdateDecoderV2.readString` can detach V8 `SlicedString`s with zero per-call array
+ * allocations and without deopting to `HOLEY_SMI_ELEMENTS`.
+ *
+ * @type {Array<Array<number> | undefined>}
+ */
+const _charCodePool = []
+
+/**
+ * Lazily initialized fixed `1024`-slot `PACKED_SMI_ELEMENTS` scratch chunk for detaching
+ * strings longer than `64` UTF-16 code units.
+ *
+ * @type {Array<number> | null}
+ */
+let _charCodeChunk = null
+
+/**
+ * Return the lazily initialized fixed `1024`-slot `PACKED_SMI_ELEMENTS` scratch chunk.
+ *
+ * @return {Array<number>}
+ */
+const getCharCodeChunk = () => {
+  if (_charCodeChunk === null) {
+    /** @type {Array<number>} */
+    const initChunk = []
+    for (let i = 0; i < 1024; i++) initChunk.push(0)
+    _charCodeChunk = initChunk
+  }
+  return _charCodeChunk
+}
+
+/**
+ * Copy a substring of length `13..64` using the per-length packed scratch pool.
+ *
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {string}
+ */
+const copyPooledSlice = (str, spos, len) => {
+  let buf = _charCodePool[len]
+  if (buf === undefined) {
+    buf = []
+    for (let i = 0; i < len; i++) buf.push(0)
+    _charCodePool[len] = buf
+  }
+  for (let i = 0; i < len; i++) {
+    buf[i] = str.charCodeAt(spos + i)
+  }
+  return String.fromCharCode.apply(null, buf)
+}
+
+/**
+ * Copy `str.slice(spos, spos + len)` (for `len >= 13`) into a flat, unpinned string so V8
+ * does not return a `SlicedString` that permanently retains `UpdateDecoderV2.stringDecoder.str`.
+ *
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {string}
+ */
+const copyFlatStringSlice = (str, spos, len) => {
+  if (len <= 64) {
+    return copyPooledSlice(str, spos, len)
+  }
+  const chunk = getCharCodeChunk()
+  if (len <= 1024) {
+    for (let i = 0; i < len; i++) {
+      chunk[i] = str.charCodeAt(spos + i)
+    }
+    return String.fromCharCode.apply(null, len === 1024 ? chunk : chunk.slice(0, len))
+  }
+  /** @type {Array<string>} */
+  const parts = []
+  let pos = spos
+  const end = spos + len
+  while (end - pos >= 1024) {
+    for (let i = 0; i < 1024; i++) {
+      chunk[i] = str.charCodeAt(pos + i)
+    }
+    parts.push(String.fromCharCode.apply(null, chunk))
+    pos += 1024
+  }
+  const rem = end - pos
+  if (rem > 0) {
+    if (rem < 13) {
+      parts.push(str.slice(pos, end))
+    } else if (rem <= 64) {
+      parts.push(copyPooledSlice(str, pos, rem))
+    } else {
+      for (let i = 0; i < rem; i++) {
+        chunk[i] = str.charCodeAt(pos + i)
+      }
+      parts.push(String.fromCharCode.apply(null, chunk.slice(0, rem)))
+    }
+  }
+  return parts.join('')
+}
+
+/**
  * Guarded replacement for `lib0/decoding.readAny` with EOF checks, tag validation,
  * container-length bounds checks, and nesting depth limits.
  *
@@ -379,13 +479,16 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
   readString () {
     const strDec = this.stringDecoder
     const len = readUintOptRle(strDec.decoder)
-    const end = strDec.spos + len
+    const spos = strDec.spos
+    const end = spos + len
     if (end > strDec.str.length) {
       throw error.create('Unexpected end of array')
     }
-    const res = strDec.str.slice(strDec.spos, end)
     strDec.spos = end
-    return res
+    if (len < 13 || (spos === 0 && end === strDec.str.length)) {
+      return strDec.str.slice(spos, end)
+    }
+    return copyFlatStringSlice(strDec.str, spos, len)
   }
 
   /**
