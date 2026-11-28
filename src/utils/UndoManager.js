@@ -5,7 +5,7 @@ import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, diffIdSet } from './ids.js'
-import { Item, ContentType } from '../structs/Item.js'
+import { Item, ContentType, ContentDeleted } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
@@ -477,10 +477,11 @@ const popStackItem = (undoManager, stack, eventType) => {
               struct instanceof Item &&
               scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))
             ) {
+              const isGcdUnredone = struct.redone === null && struct.content instanceof ContentDeleted
               // Merged deleted map items represent multiple sequential overwrites; only the
               // last clock holds the winning value. Split off the last clock so `redoItem`
               // never creates a live `length > 1` map head or leaks superseded values.
-              if (struct.parentSub !== null && struct.length > 1) {
+              if (!isGcdUnredone && struct.parentSub !== null && struct.length > 1) {
                 getItemCleanStart(transaction, struct.lastId)
                 return
               }
@@ -514,6 +515,9 @@ const popStackItem = (undoManager, stack, eventType) => {
                 }
                 bySub.set(struct.parentSub, { item: struct, hops })
               }
+              if (isGcdUnredone) {
+                return
+              }
               itemsToRedo.add(struct)
               redoIds.add(struct.id.client, struct.id.clock, struct.length)
             }
@@ -541,7 +545,7 @@ const popStackItem = (undoManager, stack, eventType) => {
              */
             const splitRedos = []
             iterateStructsByIdSet(transaction, redoIds, struct => {
-              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null) {
+              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null && !(struct.content instanceof ContentDeleted)) {
                 itemsToRedo.add(struct)
                 splitRedos.push(struct)
               }
@@ -1253,12 +1257,15 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
-  if (item.parentSub !== null && item.length > 1) {
-    item = getItemCleanStart(transaction, item.lastId)
-  }
   const redone = item.redone
   if (redone !== null) {
     return getRedoneItem(transaction, redone)
+  }
+  if (item.content instanceof ContentDeleted) {
+    return null
+  }
+  if (item.parentSub !== null && item.length > 1) {
+    item = getItemCleanStart(transaction, item.lastId)
   }
   let parentItem = /** @type {YNode} */ (item.parent)._item
   /**

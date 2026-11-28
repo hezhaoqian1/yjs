@@ -7519,6 +7519,268 @@ export const REPRODUCERS = [
       runPartE()
       runPartF()
     }
+  },
+  {
+    id: 'BUG-COLLAB-06-REDO-CONTENTDELETED',
+    title: 'UndoManager redoItem copies GCd ContentDeleted items, deleting live remote map attributes and broadcasting ghost tombstones (COLLAB-06)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: ignoreRemoteAttributeChanges:true + addToScope on gc:true doc must NOT delete live remote map attr
+      const runPartA = () => {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 2
+        const t1 = dA.get('t1')
+        const m2A = dA.get('m2')
+        const m2B = dB.get('m2')
+        m2A.setAttr('k', 'v0')
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+        const umA = new Y.UndoManager(t1, { captureTimeout: 0, ignoreRemoteAttributeChanges: true })
+        try {
+          dA.transact(() => {
+            t1.insert(0, 'x')
+            m2A.setAttr('k', 'v1') // deletes v0 while m2 is not in umA.scope -> v0 GC'd to ContentDeleted
+          })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          m2B.setAttr('k', 'vB_live')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          const clockBefore = dA.store.getClock(1)
+          umA.addToScope(m2A)
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          const clockAfter = dA.store.getClock(1)
+          assertInvariant(
+            m2A.getAttr('k') === 'vB_live' && m2B.getAttr('k') === 'vB_live' &&
+            t1.toString() === '' && clockAfter === clockBefore,
+            `BUG-COLLAB-06(A): GCd ContentDeleted deleted live remote attr or broadcast ghost! kA=${String(m2A.getAttr('k'))}, kB=${String(m2B.getAttr('k'))}, clockDelta=${clockAfter - clockBefore}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-06:A:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-06:A:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B: Default ignoreRemoteAttributeChanges:false + addToScope on gc:true doc must NOT integrate/broadcast ghost ContentDeleted head
+      const runPartB = () => {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 2
+        const t1 = dA.get('t1')
+        const m2A = dA.get('m2')
+        const m2B = dB.get('m2')
+        m2A.setAttr('k', 'v0') // (1,0)
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+        const umA = new Y.UndoManager(t1, { captureTimeout: 0 })
+        try {
+          dA.transact(() => {
+            t1.insert(0, 'x') // (1,1)
+            m2A.setAttr('k', 'v1') // (1,2), deletes (1,0) -> GC'd to ContentDeleted
+          })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          const clockBefore = dA.store.getClock(1)
+          umA.addToScope(m2A)
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          const clockAfter = dA.store.getClock(1)
+          const v0Struct = dA.store.get(Y.createID(1, 0))
+          const headB = m2B._map.get('k')
+          assertInvariant(
+            clockAfter === clockBefore &&
+            v0Struct instanceof Y.Item && v0Struct.redone === null &&
+            headB !== undefined && headB.id.client === 1 && headB.id.clock === 2 &&
+            t1.toString() === '',
+            `BUG-COLLAB-06(B): ghost ContentDeleted head broadcast! clockDelta=${clockAfter - clockBefore}, v0.redone=${String(v0Struct instanceof Y.Item ? v0Struct.redone : 'n/a')}, headB=${headB ? `${headB.id.client}:${headB.id.clock}` : 'none'}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-06:B:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-06:B:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part C: List ContentDeleted tombstone must NOT emit ghost struct or block undo fallthrough;
+      // undoContentIds on gc:true doc must skip GCd ContentDeleted list & map items cleanly
+      const runPartC = () => {
+        // C1: Stack fallthrough over GC'd list delete
+        {
+          const doc = new Y.Doc({ gc: true })
+          doc.clientID = 1
+          const t1 = doc.get('t1')
+          const t2 = doc.get('t2')
+          t2.insert(0, 'abc') // (1,0..3)
+          const um = new Y.UndoManager(t1, { captureTimeout: 0 })
+          try {
+            t1.insert(0, 'keep') // S0
+            doc.transact(() => {
+              t1.insert(4, 'x')
+              t2.delete(0, 3) // t2 not in scope -> GC'd to ContentDeleted
+            }) // S1
+            doc.transact(() => {
+              t1.delete(4, 1) // remove 'x' via untracked origin so S1 only has GC'd t2 delete left
+            }, 'remote')
+
+            const clockBefore = doc.store.getClock(1)
+            um.addToScope(t2)
+            um.undo() // S1 has only GC'd ContentDeleted -> must skip S1 (no ghost!) and undo S0 ('keep')
+            const clockAfter = doc.store.getClock(1)
+            assertInvariant(
+              t1.toString() === '' && t2.toString() === '' && clockAfter === clockBefore,
+              `BUG-COLLAB-06(C1:listFallthrough): expected t1='' and clockDelta=0, got t1='${t1.toString()}', clockDelta=${clockAfter - clockBefore}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-06:C1' })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // C2: undoContentIds on gc:true doc with GC'd list and map tombstones
+        {
+          const doc = new Y.Doc({ gc: true })
+          doc.clientID = 1
+          const t = doc.get('t')
+          const m = doc.get('m')
+          t.insert(0, 'abc')
+          m.setAttr('k', 'v0')
+          const sv0 = Y.encodeStateVector(doc)
+          t.delete(0, 3) // GC'd to ContentDeleted
+          m.setAttr('k', 'v1') // v0 GC'd to ContentDeleted
+          const diff = Y.encodeStateAsUpdate(doc, sv0)
+          m.setAttr('k', 'v_live') // later live value
+
+          const clockBefore = doc.store.getClock(1)
+          try {
+            Y.undoContentIds(doc, Y.createContentIdsFromUpdate(diff), { ignoreRemoteAttributeChanges: true })
+            const clockAfter = doc.store.getClock(1)
+            assertInvariant(
+              m.getAttr('k') === 'v_live' && t.toString() === '' && clockAfter === clockBefore,
+              `BUG-COLLAB-06(C2:undoContentIds): expected v_live & clockDelta=0, got k=${String(m.getAttr('k'))}, clockDelta=${clockAfter - clockBefore}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-06:C2' })
+          } finally {
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part D: Newer GC'd ContentDeleted map item in deletesToRedo must still shadow older non-GC'd map item
+      const runPartD = () => {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 100
+        const dC = new Y.Doc({ gc: true })
+        dC.clientID = 50
+        const t1 = dA.get('t1')
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const mC = dC.get('m')
+
+        mB.setAttr('k', 'vB_old')
+        Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+        // Second UM keeps vB_old un-GC'd while vC_newer gets GC'd
+        const umKeep = new Y.UndoManager(mA, { captureTimeout: 0, trackedOrigins: new Set(['keep-only']) })
+        const umA = new Y.UndoManager(t1, { captureTimeout: 500, ignoreRemoteAttributeChanges: true, trackedOrigins: new Set([null, 'keep-only']) })
+        try {
+          dA.transact(() => {
+            t1.insert(0, 'a')
+            mA.setAttr('k', 'vA1') // deletes vB_old (kept by umKeep!)
+          }, 'keep-only')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+          mC.setAttr('k', 'vC_newer')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dC), 'remote')
+          dA.transact(() => {
+            t1.insert(1, 'b')
+            mA.setAttr('k', 'vA2') // deletes vC_newer while mA not in umA & origin=null not in umKeep -> vC_newer GC'd!
+          })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          mB.setAttr('k', 'v_current')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          umA.addToScope(mA)
+          umA.undo() // vC_newer (GC'd) must still shadow stale vB_old -> must NOT resurrect vB_old over v_current!
+          assertInvariant(
+            mA.getAttr('k') === 'v_current',
+            `BUG-COLLAB-06(D:shadowByGcdNewer): stale vB_old resurrected over newer GCd vC_newer! got ${String(mA.getAttr('k'))}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-06:D' })
+        } finally {
+          umA.destroy()
+          umKeep.destroy()
+          dA.destroy()
+          dB.destroy()
+          dC.destroy()
+        }
+      }
+
+      // Part E: ContentDeleted WITH redone !== null must still resolve via getRedoneItem (not broken by ContentDeleted guard)
+      const runPartE = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('t')
+        const root = doc.get('r')
+        text.insert(0, 'hello') // (1,0..5)
+        const p = new Y.Node('p')
+        root.push([p]) // (1,5)
+        const um1 = new Y.UndoManager([text, root], { captureTimeout: 0 })
+        try {
+          text.delete(0, 5) // S1
+          root.delete(0, 1) // S2
+          um1.undo() // S2: restores p -> p' ((1,5).redone = (1,6)), clears keep on (1,5)
+          um1.undo() // S1: restores 'hello' -> (1,0..5).redone = (1,7), clears keep on (1,0..5)
+          const gcIds = Y.createIdSet()
+          gcIds.add(1, 0, 6)
+          Y.gcIdSet(doc, gcIds)
+          const oldText = doc.store.get(Y.createID(1, 0))
+          const oldP = doc.store.get(Y.createID(1, 5))
+          assertInvariant(
+            oldText instanceof Y.Item && oldText.content instanceof Y.ContentDeleted && oldText.redone !== null &&
+            oldP instanceof Y.Item && oldP.content instanceof Y.ContentDeleted && oldP.redone !== null,
+            'BUG-COLLAB-06(E:setup): expected GCd ContentDeleted items with non-null redone'
+          )
+          // undoContentIds invoking redoItem on ContentDeleted with redone !== null must resolve cleanly with 0 new structs
+          const clockBefore = doc.store.getClock(1)
+          Y.undoContentIds(doc, { inserts: Y.createIdSet(), deletes: gcIds })
+          assertInvariant(
+            doc.store.getClock(1) === clockBefore && text.toString() === 'hello' && root.length === 1,
+            `BUG-COLLAB-06(E:redonePreserved): unexpected mutation on already-redone ContentDeleted! clockDelta=${doc.store.getClock(1) - clockBefore}`
+          )
+          um1.redo() // redoes S1 (deletes 'hello'')
+          assertInvariant(text.toString() === '', `BUG-COLLAB-06(E:redo1): expected '', got '${text.toString()}'`)
+          um1.redo() // redoes S2 (deletes p')
+          assertInvariant(root.length === 0, `BUG-COLLAB-06(E:redo2): expected 0, got ${root.length}`)
+          um1.undo() // restores p''
+          um1.undo() // restores 'hello'''
+          assertInvariant(
+            text.toString() === 'hello' && root.length === 1,
+            `BUG-COLLAB-06(E:undoBack): expected 'hello' & root=1, got '${text.toString()}' & ${root.length}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-06:E' })
+        } finally {
+          um1.destroy()
+          doc.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 
