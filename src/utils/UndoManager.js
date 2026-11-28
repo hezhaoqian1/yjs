@@ -8,7 +8,7 @@ import { createIdSet, mergeIdSets, iterateStructsByIdSet, diffIdSet } from './id
 import { Item, ContentType } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
-import { createID } from './ID.js'
+import { createID, compareIDs } from './ID.js'
 import { isParentOf } from './isParentOf.js'
 import { getItemCleanStart } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
@@ -113,6 +113,95 @@ const followRedoneRange = (store, id, maxLen) => {
   return {
     item, diff, len
   }
+}
+
+/**
+ * Check whether a concurrent sibling from outside `stackItem` was integrated
+ * between `item.origin` and map `item` via YATA LWW. When `origin` itself was both
+ * created and deleted inside the same `stackItem` (e.g., `vA1 -> vA2` within one
+ * transaction or `captureTimeout`), continue tracing past `cur.origin`.
+ *
+ * @param {Item} item
+ * @param {StackItem} stackItem
+ * @return {boolean}
+ */
+const hasConcurrentMapSibling = (item, stackItem) => {
+  let origin = item.origin
+  let cur = item.left
+  while (cur !== null) {
+    if (compareIDs(origin, cur.lastId)) {
+      if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
+        origin = cur.origin
+        cur = cur.left
+        continue
+      }
+      return false
+    }
+    if (!stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
+      return true
+    }
+    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
+      if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
+        origin = cur.origin
+        cur = cur.left
+        continue
+      }
+      return false
+    }
+    cur = cur.left
+  }
+  return false
+}
+
+/**
+ * Walk every `Item` hop along a `redone` chain starting at `id` and check whether any hop
+ * (initial, intermediate, or final) has a concurrent remote map sibling integrated between
+ * its `origin` and itself.
+ *
+ * @param {StructStore} store
+ * @param {ID} id
+ * @param {StackItem} stackItem
+ * @return {boolean}
+ */
+const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem) => {
+  /**
+   * @type {ID|null}
+   */
+  let nextID = id
+  let diff = 0
+  while (nextID !== null) {
+    if (diff > 0) {
+      nextID = createID(nextID.client, nextID.clock + diff)
+    }
+    const struct = store.get(nextID)
+    if (!struct.isItem) {
+      break
+    }
+    const item = /** @type {Item} */ (struct)
+    if (item.parentSub !== null && hasConcurrentMapSibling(item, stackItem)) {
+      return true
+    }
+    diff = nextID.clock - item.id.clock
+    nextID = item.redone
+  }
+  return false
+}
+
+/**
+ * Record a map attribute `(parent, parentSub)` that hit a remote conflict during `popStackItem`
+ * so the corresponding local overwrite is not deleted to `undefined`.
+ *
+ * @param {Map<YNode, Set<string>>} conflictedAttrs
+ * @param {YNode} parent
+ * @param {string} parentSub
+ */
+const addConflictedAttr = (conflictedAttrs, parent, parentSub) => {
+  let keys = conflictedAttrs.get(parent)
+  if (keys === undefined) {
+    keys = new Set()
+    conflictedAttrs.set(parent, keys)
+  }
+  keys.add(parentSub)
 }
 
 /**
@@ -252,6 +341,23 @@ const popStackItem = (undoManager, stack, eventType) => {
            * @type {IdSet}
            */
           const deleteIds = createIdSet()
+          /**
+           * Map attributes `(parentType, parentSub)` whose undo conflicted with a concurrent
+           * remote attribute write under `ignoreRemoteAttributeChanges === false`.
+           *
+           * @type {{ map: Map<YNode, Set<string>>|null }}
+           */
+          const conflictedAttrs = { map: null }
+          /**
+           * @param {YNode} parent
+           * @param {string} parentSub
+           */
+          const markConflictedAttr = (parent, parentSub) => {
+            if (conflictedAttrs.map === null) {
+              conflictedAttrs.map = new Map()
+            }
+            addConflictedAttr(conflictedAttrs.map, parent, parentSub)
+          }
           performedChange = false
           iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
             if (struct instanceof Item) {
@@ -261,14 +367,24 @@ const popStackItem = (undoManager, stack, eventType) => {
                 const origLen = struct.length
                 let offset = 0
                 while (offset < origLen) {
-                  const { item, diff, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
+                  const hopStartId = createID(origClient, origClock + offset)
+                  const { item, diff, len } = followRedoneRange(store, hopStartId, origLen - offset)
                   if (item.isItem && !item.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), /** @type {Item} */ (item)))) {
-                    deleteIds.add(item.id.client, item.id.clock + diff, len)
+                    const liveItem = /** @type {Item} */ (item)
+                    if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, hopStartId, stackItem)) {
+                      markConflictedAttr(/** @type {YNode} */ (liveItem.parent), liveItem.parentSub)
+                    } else {
+                      deleteIds.add(liveItem.id.client, liveItem.id.clock + diff, len)
+                    }
                   }
                   offset += len
                 }
               } else if (!struct.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))) {
-                deleteIds.add(struct.id.client, struct.id.clock, struct.length)
+                if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem)) {
+                  markConflictedAttr(/** @type {YNode} */ (struct.parent), struct.parentSub)
+                } else {
+                  deleteIds.add(struct.id.client, struct.id.clock, struct.length)
+                }
               }
             }
           })
@@ -291,7 +407,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           })
           let mergeLenBefore = transaction._mergeStructs.length
           itemsToRedo.forEach(struct => {
-            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, markConflictedAttr) !== null || performedChange
           })
           // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
           // right-halves too so no deleted range in `redoIds` is silently dropped.
@@ -311,7 +427,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               break
             }
             for (let i = 0; i < splitRedos.length; i++) {
-              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager) !== null || performedChange
+              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, markConflictedAttr) !== null || performedChange
             }
           }
           /**
@@ -329,7 +445,11 @@ const popStackItem = (undoManager, stack, eventType) => {
           // parents, so we have more information available when items are filtered.
           for (let i = itemsToDelete.length - 1; i >= 0; i--) {
             const item = itemsToDelete[i]
-            if (!item.deleted && undoManager.deleteFilter(item)) {
+            if (
+              !item.deleted &&
+              !(conflictedAttrs.map !== null && item.parentSub !== null && item.right === null && conflictedAttrs.map.get(/** @type {YNode} */ (item.parent))?.has(item.parentSub)) &&
+              undoManager.deleteFilter(item)
+            ) {
               item.delete(transaction)
               performedChange = true
             }
@@ -762,12 +882,13 @@ const isDeletedByUndoStack = (stack, id) => array.some(stack, /** @param {StackI
  * @param {IdSet} itemsToDelete
  * @param {boolean} ignoreRemoteAttributeChanges
  * @param {import('../utils/UndoManager.js').UndoManager} um
+ * @param {(function(YNode, string):void)|null} [onAttrConflict]
  *
  * @return {Item|null}
  *
  * @private
  */
-export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) => {
+export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, onAttrConflict = null) => {
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
@@ -790,7 +911,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   // make sure that parent is redone
   if (parentItem !== null && parentItem.deleted === true) {
     // try to undo parent if it will be undone anyway
-    if (parentItem.redone === null && (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) === null)) {
+    if (parentItem.redone === null && (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, onAttrConflict) === null)) {
       return null
     }
     while (parentItem.redone !== null) {
@@ -860,6 +981,9 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
       if (left === null || left.right !== null) {
         // It is not possible to redo this item because it conflicts with a
         // change from another client
+        if (onAttrConflict !== null) {
+          onAttrConflict(parentType, item.parentSub)
+        }
         return null
       }
     } else {

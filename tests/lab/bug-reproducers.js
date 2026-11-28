@@ -4719,6 +4719,327 @@ export const REPRODUCERS = [
       runPartC()
       runPartD()
     }
+  },
+  {
+    id: 'BUG-COLLAB-01-CONCURRENT-SETATTR-UNDO',
+    title: 'Concurrent setAttr (higher clientID wins LWW) + undo() silently deletes map attribute to undefined across all peers (COLLAB-01)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Concurrent overwrite over 'v0' (both gc:true and gc:false, both clientID orders) must never wipe attr to undefined
+      const runPartA = () => {
+        for (const gc of [true, false]) {
+          for (const [cidA, cidB] of [[2, 1], [1, 2]]) {
+            const dA = new Y.Doc({ gc })
+            dA.clientID = cidA
+            const dB = new Y.Doc({ gc })
+            dB.clientID = cidB
+            const mA = dA.get('m')
+            const mB = dB.get('m')
+            mA.setAttr('k', 'v0')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+            try {
+              mA.setAttr('k', 'vA')
+              mB.setAttr('k', 'vB')
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              const expectedWinner = cidA > cidB ? 'vA' : 'vB'
+              assertInvariant(
+                mA.getAttr('k') === expectedWinner && mB.getAttr('k') === expectedWinner,
+                `BUG-COLLAB-01(A:setup:gc=${gc}:cid=${cidA}/${cidB}): expected ${expectedWinner}`
+              )
+              umA.undo()
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                mA.hasAttr('k') && mB.hasAttr('k') && mA.getAttr('k') === expectedWinner && mB.getAttr('k') === expectedWinner,
+                `BUG-COLLAB-01(A:gc=${gc}:cid=${cidA}/${cidB}): concurrent setAttr + undo wiped attr! Expected '${expectedWinner}', got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+              )
+              verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-01:A:dA:${gc}:${cidA}` })
+              verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-01:A:dB:${gc}:${cidA}` })
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+        }
+      }
+
+      // Part B: Concurrent creation on empty map (both gc:true and gc:false) must never wipe attr to undefined
+      const runPartB = () => {
+        for (const gc of [true, false]) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 1
+          const mA = dA.get('m')
+          const mB = dB.get('m')
+          const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+          try {
+            mA.setAttr('k', 'vA')
+            mB.setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            umA.undo()
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              mA.getAttr('k') === 'vA' && mB.getAttr('k') === 'vA',
+              `BUG-COLLAB-01(B:gc=${gc}): concurrent creation + undo wiped attr! Got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+            )
+            verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-01:B:dA:${gc}` })
+            verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-01:B:dB:${gc}` })
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+      }
+
+      // Part C: Sequential (non-concurrent) remote deleteAttr before local setAttr MUST still undo cleanly to undefined
+      const runPartC = () => {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mB.setAttr('k', 'vB')
+          mB.deleteAttr('k')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          mA.setAttr('k', 'vA')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            !mA.hasAttr('k') && !mB.hasAttr('k'),
+            `BUG-COLLAB-01(C:sequential): sequential deleteAttr -> setAttr -> undo must delete k! Got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-01:C:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-01:C:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part D: Multi-step undo after concurrent creation/overwrite + subsequent local setAttr,
+      // plus explicit deleteAttr -> undo -> redo and ignoreRemoteAttributeChanges:true non-regression
+      const runPartD = () => {
+        // D1: Concurrent creation -> sync -> local overwrite 'vA2' -> 1st undo restores 'vA', 2nd undo preserves 'vA'
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mA.setAttr('k', 'vA')
+          mB.setAttr('k', 'vB')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          mA.setAttr('k', 'vA2')
+          umA.undo()
+          assertInvariant(
+            mA.getAttr('k') === 'vA',
+            `BUG-COLLAB-01(D1:1stUndo): expected 'vA', got ${String(mA.getAttr('k'))}`
+          )
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA' && mB.getAttr('k') === 'vA',
+            `BUG-COLLAB-01(D1:2ndUndo): 2nd undo after redone concurrent creation must not wipe k! Got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+          // Explicit deleteAttr -> undo -> redo must still work cleanly
+          mA.deleteAttr('k')
+          assertInvariant(!mA.hasAttr('k'), 'BUG-COLLAB-01(D1:delete): expected deleted')
+          umA.undo()
+          assertInvariant(mA.getAttr('k') === 'vA', 'BUG-COLLAB-01(D1:undoDelete): expected restored vA')
+          umA.redo()
+          assertInvariant(!mA.hasAttr('k'), 'BUG-COLLAB-01(D1:redoDelete): expected re-deleted')
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-01:D1:dA' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+
+        // D2: Mixed transaction with conflicted 'k' + unconflicted 'k2' + text undoes unconflicted parts only
+        const dA2 = new Y.Doc({ gc: true })
+        dA2.clientID = 2
+        const dB2 = new Y.Doc({ gc: true })
+        dB2.clientID = 1
+        const rootA2 = dA2.get('root')
+        const rootB2 = dB2.get('root')
+        rootA2.setAttr('k', 'v0')
+        Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+        const umA2 = new Y.UndoManager(rootA2, { captureTimeout: 0 })
+        try {
+          dA2.transact(() => {
+            rootA2.setAttr('k', 'vA')
+            rootA2.setAttr('k2', 'onlyA')
+            rootA2.insert(0, 'hello')
+          })
+          rootB2.setAttr('k', 'vB')
+          Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          umA2.undo()
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          assertInvariant(
+            rootA2.getAttr('k') === 'vA' && rootB2.getAttr('k') === 'vA' &&
+            !rootA2.hasAttr('k2') && !rootB2.hasAttr('k2') &&
+            rootA2.length === 0 && rootB2.length === 0,
+            `BUG-COLLAB-01(D2:mixedTx): expected k='vA', k2=undefined, len=0; got k=${String(rootA2.getAttr('k'))}, k2=${String(rootA2.getAttr('k2'))}, len=${rootA2.length}`
+          )
+          verifyDocInvariants(dA2, { expectNoPending: true, label: 'BUG-COLLAB-01:D2:dA' })
+          verifyDocInvariants(dB2, { expectNoPending: true, label: 'BUG-COLLAB-01:D2:dB' })
+        } finally {
+          umA2.destroy()
+          dA2.destroy()
+          dB2.destroy()
+        }
+
+        // D3: ignoreRemoteAttributeChanges:true must still overwrite back to 'v0'
+        const dA3 = new Y.Doc({ gc: false })
+        dA3.clientID = 2
+        const dB3 = new Y.Doc({ gc: false })
+        dB3.clientID = 1
+        const mA3 = dA3.get('m')
+        const mB3 = dB3.get('m')
+        mA3.setAttr('k', 'v0')
+        Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+        const umA3 = new Y.UndoManager(mA3, { captureTimeout: 0, ignoreRemoteAttributeChanges: true })
+        try {
+          mA3.setAttr('k', 'vA')
+          mB3.setAttr('k', 'vB')
+          Y.applyUpdate(dA3, Y.encodeStateAsUpdate(dB3), 'remote')
+          Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+          umA3.undo()
+          Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+          assertInvariant(
+            mA3.getAttr('k') === 'v0' && mB3.getAttr('k') === 'v0',
+            `BUG-COLLAB-01(D3:ignoreRemote=true): expected 'v0', got A=${String(mA3.getAttr('k'))}, B=${String(mB3.getAttr('k'))}`
+          )
+        } finally {
+          umA3.destroy()
+          dA3.destroy()
+          dB3.destroy()
+        }
+      }
+
+      // Part E (reviewer P1 #1 & P1 #2): multi-setAttr within one tx/captureTimeout on empty map + 2-hop redone chain
+      const runPartE = () => {
+        // E1: vA1 -> vA2, vA1 -> vA2 -> vA3 (merged), and vA1 -> deleteAttr -> vA2 within one capture interval concurrent with vB
+        for (const mode of ['two-writes', 'three-merged', 'delete-recreate']) {
+          const dA = new Y.Doc({ gc: true })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc: true })
+          dB.clientID = 1
+          const mA = dA.get('m')
+          const mB = dB.get('m')
+          const umA = new Y.UndoManager(mA, { captureTimeout: 500 })
+          try {
+            if (mode === 'two-writes') {
+              mA.setAttr('k', 'vA1')
+              mA.setAttr('k', 'vA2')
+            } else if (mode === 'three-merged') {
+              mA.setAttr('k', 'vA1')
+              mA.setAttr('k', 'vA2')
+              mA.setAttr('k', 'vA3')
+            } else {
+              mA.setAttr('k', 'vA1')
+              mA.deleteAttr('k')
+              mA.setAttr('k', 'vA2')
+            }
+            const expectedVal = mode === 'three-merged' ? 'vA3' : 'vA2'
+            mB.setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            umA.undo()
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              mA.getAttr('k') === expectedVal && mB.getAttr('k') === expectedVal,
+              `BUG-COLLAB-01(E1:${mode}): multi-write capture interval + undo wiped k! Expected '${expectedVal}', got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+            )
+            verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-01:E1:dA:${mode}` })
+            verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-01:E1:dB:${mode}` })
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // E2: Non-regression — sequential vA1 -> remote deleteAttr -> vA2 within captureTimeout MUST still undo cleanly to undefined
+        const dA2 = new Y.Doc({ gc: true })
+        dA2.clientID = 2
+        const dB2 = new Y.Doc({ gc: true })
+        dB2.clientID = 1
+        const mA2 = dA2.get('m')
+        const mB2 = dB2.get('m')
+        const umA2 = new Y.UndoManager(mA2, { captureTimeout: 500 })
+        try {
+          mA2.setAttr('k', 'vA1')
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          mB2.deleteAttr('k')
+          Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+          mA2.setAttr('k', 'vA2')
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          umA2.undo()
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          assertInvariant(
+            !mA2.hasAttr('k') && !mB2.hasAttr('k'),
+            `BUG-COLLAB-01(E2:remoteDeleteMidInterval): expected k=undefined after undo, got A=${String(mA2.getAttr('k'))}, B=${String(mB2.getAttr('k'))}`
+          )
+        } finally {
+          umA2.destroy()
+          dA2.destroy()
+          dB2.destroy()
+        }
+
+        // E3: 2-hop redone chain with concurrent sibling integrated at intermediate hop must not wipe k
+        const dA3 = new Y.Doc({ gc: true })
+        dA3.clientID = 2
+        const dB3 = new Y.Doc({ gc: true })
+        dB3.clientID = 1
+        const mA3 = dA3.get('m')
+        const mB3 = dB3.get('m')
+        const umA3 = new Y.UndoManager(mA3, { captureTimeout: 0 })
+        try {
+          mA3.setAttr('k', 'vA') // (2,0) S1
+          mA3.deleteAttr('k') // S2
+          Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+          umA3.undo() // pops S2 -> (2,1) 'vA', (2,0).redone = (2,1)
+          mB3.setAttr('k', 'vB') // (1,0) concurrent with undo of S2
+          Y.applyUpdate(dA3, Y.encodeStateAsUpdate(dB3), 'remote')
+          Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+          mA3.setAttr('k', 'vA2') // (2,2) S3
+          umA3.undo() // pops S3 -> (2,3) 'vA', (2,1).redone = (2,3)
+          umA3.undo() // pops S1 -> 2-hop chain (2,0)->(2,1)->(2,3) with (1,0) at hop (2,1)
+          Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+          assertInvariant(
+            mA3.getAttr('k') === 'vA' && mB3.getAttr('k') === 'vA',
+            `BUG-COLLAB-01(E3:2hopRedone): 2-hop redone chain missed intermediate concurrent sibling! Got A=${String(mA3.getAttr('k'))}, B=${String(mB3.getAttr('k'))}`
+          )
+          verifyDocInvariants(dA3, { expectNoPending: true, label: 'BUG-COLLAB-01:E3:dA' })
+          verifyDocInvariants(dB3, { expectNoPending: true, label: 'BUG-COLLAB-01:E3:dB' })
+        } finally {
+          umA3.destroy()
+          dA3.destroy()
+          dB3.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 
