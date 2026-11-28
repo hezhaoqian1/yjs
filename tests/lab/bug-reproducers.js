@@ -5040,6 +5040,190 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-DIFFRENDERER-LWW-REJECT',
+    title: 'DiffRenderer rejectChanges/rejectAllChanges accepts rejected draft map attributes into prevDoc on concurrent LWW delete (BUG-3)',
+    targetPr: 'PR #5',
+    run: () => {
+      for (const gc of [false, true]) {
+        for (const mode of ['rejectChanges', 'rejectAllChanges']) {
+          // Part A: Fresh key — prevDoc concurrently sets + deletes 'k' while higher-clientID nextDoc suggests 'REJECTED_DRAFT'
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            const dr = new Y.DiffRenderer(prev, next)
+            try {
+              const rootPrev = prev.get('r')
+              const rootNext = next.get('r')
+              rootNext.setAttr('k', 'REJECTED_DRAFT')
+              const draftId = /** @type {Y.Item} */ (rootNext._map.get('k')).id
+              rootPrev.setAttr('k', 'temp')
+              rootPrev.deleteAttr('k')
+              if (mode === 'rejectChanges') {
+                dr.rejectChanges(draftId)
+              } else {
+                dr.rejectAllChanges()
+              }
+              assertInvariant(
+                !rootPrev.hasAttr('k') && !rootNext.hasAttr('k') && dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-LWW-REJECT(A:gc=${gc}:${mode}): rejected draft was accepted or attribution leaked! prev.k=${String(rootPrev.getAttr('k'))}, next.k=${String(rootNext.getAttr('k'))}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-LWW-REJECT:A:prev:gc=${gc}:${mode}` })
+              verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-LWW-REJECT:A:next:gc=${gc}:${mode}` })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // Part B: Existing key 'v0' — prevDoc concurrently updates 'v1' then deletes 'k' while higher-clientID nextDoc suggests 'draft'
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            prev.get('r').setAttr('k', 'v0')
+            Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+            const dr = new Y.DiffRenderer(prev, next)
+            try {
+              const rootPrev = prev.get('r')
+              const rootNext = next.get('r')
+              rootNext.setAttr('k', 'draft')
+              const draftId = /** @type {Y.Item} */ (rootNext._map.get('k')).id
+              rootPrev.setAttr('k', 'v1')
+              rootPrev.deleteAttr('k')
+              if (mode === 'rejectChanges') {
+                dr.rejectChanges(draftId)
+              } else {
+                dr.rejectAllChanges()
+              }
+              assertInvariant(
+                !rootPrev.hasAttr('k') && !rootNext.hasAttr('k') && dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-LWW-REJECT(B:gc=${gc}:${mode}): rejected draft was accepted or attribution leaked! prev.k=${String(rootPrev.getAttr('k'))}, next.k=${String(rootNext.getAttr('k'))}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-LWW-REJECT:B:prev:gc=${gc}:${mode}` })
+              verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-LWW-REJECT:B:next:gc=${gc}:${mode}` })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // Part C: Existing key 'v0' — prevDoc concurrently updates 'v1' -> 'v2' (live) while nextDoc suggests 'draft' (both clientID orders)
+          for (const [prevCid, nextCid] of [[1, 2], [3, 2]]) {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = prevCid
+            const next = new Y.Doc({ gc })
+            next.clientID = nextCid
+            prev.get('r').setAttr('k', 'v0')
+            Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+            const dr = new Y.DiffRenderer(prev, next)
+            try {
+              const rootPrev = prev.get('r')
+              const rootNext = next.get('r')
+              rootNext.setAttr('k', 'draft')
+              const draftId = /** @type {Y.Item} */ (rootNext._map.get('k')).id
+              rootPrev.setAttr('k', 'v1')
+              rootPrev.setAttr('k', 'v2')
+              if (mode === 'rejectChanges') {
+                dr.rejectChanges(draftId)
+              } else {
+                dr.rejectAllChanges()
+              }
+              assertInvariant(
+                rootPrev.getAttr('k') === 'v2' && rootNext.getAttr('k') === 'v2' && dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-LWW-REJECT(C:gc=${gc}:${mode}:prev=${prevCid},next=${nextCid}): expected 'v2' on both docs with empty attributions, got prev=${String(rootPrev.getAttr('k'))}, next=${String(rootNext.getAttr('k'))}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:C:prev' })
+              verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:C:next' })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // Part D: Map-attribute ContentType — prevDoc concurrent setAttr(node)+deleteAttr vs nextDoc winning ContentType draft
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            const dr = new Y.DiffRenderer(prev, next)
+            try {
+              const rootPrev = prev.get('r')
+              const rootNext = next.get('r')
+              const draftNode = new Y.Node('draft')
+              draftNode.insert(0, 'draftText')
+              rootNext.setAttr('k', draftNode)
+              const draftId = /** @type {Y.Item} */ (rootNext._map.get('k')).id
+              const tempNode = new Y.Node('temp')
+              tempNode.insert(0, 'tempText')
+              rootPrev.setAttr('k', tempNode)
+              rootPrev.deleteAttr('k')
+              if (mode === 'rejectChanges') {
+                dr.rejectChanges(draftId)
+              } else {
+                dr.rejectAllChanges()
+              }
+              assertInvariant(
+                !rootPrev.hasAttr('k') && !rootNext.hasAttr('k') && dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-LWW-REJECT(D1:gc=${gc}:${mode}): rejected ContentType draft was accepted or attribution leaked! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:D1:prev' })
+              verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:D1:next' })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // Part D2: Map-attribute ContentType — prevDoc concurrent live ContentType vs nextDoc winning ContentType draft
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            const dr = new Y.DiffRenderer(prev, next)
+            try {
+              const rootPrev = prev.get('r')
+              const rootNext = next.get('r')
+              const draftNode = new Y.Node('draft')
+              draftNode.insert(0, 'draftText')
+              rootNext.setAttr('k', draftNode)
+              const draftId = /** @type {Y.Item} */ (rootNext._map.get('k')).id
+              const liveNode = new Y.Node('live')
+              liveNode.insert(0, 'liveText')
+              rootPrev.setAttr('k', liveNode)
+              if (mode === 'rejectChanges') {
+                dr.rejectChanges(draftId)
+              } else {
+                dr.rejectAllChanges()
+              }
+              assertInvariant(
+                JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+                rootPrev.getAttr('k')?.toString() === '<live>liveText</live>' &&
+                rootNext.getAttr('k')?.toString() === '<live>liveText</live>' &&
+                dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-LWW-REJECT(D2:gc=${gc}:${mode}): expected live ContentType '<live>liveText</live>' on both docs with empty attributions, got prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:D2:prev' })
+              verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-LWW-REJECT:D2:next' })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+        }
+      }
+    }
   }
 ]
 

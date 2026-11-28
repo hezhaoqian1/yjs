@@ -816,10 +816,14 @@ export class DiffRenderer extends ObservableV2 {
   rejectAllChanges () {
     this._prevDoc.transact(tr => {
       applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc))
-      const um = new UndoManager(this._prevDoc)
-      um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
-      um.undo()
-      um.destroy()
+      const um = new UndoManager(this._prevDoc, { ignoreRemoteAttributeChanges: true })
+      try {
+        um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
+        um.undo()
+      } finally {
+        um.clear()
+        um.destroy()
+      }
     })
   }
 
@@ -848,7 +852,7 @@ export class DiffRenderer extends ObservableV2 {
       /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
       const rehydratedTypes = []
       const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
-      const um = new UndoManager(this._nextDoc)
+      const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(inserts, deletes))
         um.undo()
