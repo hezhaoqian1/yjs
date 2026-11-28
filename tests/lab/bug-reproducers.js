@@ -2311,6 +2311,322 @@ export const REPRODUCERS = [
         doc1.destroy()
       }
     }
+  },
+  {
+    id: 'BUG-DIFFRENDERER-CONTENT-ALIAS',
+    title: 'DiffRenderer getItemContent aliases length-1 prevDoc Content into nextDoc.store, enabling cross-doc StructStore corruption',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A1 (ContentString direct aliasing): length-1 ContentString must be copied before assignment into nextDoc.store
+      const runPartA1 = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        prevDoc.get('text').insert(0, 'a')
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nextDoc.get('text').delete(0, 1)
+          renderer.rejectChanges(Y.createID(1, 0))
+          const prevItem = prevDoc.store.get(Y.createID(1, 0))
+          const nextItem = nextDoc.store.get(Y.createID(1, 0))
+          if (!(prevItem instanceof Y.Item) || !(nextItem instanceof Y.Item)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(A1): expected Item(1,0) in both prevDoc and nextDoc')
+          }
+          assertInvariant(
+            nextItem.content !== prevItem.content,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(A1): nextDoc Item(1,0) aliases prevDoc live ContentString instance!'
+          )
+          assertInvariant(
+            prevDoc.get('text').toString() === 'a' && nextDoc.get('text').toString() === 'a',
+            `BUG-DIFFRENDERER-CONTENT-ALIAS(A1): expected "a" in both docs (prev="${prevDoc.get('text').toString()}", next="${nextDoc.get('text').toString()}")`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:A1:prevDoc' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:A1:nextDoc' })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part A2 (ContentString cross-doc StructStore corruption): merging adjacent rejected length-1 items in nextDoc must not mutate prevDoc's ContentString
+      const runPartA2 = () => {
+        const base = new Y.Doc({ gc: false })
+        base.clientID = 1
+        const baseBox = new Y.Node('box')
+        base.get('root').insert(0, [baseBox])
+        baseBox.insert(0, 'ab')
+
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 2
+        Y.applyUpdate(prevDoc, Y.encodeStateAsUpdate(base))
+        const prevBox = prevDoc.get('root').get(0)
+        if (!(prevBox instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(A2): setup expected prevBox Y.Node')
+        }
+        // Split (1,1..3,'ab') in prevDoc into two length-1 ContentString items: (1,1,'a') and (1,2,'b')
+        prevBox.insert(1, 'X')
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 3
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(base))
+        const nextBox = nextDoc.get('root').get(0)
+        if (!(nextBox instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(A2): setup expected nextBox Y.Node')
+        }
+        // Delete 'ab' under gc:true so (1,1..3) becomes ContentDeleted(2)
+        nextBox.delete(0, 2)
+        // Delete parent box under UndoManager so box._item.deleted===true (preventing redoItem of child) while keeping (1,1..3) as Item
+        const um = new Y.UndoManager(nextDoc.get('root'), { captureTimeout: 0 })
+        nextDoc.get('root').delete(0, 1)
+
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        /** @type {string | null} */
+        let prevBoxTextBeforeAccept = null
+        const cleanupListener = () => {
+          if (prevBoxTextBeforeAccept === null) {
+            prevBoxTextBeforeAccept = prevBox.toString()
+          }
+        }
+        nextDoc.on('afterTransactionCleanup', cleanupListener)
+        try {
+          renderer.rejectChanges(Y.createID(1, 1), Y.createID(1, 1))
+          assertInvariant(
+            prevBoxTextBeforeAccept === '<box>aXb</box>',
+            `BUG-DIFFRENDERER-CONTENT-ALIAS(A2): nextDoc merge mutated prevDoc live text to "${String(prevBoxTextBeforeAccept)}" (expected "<box>aXb</box>")`
+          )
+          const prevItem = prevDoc.store.get(Y.createID(1, 1))
+          const nextItem = nextDoc.store.get(Y.createID(1, 1))
+          if (!(prevItem instanceof Y.Item) || !(prevItem.content instanceof Y.ContentString)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(A2): expected prevDoc Item(1,1) with ContentString')
+          }
+          const prevContent = prevItem.content
+          assertInvariant(
+            prevItem.length === 1 && prevContent.getLength() === 1 && prevContent.str === 'a',
+            `BUG-DIFFRENDERER-CONTENT-ALIAS(A2): prevDoc Item(1,1) corrupted: length=${prevItem.length}, content.str="${prevContent.str}" (len=${prevContent.getLength()})`
+          )
+          if (!(nextItem instanceof Y.Item)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(A2): expected nextDoc Item(1,1)')
+          }
+          assertInvariant(
+            nextItem.content !== prevContent,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(A2): nextDoc Item(1,1) still aliases prevDoc ContentString!'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:A2:prevDoc' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:A2:nextDoc' })
+        } finally {
+          nextDoc.off('afterTransactionCleanup', cleanupListener)
+          renderer.destroy()
+          um.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+          base.destroy()
+        }
+      }
+
+      // Part B1 (ContentAny direct aliasing): length-1 ContentAny must be copied before assignment into nextDoc.store
+      const runPartB1 = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        prevDoc.get('arr').insert(0, [{ k: 1 }])
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nextDoc.get('arr').delete(0, 1)
+          renderer.rejectChanges(Y.createID(1, 0))
+          const prevItem = prevDoc.store.get(Y.createID(1, 0))
+          const nextItem = nextDoc.store.get(Y.createID(1, 0))
+          if (!(prevItem instanceof Y.Item) || !(nextItem instanceof Y.Item)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(B1): expected Item(1,0) in both prevDoc and nextDoc')
+          }
+          assertInvariant(
+            nextItem.content !== prevItem.content,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(B1): nextDoc Item(1,0) aliases prevDoc live ContentAny instance!'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:B1:prevDoc' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:B1:nextDoc' })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part B2 (ContentAny cross-doc StructStore corruption): merging adjacent rejected length-1 ContentAny items in nextDoc must not mutate prevDoc's ContentAny
+      const runPartB2 = () => {
+        const base = new Y.Doc({ gc: false })
+        base.clientID = 1
+        const baseBox = new Y.Node('box')
+        base.get('root').insert(0, [baseBox])
+        baseBox.insert(0, [{ k: 1 }, { k: 2 }])
+
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 2
+        Y.applyUpdate(prevDoc, Y.encodeStateAsUpdate(base))
+        const prevBox = prevDoc.get('root').get(0)
+        if (!(prevBox instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(B2): setup expected prevBox Y.Node')
+        }
+        prevBox.insert(1, [{ k: 99 }])
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 3
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(base))
+        const nextBox = nextDoc.get('root').get(0)
+        if (!(nextBox instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(B2): setup expected nextBox Y.Node')
+        }
+        nextBox.delete(0, 2)
+        const um = new Y.UndoManager(nextDoc.get('root'), { captureTimeout: 0 })
+        nextDoc.get('root').delete(0, 1)
+
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          renderer.rejectChanges(Y.createID(1, 1), Y.createID(1, 1))
+          const prevItem = prevDoc.store.get(Y.createID(1, 1))
+          const nextItem = nextDoc.store.get(Y.createID(1, 1))
+          if (!(prevItem instanceof Y.Item) || !(prevItem.content instanceof Y.ContentAny)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(B2): expected prevDoc Item(1,1) with ContentAny')
+          }
+          const prevContent = prevItem.content
+          assertInvariant(
+            prevItem.length === 1 && prevContent.getLength() === 1,
+            `BUG-DIFFRENDERER-CONTENT-ALIAS(B2): prevDoc Item(1,1) ContentAny corrupted: length=${prevItem.length}, content.getLength()=${prevContent.getLength()}`
+          )
+          if (!(nextItem instanceof Y.Item)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(B2): expected nextDoc Item(1,1)')
+          }
+          assertInvariant(
+            nextItem.content !== prevContent,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(B2): nextDoc Item(1,1) aliases prevDoc ContentAny!'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:B2:prevDoc' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:B2:nextDoc' })
+        } finally {
+          renderer.destroy()
+          um.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+          base.destroy()
+        }
+      }
+
+      // Part C (ContentType cross-doc aliasing + GC corruption): rejecting a deleted Y.Node must not alias prevDoc's live ContentType/YNode into nextDoc
+      const runPartC = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const prevSection = new Y.Node('section')
+        const prevP = new Y.Node('p')
+        prevDoc.get('root').insert(0, [prevSection])
+        prevSection.insert(0, [prevP])
+        prevP.insert(0, 'hello')
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const nextSection = nextDoc.get('root').get(0)
+        if (!(nextSection instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(C): setup expected nextSection Y.Node')
+        }
+
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nextSection.delete(0, 1)
+          renderer.rejectChanges(Y.createID(1, 1))
+          const prevPItem = prevDoc.store.get(Y.createID(1, 1))
+          const nextPItem = nextDoc.store.get(Y.createID(1, 1))
+          if (
+            !(prevPItem instanceof Y.Item) || !(prevPItem.content instanceof Y.ContentType) ||
+            !(nextPItem instanceof Y.Item) || !(nextPItem.content instanceof Y.ContentType)
+          ) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(C): expected ContentType Item(1,1) in both prevDoc and nextDoc')
+          }
+          const prevPContent = prevPItem.content
+          const nextPContent = nextPItem.content
+          assertInvariant(
+            nextPContent !== prevPContent && nextPContent.type !== prevPContent.type,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): nextDoc Item(1,1) aliases prevDoc live ContentType / YNode!'
+          )
+          assertInvariant(
+            prevPContent.type._item === prevPItem && prevPContent.type.doc === prevDoc,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): prevDoc ContentType ownership pointers were corrupted'
+          )
+          assertInvariant(
+            nextPContent.type._item === nextPItem && nextPContent.type.doc === nextDoc,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): rehydrated nextDoc ContentType must be integrated (doc===nextDoc && _item===nextPItem)'
+          )
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:C:nextDoc:afterReject' })
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:C:prevDoc:afterReject' })
+
+          // Deleting nextSection under gc:true triggers ContentType.gc on nextPItem and must not touch prevDoc's prevP._start
+          nextDoc.get('root').delete(0, 1)
+          nextDoc.destroy()
+          assertInvariant(
+            prevPContent.type._start !== null,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): nextDoc GC/destroy wiped prevDoc prevP._start!'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:C:prevDoc:afterNextGc' })
+        } finally {
+          renderer.destroy()
+          if (!nextDoc.isDestroyed) nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part D (gc:false non-ContentDeleted preservation): rejectChanges must NOT overwrite live ContentType on gc:false nextDoc
+      const runPartD = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const prevSection = new Y.Node('section')
+        const prevP = new Y.Node('p')
+        prevDoc.get('root').insert(0, [prevSection])
+        prevSection.insert(0, [prevP])
+        prevP.insert(0, 'hello')
+
+        const nextDoc = new Y.Doc({ gc: false })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const nextSection = nextDoc.get('root').get(0)
+        if (!(nextSection instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(D): setup expected nextSection Y.Node')
+        }
+        const nextP = nextSection.get(0)
+        if (!(nextP instanceof Y.Node)) {
+          throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(D): setup expected nextP Y.Node')
+        }
+
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nextSection.delete(0, 1)
+          renderer.rejectChanges(Y.createID(1, 1))
+          const nextPItem = nextDoc.store.get(Y.createID(1, 1))
+          if (!(nextPItem instanceof Y.Item) || !(nextPItem.content instanceof Y.ContentType)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(D): expected ContentType Item(1,1) in nextDoc')
+          }
+          assertInvariant(
+            nextPItem.content.type === nextP && nextP._start !== null && nextP._item === nextPItem && nextP.doc === nextDoc,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(D): rejectChanges overwrote live gc:false ContentType and orphaned nextP subtree!'
+          )
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:D:nextDoc' })
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:D:prevDoc' })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      runPartA1()
+      runPartA2()
+      runPartB1()
+      runPartB2()
+      runPartC()
+      runPartD()
+    }
   }
 ]
 

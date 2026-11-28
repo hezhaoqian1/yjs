@@ -227,7 +227,7 @@ const getItemContent = (store, client, clock, len) => {
     return null
   }
   const diffStart = clock - prevItem.id.clock
-  let content = prevItem.length > 1 ? prevItem.content.copy() : prevItem.content
+  let content = prevItem.content.copy()
   // trim itemContent to the correct size.
   if (diffStart > 0) {
     content = content.splice(diffStart)
@@ -341,6 +341,10 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
             const endClock = s.clock + s.len
             while (cClock < endClock) {
               const splicedItem = getItemCleanStart(tr, createID(itemClient, cClock))
+              if (!(splicedItem.content instanceof ContentDeleted)) {
+                cClock += splicedItem.length
+                continue
+              }
               const content = getItemContent(renderer._prevDocStore, itemClient, cClock, splicedItem.length)
               if (content === null) {
                 break
@@ -354,6 +358,9 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll) => {
                 getItemCleanStart(tr, createID(itemClient, cClock + clen))
               }
               splicedItem.content = content
+              if (content instanceof ContentType) {
+                content.type._integrate(tr.doc, splicedItem)
+              }
               if (content.isCountable()) {
                 splicedItem.info |= binary.BIT2
               } else {
