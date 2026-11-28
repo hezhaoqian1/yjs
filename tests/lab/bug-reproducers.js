@@ -5224,6 +5224,176 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-COLLAB-01-COARSE-CONFLICT-FREEZE',
+    title: 'Coarse (parent, parentSub) conflictedAttrs in redoItem freezes undo of uncontested later local attribute writes within captureTimeout (BUG-4)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Synced v0 -> A writes v1 -> B writes vB + deleteAttr (k=undefined) -> A writes uncontested v2
+      // within captureTimeout=500. umA.undo() must delete v2 back to undefined (and redo must restore v2).
+      for (const gc of [true, false]) {
+        const dA = new Y.Doc({ gc })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc })
+        dB.clientID = 2
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 500 })
+        try {
+          mA.setAttr('k', 'v0')
+          umA.stopCapturing()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mA.setAttr('k', 'v1')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mB.setAttr('k', 'vB')
+          mB.deleteAttr('k')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          assertInvariant(!mA.hasAttr('k') && !mB.hasAttr('k'), `BUG-COLLAB-01-COARSE(A:setup:gc=${gc}): expected undefined before v2`)
+
+          mA.setAttr('k', 'v2')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          const undone = umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            undone !== null && !mA.hasAttr('k') && !mB.hasAttr('k'),
+            `BUG-COLLAB-01-COARSE(A:undo:gc=${gc}): uncontested v2 was frozen! res=${String(undone)}, A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+
+          const redone = umA.redo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            redone !== null && mA.getAttr('k') === 'v2' && mB.getAttr('k') === 'v2',
+            `BUG-COLLAB-01-COARSE(A:redo:gc=${gc}): redo failed to restore v2! A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-01-COARSE:A:dA:gc=${gc}` })
+          verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-01-COARSE:A:dB:gc=${gc}` })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B: Synced v0 -> A writes v1 -> B overwrites vB (live) -> A writes v2 within captureTimeout=500.
+      // umA.undo() must restore vB (not v0, not v2) and redo must restore v2.
+      for (const gc of [true, false]) {
+        const dA = new Y.Doc({ gc })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc })
+        dB.clientID = 2
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 500 })
+        try {
+          mA.setAttr('k', 'v0')
+          umA.stopCapturing()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mA.setAttr('k', 'v1')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mB.setAttr('k', 'vB')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          mA.setAttr('k', 'v2')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vB' && mB.getAttr('k') === 'vB',
+            `BUG-COLLAB-01-COARSE(B:undo:gc=${gc}): expected vB, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+
+          umA.redo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'v2' && mB.getAttr('k') === 'v2',
+            `BUG-COLLAB-01-COARSE(B:redo:gc=${gc}): expected v2, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part C: Non-regression — if Peer C (lower clientID) genuinely writes vC concurrently with A's v2
+      // after B's deleteAttr, umA.undo() must still detect the genuine conflict on v2 and NOT wipe k to undefined.
+      {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 3
+        const dC = new Y.Doc({ gc: true })
+        dC.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const mC = dC.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 500 })
+        try {
+          mA.setAttr('k', 'v0')
+          umA.stopCapturing()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mA.setAttr('k', 'v1')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+
+          mB.setAttr('k', 'vB')
+          mB.deleteAttr('k')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dB), 'remote')
+
+          // Concurrent writes on undefined key: A (cid=2) writes v2, C (cid=1) writes vC
+          mA.setAttr('k', 'v2')
+          mC.setAttr('k', 'vC')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dC), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'v2' && mB.getAttr('k') === 'v2' && mC.getAttr('k') === 'v2',
+            `BUG-COLLAB-01-COARSE(C:genuineConflict): concurrent vC was wiped! A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}, C=${String(mC.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+          dC.destroy()
+        }
+      }
+
+      // Part D: Single-client undoContentIds over v1 -> v2 must not freeze v2 via coarse onAttrConflict
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        try {
+          m.setAttr('k', 'v0') // (1,0)
+          const sv0 = Y.encodeStateVector(doc)
+          m.setAttr('k', 'v1') // (1,1)
+          m.setAttr('k', 'v2') // (1,2)
+          const diff = Y.encodeStateAsUpdate(doc, sv0)
+          const cids = Y.createContentIdsFromUpdate(diff)
+          Y.undoContentIds(doc, cids)
+          assertInvariant(
+            !m.hasAttr('k') || m.getAttr('k') === 'v0',
+            `BUG-COLLAB-01-COARSE(D:undoContentIds): v2 was frozen! got k=${String(m.getAttr('k'))}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+    }
   }
 ]
 
