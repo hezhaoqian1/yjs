@@ -7781,6 +7781,243 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-COLLAB-09-REDO-TRACE-ANCHOR',
+    title: 'UndoManager redoItem leftTrace/rightTrace follows redone START clock instead of surviving END/START clock, causing mid-word corruption and index-0/EOF teleportation (COLLAB-09)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: 1-hop leftTrace split causes mid-word corruption ('<p>H!Qello world</p>' instead of '<p>HQello world!</p>')
+      const runPartA = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        const rA = dA.get('r')
+        const rB = dB.get('r')
+        const pA = new Y.Node('p')
+        pA.insert(0, 'Hello world!')
+        rA.push([pA])
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(rA, { captureTimeout: 0 })
+        try {
+          pA.delete(11, 1) // S1: delete '!'
+          rA.delete(0, 1) // S2: delete pA
+          umA.undo() // S2: restore pA'
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          rB.get(0).insert(1, 'Q') // splits redone 'Hello world' into 'H' + 'Q' + 'ello world'
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          umA.undo() // S1: restore '!' after 'd'
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            rA.toString() === '<p>HQello world!</p>' && rB.toString() === '<p>HQello world!</p>',
+            `BUG-COLLAB-09(A:1hopSplit): expected '<p>HQello world!</p>', got A='${rA.toString()}', B='${rB.toString()}'`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-09:A:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-09:A:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B: 2-hop leftTrace teleportation (B1: leading 'H' deleted; B2: trailing 'd' deleted)
+      const runPartB = () => {
+        for (const variant of ['deleteLeading', 'deleteTrailing']) {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 2
+          const rA = dA.get('r')
+          const rB = dB.get('r')
+          const pA = new Y.Node('p')
+          pA.insert(0, 'Hello world!')
+          rA.push([pA])
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(rA, { captureTimeout: 0 })
+          try {
+            pA.delete(11, 1) // S1: delete '!'
+            rA.delete(0, 1) // S2: delete p0
+            umA.undo() // restore p1
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            if (variant === 'deleteLeading') {
+              rB.get(0).delete(0, 1) // delete 'H' -> 'ello world'
+            } else {
+              rB.get(0).delete(10, 1) // delete 'd' -> 'Hello worl'
+            }
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            rA.delete(0, 1) // S3: delete p1
+            umA.undo() // restore p2
+            umA.undo() // S1: restore '!'
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const expected = variant === 'deleteLeading' ? '<p>ello world!</p>' : '<p>Hello worl!</p>'
+            assertInvariant(
+              rA.toString() === expected && rB.toString() === expected,
+              `BUG-COLLAB-09(B:${variant}): expected '${expected}', got A='${rA.toString()}', B='${rB.toString()}'`
+            )
+            verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-09:B:${variant}:dA` })
+            verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-09:B:${variant}:dB` })
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+      }
+
+      // Part C: 1-hop leftTrace merged suffix on restored parent (must split cleanly via getItemCleanEnd)
+      const runPartC = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        const rA = dA.get('r')
+        const rB = dB.get('r')
+        const pA = new Y.Node('p')
+        pA.insert(0, 'Hello world!')
+        rA.push([pA])
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(rA, { captureTimeout: 0 })
+        try {
+          pA.delete(11, 1) // S1: delete '!'
+          rA.delete(0, 1) // S2: delete p0
+          umA.undo() // restore p1 ('Hello world')
+          // Append '??' via untracked local origin so tryMerge merges 'Hello world??' into one Item
+          dA.transact(() => {
+            rA.get(0).insert(11, '??')
+          }, 'untracked')
+          umA.undo() // S1: restore '!' immediately after 'Hello world' and before '??'
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            rA.toString() === '<p>Hello world!??</p>' && rB.toString() === '<p>Hello world!??</p>',
+            `BUG-COLLAB-09(C:mergedSuffix): expected '<p>Hello world!??</p>', got A='${rA.toString()}', B='${rB.toString()}'`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-09:C:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-09:C:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part D: Symmetric rightTrace 2-hop leading deletion (must anchor before surviving 'ello world', not EOF)
+      const runPartD = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        const rA = dA.get('r')
+        const rB = dB.get('r')
+        const pA = new Y.Node('p')
+        pA.insert(0, '!Hello world')
+        rA.push([pA])
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(rA, { captureTimeout: 0 })
+        try {
+          pA.delete(0, 1) // S1: delete '!' at index 0 (left===null, anchored only by right='Hello world')
+          rA.delete(0, 1) // S2: delete p0
+          umA.undo() // restore p1
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          rB.get(0).delete(0, 1) // delete 'H' -> 'ello world'
+          rB.get(0).insert(10, 'ZZ') // 'ello worldZZ'
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          rA.delete(0, 1) // S3: delete p1
+          umA.undo() // restore p2
+          umA.undo() // S1: restore '!' at start before 'ello worldZZ'
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            rA.toString() === '<p>!ello worldZZ</p>' && rB.toString() === '<p>!ello worldZZ</p>',
+            `BUG-COLLAB-09(D:rightTrace2hop): expected '<p>!ello worldZZ</p>', got A='${rA.toString()}', B='${rB.toString()}'`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-09:D:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-09:D:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part E: Nested ContentAny array split + O(1) span jump over large 15,000-char deleted suffix
+      const runPartE = () => {
+        // E1: ContentAny array split
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 2
+          const rA = dA.get('r')
+          const rB = dB.get('r')
+          const arrA = new Y.Node('a')
+          arrA.insert(0, [1, 2, 3, 4, 99])
+          rA.push([arrA])
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(rA, { captureTimeout: 0 })
+          try {
+            arrA.delete(4, 1) // delete 99
+            rA.delete(0, 1) // delete arrA
+            umA.undo() // restore arrA'
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            rB.get(0).insert(1, [77]) // [1, 77, 2, 3, 4]
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            umA.undo() // restore 99 at end
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              JSON.stringify(rA.get(0).toArray()) === '[1,77,2,3,4,99]' &&
+              JSON.stringify(rB.get(0).toArray()) === '[1,77,2,3,4,99]',
+              `BUG-COLLAB-09(E1:arraySplit): expected [1,77,2,3,4,99], got A=${JSON.stringify(rA.get(0).toArray())}`
+            )
+            verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-09:E1:dA' })
+            verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-09:E1:dB' })
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // E2: Large 20,000-char string with 15,000-char deleted suffix (verifying O(1) span jump)
+        {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const r = doc.get('r')
+          const p = new Y.Node('p')
+          p.insert(0, 'a'.repeat(5000) + 'b'.repeat(15000) + '!')
+          r.push([p])
+          const um = new Y.UndoManager(r, { captureTimeout: 0 })
+          try {
+            p.delete(20000, 1) // S1: delete '!'
+            r.delete(0, 1) // S2: delete p0
+            um.undo() // restore p1
+            doc.transact(() => {
+              r.get(0).delete(5000, 15000) // delete trailing 15,000 'b's via untracked origin
+            }, 'remote')
+            r.delete(0, 1) // S3: delete p1
+            um.undo() // restore p2
+            const t0 = performance.now()
+            um.undo() // S1: restore '!' after 5,000 'a's via O(1) span jump
+            const dt = performance.now() - t0
+            const str = r.get(0).toString()
+            assertInvariant(
+              str.length === 5008 && str.endsWith('a!</p>') && dt < 200,
+              `BUG-COLLAB-09(E2:largeSpanJump): len=${str.length}, end='${str.slice(-8)}', dt=${dt.toFixed(1)}ms`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-09:E2' })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 

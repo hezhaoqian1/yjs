@@ -10,7 +10,7 @@ import { Item, ContentType, ContentDeleted } from '../structs/Item.js'
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
 import { isParentOf } from './isParentOf.js'
-import { getItemCleanStart } from './transaction-helpers.js'
+import { getItemCleanStart, getItemCleanEnd } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
 import { YNode, clearSearchMarkers } from '../ynode.js'
 
@@ -1238,6 +1238,73 @@ const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
 }
 
 /**
+ * Trace a list neighbor `startItem` through one or more `.redone` generations to find its
+ * anchor `Item` inside `parentItem` (`parentType`).
+ *
+ * - `fromEnd === true` (resolving `left`): targets the rightmost surviving clock in
+ *   `[0, startItem.length - 1]` and returns an `Item` ending cleanly at that clock via
+ *   `getItemCleanEnd` (so `left.lastId` anchors right after the surviving suffix instead of
+ *   mid-word or past later merged edits).
+ * - `fromEnd === false` (resolving `right`): targets the leftmost surviving clock in
+ *   `[0, startItem.length - 1]` and returns an `Item` starting cleanly at that clock via
+ *   `getItemCleanStart`.
+ * - On dead-end hops (`redone === null` or non-`Item`), jumps by the entire contiguous
+ *   covered span so large deleted runs stay O(hops * runs) instead of O(length).
+ *
+ * @param {Transaction} transaction
+ * @param {Item} startItem
+ * @param {Item | null} parentItem
+ * @param {boolean} fromEnd
+ * @return {Item | null}
+ */
+const traceRedoneNeighborToParent = (transaction, startItem, parentItem, fromEnd) => {
+  if (/** @type {YNode} */ (startItem.parent)._item === parentItem) {
+    return startItem
+  }
+  const baseRedone = startItem.redone
+  if (baseRedone === null) {
+    return null
+  }
+  const store = transaction.doc.store
+  const len = startItem.length
+  let off = fromEnd ? len - 1 : 0
+  while (fromEnd ? off >= 0 : off < len) {
+    let span = fromEnd ? off + 1 : len - off
+    let nextId = off === 0 ? baseRedone : createID(baseRedone.client, baseRedone.clock + off)
+    while (true) {
+      const structs = store.clients.get(nextId.client)
+      if (structs == null || structs.length === 0) {
+        return null
+      }
+      const lastStruct = structs[structs.length - 1]
+      if (nextId.clock < structs[0].id.clock || nextId.clock >= lastStruct.id.clock + lastStruct.length) {
+        return null
+      }
+      const cur = store.get(nextId)
+      const diff = nextId.clock - cur.id.clock
+      span = math.min(span, fromEnd ? diff + 1 : cur.length - diff)
+      if (!cur.isItem) {
+        break
+      }
+      const curItem = /** @type {Item} */ (cur)
+      if (/** @type {YNode} */ (curItem.parent)._item === parentItem) {
+        return fromEnd ? getItemCleanEnd(transaction, store, nextId) : getItemCleanStart(transaction, nextId)
+      }
+      if (curItem.redone === null) {
+        break
+      }
+      nextId = diff === 0 ? curItem.redone : createID(curItem.redone.client, curItem.redone.clock + diff)
+    }
+    if (fromEnd) {
+      off -= span
+    } else {
+      off += span
+    }
+  }
+  return null
+}
+
+/**
  * Redoes the effect of this operation.
  *
  * @param {Transaction} transaction The Yjs instance.
@@ -1313,30 +1380,16 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     right = item
     // find next cloned_redo items
     while (left !== null) {
-      /**
-       * @type {Item|null}
-       */
-      let leftTrace = left
-      // trace redone until parent matches
-      while (leftTrace !== null && /** @type {YNode} */ (leftTrace.parent)._item !== parentItem) {
-        leftTrace = leftTrace.redone === null ? null : getRedoneItem(transaction, leftTrace.redone)
-      }
-      if (leftTrace !== null && /** @type {YNode} */ (leftTrace.parent)._item === parentItem) {
+      const leftTrace = traceRedoneNeighborToParent(transaction, left, parentItem, true)
+      if (leftTrace !== null) {
         left = leftTrace
         break
       }
       left = left.left
     }
     while (right !== null) {
-      /**
-       * @type {Item|null}
-       */
-      let rightTrace = right
-      // trace redone until parent matches
-      while (rightTrace !== null && /** @type {YNode} */ (rightTrace.parent)._item !== parentItem) {
-        rightTrace = rightTrace.redone === null ? null : getRedoneItem(transaction, rightTrace.redone)
-      }
-      if (rightTrace !== null && /** @type {YNode} */ (rightTrace.parent)._item === parentItem) {
+      const rightTrace = traceRedoneNeighborToParent(transaction, right, parentItem, false)
+      if (rightTrace !== null) {
         right = rightTrace
         break
       }
