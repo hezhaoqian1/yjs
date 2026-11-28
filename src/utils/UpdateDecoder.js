@@ -134,7 +134,7 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
       return arr
     }
     case 116:
-      return decoding.readVarUint8Array(decoder)
+      return buffer.copyUint8Array(decoding.readVarUint8Array(decoder))
     default:
       throw error.unexpectedCase()
   }
@@ -426,7 +426,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {Uint8Array}
    */
   readBuf () {
-    return decoding.readVarUint8Array(this.restDecoder)
+    return buffer.copyUint8Array(decoding.readVarUint8Array(this.restDecoder))
   }
 
   /**

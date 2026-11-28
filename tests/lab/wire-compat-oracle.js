@@ -1468,6 +1468,117 @@ const runContentFormatFlyweightOracle = () => {
 }
 
 /**
+ * Suite 6: V1/V2 `UpdateDecoder` `Uint8Array` non-pinning (`UpdateDecoderV2.readBuf`
+ * and `_readSafeAny` case 116). Ensures decoded `ContentBinary` and nested `ContentAny`
+ * binary payloads own compact backing `ArrayBuffer`s instead of pinning multi-MB incoming
+ * update buffers or aliasing caller-mutable bytes.
+ */
+const runDecoderBufferNonPinningOracle = () => {
+  const src = new Y.Doc({ gc: false })
+  src.clientID = 601
+  try {
+    // Seed >80 KB of incompressible text so both V1 and V2 updates are >64 KB
+    const gen = prng.create(20260601)
+    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?'
+    const chunks = []
+    for (let i = 0; i < 82000; i++) {
+      chunks.push(chars[prng.uint32(gen, 0, chars.length - 1)])
+    }
+    src.get('text').insert(0, chunks.join(''))
+
+    const binPayload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    const emptyPayload = new Uint8Array(0)
+    const anyPayload = new Uint8Array([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+    // ContentBinary via map Uint8Array attrs (16B + 0B edge case) + ContentAny direct/nested Uint8Array
+    src.get('arr').insert(0, [binPayload, { nested: anyPayload }])
+    src.get('map').setAttr('rawBin', binPayload)
+    src.get('map').setAttr('emptyBin', emptyPayload)
+    src.get('map').setAttr('wrappedBin', { nested: anyPayload })
+
+    const u1 = Y.encodeStateAsUpdate(src)
+    const u2 = Y.encodeStateAsUpdateV2(src)
+    assertInvariant(u1.byteLength > 65536, `6: expected V1 update >64KB, got ${u1.byteLength}`)
+    assertInvariant(u2.byteLength > 65536, `6: expected V2 update >64KB, got ${u2.byteLength}`)
+
+    // Also test updates delivered as subarrays inside a larger transport buffer
+    /**
+     * @param {Uint8Array} update
+     * @param {boolean} isV2
+     * @param {string} label
+     */
+    const verifyNonPinning = (update, isV2, label) => {
+      const transport = new Uint8Array(update.byteLength + 4096)
+      transport.set(update, 1024)
+      const view = transport.subarray(1024, 1024 + update.byteLength)
+
+      const dst = new Y.Doc({ gc: false })
+      try {
+        if (isV2) {
+          Y.applyUpdateV2(dst, view)
+        } else {
+          Y.applyUpdate(dst, view)
+        }
+        // Overwrite transport buffer to prove decoded Uint8Arrays do not alias caller memory
+        transport.fill(0xff)
+
+        // Verify ContentBinary and ContentAny items directly in StructStore
+        let foundContentBinary = 0
+        let foundEmptyBinary = 0
+        let foundContentAnyBin = 0
+        dst.store.clients.forEach(structs => {
+          for (let i = 0; i < structs.length; i++) {
+            const s = structs[i]
+            if (!(s instanceof Y.Item)) continue
+            if (s.content instanceof Y.ContentBinary) {
+              const b = s.content.content
+              if (b.byteLength === 0) {
+                foundEmptyBinary++
+                assertInvariant(b.buffer !== transport.buffer, `${label}: empty ContentBinary pinned transport ArrayBuffer`)
+                assertInvariant(b.buffer.byteLength === 0, `${label}: empty ContentBinary buffer.byteLength=${b.buffer.byteLength}`)
+              } else {
+                foundContentBinary++
+                assertInvariant(equalBytes(b, binPayload), `${label}: ContentBinary bytes corrupted after transport wipe`)
+                assertInvariant(b.buffer !== transport.buffer, `${label}: ContentBinary pinned transport ArrayBuffer`)
+                assertInvariant(b.buffer.byteLength <= b.byteLength + 64, `${label}: ContentBinary buffer.byteLength=${b.buffer.byteLength} > ${b.byteLength + 64}`)
+              }
+            } else if (s.content instanceof Y.ContentAny) {
+              for (let j = 0; j < s.content.arr.length; j++) {
+                const elem = s.content.arr[j]
+                if (elem instanceof Uint8Array) {
+                  foundContentAnyBin++
+                  assertInvariant(equalBytes(elem, binPayload), `${label}: ContentAny direct Uint8Array corrupted after transport wipe`)
+                  assertInvariant(elem.buffer !== transport.buffer, `${label}: ContentAny direct Uint8Array pinned transport ArrayBuffer`)
+                  assertInvariant(elem.buffer.byteLength <= elem.byteLength + 64, `${label}: ContentAny direct buffer.byteLength=${elem.buffer.byteLength} > ${elem.byteLength + 64}`)
+                } else if (elem != null && typeof elem === 'object' && elem.nested instanceof Uint8Array) {
+                  const b = elem.nested
+                  foundContentAnyBin++
+                  assertInvariant(equalBytes(b, anyPayload), `${label}: ContentAny nested Uint8Array corrupted after transport wipe`)
+                  assertInvariant(b.buffer !== transport.buffer, `${label}: ContentAny nested Uint8Array pinned transport ArrayBuffer`)
+                  assertInvariant(b.buffer.byteLength <= b.byteLength + 64, `${label}: ContentAny buffer.byteLength=${b.buffer.byteLength} > ${b.byteLength + 64}`)
+                }
+              }
+            }
+          }
+        })
+        assertInvariant(foundContentBinary >= 1, `${label}: expected >=1 non-empty ContentBinary item, got ${foundContentBinary}`)
+        assertInvariant(foundEmptyBinary >= 1, `${label}: expected >=1 empty ContentBinary item, got ${foundEmptyBinary}`)
+        assertInvariant(foundContentAnyBin >= 3, `${label}: expected >=3 ContentAny Uint8Arrays, got ${foundContentAnyBin}`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dst), u1), `${label}: V1 roundtrip bytes drifted`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dst), u2), `${label}: V2 roundtrip bytes drifted`)
+        verifyDocInvariants(dst, { expectNoPending: true, label })
+      } finally {
+        dst.destroy()
+      }
+    }
+
+    verifyNonPinning(u1, false, '6a-v1-non-pinning')
+    verifyNonPinning(u2, true, '6a-v2-non-pinning')
+  } finally {
+    src.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -1503,7 +1614,8 @@ if (isMain) {
     { name: 'direct-api-vs-applyDelta-wire-equiv', fn: () => runDirectVsApplyDeltaOracle(args.seed, digests) },
     { name: 'contentAny-cow-merge-and-aliasing', fn: () => runContentAnyCowOracle(args.seed, digests) },
     { name: 'v1-v2-wire-bijection-and-merge-diff', fn: () => runWireBijectionOracle(args.seed, digests) },
-    { name: 'contentFormat-flyweight-safety-bounds', fn: () => runContentFormatFlyweightOracle() }
+    { name: 'contentFormat-flyweight-safety-bounds', fn: () => runContentFormatFlyweightOracle() },
+    { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
