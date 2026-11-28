@@ -6404,6 +6404,322 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER',
+    title: 'Split _activeTx vs _nestedTxOps ignores um.clear() in observe on top-level undo/redo and reverses stack-item-popped order on reentrant undo/redo (BUG-6)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A (BUG-6a): um.clear() called inside observe during top-level vs nested um.undo() and um.redo()
+      for (const nested of [false, true]) {
+        for (const op of ['undo', 'redo']) {
+          const doc = new Y.Doc({ gc: false })
+          const t = doc.get('t')
+          const um = new Y.UndoManager(t, { captureTimeout: 0 })
+          try {
+            t.insert(0, 'hello')
+            if (op === 'redo') {
+              um.undo()
+            }
+            let clearedEvents = 0
+            let armed = true
+            um.on('stack-cleared', () => { clearedEvents++ })
+            t.observe(() => {
+              if (armed) {
+                armed = false
+                um.clear()
+              }
+            })
+            if (nested) {
+              doc.transact(() => { op === 'undo' ? um.undo() : um.redo() })
+            } else {
+              op === 'undo' ? um.undo() : um.redo()
+            }
+            assertInvariant(
+              um.undoStack.length === 0 && um.redoStack.length === 0 && clearedEvents === 1,
+              `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(A:nested=${nested}:op=${op}): expected empty stacks & 1 stack-cleared, got undo=${um.undoStack.length}, redo=${um.redoStack.length}, cleared=${clearedEvents}`
+            )
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part B1 (BUG-6b): Reentrant um.undo() inside observe must emit stack-item-popped in chronological order ['S2', 'S1']
+      {
+        const doc = new Y.Doc({ gc: false })
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          let labelIdx = 1
+          um.on('stack-item-added', e => {
+            if (e.type === 'undo') {
+              e.stackItem.meta.set('id', `S${labelIdx++}`)
+            }
+          })
+          t.insert(0, 'a') // S1
+          t.insert(1, 'b') // S2
+          /** @type {Array<string>} */
+          const popped = []
+          um.on('stack-item-popped', e => {
+            popped.push(String(e.stackItem.meta.get('id')))
+          })
+          let triggered = false
+          t.observe(() => {
+            if (!triggered) {
+              triggered = true
+              um.undo()
+            }
+          })
+          um.undo()
+          assertInvariant(
+            t.toString() === '' && JSON.stringify(popped) === JSON.stringify(['S2', 'S1']),
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(B1:observeUndo): expected popped=['S2','S1'], got text=${JSON.stringify(t.toString())}, popped=${JSON.stringify(popped)}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B2 (BUG-6b): Reentrant um.redo() inside stack-item-added must emit ['added:redo', 'popped:undo', 'added:undo', 'popped:redo']
+      {
+        const doc = new Y.Doc({ gc: false })
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          t.insert(0, 'a')
+          /** @type {Array<string>} */
+          const events = []
+          let didRedo = false
+          um.on('stack-item-added', e => {
+            events.push(`added:${e.type}`)
+            if (e.type === 'redo' && !didRedo) {
+              didRedo = true
+              um.redo()
+            }
+          })
+          um.on('stack-item-popped', e => {
+            events.push(`popped:${e.type}`)
+          })
+          um.undo()
+          assertInvariant(
+            t.toString() === 'a' &&
+            JSON.stringify(events) === JSON.stringify(['added:redo', 'popped:undo', 'added:undo', 'popped:redo']),
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(B2:addedRedo): unexpected order ${JSON.stringify(events)}, text=${JSON.stringify(t.toString())}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part C: Multi-op nested undo where first stack-item-popped throws must still emit second stack-item-popped
+      {
+        const doc = new Y.Doc({ gc: false })
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          let labelIdx = 1
+          um.on('stack-item-added', e => {
+            if (e.type === 'undo') {
+              e.stackItem.meta.set('id', `S${labelIdx++}`)
+            }
+          })
+          t.insert(0, 'a') // S1
+          t.insert(1, 'b') // S2
+          /** @type {Array<string>} */
+          const popped = []
+          um.on('stack-item-popped', e => {
+            const id = String(e.stackItem.meta.get('id'))
+            popped.push(id)
+            if (id === 'S2') {
+              throw new Error('boom-popped')
+            }
+          })
+          let caught = null
+          try {
+            doc.transact(() => {
+              um.undo()
+              um.undo()
+            })
+          } catch (err) {
+            caught = err
+          }
+          assertInvariant(
+            caught instanceof Error && caught.message === 'boom-popped' &&
+            JSON.stringify(popped) === JSON.stringify(['S2', 'S1']) &&
+            !um.undoing && !um.redoing && um.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(C:multiOpThrow): popped=${JSON.stringify(popped)}, caught=${String(caught)}, undoing=${um.undoing}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part D (P1 #1 regression): observe() must always see the exact (undoing, redoing, currStackItem)
+      // for the active transaction across reentrant stack-item-popped -> um.redo(), observe -> um.undo(),
+      // stack-item-added -> um.redo(), side-effect edits inside observe/stack-item-popped, and nested doc.transact(() => um.undo())
+      {
+        // D1: top-level um.undo() -> stack-item-popped calls um.redo()
+        const doc = new Y.Doc({ gc: false })
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          t.insert(0, 'a')
+          const s1 = um.undoStack[0]
+          /** @type {Array<{ undoing: boolean, redoing: boolean, curr: Y.UndoManager['currStackItem'] }>} */
+          const seen = []
+          t.observe(() => {
+            seen.push({ undoing: um.undoing, redoing: um.redoing, curr: um.currStackItem })
+          })
+          /** @type {Y.UndoManager['currStackItem']} */
+          let r1 = null
+          um.on('stack-item-added', e => {
+            if (e.type === 'redo') r1 = e.stackItem
+          })
+          let didRedo = false
+          um.on('stack-item-popped', e => {
+            if (!didRedo && e.type === 'undo') {
+              didRedo = true
+              um.redo()
+            }
+          })
+          um.undo()
+          assertInvariant(
+            seen.length === 2 &&
+            seen[0].undoing === true && seen[0].redoing === false && seen[0].curr === s1 &&
+            seen[1].undoing === false && seen[1].redoing === true && seen[1].curr === r1 &&
+            !um.undoing && !um.redoing && um.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(D1:poppedRedo): wrong observe flags ${JSON.stringify(seen.map(s => [s.undoing, s.redoing, s.curr === s1 ? 'S1' : s.curr === r1 ? 'R1' : String(s.curr)]))}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+
+        // D2: reentrant observe -> um.undo(), stack-item-added -> um.redo(), side-effect edit in stack-item-popped, and nested doc.transact(() => um.undo())
+        const doc2 = new Y.Doc({ gc: false })
+        const t2 = doc2.get('t')
+        const um2 = new Y.UndoManager(t2, { captureTimeout: 0 })
+        try {
+          t2.insert(0, 'a')
+          const s1 = um2.undoStack[0]
+          t2.insert(1, 'b')
+          const s2 = um2.undoStack[1]
+          /** @type {Array<string>} */
+          const obsLog = []
+          let armedObsUndo = true
+          let armedPoppedEdit = true
+          t2.observe(() => {
+            const label = `${um2.undoing ? 'U' : ''}${um2.redoing ? 'R' : ''}:${um2.currStackItem === s2 ? 'S2' : um2.currStackItem === s1 ? 'S1' : um2.currStackItem === null ? 'null' : 'other'}`
+            obsLog.push(label)
+            if (armedObsUndo) {
+              armedObsUndo = false
+              um2.undo()
+            }
+          })
+          um2.on('stack-item-popped', e => {
+            if (armedPoppedEdit && e.stackItem === s1) {
+              armedPoppedEdit = false
+              t2.insert(0, 'Z')
+            }
+          })
+          um2.undo()
+          assertInvariant(
+            JSON.stringify(obsLog) === JSON.stringify(['U:S2', 'U:S1', ':null']) &&
+            t2.toString() === 'Z' && !um2.undoing && !um2.redoing && um2.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(D2:reentrantFlags): expected ['U:S2','U:S1',':null'], got ${JSON.stringify(obsLog)}`
+          )
+
+          // Nested doc.transact(() => um.undo()) must also show undoing===true and currStackItem===sZ inside observe
+          const sZ = um2.undoStack[um2.undoStack.length - 1]
+          let nestedSawExact = false
+          const nestedObs = () => {
+            nestedSawExact = um2.undoing === true && um2.redoing === false && um2.currStackItem === sZ
+          }
+          t2.observe(nestedObs)
+          doc2.transact(() => { um2.undo() })
+          t2.unobserve(nestedObs)
+          assertInvariant(
+            nestedSawExact && t2.toString() === '' &&
+            !um2.undoing && !um2.redoing && um2.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(D2:nestedObserve): nestedSawExact=${nestedSawExact}`
+          )
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+      }
+
+      // Part E (P1 #2 regression): throwing inside stack-item-added during um.undo() must still emit
+      // stack-item-popped, propagate the original error, and restore undoing/redoing/currStackItem cleanly.
+      {
+        const doc = new Y.Doc({ gc: false })
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          t.insert(0, 'hello')
+          let poppedCount = 0
+          um.on('stack-item-added', e => {
+            if (e.type === 'redo') {
+              throw new Error('boom-added')
+            }
+          })
+          um.on('stack-item-popped', () => {
+            poppedCount++
+          })
+          let caught = null
+          try {
+            um.undo()
+          } catch (err) {
+            caught = err
+          }
+          assertInvariant(
+            caught instanceof Error && caught.message === 'boom-added' &&
+            poppedCount === 1 &&
+            !um.undoing && !um.redoing && um.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(E:addedThrow): poppedCount=${poppedCount}, caught=${String(caught)}, undoing=${um.undoing}`
+          )
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+
+        // E2: captureTransaction throwing during nested doc.transact(() => um.undo()) must NOT latch undoing=true
+        const docCap = new Y.Doc({ gc: false })
+        const tCap = docCap.get('t')
+        let throwCap = false
+        const umCap = new Y.UndoManager(tCap, {
+          captureTimeout: 0,
+          captureTransaction: () => {
+            if (throwCap) throw new Error('boom-capture')
+            return true
+          }
+        })
+        try {
+          tCap.insert(0, 'hello')
+          throwCap = true
+          let capCaught = null
+          try {
+            docCap.transact(() => { umCap.undo() })
+          } catch (err) {
+            capCaught = err
+          }
+          throwCap = false
+          assertInvariant(
+            capCaught instanceof Error && capCaught.message === 'boom-capture' &&
+            !umCap.undoing && !umCap.redoing && umCap.currStackItem === null,
+            `BUG-UM-TOPLEVEL-CLEAR-AND-POP-ORDER(E2:captureThrow): latched flags! undoing=${umCap.undoing}, curr=${String(umCap.currStackItem)}`
+          )
+        } finally {
+          umCap.destroy()
+          docCap.destroy()
+        }
+      }
+    }
   }
 ]
 
