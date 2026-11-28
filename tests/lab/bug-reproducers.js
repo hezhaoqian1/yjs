@@ -7239,6 +7239,286 @@ export const REPRODUCERS = [
       runPartF()
       runPartG()
     }
+  },
+  {
+    id: 'BUG-COLLAB-11-REDO-DELETEFILTER',
+    title: 'UndoManager redoItem overwrites live map head via Item.integrate without consulting deleteFilter (COLLAB-11)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Collaborative ignoreRemoteAttributeChanges:true + owner-based deleteFilter
+      // Peer A's undo must NOT overwrite Peer B's protected attribute, calling deleteFilter exactly once.
+      const runPartA = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        mA.setAttr('k', 'v0')
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        let filterCalls = 0
+        const umA = new Y.UndoManager(mA, {
+          captureTimeout: 0,
+          ignoreRemoteAttributeChanges: true,
+          deleteFilter: item => {
+            filterCalls++
+            return item.id.client === dA.clientID
+          }
+        })
+        try {
+          mA.setAttr('k', 'vA')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          mB.setAttr('k', 'vB_protected')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vB_protected' && mB.getAttr('k') === 'vB_protected' && filterCalls === 1,
+            `BUG-COLLAB-11(A): deleteFilter bypassed on remote map head! kA=${String(mA.getAttr('k'))}, kB=${String(mB.getAttr('k'))}, filterCalls=${filterCalls}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-11:A:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-11:A:dB' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B: Default ignoreRemoteAttributeChanges:false with deleteFilter
+      // B1: blocks overwrite with filterCalls===1 and falls through to earlier undoable step
+      // B2: deleteAttr + deleteFilter:()=>false still restores deleted attr with filterCalls===0
+      // B3: stateful non-idempotent deleteFilter (false on call 1, true on call 2) must only be called once
+      const runPartB = () => {
+        // B1
+        {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const m = doc.get('m')
+          m.setAttr('k', 'v0')
+          let kFilterCalls = 0
+          const um = new Y.UndoManager(m, {
+            captureTimeout: 0,
+            deleteFilter: item => {
+              if (item.parentSub === 'k') {
+                kFilterCalls++
+                return false
+              }
+              return true
+            }
+          })
+          try {
+            m.setAttr('other', 'ok') // S0
+            m.setAttr('k', 'v1') // S1: overwrites v0
+            um.undo() // S1 blocked on 'k', must fall through to undo S0 ('other')
+            assertInvariant(
+              m.getAttr('k') === 'v1' && !m.hasAttr('other') && kFilterCalls === 1,
+              `BUG-COLLAB-11(B1): expected k='v1', other=undefined, kFilterCalls=1; got k=${String(m.getAttr('k'))}, other=${String(m.getAttr('other'))}, calls=${kFilterCalls}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:B1' })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // B2: undoing deleteAttr does not delete any live head, so deleteFilter:()=>false must allow restore
+        {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const m = doc.get('m')
+          m.setAttr('k', 'v0')
+          let calls = 0
+          const um = new Y.UndoManager(m, {
+            captureTimeout: 0,
+            deleteFilter: () => {
+              calls++
+              return false
+            }
+          })
+          try {
+            m.deleteAttr('k')
+            um.undo()
+            assertInvariant(
+              m.getAttr('k') === 'v0' && calls === 0,
+              `BUG-COLLAB-11(B2:deleteAttrRestore): expected 'v0' with 0 deleteFilter calls, got k=${String(m.getAttr('k'))}, calls=${calls}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:B2' })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // B3: stateful deleteFilter returning false on 1st call and true on 2nd must NOT be called twice
+        {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const m = doc.get('m')
+          m.setAttr('k', 'v0')
+          let calls = 0
+          const um = new Y.UndoManager(m, {
+            captureTimeout: 0,
+            deleteFilter: () => {
+              calls++
+              return calls > 1
+            }
+          })
+          try {
+            m.setAttr('k', 'v1')
+            um.undo()
+            assertInvariant(
+              m.getAttr('k') === 'v1' && calls === 1,
+              `BUG-COLLAB-11(B3:statefulFilter): deleteFilter called ${calls} times (expected 1), k=${String(m.getAttr('k'))}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:B3' })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part C: redo() must also respect deleteFilter when overwriting live map head restored by undo()
+      const runPartC = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        m.setAttr('k', 'v0')
+        let protectV0 = false
+        let redoFilterCalls = 0
+        const um = new Y.UndoManager(m, {
+          captureTimeout: 0,
+          deleteFilter: item => {
+            if (!protectV0) return true
+            redoFilterCalls++
+            return !(item.content instanceof Y.ContentAny && item.content.arr[0] === 'v0')
+          }
+        })
+        try {
+          m.setAttr('k', 'v1')
+          um.undo() // restores v0 -> v0'
+          assertInvariant(m.getAttr('k') === 'v0', 'BUG-COLLAB-11(C:setup): expected v0')
+          protectV0 = true
+          um.redo() // must NOT overwrite protected v0'
+          assertInvariant(
+            m.getAttr('k') === 'v0' && redoFilterCalls === 1,
+            `BUG-COLLAB-11(C:redo): expected protected 'v0' with calls=1, got k=${String(m.getAttr('k'))}, calls=${redoFilterCalls}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:C' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part D: Nested ContentType map attribute with deleted children in itemsToRedo
+      // Rejecting box1 via deleteFilter must protect box1, skip box0 & box0's children, and call deleteFilter(box1) only once
+      const runPartD = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const root = doc.get('r')
+        const box0 = new Y.Node('box')
+        box0.insert(0, 'old-text')
+        root.setAttr('box', box0)
+        const box1 = new Y.Node('box')
+        box1.insert(0, 'protected-text')
+        let box1FilterCalls = 0
+        const um = new Y.UndoManager(root, {
+          captureTimeout: 0,
+          deleteFilter: item => {
+            if (item.content instanceof Y.ContentType && item.content.type === box1) {
+              box1FilterCalls++
+              return false
+            }
+            return true
+          }
+        })
+        try {
+          root.setAttr('box', box1) // deletes box0 and 'old-text'
+          um.undo()
+          const currentBox = root.getAttr('box')
+          assertInvariant(
+            currentBox === box1 && box1FilterCalls === 1,
+            `BUG-COLLAB-11(D:nestedContentType): expected box1 protected with calls=1, got same=${currentBox === box1}, calls=${box1FilterCalls}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:D' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part E: deleteFilter throwing inside redoItem map overwrite must leave item.redone=null and clean UM flags
+      const runPartE = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        m.setAttr('k', 'v0') // (1,0)
+        const um = new Y.UndoManager(m, {
+          captureTimeout: 0,
+          deleteFilter: () => {
+            throw new Error('boom-map-deleteFilter')
+          }
+        })
+        try {
+          m.setAttr('k', 'v1') // (1,1)
+          let caught = null
+          try {
+            um.undo()
+          } catch (err) {
+            caught = err
+          }
+          const v0Struct = doc.store.get(Y.createID(1, 0))
+          assertInvariant(
+            caught instanceof Error && caught.message === 'boom-map-deleteFilter' &&
+            m.getAttr('k') === 'v1' &&
+            v0Struct instanceof Y.Item && v0Struct.redone === null &&
+            !um.undoing && !um.redoing && um.currStackItem === null,
+            `BUG-COLLAB-11(E:throw): dirty state after deleteFilter throw! k=${String(m.getAttr('k'))}, redone=${String(v0Struct instanceof Y.Item ? v0Struct.redone : 'n/a')}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:E' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part F: undoContentIds with custom deleteFilter must also protect live map head
+      const runPartF = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        m.setAttr('k', 'v0')
+        const sv = Y.encodeStateVector(doc)
+        m.setAttr('k', 'v1')
+        const diff = Y.encodeStateAsUpdate(doc, sv)
+        let calls = 0
+        try {
+          Y.undoContentIds(doc, Y.createContentIdsFromUpdate(diff), {
+            deleteFilter: () => {
+              calls++
+              return false
+            }
+          })
+          assertInvariant(
+            m.getAttr('k') === 'v1' && calls === 1,
+            `BUG-COLLAB-11(F:undoContentIds): expected 'v1' with calls=1, got k=${String(m.getAttr('k'))}, calls=${calls}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-11:F' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+      runPartF()
+    }
   }
 ]
 

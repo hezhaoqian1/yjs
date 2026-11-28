@@ -518,9 +518,19 @@ const popStackItem = (undoManager, stack, eventType) => {
               redoIds.add(struct.id.client, struct.id.clock, struct.length)
             }
           })
+          /**
+           * Live map head `Item`s rejected by `undoManager.deleteFilter` during `redoItem` so
+           * recursive parent redos and the subsequent `itemsToDelete` loop do not invoke
+           * `deleteFilter` a second time or delete a rejected item. Kept separate from
+           * `conflictedItems` because a `COLLAB-01`-conflicted head may still be replaced by
+           * an earlier local value in `redoItem` (only bare deletion to `undefined` is vetoed).
+           *
+           * @type {{ set: Set<Item>|null }}
+           */
+          const filteredDeleteItems = { set: null }
           let mergeLenBefore = transaction._mergeStructs.length
           itemsToRedo.forEach(struct => {
-            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes) !== null || performedChange
+            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems) !== null || performedChange
           })
           // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
           // right-halves too so no deleted range in `redoIds` is silently dropped.
@@ -540,7 +550,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               break
             }
             for (let i = 0; i < splitRedos.length; i++) {
-              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes) !== null || performedChange
+              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems) !== null || performedChange
             }
           }
           /**
@@ -561,6 +571,7 @@ const popStackItem = (undoManager, stack, eventType) => {
             if (
               !item.deleted &&
               !(conflictedItems.set !== null && conflictedItems.set.has(item)) &&
+              !(filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item)) &&
               undoManager.deleteFilter(item)
             ) {
               item.delete(transaction)
@@ -1232,12 +1243,13 @@ const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
  * @param {boolean} ignoreRemoteAttributeChanges
  * @param {import('../utils/UndoManager.js').UndoManager} um
  * @param {IdSet | null} [stackItemDeletes]
+ * @param {{ set: Set<Item>|null } | null} [filteredDeleteItems]
  *
  * @return {Item|null}
  *
  * @private
  */
-export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes = null) => {
+export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes = null, filteredDeleteItems = null) => {
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
@@ -1268,7 +1280,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
     if (parentItem.deleted === true) {
       // try to undo parent if it will be undone anyway
-      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes) === null) {
+      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes, filteredDeleteItems) === null) {
         return null
       }
       while (parentItem.redone !== null) {
@@ -1372,6 +1384,23 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
       }
     } else {
       left = parentType._map.get(item.parentSub) || null
+    }
+    // Integrating a map attribute at the head (`right === null`) unconditionally calls
+    // `left.delete(transaction)` in `Item.integrate`; consult `um.deleteFilter(left)` first
+    // so protected live map heads cannot be silently overwritten and deleted.
+    if (left !== null && !left.deleted) {
+      if (
+        (filteredDeleteItems !== null && filteredDeleteItems.set !== null && filteredDeleteItems.set.has(left)) ||
+        !um.deleteFilter(left)
+      ) {
+        if (filteredDeleteItems !== null) {
+          if (filteredDeleteItems.set === null) {
+            filteredDeleteItems.set = new Set()
+          }
+          filteredDeleteItems.set.add(left)
+        }
+        return null
+      }
     }
   }
   const nextClock = store.getClock(ownClientID)
