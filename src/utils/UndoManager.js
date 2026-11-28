@@ -8,7 +8,7 @@ import { createIdSet, mergeIdSets, iterateStructsByIdSet, diffIdSet } from './id
 import { Item, ContentType } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
-import { createID, compareIDs } from './ID.js'
+import { createID } from './ID.js'
 import { isParentOf } from './isParentOf.js'
 import { getItemCleanStart } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
@@ -116,20 +116,65 @@ const followRedoneRange = (store, id, maxLen) => {
 }
 
 /**
+ * Check whether any clock `c` in `[startClock, originClock]` recorded in `conflictedMapHeads`
+ * is causally connected to `originClock` through contiguous intra-`stackItem` overwrites
+ * (`[c, originClock]` covered by both `stackItem.inserts` and `stackItem.deletes`).
+ *
+ * @param {IdSet | null} conflictedMapHeads
+ * @param {StackItem} stackItem
+ * @param {number} client
+ * @param {number} startClock
+ * @param {number} originClock
+ * @return {boolean}
+ */
+const hasConflictedOriginSuffix = (conflictedMapHeads, stackItem, client, startClock, originClock) => {
+  if (conflictedMapHeads === null || conflictedMapHeads.isEmpty()) {
+    return false
+  }
+  const span = originClock - startClock + 1
+  if (!conflictedMapHeads.intersects(client, startClock, span)) {
+    return false
+  }
+  const slices = conflictedMapHeads.slice(client, startClock, span)
+  for (let i = slices.length - 1; i >= 0; i--) {
+    const s = slices[i]
+    if (s.exists) {
+      const c = s.clock + s.len - 1
+      if (stackItem.inserts.covers(client, c, originClock - c + 1) && stackItem.deletes.covers(client, c, originClock - c + 1)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
  * Check whether a concurrent sibling from outside `stackItem` was integrated
  * between `item.origin` and map `item` via YATA LWW. When `origin` itself was both
  * created and deleted inside the same `stackItem` (e.g., `vA1 -> vA2` within one
- * transaction or `captureTimeout`), continue tracing past `cur.origin`.
+ * transaction or `captureTimeout`), continue tracing past `cur.origin`. Also honors
+ * `conflictedMapHeads` recorded when an untracked/remote LWW sibling arrived against
+ * this head (or an overwritten intra-`stackItem` origin).
  *
  * @param {Item} item
  * @param {StackItem} stackItem
+ * @param {IdSet | null} [conflictedMapHeads]
  * @return {boolean}
  */
-const hasConcurrentMapSibling = (item, stackItem) => {
+const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => {
+  if (conflictedMapHeads !== null && !conflictedMapHeads.isEmpty() && conflictedMapHeads.intersects(item.id.client, item.id.clock, item.length)) {
+    return true
+  }
   let origin = item.origin
   let cur = item.left
   while (cur !== null) {
-    if (compareIDs(origin, cur.lastId)) {
+    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
+      if (origin.clock < cur.id.clock + cur.length - 1 && !stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
+        return true
+      }
+      if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur.id.client, cur.id.clock, origin.clock)) {
+        return true
+      }
       if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
         origin = cur.origin
         cur = cur.left
@@ -140,14 +185,6 @@ const hasConcurrentMapSibling = (item, stackItem) => {
     if (!stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
       return true
     }
-    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
-      if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
-        origin = cur.origin
-        cur = cur.left
-        continue
-      }
-      return false
-    }
     cur = cur.left
   }
   return false
@@ -156,14 +193,15 @@ const hasConcurrentMapSibling = (item, stackItem) => {
 /**
  * Walk every `Item` hop along a `redone` chain starting at `id` and check whether any hop
  * (initial, intermediate, or final) has a concurrent remote map sibling integrated between
- * its `origin` and itself.
+ * its `origin` and itself, or was recorded in `conflictedMapHeads`.
  *
  * @param {StructStore} store
  * @param {ID} id
  * @param {StackItem} stackItem
+ * @param {IdSet | null} [conflictedMapHeads]
  * @return {boolean}
  */
-const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem) => {
+const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem, conflictedMapHeads = null) => {
   /**
    * @type {ID|null}
    */
@@ -178,13 +216,75 @@ const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem) => {
       break
     }
     const item = /** @type {Item} */ (struct)
-    if (item.parentSub !== null && hasConcurrentMapSibling(item, stackItem)) {
+    if (item.parentSub !== null && hasConcurrentMapSibling(item, stackItem, conflictedMapHeads)) {
       return true
     }
     diff = nextID.clock - item.id.clock
     nextID = item.redone
   }
   return false
+}
+
+/**
+ * When an untracked/remote transaction integrates a map attribute item that loses YATA LWW
+ * to an existing map head `head` (sitting between `head`'s deleted same-client origin chain
+ * and `head`), record `head`'s ID range in `um._conflictedMapHeads`. Distinguishes true
+ * concurrent offline LWW conflicts across deleted local origins (both redo and non-redo)
+ * from causally prior synced history without false-positiving on subsequent clean edits.
+ *
+ * @param {UndoManager} um
+ * @param {Transaction} transaction
+ */
+const recordConcurrentMapConflicts = (um, transaction) => {
+  if (transaction.insertSet.isEmpty() || transaction.changed.size === 0 || (um.undoStack.length === 0 && um.redoStack.length === 0)) {
+    return
+  }
+  if (!um.scope.some(type => type === transaction.doc || transaction.changedParentTypes.has(/** @type {YNode} */ (type)))) {
+    return
+  }
+  const insertSet = transaction.insertSet
+  transaction.changed.forEach((subs, parent) => {
+    if (parent._map.size === 0) {
+      return
+    }
+    subs.forEach(sub => {
+      if (sub === null) {
+        return
+      }
+      const head = parent._map.get(sub)
+      if (head === undefined || insertSet.hasId(head.id)) {
+        return
+      }
+      if (!um.scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), head))) {
+        return
+      }
+      const headClient = head.id.client
+      let origin = head.origin
+      let cur = head.left
+      while (cur !== null) {
+        if (insertSet.intersects(cur.id.client, cur.id.clock, cur.length)) {
+          /** @type {Item | null} */
+          let w = head
+          while (w !== null && w !== cur) {
+            if (w.id.client === headClient) {
+              um._conflictedMapHeads.add(w.id.client, w.id.clock, w.length)
+            }
+            w = w.left
+          }
+          return
+        }
+        if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
+          if (cur.deleted && cur.id.client === headClient) {
+            origin = cur.origin
+            cur = cur.left
+            continue
+          }
+          return
+        }
+        cur = cur.left
+      }
+    })
+  })
 }
 
 /**
@@ -257,6 +357,9 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
         for (let i = 0; i < pendingEntries.length; i++) {
           pendingEntries[i].clearRedo = true
         }
+      }
+      if (um.undoStack.length === 0 && um.redoStack.length === 0 && (pendingEntries.length === 0 || (clearUndoStack && clearRedoStack))) {
+        um._conflictedMapHeads = createIdSet()
       }
       rekeepDocUndoManagers(tr, um.doc)
     }, clearOrigin)
@@ -355,7 +458,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                   const { item, diff, len } = followRedoneRange(store, hopStartId, origLen - offset)
                   if (item.isItem && !item.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), /** @type {Item} */ (item)))) {
                     const liveItem = /** @type {Item} */ (item)
-                    if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, hopStartId, stackItem)) {
+                    if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, hopStartId, stackItem, undoManager._conflictedMapHeads)) {
                       markConflictedItem(liveItem)
                     } else {
                       deleteIds.add(liveItem.id.client, liveItem.id.clock + diff, len)
@@ -364,7 +467,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                   offset += len
                 }
               } else if (!struct.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))) {
-                if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem)) {
+                if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem, undoManager._conflictedMapHeads)) {
                   markConflictedItem(struct)
                 } else {
                   deleteIds.add(struct.id.client, struct.id.clock, struct.length)
@@ -584,6 +687,14 @@ export class UndoManager extends ObservableV2 {
      * @type {Transaction|null}
      */
     this._activeTx = null
+    /**
+     * IDs of map head `Item`s that defeated a concurrent untracked/remote sibling via YATA LWW
+     * while tracked by this `UndoManager` (handles deleted local origin chains without false
+     * positives on causally prior synced history).
+     *
+     * @type {IdSet}
+     */
+    this._conflictedMapHeads = createIdSet()
     this.lastChange = 0
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
@@ -602,6 +713,7 @@ export class UndoManager extends ObservableV2 {
         this.scope.some(type => transaction.changedParentTypes.has(/** @type {YNode} */ (type)) || (type === this.doc && transaction.changedParentTypes.size > 0)) &&
         (nestedOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor)))
       if (!shouldCapture && nestedOps === undefined) {
+        recordConcurrentMapConflicts(this, transaction)
         return
       }
       const prevUndoing = this.undoing
@@ -827,6 +939,7 @@ export class UndoManager extends ObservableV2 {
       this.undoStack = []
       this.redoStack = []
     }
+    this._conflictedMapHeads = createIdSet()
     super.destroy()
   }
 }

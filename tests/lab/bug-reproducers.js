@@ -5394,6 +5394,463 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-COLLAB-01-DELETED-ORIGIN-CHAINS',
+    title: 'hasConcurrentMapSibling misses concurrent remote LWW writes across deleted local origin chains (redo & non-redo) without false-positiving on synced history (BUG-5)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: All 6 offline deleted-origin sequences (redo AND non-redo) must detect concurrent remote 'vB'
+      // and never wipe 'k' to undefined on umA.undo().
+      const seqModes = ['undo-redo', 'undo-set', 'del-set', 'double-del-set', 'existing-v0-del-set', 'post-sync-merge']
+      for (const gc of [true, false]) {
+        for (const captureTimeout of [0, 500]) {
+          for (const mode of seqModes) {
+            if (mode === 'post-sync-merge' && captureTimeout === 0) continue
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 2
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 1
+            const mA = dA.get('m')
+            const mB = dB.get('m')
+            if (mode === 'existing-v0-del-set') {
+              mB.setAttr('k', 'v0')
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            }
+            const umA = new Y.UndoManager(mA, { captureTimeout })
+            try {
+              let expectedVal = 'vA2'
+              if (mode === 'undo-redo') {
+                mA.setAttr('k', 'vA1')
+                umA.undo()
+                umA.redo()
+                expectedVal = 'vA1'
+              } else if (mode === 'undo-set') {
+                mA.setAttr('k', 'vA1')
+                umA.undo()
+                mA.setAttr('k', 'vA2')
+              } else if (mode === 'del-set' || mode === 'existing-v0-del-set' || mode === 'post-sync-merge') {
+                mA.setAttr('k', 'vA1')
+                umA.stopCapturing()
+                mA.deleteAttr('k')
+                umA.stopCapturing()
+                mA.setAttr('k', 'vA2')
+              } else if (mode === 'double-del-set') {
+                mA.setAttr('k', 'vA1')
+                umA.stopCapturing()
+                mA.setAttr('k', 'vA2')
+                umA.stopCapturing()
+                mA.deleteAttr('k')
+                umA.stopCapturing()
+                mA.setAttr('k', 'vA3')
+                expectedVal = 'vA3'
+              }
+              mB.setAttr('k', 'vB')
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              if (mode === 'post-sync-merge') {
+                // Overwrite within captureTimeout so (2,0), (2,1), (2,2) merge into a length-3 deleted Item
+                mA.setAttr('k', 'vA3')
+                mA.setAttr('k', 'vA4')
+                Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+                expectedVal = 'vA4'
+              }
+              umA.undo()
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                mA.getAttr('k') === expectedVal && mB.getAttr('k') === expectedVal,
+                `BUG-COLLAB-01-DELETED-ORIGIN(A:${mode}:gc=${gc}:ct=${captureTimeout}): concurrent vB wiped k! expected=${expectedVal}, A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+              )
+              verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-01-DELETED-ORIGIN:A:dA:${mode}` })
+              verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-01-DELETED-ORIGIN:A:dB:${mode}` })
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+        }
+      }
+
+      // Part B1: History Beta (ONLINE sequential non-false-positive):
+      // concurrent set1 vs vB -> SYNC -> local deleteAttr -> SYNC -> local set2 -> SYNC -> undo MUST return to undefined!
+      for (const gc of [true, false]) {
+        for (const captureTimeout of [0, 500]) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 1
+          const mA = dA.get('m')
+          const mB = dB.get('m')
+          const umA = new Y.UndoManager(mA, { captureTimeout })
+          try {
+            mA.setAttr('k', 'vA1')
+            mB.setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            umA.stopCapturing()
+            mA.deleteAttr('k')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(!mA.hasAttr('k') && !mB.hasAttr('k'), 'BUG-COLLAB-01-DELETED-ORIGIN(B1:setup): expected undefined after synced delete')
+            umA.stopCapturing()
+            mA.setAttr('k', 'vA2')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            const undone = umA.undo()
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              undone !== null && !mA.hasAttr('k') && !mB.hasAttr('k'),
+              `BUG-COLLAB-01-DELETED-ORIGIN(B1:historyBeta:gc=${gc}:ct=${captureTimeout}): false positive froze vA2! res=${String(undone)}, A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+            )
+            umA.redo()
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              mA.getAttr('k') === 'vA2' && mB.getAttr('k') === 'vA2',
+              `BUG-COLLAB-01-DELETED-ORIGIN(B1:redo:gc=${gc}:ct=${captureTimeout}): redo failed to restore vA2`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+      }
+
+      // Part B2: 3-client non-concurrent late sync (causally resolved before B's vB):
+      // v0 (cid=1) synced -> B writes vB + deleteAttr -> synced to A (cid=2) -> A writes vA1 -> vA2 ->
+      // offline C (cid=0, branched from v0) syncs vC -> umA.undo() must still undo vA2 -> vA1 -> undefined cleanly!
+      {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 1
+        const dC = new Y.Doc({ gc: true })
+        dC.clientID = 0
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const mC = dC.get('m')
+        mB.setAttr('k', 'v0')
+        Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+        Y.applyUpdate(dC, Y.encodeStateAsUpdate(dB), 'remote')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mB.setAttr('k', 'vB')
+          mB.deleteAttr('k')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          mA.setAttr('k', 'vA1')
+          mA.setAttr('k', 'vA2')
+          mC.setAttr('k', 'vC') // concurrent with vB, NOT with vA1/vA2
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dC), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo() // vA2 -> vA1
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1' && mC.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B2:undo1): expected vA1, got A=${String(mA.getAttr('k'))}`
+          )
+          umA.undo() // vA1 -> undefined
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.applyUpdate(dC, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            !mA.hasAttr('k') && !mB.hasAttr('k') && !mC.hasAttr('k'),
+            `BUG-COLLAB-01-DELETED-ORIGIN(B2:undo2): late vC falsely froze vA1! got A=${String(mA.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+          dC.destroy()
+        }
+      }
+
+      // Part B3: Offline conflict -> sync -> online set3 (new StackItem):
+      // B3a (set1 -> undo -> set2): undoStack = [S_vA2, S_vA3]; undo1 restores vA2, undo2 preserves vA2 via _conflictedMapHeads on redone hop
+      {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mA.setAttr('k', 'vA1')
+          umA.undo()
+          mA.setAttr('k', 'vA2')
+          mB.setAttr('k', 'vB')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          mA.setAttr('k', 'vA3')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo() // vA3 -> vA2
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA2' && mB.getAttr('k') === 'vA2',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B3a:undo1): expected vA2, got A=${String(mA.getAttr('k'))}`
+          )
+          umA.undo() // must preserve vA2 via redone hop from conflicted (2,1)
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA2' && mB.getAttr('k') === 'vA2',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B3a:undo2): expected preserved vA2, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // B3b (set1 -> del -> set2): undoStack = [S1(vA1), S2(del), S3(vA2), S4(vA3)];
+      // undo1 -> vA2, undo2 skips S3 and restores vA1 via S2, undo3 preserves vA1 (never wipes to undefined)
+      {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mA.setAttr('k', 'vA1')
+          mA.deleteAttr('k')
+          mA.setAttr('k', 'vA2')
+          mB.setAttr('k', 'vB')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          mA.setAttr('k', 'vA3')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo() // vA3 -> vA2
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA2' && mB.getAttr('k') === 'vA2',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B3b:undo1): expected vA2, got A=${String(mA.getAttr('k'))}`
+          )
+          umA.undo() // S3 skipped, S2 restores vA1
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B3b:undo2): expected vA1, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+          umA.undo() // S1 must preserve vA1 (never wipe to undefined)
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B3b:undo3): expected preserved vA1, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B4 (P1 #1 regression): Merged origin + concurrent remote suffix clock (1,0)+(1,1)->len=2
+      // in both 2-step UndoManager (v0 -> vA1 -> vA2 vs concurrent vB) and single-step undoContentIds
+      for (const gc of [false, true]) {
+        const dA = new Y.Doc({ gc })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        mB.setAttr('k', 'v0') // (1,0)
+        Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+        const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+        try {
+          mA.setAttr('k', 'vA1') // (2,0) origin=(1,0)
+          mA.setAttr('k', 'vA2') // (2,1) origin=(2,0)
+          mB.setAttr('k', 'vB') // (1,1) origin=(1,0), merges with (1,0) into Item(1,0,len=2)
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          umA.undo() // vA2 -> vA1 (2,2), (2,0).redone=(2,2)
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B4:undo1:gc=${gc}): expected vA1, got A=${String(mA.getAttr('k'))}`
+          )
+          umA.undo() // S1 must detect merged suffix (1,1) on origin=(1,0) and preserve vA1!
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B4:undo2:gc=${gc}): merged origin suffix missed concurrent vB! got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+      {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 2
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 1
+        const mA = dA.get('m')
+        const mB = dB.get('m')
+        try {
+          mB.setAttr('k', 'v0') // (1,0)
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const sv0 = Y.encodeStateVector(dA)
+          mA.setAttr('k', 'vA1') // (2,0) origin=(1,0)
+          const diffA = Y.encodeStateAsUpdate(dA, sv0)
+          mB.setAttr('k', 'vB') // (1,1) merges with (1,0) into len=2
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          Y.undoContentIds(dA, Y.createContentIdsFromUpdate(diffA))
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+            `BUG-COLLAB-01-DELETED-ORIGIN(B4:undoContentIds): merged origin suffix wiped k! got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+          )
+        } finally {
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B5 (P1 #2 regression): Multi-step offline vA1 -> undo/del -> vA2 -> vA3 concurrent with vB:
+      // sync marks entire walked headClient chain (2,2) & (2,1), so undo1 restores vA2 and undo2 preserves vA2
+      for (const gc of [true, false]) {
+        for (const variant of ['undo-v2-v3', 'del-v2-v3']) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 1
+          const mA = dA.get('m')
+          const mB = dB.get('m')
+          const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+          try {
+            mA.setAttr('k', 'vA1') // (2,0)
+            if (variant === 'undo-v2-v3') {
+              umA.undo()
+            } else {
+              mA.deleteAttr('k')
+            }
+            mA.setAttr('k', 'vA2') // (2,1)
+            mA.setAttr('k', 'vA3') // (2,2)
+            mB.setAttr('k', 'vB') // (1,0)
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            umA.undo() // vA3 -> vA2 (2,3), (2,1).redone=(2,3)
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            assertInvariant(
+              mA.getAttr('k') === 'vA2' && mB.getAttr('k') === 'vA2',
+              `BUG-COLLAB-01-DELETED-ORIGIN(B5:${variant}:undo1:gc=${gc}): expected vA2, got A=${String(mA.getAttr('k'))}`
+            )
+            umA.undo() // must NOT wipe k to undefined (undo-v2-v3 preserves vA2; del-v2-v3 falls through to vA1 then preserves vA1)
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const expectedAfterUndo2 = variant === 'undo-v2-v3' ? 'vA2' : 'vA1'
+            assertInvariant(
+              mA.getAttr('k') === expectedAfterUndo2 && mB.getAttr('k') === expectedAfterUndo2,
+              `BUG-COLLAB-01-DELETED-ORIGIN(B5:${variant}:undo2:gc=${gc}): expected ${expectedAfterUndo2}, got A=${String(mA.getAttr('k'))}, B=${String(mB.getAttr('k'))}`
+            )
+            if (variant === 'del-v2-v3') {
+              umA.undo() // S1 must preserve vA1 (never wipe to undefined)
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                mA.getAttr('k') === 'vA1' && mB.getAttr('k') === 'vA1',
+                `BUG-COLLAB-01-DELETED-ORIGIN(B5:${variant}:undo3:gc=${gc}): expected preserved vA1, got A=${String(mA.getAttr('k'))}`
+              )
+            }
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+      }
+
+      // Part C: Randomized 3-client map-attribute undo/redo property test (convergence, invariants,
+      // head.length === 1, and zero false-positive undo freezes on uncontested clean keys)
+      let rngState = 20261129 >>> 0
+      const nextRand = () => {
+        rngState = (Math.imul(rngState, 1664525) + 1013904223) >>> 0
+        return rngState / 4294967296
+      }
+      const keys = ['a', 'b', 'c']
+      for (let trial = 0; trial < 40; trial++) {
+        const gc = (trial & 1) === 0
+        const captureTimeout = (trial & 2) === 0 ? 0 : 500
+        const ignoreRemoteAttributeChanges = (trial & 4) !== 0
+        const docs = [new Y.Doc({ gc }), new Y.Doc({ gc }), new Y.Doc({ gc })]
+        docs[0].clientID = 1
+        docs[1].clientID = 2
+        docs[2].clientID = 3
+        const maps = docs.map(d => d.get('m'))
+        const ums = maps.map(m => new Y.UndoManager(m, { captureTimeout, ignoreRemoteAttributeChanges }))
+        try {
+          for (let step = 0; step < 30; step++) {
+            const p = Math.floor(nextRand() * 3)
+            const k = keys[Math.floor(nextRand() * keys.length)]
+            const op = nextRand()
+            if (op < 0.35) {
+              maps[p].setAttr(k, `p${p}_s${step}`)
+            } else if (op < 0.5) {
+              maps[p].deleteAttr(k)
+            } else if (op < 0.65) {
+              ums[p].undo()
+            } else if (op < 0.75) {
+              ums[p].redo()
+            } else if (op < 0.8) {
+              ums[p].stopCapturing()
+            } else {
+              const q = (p + 1 + Math.floor(nextRand() * 2)) % 3
+              Y.applyUpdate(docs[q], Y.encodeStateAsUpdate(docs[p]), 'remote')
+            }
+          }
+          // Full convergence across all 3 peers
+          for (let i = 0; i < 3; i++) {
+            for (let j = 0; j < 3; j++) {
+              if (i !== j) {
+                Y.applyUpdate(docs[j], Y.encodeStateAsUpdate(docs[i]), 'remote')
+              }
+            }
+          }
+          const snap = (/** @type {Y.Node} */ m) => JSON.stringify(keys.map(k => [k, m.hasAttr(k) ? m.getAttr(k) : null]))
+          const refSnap = snap(maps[0])
+          for (let i = 0; i < 3; i++) {
+            assertInvariant(
+              snap(maps[i]) === refSnap,
+              `BUG-COLLAB-01-DELETED-ORIGIN(C:trial=${trial}): peer ${i} diverged! ref=${refSnap}, peer=${snap(maps[i])}`
+            )
+            maps[i]._map.forEach((head, key) => {
+              assertInvariant(
+                head.right === null && (head.deleted || head.length === 1),
+                `BUG-COLLAB-01-DELETED-ORIGIN(C:trial=${trial}:peer=${i}:key=${key}): invalid map head right=${String(head.right)}, len=${head.length}`
+              )
+            })
+            verifyDocInvariants(docs[i], { expectNoPending: true, label: `BUG-COLLAB-01-DELETED-ORIGIN:C:t${trial}:p${i}` })
+          }
+          // Post-convergence uncontested undo check on peer 1: writing and undoing a synced key must never freeze
+          const cleanBefore = maps[1].hasAttr('a') ? maps[1].getAttr('a') : undefined
+          ums[1].stopCapturing()
+          maps[1].setAttr('a', `clean_t${trial}`)
+          Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(docs[1]), 'remote')
+          Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(docs[1]), 'remote')
+          const undoneClean = ums[1].undo()
+          Y.applyUpdate(docs[0], Y.encodeStateAsUpdate(docs[1]), 'remote')
+          Y.applyUpdate(docs[2], Y.encodeStateAsUpdate(docs[1]), 'remote')
+          const after0 = maps[0].hasAttr('a') ? maps[0].getAttr('a') : undefined
+          const after1 = maps[1].hasAttr('a') ? maps[1].getAttr('a') : undefined
+          const after2 = maps[2].hasAttr('a') ? maps[2].getAttr('a') : undefined
+          assertInvariant(
+            undoneClean !== null && after0 === cleanBefore && after1 === cleanBefore && after2 === cleanBefore,
+            `BUG-COLLAB-01-DELETED-ORIGIN(C:cleanUndo:trial=${trial}): uncontested synced write froze! before=${String(cleanBefore)}, after=[${String(after0)},${String(after1)},${String(after2)}]`
+          )
+        } finally {
+          ums.forEach(u => u.destroy())
+          docs.forEach(d => d.destroy())
+        }
+      }
+    }
   }
 ]
 
