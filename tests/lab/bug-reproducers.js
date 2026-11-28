@@ -4539,6 +4539,186 @@ export const REPRODUCERS = [
       runPartE()
       runPartF()
     }
+  },
+  {
+    id: 'BUG-COLLAB-08-MERGED-MAP-REDO',
+    title: 'UndoManager redoItem on merged deleted map Item creates live length>1 map head, leaking old values and crashing remote ContentType.gc (COLLAB-08)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Multi-client collaborative delete+merge+undo must create length===1 live map head,
+      // never leak superseded values in updates, and never crash remote gc:true peers in ContentType.gc
+      const runPartA = () => {
+        const dA = new Y.Doc({ gc: true })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: true })
+        dB.clientID = 2
+        const rA = dA.get('r')
+        const rB = dB.get('r')
+        const cA = new Y.Node('c')
+        rA.push([cA])
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const cB = rB.get(0)
+
+        const umTrack = new Y.UndoManager(rA, { captureTimeout: 0, trackedOrigins: new Set([null, 'remote']) })
+        const umLocal = new Y.UndoManager(rA, { captureTimeout: 500 })
+        try {
+          cB.setAttr('k', 'SENSITIVE_OLD_V0')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          cA.deleteAttr('k')
+          cB.setAttr('k', 'v1')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          cA.deleteAttr('k') // merges (2,0) & (2,1) into length=2 deleted ContentAny map Item
+
+          const beforeUndo = dA.store.get(Y.createID(2, 0))
+          assertInvariant(
+            beforeUndo instanceof Y.Item && beforeUndo.length === 2 && beforeUndo.deleted,
+            `BUG-COLLAB-08(A:setup): expected merged deleted Item(2,0) length=2, got ${beforeUndo.constructor.name}(len=${beforeUndo.length})`
+          )
+
+          umLocal.undo()
+          const headA = cA._map.get('k')
+          assertInvariant(
+            headA !== undefined && !headA.deleted && headA.length === 1 && headA.content.getContent().length === 1 && headA.content.getContent()[0] === 'v1',
+            `BUG-COLLAB-08(A:head): expected live length=1 map head ['v1'], got len=${headA?.length}, content=${JSON.stringify(headA?.content.getContent())}`
+          )
+          // Sync to dB and verify SENSITIVE_OLD_V0 is NOT leaked in the live redo update
+          const redoDiff = Y.encodeStateAsUpdate(dA, Y.encodeStateVector(dB))
+          const leakedOld = Buffer.from(redoDiff).includes(Buffer.from('SENSITIVE_OLD_V0'))
+          assertInvariant(
+            !leakedOld,
+            'BUG-COLLAB-08(A:leak): superseded value SENSITIVE_OLD_V0 was leaked in redo update!'
+          )
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            cA.getAttr('k') === 'v1' && cB.getAttr('k') === 'v1',
+            `BUG-COLLAB-08(A:sync): expected 'v1' on both peers, got A=${String(cA.getAttr('k'))}, B=${String(cB.getAttr('k'))}`
+          )
+
+          // Undo via second UndoManager + delete parent node -> must NOT crash remote gc:true ContentType.gc!
+          umTrack.undo()
+          umTrack.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          rA.delete(0, 1)
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          assertInvariant(
+            rA.length === 0 && rB.length === 0,
+            `BUG-COLLAB-08(A:deleteParent): expected empty roots on both peers, got A=${rA.length}, B=${rB.length}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-08:A:dA' })
+          verifyDocInvariants(dB, { expectNoPending: true, label: 'BUG-COLLAB-08:A:dB' })
+        } finally {
+          umTrack.destroy()
+          umLocal.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part B: Same-client setAttr('k', 'v0') in tx1, then setAttr('k', 'v1') + deleteAttr('k') in tx2
+      // merges (1,0) & (1,1) into length=2; um.undo() must restore 'v0' (NOT 'v1' and NOT length=2)
+      const runPartB = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        const um = new Y.UndoManager(m, { captureTimeout: 0 })
+        try {
+          m.setAttr('k', 'v0')
+          um.stopCapturing()
+          doc.transact(() => {
+            m.setAttr('k', 'v1')
+            m.deleteAttr('k')
+          })
+          um.stopCapturing()
+          um.undo()
+          const head = m._map.get('k')
+          assertInvariant(
+            m.getAttr('k') === 'v0' && head !== undefined && !head.deleted && head.length === 1,
+            `BUG-COLLAB-08(B): expected live length=1 head 'v0', got val=${String(m.getAttr('k'))}, len=${head?.length}`
+          )
+          um.redo()
+          assertInvariant(
+            !m.hasAttr('k'),
+            `BUG-COLLAB-08(B:redo): expected deleted attr after redo, got ${String(m.getAttr('k'))}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-08:B' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part C: 3-element merged deleted map item via undoContentIds must restore ONLY length===1 last element ['v2']
+      const runPartC = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const m = doc.get('m')
+        try {
+          m.setAttr('k', 'v0')
+          m.setAttr('k', 'v1')
+          m.setAttr('k', 'v2')
+          m.deleteAttr('k')
+          const merged = doc.store.get(Y.createID(1, 0))
+          assertInvariant(
+            merged instanceof Y.Item && merged.length === 3 && merged.deleted,
+            `BUG-COLLAB-08(C:setup): expected merged deleted length=3 Item, got len=${merged.length}`
+          )
+          const deletes = Y.createIdSet()
+          deletes.add(1, 0, 3)
+          Y.undoContentIds(doc, { inserts: Y.createIdSet(), deletes })
+          const head = m._map.get('k')
+          assertInvariant(
+            m.getAttr('k') === 'v2' && head !== undefined && !head.deleted && head.length === 1 && head.content.getContent().length === 1,
+            `BUG-COLLAB-08(C): expected live length=1 head 'v2', got val=${String(m.getAttr('k'))}, len=${head?.length}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-08:C' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part D: Defense-in-depth — deleting parent ContentType with an already-split undeleted non-head map item
+      // (e.g., synced from an unpatched peer) must not crash ContentType.gc under gc:true
+      const runPartD = () => {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 1
+        const root = doc.get('r')
+        try {
+          const c = new Y.Node('c')
+          root.push([c]) // (1, 0)
+          // Craft a legacy live length=2 map Item integrated directly into c, then split & delete only its head clock
+          doc.transact(tr => {
+            const legacy = new Y.Item(
+              Y.createID(99, 0),
+              null, null,
+              null, null,
+              c,
+              'k',
+              new Y.ContentAny(['legacy-v0', 'legacy-v1'])
+            )
+            legacy.integrate(tr, 0)
+          }, 'remote')
+          // Split at (99, 1) and delete only (99, 1), leaving non-head (99, 0) undeleted
+          doc.transact(tr => {
+            const head = Y.getItemCleanStart(tr, Y.createID(99, 1))
+            head.delete(tr)
+          }, 'remote')
+          // Deleting parent c under gc:true must NOT throw Error: Unexpected case in ContentType.gc
+          root.delete(0, 1)
+          assertInvariant(
+            root.length === 0,
+            `BUG-COLLAB-08(D): expected empty root, got ${root.length}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-08:D' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+    }
   }
 ]
 

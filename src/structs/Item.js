@@ -1790,7 +1790,16 @@ export class ContentType {
         visitChild(item)
         item = item.right
       }
-      type._map.forEach(visitChild)
+      type._map.forEach(head => {
+        visitChild(head)
+        let mItem = head.left
+        while (mItem !== null) {
+          if (!mItem.deleted) {
+            visitChild(mItem)
+          }
+          mItem = mItem.left
+        }
+      })
     }
   }
 

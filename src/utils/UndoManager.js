@@ -272,13 +272,19 @@ const popStackItem = (undoManager, stack, eventType) => {
               }
             }
           })
-          iterateStructsByIdSet(transaction, stackItem.deletes, struct => {
+          const deletesToRedo = stackItem.inserts.isEmpty() ? stackItem.deletes : diffIdSet(stackItem.deletes, stackItem.inserts)
+          iterateStructsByIdSet(transaction, deletesToRedo, struct => {
             if (
               struct instanceof Item &&
-              scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct)) &&
-              // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
-              !stackItem.inserts.hasId(struct.id)
+              scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))
             ) {
+              // Merged deleted map items represent multiple sequential overwrites; only the
+              // last clock holds the winning value. Split off the last clock so `redoItem`
+              // never creates a live `length > 1` map head or leaks superseded values.
+              if (struct.parentSub !== null && struct.length > 1) {
+                getItemCleanStart(transaction, struct.lastId)
+                return
+              }
               itemsToRedo.add(struct)
               redoIds.add(struct.id.client, struct.id.clock, struct.length)
             }
@@ -765,6 +771,9 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
+  if (item.parentSub !== null && item.length > 1) {
+    item = getItemCleanStart(transaction, item.lastId)
+  }
   const redone = item.redone
   if (redone !== null) {
     return getRedoneItem(transaction, redone)
