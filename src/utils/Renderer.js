@@ -1,9 +1,10 @@
 import { ObservableV2 } from 'lib0/observable'
 import * as encoding from 'lib0/encoding'
 import * as binary from 'lib0/binary'
+import * as math from 'lib0/math'
 
 import { findIndexSS, getItemCleanStart } from './transaction-helpers.js'
-import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange } from './ids.js'
+import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentType, Item } from '../structs/Item.js'
 import { createID } from './ID.js'
@@ -363,6 +364,12 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
       cClock += splicedItem.length
       continue
     }
+    if (splicedItem.redone !== null) {
+      // `redoItem` immediately follows `.redone` without reading `splicedItem.content`, so do not
+      // rehydrate or queue `splicedItem` for subtree cloning into an existing redone `ContentType`.
+      cClock += splicedItem.length
+      continue
+    }
     const content = getItemContent(renderer._prevDocStore, itemClient, cClock, splicedItem.length)
     if (content === null) {
       break
@@ -665,6 +672,158 @@ const collectGcInsertsForPrevDoc = (renderer, inserts, deletes) => {
 }
 
 /**
+ * Follow a chain of `.redone` pointers starting at `id` while clamping the covered span
+ * against every hop's remaining length.
+ *
+ * @param {StructStore} store
+ * @param {ID} id
+ * @param {number} maxLen
+ * @return {{ item: Item | GC | Skip, diff: number, len: number }}
+ */
+const followRedoneRange = (store, id, maxLen) => {
+  /** @type {ID | null} */
+  let nextID = id
+  let diff = 0
+  let len = maxLen
+  /** @type {Item | GC | Skip} */
+  let item
+  do {
+    if (diff > 0) {
+      nextID = createID(nextID.client, nextID.clock + diff)
+    }
+    item = store.get(nextID)
+    diff = nextID.clock - item.id.clock
+    len = math.min(len, item.length - diff)
+    nextID = item.isItem ? /** @type {Item} */ (item).redone : null
+  } while (nextID !== null)
+  return { item, diff, len }
+}
+
+/**
+ * Reconcile deleted items in `deletes` that already carry a `.redone` chain before `UndoManager.undo()`
+ * runs during `DiffRenderer.rejectChanges()`:
+ * - If the terminal `.redone` target is LIVE and present in `inserts` (e.g. `delete -> um.undo()`
+ *   while `suggestionMode === true`), exclude it from `inserts` (so `um.undo()` does not delete the
+ *   restored item) and record it in `keptRedoneInserts` (so it is synced to `prevDoc`).
+ * - If the terminal `.redone` target is DELETED (`target.redone === null`, e.g. `delete -> um.undo()
+ *   -> delete again`), remove it from `inserts`, add it to `deletes`, and rehydrate any GC'd
+ *   `ContentDeleted` slice from `prevDocStore` so `um.undo()` restores the content cleanly.
+ *
+ * @param {Transaction} tr
+ * @param {DiffRenderer} renderer
+ * @param {IdSet} inserts
+ * @param {IdSet} deletes
+ * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} rehydratedTypes
+ * @param {IdSet} keptRedoneInserts
+ */
+const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydratedTypes, keptRedoneInserts) => {
+  const store = tr.doc.store
+  const extraDeletes = createIdSet()
+  /** @type {Array<{ tClient: number, tClock: number, len: number, origClient: number, origClock: number }>} */
+  const targetsToRehydrate = []
+  iterateStructsByIdSet(tr, deletes, struct => {
+    if (!(struct instanceof Item) || struct.redone === null) {
+      return
+    }
+    const origClient = struct.id.client
+    const origClock = struct.id.clock
+    const origLen = struct.length
+    let offset = 0
+    while (offset < origLen) {
+      const { item: target, diff, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
+      if (target instanceof Item) {
+        const tClient = target.id.client
+        const tClock = target.id.clock + diff
+        if (!target.deleted) {
+          if (inserts.intersects(tClient, tClock, len)) {
+            inserts.delete(tClient, tClock, len)
+          }
+          if (renderer.inserts.clients.has(tClient)) {
+            const rSlice = renderer.inserts.slice(tClient, tClock, len)
+            for (let ri = 0; ri < rSlice.length; ri++) {
+              const rs = rSlice[ri]
+              if (rs.attrs != null) {
+                keptRedoneInserts.add(tClient, rs.clock, rs.len)
+              }
+            }
+          }
+        } else if (!deletes.covers(tClient, tClock, len)) {
+          inserts.delete(tClient, tClock, len)
+          extraDeletes.add(tClient, tClock, len)
+          targetsToRehydrate.push({ tClient, tClock, len, origClient, origClock: origClock + offset })
+        }
+      }
+      offset += len
+    }
+  })
+  const stripDeletes = createIdSet()
+  const stripInserts = createIdSet()
+  for (let i = 0; i < targetsToRehydrate.length; i++) {
+    const { tClient, tClock, len, origClient, origClock } = targetsToRehydrate[i]
+    let off = 0
+    while (off < len) {
+      const splicedTarget = getItemCleanStart(tr, createID(tClient, tClock + off))
+      const segLen = math.min(len - off, splicedTarget.length)
+      const origStruct = store.get(createID(origClient, origClock + off))
+      if (!(splicedTarget.content instanceof ContentDeleted)) {
+        if (splicedTarget.content instanceof ContentType && origStruct instanceof Item && origStruct.content instanceof ContentDeleted) {
+          const prevItem = renderer._prevDocStore.get(createID(origClient, origClock + off))
+          if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+            rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
+            collectSubtree(splicedTarget.content.type, stripInserts, stripDeletes)
+          }
+        }
+        off += segLen
+        continue
+      }
+      const content = getItemContent(renderer._prevDocStore, origClient, origClock + off, segLen)
+      if (content === null) {
+        break
+      }
+      const clen = content.getLength()
+      if (clen <= 0) {
+        break
+      }
+      if (clen < splicedTarget.length) {
+        getItemCleanStart(tr, createID(tClient, tClock + off + clen))
+      }
+      splicedTarget.content = content
+      if (content instanceof ContentType) {
+        content.type._integrate(tr.doc, splicedTarget)
+        const prevItem = renderer._prevDocStore.get(createID(origClient, origClock + off))
+        if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+          rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
+          if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
+            collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
+          }
+        }
+      }
+      if (content.isCountable()) {
+        splicedTarget.info |= binary.BIT2
+      } else {
+        splicedTarget.info &= ~binary.BIT2
+      }
+      off += clen
+    }
+  }
+  if (!stripDeletes.isEmpty()) {
+    stripDeletes.forEach((range, client) => {
+      deletes.delete(client, range.clock, range.len)
+      extraDeletes.delete(client, range.clock, range.len)
+    })
+  }
+  if (!stripInserts.isEmpty()) {
+    stripInserts.forEach((range, client) => {
+      deletes.delete(client, range.clock, range.len)
+      extraDeletes.delete(client, range.clock, range.len)
+    })
+  }
+  if (!extraDeletes.isEmpty()) {
+    insertIntoIdSet(deletes, extraDeletes)
+  }
+}
+
+/**
  * @param {IdMap<any>|undefined} attrs
  * @param {IdSet} slice
  *
@@ -848,14 +1007,22 @@ export class DiffRenderer extends ObservableV2 {
     /** @type {Array<{ item: Item, inserts: IdSet, deletes: IdSet }>} */
     const rejectedInsertSubtrees = []
     const rejectedDeletedInserts = createIdSet()
+    const keptRedoneInserts = createIdSet()
+    /** @type {IdSet | null} */
+    let rejectTrInserts = null
+    /** @type {IdSet | null} */
+    let rejectTrDeletes = null
     this._nextDoc.transact(tr => {
       /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
       const rehydratedTypes = []
       const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
+      resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts)
       const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(inserts, deletes))
         um.undo()
+        /** @type {Set<Item> | null} */
+        let clonedTargets = null
         for (let i = 0; i < rehydratedTypes.length; i++) {
           const { item, prevType } = rehydratedTypes[i]
           /** @type {Item | null} */
@@ -864,7 +1031,16 @@ export class DiffRenderer extends ObservableV2 {
             const next = tr.doc.store.get(target.redone)
             target = next instanceof Item ? next : null
           }
-          if (target !== null && !target.deleted && target.content instanceof ContentType) {
+          if (target !== null && !target.deleted && tr.insertSet.hasId(target.id) && target.content instanceof ContentType) {
+            if (rehydratedTypes.length > 1) {
+              if (clonedTargets === null) {
+                clonedTargets = new Set()
+              }
+              if (clonedTargets.has(target)) {
+                continue
+              }
+              clonedTargets.add(target)
+            }
             cloneTypeSubtree(tr, prevType, target.content.type)
           }
         }
@@ -872,8 +1048,31 @@ export class DiffRenderer extends ObservableV2 {
         um.clear()
         um.destroy()
       }
+      rejectTrInserts = tr.insertSet
+      rejectTrDeletes = tr.deleteSet
     })
     const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true)
+    if (rejectTrInserts !== null && !(/** @type {IdSet} */ (rejectTrInserts)).isEmpty()) {
+      insertIntoIdSet(inserts, rejectTrInserts)
+    }
+    if (rejectTrDeletes !== null && !(/** @type {IdSet} */ (rejectTrDeletes)).isEmpty()) {
+      insertIntoIdSet(deletes, rejectTrDeletes)
+    }
+    if (!keptRedoneInserts.isEmpty()) {
+      insertIntoIdSet(inserts, keptRedoneInserts)
+      const nextStore = this._nextDoc.store
+      keptRedoneInserts.forEach((range, client) => {
+        const structs = nextStore.clients.get(client)
+        if (structs == null || structs.length === 0) return
+        const endClock = range.clock + range.len
+        for (let si = findIndexSS(structs, range.clock); si < structs.length && structs[si].id.clock < endClock; si++) {
+          const s = structs[si]
+          if (s instanceof Item && !s.deleted && s.content instanceof ContentType) {
+            collectSubtree(s.content.type, inserts, deletes)
+          }
+        }
+      })
+    }
     if (!rejectedDeletedInserts.isEmpty()) {
       insertIntoIdSet(inserts, rejectedDeletedInserts)
       insertIntoIdSet(deletes, rejectedDeletedInserts)

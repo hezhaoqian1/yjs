@@ -1006,16 +1006,25 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   let right
   // make sure that parent is redone
   if (parentItem !== null && parentItem.deleted === true) {
-    // try to undo parent if it will be undone anyway
-    if (parentItem.redone === null && (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) === null)) {
-      return null
-    }
     while (parentItem.redone !== null) {
       const nextParent = getRedoneItem(transaction, parentItem.redone)
       if (nextParent === null) {
         return null
       }
       parentItem = nextParent
+    }
+    if (parentItem.deleted === true) {
+      // try to undo parent if it will be undone anyway
+      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um) === null) {
+        return null
+      }
+      while (parentItem.redone !== null) {
+        const nextParent = getRedoneItem(transaction, parentItem.redone)
+        if (nextParent === null) {
+          return null
+        }
+        parentItem = nextParent
+      }
     }
     if (parentItem.deleted || !(parentItem.content instanceof ContentType)) {
       return null

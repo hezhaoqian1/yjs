@@ -5851,6 +5851,405 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-DIFFRENDERER-REDONE-REJECT',
+    title: 'DiffRenderer.rejectChanges double-clones into live redone ContentType (diverging prevDoc/nextDoc) and wipes items when live/re-deleted redone target is in renderer.inserts (BUG-2)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A (Case 2a, gc:true): suggestionMode=false um.undo() syncs live (2,0) 'EXISTING' to prevDoc;
+      // gcIdSet GCs (1,0) keeping (1,0).redone=(2,0); prevDoc inserts 'ORIG' into (1,0); rejectChanges((1,0))
+      // must NOT double-clone into (2,0) or diverge prevDoc vs nextDoc.
+      {
+        const prev = new Y.Doc({ gc: false })
+        prev.clientID = 1
+        const next = new Y.Doc({ gc: true })
+        next.clientID = 2
+        const pNode = new Y.Node('p')
+        prev.get('r').insert(0, [pNode])
+        const pId = /** @type {Y.Item} */ (pNode._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1) // (1,0) deleted in next, in dr.deletes
+          dr.suggestionMode = false
+          um.undo() // creates (2,0) and syncs it to prevDoc; (1,0).redone = (2,0)
+          next.get('r').get(0).insert(0, 'EXISTING') // synced to prevDoc
+          dr.suggestionMode = true
+          um.clear()
+          um.destroy()
+          const gcIds = Y.createIdSet()
+          gcIds.add(pId.client, pId.clock, 1)
+          Y.gcIdSet(next, gcIds)
+          pNode.insert(0, 'ORIG')
+
+          dr.rejectChanges(pId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            next.get('r').length === 1 &&
+            next.get('r').get(0).toString() === '<p>EXISTING</p>' &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(A:gc=true): diverged or double-cloned! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:A:prev' })
+          verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:A:next' })
+        } finally {
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part B (Case 2a variant, gc:false): same setup without GC — prevDoc's 'ORIG' in (1,0) is redone into (2,0)
+      // and MUST be shipped to prevDoc so both docs converge identically without losing 'ORIG'.
+      {
+        const prev = new Y.Doc({ gc: false })
+        prev.clientID = 1
+        const next = new Y.Doc({ gc: false })
+        next.clientID = 2
+        const pNode = new Y.Node('p')
+        prev.get('r').insert(0, [pNode])
+        const pId = /** @type {Y.Item} */ (pNode._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1)
+          dr.suggestionMode = false
+          um.undo()
+          next.get('r').get(0).insert(0, 'EXISTING')
+          dr.suggestionMode = true
+          um.clear()
+          um.destroy()
+          pNode.insert(0, 'ORIG')
+
+          dr.rejectChanges(pId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            prev.get('r').get(0).toString().includes('ORIG') &&
+            prev.get('r').get(0).toString().includes('EXISTING') &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(B:gc=false): prev/next diverged or lost ORIG! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:B:prev' })
+          verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:B:next' })
+        } finally {
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part C (Case 2b, gc:false & gc:true): suggestionMode=true delete -> um.undo() puts live redone target
+      // in renderer.inserts; rejectChanges(origId) AND rejectChanges(redoneId) must NOT wipe ContentType or ContentString!
+      for (const gc of [false, true]) {
+        for (const targetKind of ['orig', 'redone']) {
+          // C1: ContentType
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            const pNode = new Y.Node('p')
+            pNode.insert(0, 'hello')
+            prev.get('r').insert(0, [pNode])
+            const origId = /** @type {Y.Item} */ (pNode._item).id
+            Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+            try {
+              next.get('r').delete(0, 1)
+              um.undo()
+              const redoneId = /** @type {Y.Item} */ (next.get('r').get(0)._item).id
+              um.clear()
+              um.destroy()
+              if (gc) {
+                const gcIds = Y.createIdSet()
+                gcIds.add(origId.client, origId.clock, 1)
+                Y.gcIdSet(next, gcIds)
+              }
+              dr.rejectChanges(targetKind === 'orig' ? origId : redoneId)
+              assertInvariant(
+                JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+                prev.get('r').length === 1 &&
+                prev.get('r').get(0).toString() === '<p>hello</p>' &&
+                dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-REDONE-REJECT(C1:type:gc=${gc}:${targetKind}): wiped or double-cloned! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:C1:prev:gc=${gc}` })
+              verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:C1:next:gc=${gc}` })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // C2: Plain ContentString
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 1
+            const next = new Y.Doc({ gc })
+            next.clientID = 2
+            prev.get('t').insert(0, 'hello')
+            const origId = Y.createID(1, 0)
+            Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+            try {
+              next.get('t').delete(0, 5)
+              um.undo()
+              const startItem = /** @type {Y.Item} */ (next.get('t')._start)
+              const redoneId = (startItem.right ?? startItem).id
+              um.clear()
+              um.destroy()
+              dr.rejectChanges(targetKind === 'orig' ? origId : redoneId)
+              assertInvariant(
+                prev.get('t').toString() === 'hello' &&
+                next.get('t').toString() === 'hello' &&
+                dr.attributed.isEmpty(),
+                `BUG-DIFFRENDERER-REDONE-REJECT(C2:str:gc=${gc}:${targetKind}): wiped string! prev=${JSON.stringify(prev.get('t').toString())}, next=${JSON.stringify(next.get('t').toString())}, attrEmpty=${dr.attributed.isEmpty()}`
+              )
+              verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:C2:prev:gc=${gc}` })
+              verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:C2:next:gc=${gc}` })
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+        }
+      }
+
+      // Part D (Subcase III, gc:false & gc:true): suggestionMode=true delete -> um.undo() -> delete again
+      // (both whole ContentType and partial ContentString slice) -> rejectChanges(origId) must restore content on both docs!
+      for (const gc of [false, true]) {
+        // D1: ContentType delete -> undo -> delete
+        {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 1
+          const next = new Y.Doc({ gc })
+          next.clientID = 2
+          const pNode = new Y.Node('p')
+          pNode.insert(0, 'hello')
+          prev.get('r').insert(0, [pNode])
+          const origId = /** @type {Y.Item} */ (pNode._item).id
+          Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+          const dr = new Y.DiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+          try {
+            next.get('r').delete(0, 1)
+            um.undo()
+            next.get('r').delete(0, 1)
+            um.clear()
+            um.destroy()
+            dr.rejectChanges(origId)
+            assertInvariant(
+              JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+              prev.get('r').length === 1 &&
+              prev.get('r').get(0).toString() === '<p>hello</p>' &&
+              dr.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REDONE-REJECT(D1:type:gc=${gc}): re-deleted redone node not restored! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+            )
+            verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:D1:prev:gc=${gc}` })
+            verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:D1:next:gc=${gc}` })
+          } finally {
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+        }
+
+        // D2: ContentString delete -> undo -> partial middle delete ('ell') -> rejectChanges(origId)
+        {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 1
+          const next = new Y.Doc({ gc })
+          next.clientID = 2
+          prev.get('t').insert(0, 'hello')
+          const origId = Y.createID(1, 0)
+          Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+          const dr = new Y.DiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+          try {
+            next.get('t').delete(0, 5)
+            um.undo()
+            next.get('t').delete(1, 3) // leaves 'h' and 'o' live, 'ell' deleted
+            um.clear()
+            um.destroy()
+            dr.rejectChanges(origId)
+            assertInvariant(
+              prev.get('t').toString() === 'hello' &&
+              next.get('t').toString() === 'hello' &&
+              dr.attributed.isEmpty(),
+              `BUG-DIFFRENDERER-REDONE-REJECT(D2:partialStr:gc=${gc}): partial re-deleted redone string not restored! prev=${JSON.stringify(prev.get('t').toString())}, next=${JSON.stringify(next.get('t').toString())}, attrEmpty=${dr.attributed.isEmpty()}`
+            )
+            verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:D2:prev:gc=${gc}` })
+            verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:D2:next:gc=${gc}` })
+          } finally {
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+        }
+      }
+
+      // Part E (P0 #1 regression): Unattributed live prevDoc nodeSep separates origId from its live
+      // redone target; rejectChanges(origId) must still ship the live redone target to prevDoc.
+      for (const gc of [false, true]) {
+        const prev = new Y.Doc({ gc })
+        prev.clientID = 3
+        const next = new Y.Doc({ gc })
+        next.clientID = 2
+        const nodeA = new Y.Node('a')
+        nodeA.insert(0, 'A')
+        prev.get('r').insert(0, [nodeA])
+        const origId = /** @type {Y.Item} */ (nodeA._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1)
+          um.undo() // creates live nodeA_redone (2,0) left of deleted (3,0)
+          um.clear()
+          um.destroy()
+          const nodeSep = new Y.Node('sep')
+          nodeSep.insert(0, 'SEP')
+          prev.get('r').insert(0, [nodeSep]) // integrates between (2,0) and (3,0) because cid 3 > 2
+          dr.rejectChanges(origId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            prev.get('r').length === 2 &&
+            prev.get('r').get(0).toString() === '<a>A</a>' &&
+            prev.get('r').get(1).toString() === '<sep>SEP</sep>' &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(E:sep:gc=${gc}): diverged or dropped live redone target! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:E:prev:gc=${gc}` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:E:next:gc=${gc}` })
+        } finally {
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part F (P0 #2 regression): D1 (delete -> um.undo() -> clear/destroy -> delete) + subsequent
+      // prevDoc edit '!' under gc:true with prevCid=3 > nextCid=2 must NOT double-clone to <p>hello!!</p>.
+      {
+        const prev = new Y.Doc({ gc: true })
+        prev.clientID = 3
+        const next = new Y.Doc({ gc: true })
+        next.clientID = 2
+        const pNode = new Y.Node('p')
+        pNode.insert(0, 'hello')
+        prev.get('r').insert(0, [pNode])
+        const origId = /** @type {Y.Item} */ (pNode._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1)
+          um.undo()
+          um.clear()
+          um.destroy()
+          next.get('r').delete(0, 1) // auto-GCs (2,0) to ContentDeleted while (3,0) stays ContentType
+          pNode.insert(5, '!') // integrates into deleted (3,0) on next with redone===null
+          dr.rejectChanges(origId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            prev.get('r').length === 1 &&
+            prev.get('r').get(0).toString() === '<p>hello!</p>' &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(F:doubleClone): expected <p>hello!</p>, got prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:F:prev' })
+          verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:F:next' })
+        } finally {
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part G1 (P1 #3A regression): D1 + subsequent prevDoc edit '!' with prevCid=1 < nextCid=2 under
+      // both gc:false and gc:true (active um keeping redone node as ContentType) must preserve '!'.
+      for (const gc of [false, true]) {
+        const prev = new Y.Doc({ gc })
+        prev.clientID = 1
+        const next = new Y.Doc({ gc })
+        next.clientID = 2
+        const pNode = new Y.Node('p')
+        pNode.insert(0, 'hello')
+        prev.get('r').insert(0, [pNode])
+        const origId = /** @type {Y.Item} */ (pNode._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1)
+          um.undo()
+          next.get('r').delete(0, 1) // keep um alive so (2,0) stays ContentType under gc:true too
+          pNode.insert(5, '!')
+          dr.rejectChanges(origId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            prev.get('r').length === 1 &&
+            prev.get('r').get(0).toString() === '<p>hello!</p>' &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(G1:prevLtNext:gc=${gc}): dropped '!'! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:G1:prev:gc=${gc}` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `BUG-DIFFRENDERER-REDONE-REJECT:G1:next:gc=${gc}` })
+        } finally {
+          um.destroy()
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part G2 (P1 #3B regression): gc:true empty orig ContentType GC'd to ContentDeleted while
+      // re-deleted redone ContentType stays ContentType via active um; prevDoc inserts 'hello' into orig.
+      {
+        const prev = new Y.Doc({ gc: true })
+        prev.clientID = 1
+        const next = new Y.Doc({ gc: true })
+        next.clientID = 2
+        const pNode = new Y.Node('p')
+        prev.get('r').insert(0, [pNode])
+        const origId = /** @type {Y.Item} */ (pNode._item).id
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const dr = new Y.DiffRenderer(prev, next)
+        const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+        try {
+          next.get('r').delete(0, 1)
+          um.undo()
+          next.get('r').delete(0, 1)
+          // GC empty orig (1,0) to ContentDeleted while (2,0) stays ContentType via active um
+          const gcIds = Y.createIdSet()
+          gcIds.add(origId.client, origId.clock, 1)
+          Y.gcIdSet(next, gcIds)
+          pNode.insert(0, 'hello')
+          dr.rejectChanges(origId)
+          assertInvariant(
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            prev.get('r').length === 1 &&
+            prev.get('r').get(0).toString() === '<p>hello</p>' &&
+            dr.attributed.isEmpty(),
+            `BUG-DIFFRENDERER-REDONE-REJECT(G2:gcOrigLiveTarget): lost 'hello'! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, attrEmpty=${dr.attributed.isEmpty()}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:G2:prev' })
+          verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-DIFFRENDERER-REDONE-REJECT:G2:next' })
+        } finally {
+          um.destroy()
+          dr.destroy()
+          prev.destroy()
+          next.destroy()
+        }
+      }
+    }
   }
 ]
 
