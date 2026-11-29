@@ -7,11 +7,10 @@ import * as error from 'lib0/error'
 import * as number from 'lib0/number'
 import * as math from 'lib0/math'
 
-import { createID, ID } from './ID.js'
-import { createItemRawOrigin } from '../structs/Item.js'
+import { createItemRaw } from '../structs/Item.js'
 import { readItemContent } from '../ynode.js'
 import { findIndexCleanStart } from './transaction-helpers.js'
-import { Skip } from '../structs/Skip.js'
+import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { createIdSet, IdRange } from './ids.js'
 import {
   sliceStruct,
@@ -26,7 +25,7 @@ import {
   v2BlockBudgetCheckMask,
   v2BlockBudgetCheckStep
 } from './updates.js'
-import { GC } from '../structs/GC.js'
+import { createGCRaw } from '../structs/GC.js'
 import { writeStructs } from './encoding-helpers.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
 
@@ -145,7 +144,7 @@ export const readBlockSet = (decoder) => {
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          refs.push(new GC(createID(client, clock), len))
+          refs.push(createGCRaw(client, clock, len))
           clock += len
           break
         }
@@ -155,7 +154,7 @@ export const readBlockSet = (decoder) => {
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          refs.push(new Skip(createID(client, clock), len))
+          refs.push(createSkipRaw(client, clock, len))
           clock += len
           break
         }
@@ -198,8 +197,9 @@ export const readBlockSet = (decoder) => {
           // If parent = null and neither left nor right are defined, then we know that `parent` is child of `y`
           // and we read the next string as parentYKey.
           // It indicates how we store/retrieve parent from `y.share`
-          const block = createItemRawOrigin(
-            createID(client, clock),
+          const block = createItemRaw(
+            client,
+            clock,
             null, // left
             originClient,
             originClock,
@@ -268,12 +268,12 @@ export class BlockSet {
       let lastLen = 0
       ranges.refs.forEach(block => {
         if (block instanceof Skip) return
-        if (lastClock + lastLen === block.id.clock) {
+        if (lastClock + lastLen === block._clock) {
           // default case: extend prev entry
           lastLen += block.length
         } else {
           lastLen > 0 && inserts.add(clientid, lastClock, lastLen)
-          lastClock = block.id.clock
+          lastClock = block._clock
           lastLen = block.length
         }
       })
@@ -296,13 +296,13 @@ export class BlockSet {
       const blockRange = this.clients.get(client)
       if (range == null || blockRange == null || blockRange.refs.length === 0) continue
       const structs = blockRange.refs
-      const startClock = structs[0].id.clock
+      const startClock = structs[0]._clock
       const idranges = range.getIds()
       for (let i = 0; i < idranges.length; i++) {
         // Splitting a struct shortens it in place and inserts the remainder after it. Hence, the
         // last struct must be read again in every iteration.
         const lastStruct = structs[structs.length - 1]
-        const endClock = lastStruct.id.clock + lastStruct.length
+        const endClock = lastStruct._clock + lastStruct.length
         const range = idranges[i]
         // only exclude the part of the range that overlaps with structs
         const start = math.max(range.clock, startClock)
@@ -311,7 +311,7 @@ export class BlockSet {
         if (start >= end) continue
         const startIndex = findIndexCleanStart(null, structs, start)
         const endIndex = end < endClock ? findIndexCleanStart(null, structs, end) : structs.length
-        structs[startIndex] = new Skip(new ID(client, start), end - start)
+        structs[startIndex] = createSkipRaw(client, start, end - start)
         const d = endIndex - startIndex
         if (d > 1) {
           structs.splice(startIndex + 1, d - 1)
@@ -337,16 +337,16 @@ export class BlockSet {
       if (ranges == null || ranges.refs.length === 0) {
         this.clients.set(clientid, newranges)
       } else {
-        const localIsLeft = ranges.refs[0].id.clock < newranges.refs[0].id.clock
+        const localIsLeft = ranges.refs[0]._clock < newranges.refs[0]._clock
         const leftRanges = (localIsLeft ? ranges : newranges).refs
         const rightRanges = (localIsLeft ? newranges : ranges).refs
         const lastBlockLeft = array.last(leftRanges)
         const firstBlockRight = rightRanges[0]
-        const gapSize = firstBlockRight.id.clock - lastBlockLeft.id.clock - lastBlockLeft.length
+        const gapSize = firstBlockRight._clock - lastBlockLeft._clock - lastBlockLeft.length
         if (gapSize >= 0) {
           // we can do a simple efficient merge
           if (gapSize > 0) {
-            leftRanges.push(new Skip(new ID(clientid, lastBlockLeft.id.clock + lastBlockLeft.length), gapSize))
+            leftRanges.push(createSkipRaw(clientid, lastBlockLeft._clock + lastBlockLeft.length, gapSize))
           }
           for (let i = 0; i < rightRanges.length; i++) {
             leftRanges.push(rightRanges[i])
@@ -361,7 +361,7 @@ export class BlockSet {
            */
           const result = []
           // everything before `clock` is already handled
-          let clock = leftRanges[0].id.clock
+          let clock = leftRanges[0]._clock
           let ni = 0
           /**
            * @type {Item|GC|Skip|undefined}
@@ -372,7 +372,7 @@ export class BlockSet {
             const lblock = localRanges[li]
             if (lblock !== undefined) {
               if (lblock.constructor === Skip) continue
-              if (lblock.id.clock === clock) {
+              if (lblock._clock === clock) {
                 // default case: no gap
                 result.push(lblock)
                 clock += lblock.length
@@ -381,9 +381,9 @@ export class BlockSet {
             }
             // Fill the gap between `clock` and the next local block (`end`) using the new blocks.
             // After the last local block, we add all remaining new blocks.
-            const end = lblock === undefined ? number.MAX_SAFE_INTEGER : lblock.id.clock
+            const end = lblock === undefined ? number.MAX_SAFE_INTEGER : lblock._clock
             while (clock < end && nblock !== undefined) {
-              const nclock = nblock.id.clock
+              const nclock = nblock._clock
               if (nclock >= end) break
               const nend = nclock + nblock.length
               if (nend <= clock || nblock.constructor === Skip) {
@@ -394,7 +394,7 @@ export class BlockSet {
                 nblock = sliceStruct(nblock, clock - nclock)
               } else if (nclock > clock) {
                 if (result.length > 0) {
-                  result.push(new Skip(new ID(clientid, clock), nclock - clock))
+                  result.push(createSkipRaw(clientid, clock, nclock - clock))
                 }
                 clock = nclock
               }
@@ -412,7 +412,7 @@ export class BlockSet {
             }
             if (lblock === undefined) break
             if (clock < end && result.length > 0) {
-              result.push(new Skip(new ID(clientid, clock), end - clock))
+              result.push(createSkipRaw(clientid, clock, end - clock))
             }
             result.push(lblock)
             clock = end + lblock.length

@@ -1,4 +1,14 @@
 import * as error from 'lib0/error'
+import { createID } from '../utils/ID.js'
+
+/**
+ * Immutable read-only sentinel passed to `new Item/GC/Skip(_rawStructId, ...)` by raw
+ * factories so all instances share V8's single monomorphic constructor hidden class with
+ * zero transient `ID` allocations.
+ *
+ * @private
+ */
+export const _rawStructId = createID(0, 0)
 
 export class AbstractStruct {
   /**
@@ -6,8 +16,32 @@ export class AbstractStruct {
    * @param {number} length
    */
   constructor (id, length) {
-    this.id = id
+    /**
+     * Inline client component of `id`.
+     * @type {number}
+     */
+    this._client = id.client
+    /**
+     * Inline clock component of `id`.
+     * @type {number}
+     */
+    this._clock = id.clock
     this.length = length
+  }
+
+  /**
+   * @type {ID}
+   */
+  get id () {
+    return createID(this._client, this._clock)
+  }
+
+  /**
+   * @param {ID} id
+   */
+  set id (id) {
+    this._client = id.client
+    this._clock = id.clock
   }
 
   /**
@@ -61,4 +95,4 @@ export class AbstractStruct {
  * @private
  * @function
  */
-export const addStructToIdSet = (idSet, struct) => idSet.add(struct.id.client, struct.id.clock, struct.length)
+export const addStructToIdSet = (idSet, struct) => idSet.add(struct._client, struct._clock, struct.length)

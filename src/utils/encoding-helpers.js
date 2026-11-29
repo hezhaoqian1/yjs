@@ -3,8 +3,7 @@ import * as math from 'lib0/math'
 import * as array from 'lib0/array'
 
 import { findIndexSS } from './transaction-helpers.js'
-import { Skip } from '../structs/Skip.js'
-import { createID } from './ID.js'
+import { createSkipRaw } from '../structs/Skip.js'
 import { writeIdSet } from './ids.js'
 
 /**
@@ -22,9 +21,9 @@ export const writeStructs = (encoder, structs, client, idranges) => {
    * @type {Array<{ start: number, end: number, startClock: number, endClock: number }>}
    */
   const indexRanges = []
-  const firstPossibleClock = structs[0].id.clock
+  const firstPossibleClock = structs[0]._clock
   const lastStruct = array.last(structs)
-  const lastPossibleClock = lastStruct.id.clock + lastStruct.length
+  const lastPossibleClock = lastStruct._clock + lastStruct.length
   idranges.forEach(idrange => {
     const startClock = math.max(idrange.clock, firstPossibleClock)
     const endClock = math.min(idrange.clock + idrange.len, lastPossibleClock)
@@ -55,14 +54,14 @@ export const writeStructs = (encoder, structs, client, idranges) => {
   indexRanges.forEach(indexRange => {
     const skipLen = indexRange.startClock - clock
     if (skipLen > 0) {
-      new Skip(createID(client, clock), skipLen).write(encoder, 0)
+      createSkipRaw(client, clock, skipLen).write(encoder, 0)
       clock += skipLen
     }
     for (let i = indexRange.start; i < indexRange.end; i++) {
       const struct = structs[i]
-      const structEnd = struct.id.clock + struct.length
+      const structEnd = struct._clock + struct.length
       const offsetEnd = math.max(structEnd - indexRange.endClock, 0)
-      struct.write(encoder, clock - struct.id.clock, offsetEnd)
+      struct.write(encoder, clock - struct._clock, offsetEnd)
       clock = structEnd - offsetEnd
     }
   })
@@ -88,9 +87,9 @@ export const writeStructsFromIdSet = (encoder, store, idset) => {
     if (structs == null || structs.length === 0) return
     const idRanges = ids.getIds()
     if (idRanges.length === 0) return
-    const firstPossibleClock = structs[0].id.clock
+    const firstPossibleClock = structs[0]._clock
     const lastStruct = array.last(structs)
-    const lastPossibleClock = lastStruct.id.clock + lastStruct.length
+    const lastPossibleClock = lastStruct._clock + lastStruct.length
     if (idRanges.some(idrange => math.max(idrange.clock, firstPossibleClock) < math.min(idrange.clock + idrange.len, lastPossibleClock))) {
       clientEntries.push([client, structs, idRanges])
     }

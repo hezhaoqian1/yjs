@@ -31,7 +31,7 @@ import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1 } from './UpdateDecode
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { readBlockSet, writeBlockSet } from './BlockSet.js'
-import { Skip } from '../structs/Skip.js'
+import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
 import { Doc } from './Doc.js'
@@ -81,7 +81,7 @@ export const writeClientsStructs = (encoder, store, _sm) => {
   array.from(sm.entries()).sort((a, b) => b[0] - a[0]).forEach(([client, clock]) => {
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
     const lastStruct = structs[structs.length - 1]
-    writeStructs(encoder, structs, client, [new IdRange(clock, lastStruct.id.clock + lastStruct.length - clock)])
+    writeStructs(encoder, structs, client, [new IdRange(clock, lastStruct._clock + lastStruct.length - clock)])
   })
 }
 
@@ -179,7 +179,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
     }
     const clock = id.clock
     const last = depRefs[len - 1]
-    if (clock < depRefs[0].id.clock || clock >= last.id.clock + last.length) {
+    if (clock < depRefs[0]._clock || clock >= last._clock + last.length) {
       return null
     }
     const idx = findIndexSS(depRefs, clock)
@@ -317,7 +317,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
       if (
         dep === null ||
         dep === stackHead ||
-        (missing.client === stackHead.id.client && missing.clock >= stackHead.id.clock) ||
+        (missing.client === stackHead._client && missing.clock >= stackHead._clock) ||
         (deferred !== null && deferred.has(dep))
       ) {
         // Externally missing, covered by a Skip, same-client future/self, or blocked on an
@@ -333,7 +333,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
           deferred = new Set()
         }
         deferred.add(stackHead)
-        advanceIfAtHead(stackHead, stackHead.id.client)
+        advanceIfAtHead(stackHead, stackHead._client)
       } else if (inStack !== null && inStack.has(dep)) {
         if (softFrames.length > 0) {
           // Cycle involves a soft sequential edge (non-Lamport update): unwind soft catch-up
@@ -353,7 +353,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
           deferred = new Set()
         }
         deferred.add(stackHead)
-        advanceIfAtHead(stackHead, stackHead.id.client)
+        advanceIfAtHead(stackHead, stackHead._client)
       } else {
         // Resolve intra-update dependency first, then re-evaluate `stackHead` (which may have
         // additional missing dependencies: origin, rightOrigin, parent).
@@ -375,15 +375,15 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
       }
     } else {
       // All causal dependencies resolved — integrate `stackHead`
-      const client = stackHead.id.client
+      const client = stackHead._client
       const localClock = map.setIfUndefined(state, client, () => store.getClock(client))
-      const offset = localClock - stackHead.id.clock
+      const offset = localClock - stackHead._clock
       if (offset < 0) {
-        const skip = new Skip(createID(client, localClock), -offset)
+        const skip = createSkipRaw(client, localClock, -offset)
         skip.integrate(transaction, 0)
       }
       stackHead.integrate(transaction, 0)
-      state.set(client, math.max(stackHead.id.clock + stackHead.length, localClock))
+      state.set(client, math.max(stackHead._clock + stackHead.length, localClock))
       if (integratedClients !== null) {
         integratedClients.add(client)
       }
@@ -403,24 +403,24 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
      */
     const deferredByClient = new Map()
     deferred.forEach(struct => {
-      map.setIfUndefined(deferredByClient, struct.id.client, () => /** @type {Array<Item | GC>} */ ([])).push(struct)
+      map.setIfUndefined(deferredByClient, struct._client, () => /** @type {Array<Item | GC>} */ ([])).push(struct)
     })
     const restStructs = new StructStore()
     deferredByClient.forEach((structs, client) => {
-      structs.sort((a, b) => a.id.clock - b.id.clock)
+      structs.sort((a, b) => a._clock - b._clock)
       /**
        * @type {Array<Item | GC | Skip>}
        */
       const contiguous = []
-      let prevEnd = structs[0].id.clock
+      let prevEnd = structs[0]._clock
       for (let i = 0; i < structs.length; i++) {
         const s = structs[i]
-        const gap = s.id.clock - prevEnd
+        const gap = s._clock - prevEnd
         if (gap > 0) {
-          contiguous.push(new Skip(createID(client, prevEnd), gap))
+          contiguous.push(createSkipRaw(client, prevEnd, gap))
         }
         contiguous.push(s)
-        prevEnd = s.id.clock + s.length
+        prevEnd = s._clock + s.length
       }
       restStructs.clients.set(client, contiguous)
     })
@@ -457,7 +457,7 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
       const struct = refs[i]
       if (struct.constructor === Item) {
         const item = /** @type {Item} */ (struct)
-        const clock = item.id.clock
+        const clock = item._clock
         const hasOrigin = (item.info & binary.BIT8) !== 0
         const hasRightOrigin = (item.info & binary.BIT7) !== 0
         const parent = item.parent
@@ -486,7 +486,7 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
         const storeStructs = store.clients.get(client)
         if (storeStructs) {
           const last = storeStructs[storeStructs.length - 1]
-          knownState.add(client, 0, last.id.clock + last.length)
+          knownState.add(client, 0, last._clock + last.length)
           // remove known items from ss
           store.skips.clients.get(client)?.getIds().forEach(idrange => {
             knownState.delete(client, idrange.clock, idrange.len)
@@ -754,23 +754,23 @@ export const diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = 
   const reader = new LazyStructReader(decoder, false)
   while (reader.curr) {
     const curr = reader.curr
-    const currClient = curr.id.client
+    const currClient = curr._client
     const svClock = state.get(currClient) || 0
     if (reader.curr.constructor === Skip) {
       // the first written struct shouldn't be a skip
       reader.next()
       continue
     }
-    if (curr.id.clock + curr.length > svClock) {
-      writeStructToLazyStructWriter(lazyStructWriter, curr, math.max(svClock - curr.id.clock, 0), 0)
+    if (curr._clock + curr.length > svClock) {
+      writeStructToLazyStructWriter(lazyStructWriter, curr, math.max(svClock - curr._clock, 0), 0)
       reader.next()
-      while (reader.curr && reader.curr.id.client === currClient) {
+      while (reader.curr && reader.curr._client === currClient) {
         writeStructToLazyStructWriter(lazyStructWriter, reader.curr, 0, 0)
         reader.next()
       }
     } else {
       // read until something new comes up
-      while (reader.curr && reader.curr.id.client === currClient && reader.curr.id.clock + reader.curr.length <= svClock) {
+      while (reader.curr && reader.curr._client === currClient && reader.curr._clock + reader.curr.length <= svClock) {
         reader.next()
       }
     }
@@ -892,11 +892,11 @@ const getMissing = (struct, transaction, store) => {
   if (hasOrigin) {
     struct.left = getItemCleanEndRaw(transaction, store, originClient, originClock)
     // canonicalize _originClient to reuse the store's client HeapNumber (for uint53 IDs)
-    struct._originClient = struct.left.id.client
+    struct._originClient = struct.left._client
   }
   if (hasRightOrigin) {
     struct.right = getItemCleanStartRaw(transaction, rightOriginClient, rightOriginClock)
-    struct._rightOriginClient = struct.right.id.client
+    struct._rightOriginClient = struct.right._client
   }
   if ((struct.left && struct.left.constructor === GC) || (struct.right && struct.right.constructor === GC)) {
     struct.parent = null

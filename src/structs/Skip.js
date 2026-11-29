@@ -1,7 +1,6 @@
 import * as encoding from 'lib0/encoding'
 
-import { AbstractStruct } from './AbstractStruct.js'
-import { createID } from '../utils/ID.js'
+import { AbstractStruct, _rawStructId } from './AbstractStruct.js'
 
 export const structSkipRefNumber = 10
 
@@ -33,11 +32,11 @@ export class Skip extends AbstractStruct {
    */
   integrate (transaction, offset) {
     if (offset > 0) {
-      this.id.clock += offset
+      this._clock += offset
       this.length -= offset
     }
     const store = transaction.doc.store
-    store.skips.add(this.id.client, this.id.clock, this.length)
+    store.skips.add(this._client, this._clock, this.length)
     store.add(this)
   }
 
@@ -56,7 +55,7 @@ export class Skip extends AbstractStruct {
    * @param {number} diff
    */
   splice (diff) {
-    const other = new Skip(createID(this.id.client, this.id.clock + diff), this.length - diff)
+    const other = createSkipRaw(this._client, this._clock + diff, this.length - diff)
     this.length = diff
     return other
   }
@@ -71,3 +70,42 @@ Skip.prototype.ref = structSkipRefNumber
  * @type {false}
  */
 Skip.prototype.isItem = false
+
+/**
+ * Construct a `Skip` struct from primitive `(client, clock, length)` without allocating an `ID`,
+ * preserving V8's single monomorphic `Skip` hidden class.
+ *
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} length
+ * @return {Skip}
+ *
+ * @private
+ * @function
+ */
+export const createSkipRaw = (client, clock, length) => {
+  const skip = new Skip(_rawStructId, length)
+  skip._client = client
+  skip._clock = clock
+  return skip
+}
+
+/**
+ * Warm V8's initial hidden class for `Skip` so `_client` and `_clock` settle on `Tagged`
+ * representation (zero per-Skip mutable `HeapNumber` boxes for `uint53` / high clocks).
+ */
+const _warmSkipMap = () => {
+  /** @type {any} */
+  const tag = null
+  /** @type {Skip | null} */
+  let w = null
+  for (let i = 0; i < 8; i++) {
+    w = new Skip(_rawStructId, 1)
+    if (i === 0) {
+      w._client = tag
+      w._clock = tag
+    }
+  }
+  return w
+}
+_warmSkipMap()

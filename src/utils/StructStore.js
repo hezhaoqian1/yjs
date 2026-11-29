@@ -1,5 +1,4 @@
-import { Skip } from '../structs/Skip.js'
-import { createID } from './ID.js'
+import { createSkipRaw } from '../structs/Skip.js'
 import { createDeleteSetFromStructStore, createIdSet } from './ids.js'
 import { findIndexSS } from './transaction-helpers.js'
 
@@ -30,29 +29,29 @@ export class StructStore {
    * @function
    */
   add (struct) {
-    let structs = this.clients.get(struct.id.client)
+    let structs = this.clients.get(struct._client)
     if (structs === undefined) {
       structs = []
-      this.clients.set(struct.id.client, structs)
+      this.clients.set(struct._client, structs)
     } else {
-      if (struct.id.client > 0x3fffffff && structs.length > 0) {
-        struct.id.client = structs[0].id.client
+      if (struct._client > 0x3fffffff && structs.length > 0) {
+        struct._client = structs[0]._client
       }
       const lastStruct = structs[structs.length - 1]
-      if (lastStruct.id.clock + lastStruct.length !== struct.id.clock) {
+      if (lastStruct._clock + lastStruct.length !== struct._clock) {
         // this replaces an integrated skip
-        let index = findIndexSS(structs, struct.id.clock)
+        let index = findIndexSS(structs, struct._clock)
         const skip = structs[index]
-        const diffStart = struct.id.clock - skip.id.clock
-        const diffEnd = skip.id.clock + skip.length - struct.id.clock - struct.length
+        const diffStart = struct._clock - skip._clock
+        const diffEnd = skip._clock + skip.length - struct._clock - struct.length
         if (diffStart > 0) {
-          structs.splice(index++, 0, new Skip(createID(struct.id.client, skip.id.clock), diffStart))
+          structs.splice(index++, 0, createSkipRaw(struct._client, skip._clock, diffStart))
         }
         if (diffEnd > 0) {
-          structs.splice(index + 1, 0, new Skip(createID(struct.id.client, struct.id.clock + struct.length), diffEnd))
+          structs.splice(index + 1, 0, createSkipRaw(struct._client, struct._clock + struct.length, diffEnd))
         }
         structs[index] = struct
-        this.skips.delete(struct.id.client, struct.id.clock, struct.length)
+        this.skips.delete(struct._client, struct._clock, struct.length)
         return
       }
     }
@@ -120,7 +119,7 @@ export class StructStore {
       return 0
     }
     const lastStruct = structs[structs.length - 1]
-    return lastStruct.id.clock + lastStruct.length
+    return lastStruct._clock + lastStruct.length
   }
 
   /**
@@ -151,7 +150,7 @@ export const getStateVector = store => {
   const sm = new Map()
   store.clients.forEach((structs, client) => {
     const struct = structs[structs.length - 1]
-    sm.set(client, struct.id.clock + struct.length)
+    sm.set(client, struct._clock + struct.length)
   })
   store.skips.clients.forEach((range, client) => {
     const ids = range.getIds()
@@ -177,7 +176,7 @@ export const integrityCheck = store => {
     for (let i = 1; i < structs.length; i++) {
       const l = structs[i - 1]
       const r = structs[i]
-      if (l.id.clock + l.length !== r.id.clock) {
+      if (l._clock + l.length !== r._clock) {
         throw new Error('StructStore failed integrity check')
       }
     }

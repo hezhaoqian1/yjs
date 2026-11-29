@@ -3,10 +3,10 @@ import * as binary from 'lib0/binary'
 import * as env from 'lib0/environment'
 import * as object from 'lib0/object'
 
-import { AbstractStruct, addStructToIdSet } from '../structs/AbstractStruct.js'
+import { AbstractStruct, addStructToIdSet, _rawStructId } from '../structs/AbstractStruct.js'
 
 import { ID, createID, findRootTypeKey } from '../utils/ID.js'
-import { GC } from '../structs/GC.js'
+import { createGCRaw } from '../structs/GC.js'
 import { writeLeftIDRaw, writeRightIDRaw } from '../utils/UpdateEncoder.js'
 
 import {
@@ -57,11 +57,9 @@ export const followRedone = (store, id) => {
   let diff = 0
   let item
   do {
-    if (diff > 0) {
-      nextID = createID(nextID.client, nextID.clock + diff)
-    }
-    item = store.getItem(nextID)
-    diff = nextID.clock - item.id.clock
+    const targetClock = nextID.clock + diff
+    item = store.getItemRaw(nextID.client, targetClock)
+    diff = targetClock - item._clock
     nextID = item.redone
   } while (nextID !== null && item.isItem)
   return {
@@ -275,10 +273,10 @@ export class Item extends AbstractStruct {
    */
   integrate (transaction, offset) {
     if (offset > 0) {
-      this.id.clock += offset
-      this.left = getItemCleanEndRaw(transaction, transaction.doc.store, this.id.client, this.id.clock - 1)
-      this._originClient = this.id.client
-      this._originClock = this.id.clock - 1
+      this._clock += offset
+      this.left = getItemCleanEndRaw(transaction, transaction.doc.store, this._client, this._clock - 1)
+      this._originClient = this._client
+      this._originClock = this._clock - 1
       this.info |= binary.BIT8
       this.content = this.content.splice(offset)
       this.length -= offset
@@ -332,7 +330,7 @@ export class Item extends AbstractStruct {
           const oHasOrigin = (o.info & binary.BIT8) !== 0
           if (thisHasOrigin === oHasOrigin && (!thisHasOrigin || (thisOriginClient === o._originClient && thisOriginClock === o._originClock))) {
             // case 1
-            if (o.id.client < this.id.client) {
+            if (o._client < this._client) {
               left = o
               conflictingItems.clear()
             } else if (
@@ -410,7 +408,7 @@ export class Item extends AbstractStruct {
       }
     } else {
       // parent is not defined. Integrate GC struct instead
-      new GC(this.id, this.length).integrate(transaction, 0)
+      createGCRaw(this._client, this._clock, this.length).integrate(transaction, 0)
     }
   }
 
@@ -440,8 +438,7 @@ export class Item extends AbstractStruct {
    * Computes the last content address of this Item.
    */
   get lastId () {
-    // allocating ids is pretty costly because of the amount of ids created, so we try to reuse whenever possible
-    return this.length === 1 ? this.id : createID(this.id.client, this.id.clock + this.length - 1)
+    return createID(this._client, this._clock + this.length - 1)
   }
 
   /**
@@ -454,11 +451,11 @@ export class Item extends AbstractStruct {
     if (
       this.constructor === right.constructor &&
       this.right === right &&
-      this.id.client === right.id.client &&
-      this.id.clock + this.length === right.id.clock &&
+      this._client === right._client &&
+      this._clock + this.length === right._clock &&
       (right.info & binary.BIT8) !== 0 &&
-      right._originClient === this.id.client &&
-      right._originClock === this.id.clock + this.length - 1 &&
+      right._originClient === this._client &&
+      right._originClock === this._clock + this.length - 1 &&
       ((this.info ^ right.info) & (binary.BIT3 | binary.BIT7)) === 0 &&
       ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
@@ -517,7 +514,7 @@ export class Item extends AbstractStruct {
         }
       }
       this.markDeleted()
-      transaction.deleteSet.add(this.id.client, this.id.clock, this.length)
+      transaction.deleteSet.add(this._client, this._clock, this.length)
       addChangedTypeToTransaction(transaction, parent, this.parentSub)
       this.content.delete(transaction)
     }
@@ -544,7 +541,7 @@ export class Item extends AbstractStruct {
       clearParentSearchMarkers(/** @type {YNode} */ (this.parent))
     }
     if (parentGCd && (this.info & binary.BIT5) === 0) {
-      replaceStruct(tr, this, new GC(this.id, this.length))
+      replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
       this.content = new ContentDeleted(this.length)
     }
@@ -558,9 +555,11 @@ export class Item extends AbstractStruct {
    */
   split (transaction, diff) {
     // create rightItem
-    const { client, clock } = this.id
-    const rightItem = createItemRawOrigin(
-      createID(client, clock + diff),
+    const client = this._client
+    const clock = this._clock
+    const rightItem = createItemRaw(
+      client,
+      clock + diff,
       this,
       client,
       clock + diff - 1,
@@ -627,7 +626,7 @@ export class Item extends AbstractStruct {
     encoder.writeInfo(info)
     if (hasOrigin) {
       if (offset > 0) {
-        writeLeftIDRaw(encoder, this.id.client, this.id.clock + offset - 1)
+        writeLeftIDRaw(encoder, this._client, this._clock + offset - 1)
       } else {
         writeLeftIDRaw(encoder, this._originClient, this._originClock)
       }
@@ -647,7 +646,7 @@ export class Item extends AbstractStruct {
           encoder.writeString(ykey)
         } else {
           encoder.writeParentInfo(false) // write parent id
-          encoder.writeLeftID(parentItem.id)
+          writeLeftIDRaw(encoder, parentItem._client, parentItem._clock)
         }
       } else if (parent.constructor === String) { // this edge case was added by differential updates
         encoder.writeParentInfo(true) // write parentYKey
@@ -676,8 +675,47 @@ export class Item extends AbstractStruct {
 Item.prototype.isItem = true
 
 /**
- * Construct an `Item` from primitive origin/rightOrigin coordinates without allocating
- * intermediate `ID` objects, preserving V8's single monomorphic `Item` hidden class.
+ * Construct an `Item` from primitive `(client, clock)` and origin/rightOrigin coordinates without
+ * allocating any `ID` objects, preserving V8's single monomorphic `Item` hidden class.
+ *
+ * @param {number} client
+ * @param {number} clock
+ * @param {Item | null} left
+ * @param {number} originClient
+ * @param {number} originClock
+ * @param {boolean} hasOrigin
+ * @param {Item | null} right
+ * @param {number} rightOriginClient
+ * @param {number} rightOriginClock
+ * @param {boolean} hasRightOrigin
+ * @param {YNode | ID | string | null} parent
+ * @param {string | null} parentSub
+ * @param {AbstractContent} content
+ * @return {Item}
+ *
+ * @private
+ * @function
+ */
+export const createItemRaw = (client, clock, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content) => {
+  const item = new Item(_rawStructId, left, null, right, null, parent, parentSub, content)
+  item._client = client
+  item._clock = clock
+  if (hasOrigin) {
+    item._originClient = originClient
+    item._originClock = originClock
+    item.info |= binary.BIT8
+  }
+  if (hasRightOrigin) {
+    item._rightOriginClient = rightOriginClient
+    item._rightOriginClock = rightOriginClock
+    item.info |= binary.BIT7
+  }
+  return item
+}
+
+/**
+ * Construct an `Item` from an `ID` plus primitive origin/rightOrigin coordinates without allocating
+ * origin/rightOrigin `ID` objects.
  *
  * @param {ID} id
  * @param {Item | null} left
@@ -696,20 +734,8 @@ Item.prototype.isItem = true
  * @private
  * @function
  */
-export const createItemRawOrigin = (id, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content) => {
-  const item = new Item(id, left, null, right, null, parent, parentSub, content)
-  if (hasOrigin) {
-    item._originClient = originClient
-    item._originClock = originClock
-    item.info |= binary.BIT8
-  }
-  if (hasRightOrigin) {
-    item._rightOriginClient = rightOriginClient
-    item._rightOriginClock = rightOriginClock
-    item.info |= binary.BIT7
-  }
-  return item
-}
+export const createItemRawOrigin = (id, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content) =>
+  createItemRaw(id.client, id.clock, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content)
 
 /**
  * Do not implement this class!
@@ -1073,7 +1099,7 @@ export class ContentDeleted {
    * @param {Item} item
    */
   integrate (transaction, item) {
-    transaction.deleteSet.add(item.id.client, item.id.clock, this.len)
+    transaction.deleteSet.add(item._client, item._clock, this.len)
     item.markDeleted()
   }
 
@@ -1934,13 +1960,13 @@ export class ContentType {
             parent._length -= item.length
           }
           item.markDeleted()
-          transaction.deleteSet.add(item.id.client, item.id.clock, item.length)
+          transaction.deleteSet.add(item._client, item._clock, item.length)
           addChangedTypeToTransaction(transaction, parent, item.parentSub)
           stack.push(/** @type {ContentType} */ (item.content).type)
         } else {
           item.delete(transaction)
         }
-      } else if (!transaction.insertSet.hasId(item.id)) {
+      } else if (!transaction.insertSet.has(item._client, item._clock)) {
         // This will be gc'd later and we want to merge it if possible
         // We try to merge all deleted items after each transaction,
         // but we have no knowledge about that this needs to be merged
@@ -1989,7 +2015,7 @@ export class ContentType {
       } else {
         item.content.gc(tr)
       }
-      replaceStruct(tr, item, new GC(item.id, item.length))
+      replaceStruct(tr, item, createGCRaw(item._client, item._clock, item.length))
     }
     while (stack.length > 0) {
       const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())
@@ -2028,20 +2054,21 @@ export class ContentType {
 }
 
 /**
- * Warm V8's initial hidden class for `Item` so inline origin/rightOrigin slots
+ * Warm V8's initial hidden class for `Item` so inline id/origin/rightOrigin slots
  * settle on `Tagged` representation (zero extra bytes for Smi, zero per-Item
  * mutable `HeapNumber` allocations when `uint53` client IDs or high clocks occur).
  */
 const _warmItemMap = () => {
-  const dummyId = createID(0, 0)
   const dummyContent = new ContentDeleted(1)
   /** @type {any} */
   const tag = null
   /** @type {Item | null} */
   let w = null
   for (let i = 0; i < 8; i++) {
-    w = new Item(dummyId, null, null, null, null, null, null, dummyContent)
+    w = new Item(_rawStructId, null, null, null, null, null, null, dummyContent)
     if (i === 0) {
+      w._client = tag
+      w._clock = tag
       w._originClient = tag
       w._originClock = tag
       w._rightOriginClient = tag

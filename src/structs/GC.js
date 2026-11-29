@@ -1,5 +1,4 @@
-import { AbstractStruct, addStructToIdSet } from './AbstractStruct.js'
-import { createID } from '../utils/ID.js'
+import { AbstractStruct, addStructToIdSet, _rawStructId } from './AbstractStruct.js'
 
 export const structGCRefNumber = 0
 
@@ -31,10 +30,10 @@ export class GC extends AbstractStruct {
    */
   integrate (transaction, offset) {
     if (offset > 0) {
-      this.id.clock += offset
+      this._clock += offset
       this.length -= offset
     }
-    transaction.deleteSet.add(this.id.client, this.id.clock, this.length)
+    transaction.deleteSet.add(this._client, this._clock, this.length)
     addStructToIdSet(transaction.insertSet, this)
     transaction.doc.store.add(this)
   }
@@ -58,7 +57,7 @@ export class GC extends AbstractStruct {
    * @param {number} diff
    */
   splice (diff) {
-    const other = new GC(createID(this.id.client, this.id.clock + diff), this.length - diff)
+    const other = createGCRaw(this._client, this._clock + diff, this.length - diff)
     this.length = diff
     return other
   }
@@ -73,3 +72,42 @@ GC.prototype.ref = structGCRefNumber
  * @type {false}
  */
 GC.prototype.isItem = false
+
+/**
+ * Construct a `GC` struct from primitive `(client, clock, length)` without allocating an `ID`,
+ * preserving V8's single monomorphic `GC` hidden class.
+ *
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} length
+ * @return {GC}
+ *
+ * @private
+ * @function
+ */
+export const createGCRaw = (client, clock, length) => {
+  const gc = new GC(_rawStructId, length)
+  gc._client = client
+  gc._clock = clock
+  return gc
+}
+
+/**
+ * Warm V8's initial hidden class for `GC` so `_client` and `_clock` settle on `Tagged`
+ * representation (zero per-GC mutable `HeapNumber` boxes for `uint53` / high clocks).
+ */
+const _warmGCMap = () => {
+  /** @type {any} */
+  const tag = null
+  /** @type {GC | null} */
+  let w = null
+  for (let i = 0; i < 8; i++) {
+    w = new GC(_rawStructId, 1)
+    if (i === 0) {
+      w._client = tag
+      w._clock = tag
+    }
+  }
+  return w
+}
+_warmGCMap()

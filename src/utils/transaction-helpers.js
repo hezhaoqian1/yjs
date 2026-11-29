@@ -27,7 +27,7 @@ export const findIndexSS = (structs, clock) => {
     throw error.unexpectedCase()
   }
   let mid = structs[right]
-  let midclock = mid.id.clock
+  let midclock = mid._clock
   const maxClock = midclock + mid.length - 1
   if (clock >= midclock) {
     if (clock <= maxClock) {
@@ -35,7 +35,7 @@ export const findIndexSS = (structs, clock) => {
     }
     throw error.unexpectedCase()
   }
-  const firstClock = structs[0].id.clock
+  const firstClock = structs[0]._clock
   if (!(clock >= firstClock)) {
     throw error.unexpectedCase()
   }
@@ -51,7 +51,7 @@ export const findIndexSS = (structs, clock) => {
   }
   while (left <= right) {
     mid = structs[midindex]
-    midclock = mid.id.clock
+    midclock = mid._clock
     if (midclock <= clock) {
       if (clock < midclock + mid.length) {
         return midindex
@@ -75,8 +75,8 @@ export const findIndexSS = (structs, clock) => {
 export const findIndexCleanStart = (transaction, structs, clock) => {
   const index = findIndexSS(structs, clock)
   const struct = structs[index]
-  if (struct.id.clock < clock) {
-    structs.splice(index + 1, 0, splitStruct(transaction, struct, clock - struct.id.clock))
+  if (struct._clock < clock) {
+    structs.splice(index + 1, 0, splitStruct(transaction, struct, clock - struct._clock))
     return index + 1
   }
   return index
@@ -128,8 +128,8 @@ export const getItemCleanEnd = (transaction, store, id) => {
   const structs = store.clients.get(id.client) || []
   const index = findIndexSS(structs, id.clock)
   const struct = structs[index]
-  if (id.clock !== struct.id.clock + struct.length - 1 && struct.isItem) {
-    structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, id.clock - struct.id.clock + 1))
+  if (id.clock !== struct._clock + struct.length - 1 && struct.isItem) {
+    structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, id.clock - struct._clock + 1))
   }
   return /** @type {Item} */ (struct)
 }
@@ -150,8 +150,8 @@ export const getItemCleanEndRaw = (transaction, store, client, clock) => {
   const structs = store.clients.get(client) || []
   const index = findIndexSS(structs, clock)
   const struct = structs[index]
-  if (clock !== struct.id.clock + struct.length - 1 && struct.isItem) {
-    structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, clock - struct.id.clock + 1))
+  if (clock !== struct._clock + struct.length - 1 && struct.isItem) {
+    structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, clock - struct._clock + 1))
   }
   return /** @type {Item} */ (struct)
 }
@@ -166,8 +166,8 @@ export const getItemCleanEndRaw = (transaction, store, client, clock) => {
  * @function
  */
 export const replaceStruct = (tr, struct, newStruct) => {
-  const structs = /** @type {Array<GC|Item>} */ (tr.doc.store.clients.get(struct.id.client))
-  structs[findIndexSS(structs, struct.id.clock)] = newStruct
+  const structs = /** @type {Array<GC|Item>} */ (tr.doc.store.clients.get(struct._client))
+  structs[findIndexSS(structs, struct._clock)] = newStruct
   tr._mergeStructs.push(newStruct)
 }
 
@@ -191,11 +191,11 @@ export const iterateStructs = (transaction, structs, clockStart, len, f) => {
   let struct
   do {
     struct = structs[index++]
-    if (clockEnd < struct.id.clock + struct.length) {
+    if (clockEnd < struct._clock + struct.length) {
       findIndexCleanStart(transaction, structs, clockEnd)
     }
     f(struct)
-  } while (index < structs.length && structs[index].id.clock < clockEnd)
+  } while (index < structs.length && structs[index]._clock < clockEnd)
 }
 
 /**
@@ -215,9 +215,9 @@ export const iterateStructsWithoutSplits = (structs, clockStart, len, f) => {
   }
   const clockEnd = clockStart + len
   for (
-    let index = findIndexSS(structs, clockStart), struct = structs[index], clock = struct.id.clock;
+    let index = findIndexSS(structs, clockStart), struct = structs[index], clock = struct._clock;
     clock < clockEnd;
-    struct = structs[++index], clock = struct.id.clock
+    struct = structs[++index], clock = struct._clock
   ) {
     const offset = clock < clockStart ? clockStart - clock : 0
     f(struct, offset, math.min(clock + struct.length, clockEnd) - clock - offset)
@@ -323,7 +323,7 @@ export const mergeStructsFrom = (structs, firstIdx) => {
     if (
       left.deleted === right.deleted &&
       left.constructor === right.constructor &&
-      left.id.clock + left.length === right.id.clock &&
+      left._clock + left.length === right._clock &&
       left.mergeWith(/** @type {any} */ (right))
     ) {
       if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
@@ -362,9 +362,9 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
     const deleteItems = _deleteItems.getIds()
     const structs = /** @type {Array<Item>} */ (tr.doc.store.clients.get(client))
     if (structs == null || structs.length === 0) continue
-    const firstClock = structs[0].id.clock
+    const firstClock = structs[0]._clock
     const lastStruct = structs[structs.length - 1]
-    const nextClock = lastStruct.id.clock + lastStruct.length
+    const nextClock = lastStruct._clock + lastStruct.length
     for (let di = deleteItems.length - 1; di >= 0; di--) {
       const deleteItem = deleteItems[di]
       const startClock = math.max(deleteItem.clock, firstClock)
@@ -372,7 +372,7 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
       if (startClock >= endDeleteItemClock) continue
       for (
         let si = findIndexSS(structs, startClock), struct = structs[si];
-        si < structs.length && struct.id.clock < endDeleteItemClock;
+        si < structs.length && struct._clock < endDeleteItemClock;
         struct = structs[++si]
       ) {
         if (struct.isItem && struct.deleted && !(struct).keep) {
@@ -398,9 +398,9 @@ export const tryMerge = (ds, store) => {
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
     if (structs == null || structs.length === 0) return
     const oldLen = structs.length
-    const firstClock = structs[0].id.clock
+    const firstClock = structs[0]._clock
     const lastStruct = structs[structs.length - 1]
-    const nextClock = lastStruct.id.clock + lastStruct.length
+    const nextClock = lastStruct._clock + lastStruct.length
     for (let di = deleteItems.length - 1; di >= 0; di--) {
       const deleteItem = deleteItems[di]
       const startClock = math.max(deleteItem.clock, firstClock)
@@ -410,7 +410,7 @@ export const tryMerge = (ds, store) => {
       const mostRightIndexToCheck = math.min(structs.length - 1, 1 + findIndexSS(structs, endClock - 1))
       for (
         let si = mostRightIndexToCheck, struct = structs[si];
-        si > 0 && struct.id.clock >= startClock;
+        si > 0 && struct._clock >= startClock;
         struct = structs[si]
       ) {
         si -= 1 + tryToMergeWithLefts(structs, si)
@@ -449,7 +449,7 @@ export const cleanupContextlessFormattingGap = (transaction, item) => {
       const key = /** @type {ContentFormat} */ (item.content).key
       if (attrs.has(key)) {
         item.delete(transaction)
-        transaction.cleanUps.add(item.id.client, item.id.clock, item.length)
+        transaction.cleanUps.add(item._client, item._clock, item.length)
       } else {
         attrs.add(key)
       }
@@ -533,7 +533,7 @@ export const cleanupFormattingGap = (transaction, start, curr, startFormats, cur
         if (endFormats.get(key) !== start || equalFormats(startFormatValue, value)) {
           // Either this format is overwritten or it is not necessary because the format already existed.
           start.delete(transaction)
-          transaction.cleanUps.add(start.id.client, start.id.clock, start.length)
+          transaction.cleanUps.add(start._client, start._clock, start.length)
           cleanups++
           if (!reachedCurr && equalFormats(currFormats.get(key) ?? null, value) && !equalFormats(startFormatValue, value)) {
             if (startFormatValue === null) {
