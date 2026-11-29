@@ -15749,6 +15749,114 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-WRITE-SURROGATE-SLICE',
+    title: 'Item.write & ContentString.write slice surrogate pairs raw, causing V1/V2 wire divergence and lone-surrogate corruption',
+    targetPr: 'PR #5',
+    run: () => {
+      const hasLoneSurrogate = (/** @type {string} */ s) => {
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i)
+          if (c >= 0xD800 && c <= 0xDBFF) {
+            const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+            if (next < 0xDC00 || next > 0xDFFF) return true
+            i++
+          } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return true
+          }
+        }
+        return false
+      }
+
+      // Part A: intersectUpdateWithContentIds V1 vs V2 slicing '😀😀' at [0,1) and [3,4)
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 1
+        doc.get('t').insert(0, '😀😀')
+        const u1 = Y.encodeStateAsUpdate(doc)
+        const u2 = Y.encodeStateAsUpdateV2(doc)
+        const cids = Y.createContentIds()
+        cids.inserts.add(1, 0, 1)
+        cids.inserts.add(1, 3, 1)
+        const i1 = Y.intersectUpdateWithContentIds(u1, cids)
+        const i2 = Y.intersectUpdateWithContentIdsV2(u2, cids)
+        const d1 = Y.decodeUpdate(i1)
+        const d2 = Y.decodeUpdateV2(i2)
+        const s1 = d1.structs.filter(s => s instanceof Y.Item).map(s => s.content.getContent().join(''))
+        const s2 = d2.structs.filter(s => s instanceof Y.Item).map(s => s.content.getContent().join(''))
+        assertInvariant(
+          s1.length === 2 && s2.length === 2 &&
+          s1[0] === '\uFFFD' && s1[1] === '\uFFFD' &&
+          s2[0] === '\uFFFD' && s2[1] === '\uFFFD' &&
+          !hasLoneSurrogate(s2[0]) && !hasLoneSurrogate(s2[1]),
+          `BUG-WRITE-SURROGATE-SLICE(A): V1/V2 diverged or emitted lone surrogates! s1=${JSON.stringify(s1)}, s2=${JSON.stringify(s2)}`
+        )
+        doc.destroy()
+      }
+
+      // Part B: Middle slice [1, 3) (both offset > 0 and offsetEnd > 0) on '😀😀'
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 1
+        doc.get('t').insert(0, '😀😀')
+        const u1 = Y.encodeStateAsUpdate(doc)
+        const u2 = Y.encodeStateAsUpdateV2(doc)
+        const cids = Y.createContentIds()
+        cids.inserts.add(1, 1, 2)
+        const d1 = Y.decodeUpdate(Y.intersectUpdateWithContentIds(u1, cids))
+        const d2 = Y.decodeUpdateV2(Y.intersectUpdateWithContentIdsV2(u2, cids))
+        const s1 = d1.structs.filter(s => s instanceof Y.Item).map(s => s.content.getContent().join(''))
+        const s2 = d2.structs.filter(s => s instanceof Y.Item).map(s => s.content.getContent().join(''))
+        assertInvariant(
+          s1.length === 1 && s2.length === 1 &&
+          s1[0] === '\uFFFD\uFFFD' && s2[0] === '\uFFFD\uFFFD',
+          `BUG-WRITE-SURROGATE-SLICE(B:mid): expected ['\\uFFFD\\uFFFD'], got s1=${JSON.stringify(s1)}, s2=${JSON.stringify(s2)}`
+        )
+        doc.destroy()
+      }
+
+      // Part C: Cross-client V2 concatenation via encodeStateAsUpdateV2 with mid-surrogate target state vector
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 1
+        doc.get('t').insert(0, '😀')
+        const doc2 = new Y.Doc()
+        doc2.clientID = 2
+        doc2.get('t').insert(0, '😀')
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(doc2))
+        // Client 2 written first (high clientID), sliced [0,1) -> high surrogate; client 1 sliced [1,2) -> low surrogate
+        const cids = Y.createContentIds()
+        cids.inserts.add(2, 0, 1)
+        cids.inserts.add(1, 1, 1)
+        const u2 = Y.intersectUpdateWithContentIdsV2(Y.encodeStateAsUpdateV2(doc), cids)
+        const dec = Y.decodeUpdateV2(u2)
+        const strs = dec.structs.filter(s => s instanceof Y.Item).map(s => s.content.getContent().join(''))
+        assertInvariant(
+          strs.length === 2 && strs[0] === '\uFFFD' && strs[1] === '\uFFFD' && !strs.some(hasLoneSurrogate),
+          `BUG-WRITE-SURROGATE-SLICE(C:crossClient): V2 combined cross-client lone surrogates! strs=${JSON.stringify(strs)}`
+        )
+        doc.destroy()
+        doc2.destroy()
+      }
+
+      // Part D: Direct ContentString.prototype.write(encoder, offset, offsetEnd) on UpdateEncoderV2
+      {
+        const cs = new Y.ContentString('😀😀')
+        const enc = new Y.UpdateEncoderV2()
+        cs.write(enc, 0, 3) // [0,1) -> \uFFFD
+        cs.write(enc, 3, 0) // [3,4) -> \uFFFD
+        cs.write(enc, 1, 1) // [1,3) -> \uFFFD\uFFFD
+        const dec = new Y.UpdateDecoderV2(decoding.createDecoder(enc.toUint8Array()))
+        const a = dec.readString()
+        const b = dec.readString()
+        const c = dec.readString()
+        assertInvariant(
+          a === '\uFFFD' && b === '\uFFFD' && c === '\uFFFD\uFFFD',
+          `BUG-WRITE-SURROGATE-SLICE(D:ContentString.write): got [${JSON.stringify(a)}, ${JSON.stringify(b)}, ${JSON.stringify(c)}]`
+        )
+      }
+    }
   }
 ]
 

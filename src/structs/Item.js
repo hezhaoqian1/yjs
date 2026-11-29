@@ -105,6 +105,23 @@ export const splitStringRight = (str, offset) => {
 }
 
 /**
+ * Surrogate-safe slice `str[offset .. str.length - offsetEnd)` matching `ContentString#splice`,
+ * ensuring V1 and V2 encoders never emit unsanitized lone surrogates when slicing strings.
+ *
+ * @param {string} str
+ * @param {number} offset
+ * @param {number} offsetEnd
+ * @return {string}
+ */
+const sliceStringSafe = (str, offset, offsetEnd) => {
+  const end = str.length - offsetEnd
+  if (offset >= end) return ''
+  let s = offset > 0 ? splitStringRight(str, offset) : str
+  if (offsetEnd > 0) s = splitStringLeft(s, s.length - offsetEnd)
+  return s
+}
+
+/**
  * Abstract class that represents any content.
  */
 export class Item extends AbstractStruct {
@@ -774,7 +791,7 @@ export class Item extends AbstractStruct {
       }
     }
     if (isStr) {
-      encoder.writeString((offset === 0 && offsetEnd === 0) ? c : c.slice(offset, c.length - offsetEnd))
+      encoder.writeString((offset === 0 && offsetEnd === 0) ? c : sliceStringSafe(c, offset, offsetEnd))
     } else {
       c.write(encoder, offset, offsetEnd)
     }
@@ -1877,7 +1894,7 @@ export class ContentString {
    * @param {number} offsetEnd
    */
   write (encoder, offset, offsetEnd) {
-    encoder.writeString((offset === 0 && offsetEnd === 0) ? this.str : this.str.slice(offset, this.str.length - offsetEnd))
+    encoder.writeString((offset === 0 && offsetEnd === 0) ? this.str : sliceStringSafe(this.str, offset, offsetEnd))
   }
 
   /**
