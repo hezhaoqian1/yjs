@@ -56,8 +56,10 @@ export const readIntDiffOptRle = dec => {
 /**
  * @param {decoding.RleDecoder<number>} dec
  * @return {number}
+ *
+ * @private
  */
-const readRleUint8 = dec => {
+export const readRleUint8 = dec => {
   if (dec.count === 0 && dec.pos >= dec.arr.length) {
     throw error.create('Unexpected end of array')
   }
@@ -341,6 +343,263 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
  * @return {any}
  */
 export const readSafeAny = (decoder, maxDepth = 128) => _readSafeAny(decoder, maxDepth, 0)
+
+/**
+ * Skip a V1 var-length UTF-8 string without allocating a JS string, returning its exact UTF-16
+ * code-unit length (matching `decoding.readVarString(decoder).length`).
+ * Validates RFC 3629 UTF-8 strictly and delegates malformed byte sequences to `decoding.readVarString`
+ * so `TextDecoder(..., { fatal: true })` `TypeError` parity is preserved verbatim.
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {number}
+ *
+ * @private
+ */
+export const skipVarStringV1 = decoder => {
+  const startPos = decoder.pos
+  const byteLen = decoding.readVarUint(decoder)
+  if (byteLen === 0) return 0
+  const arr = decoder.arr
+  const pos = decoder.pos
+  if (byteLen > arr.length - pos) {
+    throw error.create('Unexpected end of array')
+  }
+  const end = pos + byteLen
+  // Fast ASCII scan: 1 byte === 1 UTF-16 code unit, always valid UTF-8
+  let i = pos
+  while (i < end && arr[i] < 0x80) i++
+  if (i === end) {
+    decoder.pos = end
+    return byteLen
+  }
+  // Strict RFC 3629 UTF-8 validation + UTF-16 code-unit counting
+  let utf16Len = i - pos
+  while (i < end) {
+    const b0 = arr[i]
+    if (b0 < 0x80) {
+      i++
+      utf16Len++
+    } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+      if (i + 1 >= end || (arr[i + 1] & 0xC0) !== 0x80) {
+        decoder.pos = startPos
+        return decoding.readVarString(decoder).length
+      }
+      i += 2
+      utf16Len++
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+      if (i + 2 >= end) {
+        decoder.pos = startPos
+        return decoding.readVarString(decoder).length
+      }
+      const b1 = arr[i + 1]
+      const b2 = arr[i + 2]
+      if (
+        (b2 & 0xC0) !== 0x80 ||
+        (b0 === 0xE0
+          ? (b1 < 0xA0 || b1 > 0xBF)
+          : (b0 === 0xED ? (b1 < 0x80 || b1 > 0x9F) : (b1 & 0xC0) !== 0x80))
+      ) {
+        decoder.pos = startPos
+        return decoding.readVarString(decoder).length
+      }
+      i += 3
+      utf16Len++
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+      if (i + 3 >= end) {
+        decoder.pos = startPos
+        return decoding.readVarString(decoder).length
+      }
+      const b1 = arr[i + 1]
+      const b2 = arr[i + 2]
+      const b3 = arr[i + 3]
+      if (
+        (b2 & 0xC0) !== 0x80 ||
+        (b3 & 0xC0) !== 0x80 ||
+        (b0 === 0xF0
+          ? (b1 < 0x90 || b1 > 0xBF)
+          : (b0 === 0xF4 ? (b1 < 0x80 || b1 > 0x8F) : (b1 & 0xC0) !== 0x80))
+      ) {
+        decoder.pos = startPos
+        return decoding.readVarString(decoder).length
+      }
+      i += 4
+      utf16Len += 2
+    } else {
+      decoder.pos = startPos
+      return decoding.readVarString(decoder).length
+    }
+  }
+  decoder.pos = end
+  return utf16Len
+}
+
+/**
+ * Skip a V2 `StringDecoder` slice without allocating a JS string, advancing `strDec.spos` and
+ * returning its exact UTF-16 code-unit length.
+ *
+ * @param {decoding.StringDecoder} strDec
+ * @return {number}
+ *
+ * @private
+ */
+export const skipStringV2 = strDec => {
+  const len = readUintOptRle(strDec.decoder)
+  const end = strDec.spos + len
+  if (end > strDec.str.length) {
+    throw error.create('Unexpected end of array')
+  }
+  strDec.spos = end
+  return len
+}
+
+/**
+ * Skip a var-length binary buffer without copying bytes, validating bounds.
+ *
+ * @param {decoding.Decoder} decoder
+ *
+ * @private
+ */
+export const skipBuf = decoder => {
+  const len = decoding.readVarUint(decoder)
+  if (len > decoder.arr.length - decoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  decoder.pos += len
+}
+
+/**
+ * Skip a V1 JSON-encoded value (used by `ContentFormat` / `ContentEmbed`), fast-skipping common
+ * literal primitives (`null`, `true`, `false`, single-digit ints) with zero allocations and
+ * delegating all other values to `JSON.parse(readFastVarString(decoder))` for exact `SyntaxError`
+ * parity.
+ *
+ * @param {decoding.Decoder} decoder
+ *
+ * @private
+ */
+export const skipJSONV1 = decoder => {
+  const startPos = decoder.pos
+  const byteLen = decoding.readVarUint(decoder)
+  const arr = decoder.arr
+  const pos = decoder.pos
+  if (byteLen <= arr.length - pos) {
+    if (byteLen === 4) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      const b2 = arr[pos + 2]
+      const b3 = arr[pos + 3]
+      if ((b0 === 0x6e && b1 === 0x75 && b2 === 0x6c && b3 === 0x6c) || // null
+          (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65)) { // true
+        decoder.pos = pos + 4
+        return
+      }
+    } else if (byteLen === 5) {
+      if (arr[pos] === 0x66 && arr[pos + 1] === 0x61 && arr[pos + 2] === 0x6c && arr[pos + 3] === 0x73 && arr[pos + 4] === 0x65) { // false
+        decoder.pos = pos + 5
+        return
+      }
+    } else if (byteLen === 1) {
+      const b0 = arr[pos]
+      if (b0 >= 0x30 && b0 <= 0x39) { // '0'..'9'
+        decoder.pos = pos + 1
+        return
+      }
+    }
+  }
+  decoder.pos = startPos
+  JSON.parse(readFastVarString(decoder))
+}
+
+/**
+ * Zero-allocation structural skipper mirroring `_readSafeAny` (preserving all tag, EOF, UTF-8,
+ * and recursion-depth checks without constructing JS objects, arrays, strings, or DataViews).
+ *
+ * @param {decoding.Decoder} decoder
+ * @param {number} maxDepth
+ * @param {number} depth
+ */
+const _skipSafeAny = (decoder, maxDepth, depth) => {
+  if (decoder.pos >= decoder.arr.length) {
+    throw error.create('Unexpected end of array')
+  }
+  const tag = decoder.arr[decoder.pos++]
+  switch (tag) {
+    case 127:
+    case 126:
+    case 121:
+    case 120:
+      return
+    case 125:
+      if (decoder.pos >= decoder.arr.length) {
+        throw error.create('Unexpected end of array')
+      }
+      decoding.readVarInt(decoder)
+      return
+    case 124:
+      if (decoder.arr.length - decoder.pos < 4) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos += 4
+      return
+    case 123:
+    case 122:
+      if (decoder.arr.length - decoder.pos < 8) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos += 8
+      return
+    case 119:
+      skipVarStringV1(decoder)
+      return
+    case 118: {
+      if (depth >= maxDepth) {
+        throw error.unexpectedCase()
+      }
+      const len = decoding.readVarUint(decoder)
+      if (len * 2 > decoder.arr.length - decoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      const nextDepth = depth + 1
+      for (let i = 0; i < len; i++) {
+        skipVarStringV1(decoder)
+        _skipSafeAny(decoder, maxDepth, nextDepth)
+      }
+      return
+    }
+    case 117: {
+      if (depth >= maxDepth) {
+        throw error.unexpectedCase()
+      }
+      const len = decoding.readVarUint(decoder)
+      if (len > decoder.arr.length - decoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      const nextDepth = depth + 1
+      for (let i = 0; i < len; i++) {
+        _skipSafeAny(decoder, maxDepth, nextDepth)
+      }
+      return
+    }
+    case 116: {
+      const len = decoding.readVarUint(decoder)
+      if (len > decoder.arr.length - decoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos += len
+      return
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+}
+
+/**
+ * @param {decoding.Decoder} decoder
+ * @param {number} [maxDepth]
+ *
+ * @private
+ */
+export const skipSafeAny = (decoder, maxDepth = 128) => _skipSafeAny(decoder, maxDepth, 0)
 
 /**
  * @typedef {IdSetDecoderV1 | IdSetDecoderV2} IdSetDecoder

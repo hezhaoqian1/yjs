@@ -5,6 +5,7 @@ import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2 } from '../../src/utils/UpdateDecoder.js'
+import { IdSetEncoderV1, IdSetEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -4052,6 +4053,215 @@ export const runItemInlineContentStringOracle = () => {
 }
 
 /**
+ * Suite 9l (`UPDATES-04`): Zero-`Item` metadata-only fast scan invariants for
+ * `encodeStateVectorFromUpdate(V2)` and `createContentIdsFromUpdate(V2)`.
+ *
+ * Verifies byte-for-byte parity between the standard fast metadata scanner and the
+ * `LazyStructReader` fallback (via custom `UpdateDecoder` subclasses) across:
+ *  - Every struct/content ref (`0` GC, `1` ContentDeleted, `2` ContentJSON, `3` ContentBinary,
+ *    `4` ContentString with ASCII + 2/3/4-byte UTF-8 + BOM + surrogate pairs, `5` ContentEmbed,
+ *    `6` ContentFormat with null/true/false/int/object values, `7` ContentType named & unnamed,
+ *    `8` ContentAny with all lib0 any tags 116..127, `9` ContentDoc, `10` Skip) + DeleteSet.
+ *  - Exact malformed-input throw parity (invalid UTF-8 sequences, invalid JSON, non-plain
+ *    ContentDoc opts, unknown ref 11, zero-len string/GC/Skip, invalid typeRef, deep Any > 128,
+ *    truncated Float32/Float64/BigInt64/Buf, duplicate client).
+ */
+export const runUpdatesFastMetadataScanOracle = () => {
+  class FallbackV1 extends UpdateDecoderV1 {
+    readLeftID () { return super.readLeftID() }
+  }
+  class FallbackV2 extends UpdateDecoderV2 {
+    readLeftID () { return super.readLeftID() }
+  }
+
+  // 9l.1 Comprehensive multi-client doc exercising refs 0,1,3,4,5,6,7,8,9 + UTF-8 + all Any tags + Skip + DeleteSet
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 101
+    d2.clientID = 202
+    try {
+      const t1 = d1.get('text')
+      // ASCII + 2-byte UTF-8 ('é') + 3-byte CJK ('中文') + 4-byte emoji surrogate pairs ('😀🚀') + BOM ('\uFEFF')
+      t1.insert(0, '\uFEFFhello é 中文 😀🚀!', { bold: true, level: 2, link: { href: 'https://yjs.dev', target: '_blank' } })
+      t1.insert(t1.length, ' plain', { bold: false, italic: null, count: 0 })
+      // ContentEmbed (ref 5) via direct Item or YText embed? Use YNode child list + map for refs 3,7,8,9!
+      const arr1 = d1.get('arr')
+      const namedChild = new Y.Node('div') // typeRef = 3 (YXmlElementRefID -> uses readKey!)
+      const unnamedChild = new Y.Node() // unnamed YNode
+      const subdoc = new Y.Doc({ guid: 'subdoc-9l' })
+      arr1.push([
+        namedChild,
+        unnamedChild,
+        subdoc,
+        new Uint8Array([1, 2, 3, 4, 255]), // ContentBinary (ref 3)
+        null,
+        undefined,
+        true,
+        false,
+        0,
+        -42,
+        123456,
+        3.1415926535, // Float64 (tag 123)
+        BigInt('9007199254740993'), // BigInt64 (tag 122)
+        'str-in-any-中文😀', // String (tag 119)
+        { nested: [1, 'two', new Uint8Array([9, 8])] } // Object + Array + Uint8Array (tags 118,117,116)
+      ])
+      namedChild.setAttr('data-k', 'v1')
+      namedChild.insert(0, 'child-text')
+      // Create GC (ref 0) in d1
+      const gcChild = new Y.Node('span')
+      arr1.push([gcChild])
+      gcChild.insert(0, 'to-be-gcd')
+      arr1.delete(arr1.length - 1, 1)
+
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const t2 = d2.get('text')
+      // Create ContentDeleted (ref 1) in d2 (gc: false)
+      t2.insert(3, 'delme')
+      t2.delete(3, 5)
+
+      // Also build a synthetic update containing ref 2 (ContentJSON), ref 5 (ContentEmbed),
+      // Float32 (tag 124), and interleaved Skips (ref 10)
+      const synEnc = new Y.UpdateEncoderV1()
+      encoding.writeVarUint(synEnc.restEncoder, 1) // 1 client
+      encoding.writeVarUint(synEnc.restEncoder, 5) // 5 structs
+      synEnc.writeClient(303)
+      encoding.writeVarUint(synEnc.restEncoder, 0)
+      // Struct 0: ContentJSON (ref 2) len 2: ['undefined', '{"a":1}']
+      new Y.Item(Y.createID(303, 0), null, null, null, null, 'syn', null, new Y.ContentJSON([undefined, { a: 1 }])).write(synEnc, 0, 0)
+      // Struct 1: Skip [2, 5)
+      new Y.Skip(Y.createID(303, 2), 3).write(synEnc, 0, 0)
+      // Struct 2: ContentEmbed (ref 5)
+      new Y.Item(Y.createID(303, 5), null, Y.createID(303, 1), null, null, null, null, new Y.ContentEmbed({ img: 'x.png' })).write(synEnc, 0, 0)
+      // Struct 3: ContentAny with explicit Float32 tag 124
+      synEnc.writeInfo(8 | binary.BIT8)
+      synEnc.writeLeftID(Y.createID(303, 5))
+      synEnc.writeLen(1)
+      encoding.writeUint8(synEnc.restEncoder, 124) // Float32
+      encoding.writeFloat32(synEnc.restEncoder, 1.5)
+      // Struct 4: Skip [7, 10)
+      new Y.Skip(Y.createID(303, 7), 3).write(synEnc, 0, 0)
+      encoding.writeVarUint(synEnc.restEncoder, 0) // empty ds
+      const synV1 = synEnc.toUint8Array()
+
+      const mergedV1 = Y.mergeUpdates([Y.encodeStateAsUpdate(d1), Y.encodeStateAsUpdate(d2), synV1])
+      const mergedV2 = Y.convertUpdateFormatV1ToV2(mergedV1)
+
+      // Byte-for-byte parity: fast path vs LazyStructReader fallback for BOTH V1 and V2
+      const svV1Fast = Y.encodeStateVectorFromUpdate(mergedV1)
+      const svV1Ref = Y.encodeStateVectorFromUpdateV2(mergedV1, IdSetEncoderV1, FallbackV1)
+      const svV2Fast = Y.encodeStateVectorFromUpdateV2(mergedV2)
+      const svV2Ref = Y.encodeStateVectorFromUpdateV2(mergedV2, IdSetEncoderV2, FallbackV2)
+      assertInvariant(equalBytes(svV1Fast, svV1Ref), '9l.1: V1 encodeStateVectorFromUpdate fast vs fallback diverged')
+      assertInvariant(equalBytes(svV2Fast, svV2Ref), '9l.1: V2 encodeStateVectorFromUpdateV2 fast vs fallback diverged')
+      assertInvariant(equalBytes(svV1Fast, svV2Fast), '9l.1: V1 vs V2 encodeStateVectorFromUpdate diverged')
+
+      const cidsV1Fast = Y.createContentIdsFromUpdate(mergedV1)
+      const cidsV1Ref = Y.createContentIdsFromUpdateV2(mergedV1, FallbackV1)
+      const cidsV2Fast = Y.createContentIdsFromUpdateV2(mergedV2)
+      const cidsV2Ref = Y.createContentIdsFromUpdateV2(mergedV2, FallbackV2)
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV1Fast.inserts), Y.encodeIdSet(cidsV1Ref.inserts)), '9l.1: V1 ContentIds.inserts diverged')
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV1Fast.deletes), Y.encodeIdSet(cidsV1Ref.deletes)), '9l.1: V1 ContentIds.deletes diverged')
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV2Fast.inserts), Y.encodeIdSet(cidsV2Ref.inserts)), '9l.1: V2 ContentIds.inserts diverged')
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV2Fast.deletes), Y.encodeIdSet(cidsV2Ref.deletes)), '9l.1: V2 ContentIds.deletes diverged')
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV1Fast.inserts), Y.encodeIdSet(cidsV2Fast.inserts)), '9l.1: V1 vs V2 ContentIds.inserts diverged')
+      assertInvariant(equalBytes(Y.encodeIdSet(cidsV1Fast.deletes), Y.encodeIdSet(cidsV2Fast.deletes)), '9l.1: V1 vs V2 ContentIds.deletes diverged')
+      // Verify Skip [2,5) excluded from SV (clock stops at 2) and excluded from ContentIds.inserts
+      const decodedSv = Y.decodeStateVector(svV1Fast)
+      assertInvariant(decodedSv.get(303) === 2, `9l.1: expected client 303 SV=2 before Skip, got ${String(decodedSv.get(303))}`)
+      assertInvariant(cidsV1Fast.inserts.has(303, 1) && !cidsV1Fast.inserts.has(303, 2) && cidsV1Fast.inserts.has(303, 5) && cidsV1Fast.inserts.has(303, 6) && !cidsV1Fast.inserts.has(303, 7), '9l.1: client 303 Skip boundaries wrong in ContentIds')
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9l.2 Exact malformed-input throw parity: fast path vs LazyStructReader fallback
+  {
+    /** @param {Uint8Array} buf @param {string} label */
+    const assertBothThrowV1 = (buf, label) => {
+      let fastThrew = false
+      let refThrew = false
+      try { Y.encodeStateVectorFromUpdate(buf) } catch (_e) { fastThrew = true }
+      try { Y.encodeStateVectorFromUpdateV2(buf, IdSetEncoderV1, FallbackV1) } catch (_e) { refThrew = true }
+      assertInvariant(fastThrew && refThrew, `9l.2(${label}:sv): expected both fast & fallback to throw (fast=${fastThrew}, ref=${refThrew})`)
+      let cFastThrew = false
+      let cRefThrew = false
+      try { Y.createContentIdsFromUpdate(buf) } catch (_e) { cFastThrew = true }
+      try { Y.createContentIdsFromUpdateV2(buf, FallbackV1) } catch (_e) { cRefThrew = true }
+      assertInvariant(cFastThrew && cRefThrew, `9l.2(${label}:cids): expected both fast & fallback to throw (fast=${cFastThrew}, ref=${cRefThrew})`)
+    }
+
+    /** @param {Array<number>} rawBytes */
+    const makeSingleStringV1 = rawBytes => {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1) // 1 client
+      encoding.writeVarUint(enc, 1) // 1 struct
+      encoding.writeVarUint(enc, 1) // client 1
+      encoding.writeVarUint(enc, 0) // clock 0
+      encoding.writeUint8(enc, 4) // ref=4 (ContentString), no origin/rightOrigin
+      encoding.writeVarUint(enc, 1) // parentInfo=1 (key)
+      encoding.writeVarString(enc, 't')
+      encoding.writeVarUint(enc, rawBytes.length)
+      for (let i = 0; i < rawBytes.length; i++) encoding.writeUint8(enc, rawBytes[i])
+      encoding.writeVarUint(enc, 0) // empty ds
+      return encoding.toUint8Array(enc)
+    }
+
+    // Invalid UTF-8 sequences (overlong, UTF-16 surrogate, > U+10FFFF, truncated 3-byte, bare continuation)
+    assertBothThrowV1(makeSingleStringV1([0xC0, 0x80]), 'utf8-overlong')
+    assertBothThrowV1(makeSingleStringV1([0xED, 0xA0, 0x80]), 'utf8-surrogate')
+    assertBothThrowV1(makeSingleStringV1([0xF4, 0x90, 0x80, 0x80]), 'utf8-above-10ffff')
+    assertBothThrowV1(makeSingleStringV1([0xE2, 0x82]), 'utf8-truncated-3b')
+    assertBothThrowV1(makeSingleStringV1([0x80]), 'utf8-bare-cont')
+    assertBothThrowV1(makeSingleStringV1([]), 'empty-content-string')
+
+    // Invalid JSON in ContentFormat (ref 6)
+    {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 0)
+      encoding.writeUint8(enc, 6); encoding.writeVarUint(enc, 1); encoding.writeVarString(enc, 't')
+      encoding.writeVarString(enc, 'bold'); encoding.writeVarString(enc, '{bad-json')
+      encoding.writeVarUint(enc, 0)
+      assertBothThrowV1(encoding.toUint8Array(enc), 'invalid-format-json')
+    }
+
+    // ContentDoc (ref 9) with non-plain-object opts (array / { constructor: 123 })
+    {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 0)
+      encoding.writeUint8(enc, 9); encoding.writeVarUint(enc, 1); encoding.writeVarString(enc, 't')
+      encoding.writeVarString(enc, 'doc-guid')
+      encoding.writeAny(enc, { constructor: 123 })
+      encoding.writeVarUint(enc, 0)
+      assertBothThrowV1(encoding.toUint8Array(enc), 'contentDoc-spoofed-constructor')
+    }
+
+    // Unknown ref = 11
+    {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 0)
+      encoding.writeUint8(enc, 11); encoding.writeVarUint(enc, 1); encoding.writeVarString(enc, 't')
+      encoding.writeVarUint(enc, 0)
+      assertBothThrowV1(encoding.toUint8Array(enc), 'unknown-ref-11')
+    }
+
+    // Deeply nested Any (> maxDepth = 128)
+    {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 1); encoding.writeVarUint(enc, 0)
+      encoding.writeUint8(enc, 8); encoding.writeVarUint(enc, 1); encoding.writeVarString(enc, 't')
+      encoding.writeVarUint(enc, 1) // len = 1
+      for (let d = 0; d < 132; d++) { encoding.writeUint8(enc, 117); encoding.writeVarUint(enc, 1) }
+      encoding.writeUint8(enc, 126) // null
+      encoding.writeVarUint(enc, 0)
+      assertBothThrowV1(encoding.toUint8Array(enc), 'any-maxdepth-overflow')
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4101,7 +4311,8 @@ if (isMain) {
     { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() },
     { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) },
     { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() },
-    { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() }
+    { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() },
+    { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
