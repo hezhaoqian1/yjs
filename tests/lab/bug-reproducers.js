@@ -7,7 +7,7 @@ import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import * as delta from 'lib0/delta'
 import * as dpos from 'lib0/delta/position'
-import { assertInvariant, deepEqualValues, equalBytes, InvariantError, verifyDocInvariants } from './invariants.js'
+import { assertInvariant, compareStructStores, deepEqualValues, equalBytes, InvariantError, verifyDocInvariants } from './invariants.js'
 
 /**
  * @typedef {{
@@ -13343,6 +13343,277 @@ export const REPRODUCERS = [
         }
       } finally {
         doc.destroy()
+      }
+    }
+  },
+  {
+    id: 'BUG-AUDIT-08B1-APPLYDS-SPLICE',
+    targetPr: 'AUDIT-08b1',
+    title: 'applyDeleteSet O(N^2) structs.splice bomb on strided splits of giant items and multi-item stores',
+    run: () => {
+      // Part A: Single 60,000-char ContentString followed by 30,000 trailing structs on the same client,
+      // split 30,000 times by strided 1-char deletes [0,1), [2,1), ..., [59998,1).
+      // Without copy-on-split, every structs.splice shifts all 30,000 trailing structs -> O(M * K).
+      {
+        const M = 30000
+        const K = 30000
+        const dst = new Y.Doc({ gc: false })
+        try {
+          const encBase = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(encBase.restEncoder, 1) // 1 client
+          encoding.writeVarUint(encBase.restEncoder, 1 + K) // 1 giant item + K trailing structs
+          encBase.writeClient(1)
+          encoding.writeVarUint(encBase.restEncoder, 0)
+          new Y.Item(
+            Y.createID(1, 0),
+            null,
+            null,
+            null,
+            null,
+            't',
+            null,
+            new Y.ContentString('ab'.repeat(M))
+          ).write(encBase, 0, 0)
+          for (let i = 0; i < K; i++) {
+            const c = (i & 1) === 0 ? new Y.ContentString('x') : new Y.ContentAny([1])
+            new Y.Item(
+              Y.createID(1, 2 * M + i),
+              null,
+              i === 0 ? null : Y.createID(1, 2 * M + i - 1),
+              null,
+              null,
+              i === 0 ? 'arr' : null,
+              null,
+              c
+            ).write(encBase, 0, 0)
+          }
+          encoding.writeVarUint(encBase.restEncoder, 0) // empty ds
+          Y.applyUpdateV2(dst, encBase.toUint8Array())
+
+          const ds = Y.createIdSet()
+          for (let i = 0; i < M; i++) {
+            ds.add(1, i * 2, 1)
+          }
+          const enc = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc.restEncoder, 0) // 0 structs
+          Y.writeIdSet(enc, ds)
+          const delUpdateV2 = enc.toUint8Array()
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(dst, delUpdateV2)
+          const elapsedMs = performance.now() - t0
+
+          const actual = dst.get('t').toString()
+          assertInvariant(
+            actual.length === M && actual[0] === 'b' && actual[M - 1] === 'b' && !actual.includes('a'),
+            `AUDIT-08b1(A:giantItem): unexpected text len=${actual.length}`
+          )
+          assertInvariant(
+            dst.get('arr').length === K && (dst.store.clients.get(1) || []).length === 2 * M + K,
+            `AUDIT-08b1(A:giantItem): unexpected tail/store size (${dst.get('arr').length}, ${(dst.store.clients.get(1) || []).length})`
+          )
+          assertInvariant(
+            elapsedMs < 300,
+            `AUDIT-08b1(A:giantItem): applyDeleteSet O(N^2) splice took ${elapsedMs.toFixed(1)}ms (budget < 300ms for M=${M}, K=${K})`
+          )
+          verifyDocInvariants(dst, { expectNoPending: true, label: 'AUDIT-08b1:A' })
+        } finally {
+          dst.destroy()
+        }
+      }
+
+      // Part B: 40,000 separate non-mergeable length-2 items split 40,000 times from left to right
+      // (alternating suffix and prefix splits) by a single deleteSet -> O(N^2) without copy-on-split.
+      {
+        const N = 40000
+        const dst = new Y.Doc({ gc: false })
+        try {
+          const encBase = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(encBase.restEncoder, 1) // 1 client
+          encoding.writeVarUint(encBase.restEncoder, N) // N structs
+          encBase.writeClient(10)
+          encoding.writeVarUint(encBase.restEncoder, 0)
+          for (let i = 0; i < N; i++) {
+            const c = (i & 1) === 0 ? new Y.ContentString('xy') : new Y.ContentAny(['p', 'q'])
+            new Y.Item(
+              Y.createID(10, i * 2),
+              null,
+              i === 0 ? null : Y.createID(10, i * 2 - 1),
+              null,
+              null,
+              i === 0 ? 'arr' : null,
+              null,
+              c
+            ).write(encBase, 0, 0)
+          }
+          encoding.writeVarUint(encBase.restEncoder, 0) // empty ds
+          Y.applyUpdateV2(dst, encBase.toUint8Array())
+          assertInvariant((dst.store.clients.get(10) || []).length === N, `AUDIT-08b1(B:setup): expected ${N} structs`)
+
+          // Delete clock 0 of even items (suffix split) and clock 1 of odd items (prefix split)
+          const ds = Y.createIdSet()
+          for (let i = 0; i < N; i++) {
+            ds.add(10, i * 2 + (i & 1), 1)
+          }
+          const encDel = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(encDel.restEncoder, 0)
+          Y.writeIdSet(encDel, ds)
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(dst, encDel.toUint8Array())
+          const elapsedMs = performance.now() - t0
+
+          assertInvariant(
+            (dst.store.clients.get(10) || []).length === N * 2 && dst.get('arr').length === N,
+            `AUDIT-08b1(B:multiItem): unexpected struct/arr length (${(dst.store.clients.get(10) || []).length}, ${dst.get('arr').length})`
+          )
+          assertInvariant(
+            elapsedMs < 300,
+            `AUDIT-08b1(B:multiItem): applyDeleteSet O(N^2) splice took ${elapsedMs.toFixed(1)}ms (budget < 300ms for N=${N})`
+          )
+          verifyDocInvariants(dst, { expectNoPending: true, label: 'AUDIT-08b1:B' })
+        } finally {
+          dst.destroy()
+        }
+      }
+
+      // Part C: Semantic & wire equivalence of copy-on-split mode vs single-range fast path across all
+      // edge cases (gc=false and gc=true): middle-hole punches, multi-item deletes, pre-existing GC/deleted
+      // structs, nested ContentType cascade deleting later same-client children, Skip partial overlaps
+      // producing pendingDs, straddling state boundary, and out-of-range tail deletes.
+      for (const gc of [false, true]) {
+        const N = 600 // exceeds 256 shift threshold to guarantee copy-on-split mode triggers
+        const src = new Y.Doc({ gc })
+        const ref = new Y.Doc({ gc })
+        const doc = new Y.Doc({ gc })
+        const rt = new Y.Doc({ gc })
+        try {
+          src.clientID = 55
+          // Create N non-mergeable length-4 chunks so store has >= N structs before deletes
+          for (let i = 0; i < N; i++) {
+            if ((i & 1) === 0) {
+              src.get('t').insert(src.get('t').length, 'abcd')
+            } else {
+              src.get('a').push(['w', 'x', 'y', 'z'])
+            }
+          }
+          // Pre-delete chunk 10 completely so it becomes a deleted Item (or GC when gc=true)
+          src.get('t').delete(20, 4)
+          // Also add a pre-deleted 8-char chunk so we can test multiple disjoint ranges inside one GC/deleted struct
+          src.get('t').insert(src.get('t').length, '01234567')
+          src.get('t').delete(src.get('t').length - 8, 8)
+          const gcChunkClock = N * 4
+          const baseClock = src.store.getClock(55) // 4 * N + 8
+          const box = new Y.Node('box')
+          box.insert(0, 'hello')
+          src.get('r').push([box]) // box at baseClock, 'hello' at baseClock+1..baseClock+5
+          const preGapUpdate = Y.encodeStateAsUpdate(src)
+
+          src.get('t').insert(0, 'GAP_0123456789') // baseClock+6..baseClock+19 (14-char Skip on doc & ref)
+          const svAfterGap = Y.encodeStateVector(src)
+          src.get('other').insert(0, 'tail') // baseClock+20..baseClock+23 -> creates Skip(55, baseClock+6, 14)
+          const afterGapUpdate = Y.encodeStateAsUpdate(src, svAfterGap)
+
+          Y.applyUpdate(doc, preGapUpdate)
+          Y.applyUpdate(doc, afterGapUpdate)
+          Y.applyUpdate(ref, preGapUpdate)
+          Y.applyUpdate(ref, afterGapUpdate)
+
+          /** @type {Array<[number, number]>} */
+          const delRanges = []
+          for (let i = 0; i < N; i++) {
+            delRanges.push([i * 4 + 1, 2]) // middle hole in [4i, 4i+4) -> triggers both prefix & suffix split
+          }
+          // Two disjoint ranges strictly inside the same pre-deleted / GC length-8 struct
+          delRanges.push([gcChunkClock + 1, 2])
+          delRanges.push([gcChunkClock + 5, 2])
+          delRanges.push([baseClock, 1]) // deletes box (cascades to same-client child 'hello' at baseClock+1..baseClock+5)
+          delRanges.push([baseClock + 2, 2]) // already deleted by box cascade
+          // Three disjoint ranges overlapping the SAME 14-char Skip [baseClock+6, baseClock+20):
+          // two strictly inside the Skip + one crossing from the Skip into the first char of 'tail'
+          delRanges.push([baseClock + 7, 2])
+          delRanges.push([baseClock + 11, 2])
+          delRanges.push([baseClock + 17, 4]) // Skip [17..20) + 'tail'[0] at baseClock+20
+          delRanges.push([baseClock + 22, 4]) // straddles state boundary [22..24) + future [24..26)
+          delRanges.push([baseClock + 30, 2]) // strictly beyond state -> pendingDs
+
+          // Apply all deletes in one shot on `doc` (triggers copy-on-split mode)
+          const ds = Y.createIdSet()
+          for (let i = 0; i < delRanges.length; i++) {
+            ds.add(55, delRanges[i][0], delRanges[i][1])
+          }
+          // Also include a client that has no structs in store yet
+          ds.add(999, 0, 5)
+          const encDel = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(encDel.restEncoder, 0)
+          Y.writeIdSet(encDel, ds)
+          Y.applyUpdateV2(doc, encDel.toUint8Array())
+
+          // Apply the exact same deletes in tiny batches of 1 range on `ref` (stays on in-place fast path)
+          for (let i = 0; i < delRanges.length; i++) {
+            const single = Y.createIdSet()
+            single.add(55, delRanges[i][0], delRanges[i][1])
+            const encSingle = new Y.UpdateEncoderV2()
+            encoding.writeVarUint(encSingle.restEncoder, 0)
+            Y.writeIdSet(encSingle, single)
+            Y.applyUpdateV2(ref, encSingle.toUint8Array())
+          }
+          {
+            const single999 = Y.createIdSet()
+            single999.add(999, 0, 5)
+            const encSingle = new Y.UpdateEncoderV2()
+            encoding.writeVarUint(encSingle.restEncoder, 0)
+            Y.writeIdSet(encSingle, single999)
+            Y.applyUpdateV2(ref, encSingle.toUint8Array())
+          }
+
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(doc), Y.encodeStateAsUpdate(ref)),
+            `AUDIT-08b1(C:gc=${gc}:preGap): V1 update diverged from single-range reference`
+          )
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdateV2(doc), Y.encodeStateAsUpdateV2(ref)),
+            `AUDIT-08b1(C:gc=${gc}:preGap): V2 update diverged from single-range reference`
+          )
+          assertInvariant(
+            doc.store.pendingDs !== null && ref.store.pendingDs !== null && equalBytes(doc.store.pendingDs, ref.store.pendingDs),
+            `AUDIT-08b1(C:gc=${gc}:pendingDs): pendingDs diverged from single-range reference`
+          )
+          compareStructStores(doc.store, ref.store, `AUDIT-08b1:C:gc=${gc}:doc`, `AUDIT-08b1:C:gc=${gc}:ref`)
+          assertInvariant(doc.get('r').length === 0, `AUDIT-08b1(C:gc=${gc}:box): box should be deleted`)
+          assertInvariant(doc.get('other').toString() === 'a', `AUDIT-08b1(C:gc=${gc}:tail): expected 'a', got ${JSON.stringify(doc.get('other').toString())}`)
+
+          // Fill missing gap and verify pendingDs flushes ALL 3 Skip-overlapping deletes identically on both docs
+          // 'GAP_0123456789' (indices 0..13): deleted [1..3)='AP', [5..7)='12', [11..14)='789' -> survives 'G_03456'
+          const gapFill = Y.encodeStateAsUpdate(src, Y.encodeStateVector(doc))
+          Y.applyUpdate(doc, gapFill)
+          Y.applyUpdate(ref, gapFill)
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(doc), Y.encodeStateAsUpdate(ref)),
+            `AUDIT-08b1(C:gc=${gc}:afterGapFill): V1 update diverged after gap fill`
+          )
+          assertInvariant(
+            doc.get('t').toString().startsWith('G_03456'),
+            `AUDIT-08b1(C:gc=${gc}:afterGapFill): expected 'G_03456' prefix from 3 disjoint Skip deletes, got ${JSON.stringify(doc.get('t').toString().slice(0, 12))}`
+          )
+
+          // Roundtrip V1/V2 check
+          const v1 = Y.encodeStateAsUpdate(doc)
+          const v2 = Y.encodeStateAsUpdateV2(doc)
+          Y.applyUpdateV2(rt, v2)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(rt), v1), `AUDIT-08b1(C:gc=${gc}:rt): V1/V2 roundtrip diverged`)
+          assertInvariant(
+            doc.store.pendingDs !== null && rt.store.pendingDs !== null && equalBytes(rt.store.pendingDs, doc.store.pendingDs),
+            `AUDIT-08b1(C:gc=${gc}:rt:pendingDs): rt pendingDs diverged`
+          )
+          verifyDocInvariants(doc, { expectNoPending: false, label: `AUDIT-08b1:C:gc=${gc}:doc` })
+          verifyDocInvariants(rt, { expectNoPending: false, label: `AUDIT-08b1:C:gc=${gc}:rt` })
+        } finally {
+          src.destroy()
+          ref.destroy()
+          doc.destroy()
+          rt.destroy()
+        }
       }
     }
   }

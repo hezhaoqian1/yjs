@@ -389,10 +389,12 @@ export const verifyDocInvariants = (doc, { expectNoPending = false, label = `doc
             `${label}: Item ${fmtId(s.id)} countable=${s.countable} !== content.isCountable()=${s.content.isCountable()}`
           )
         }
-        assertInvariant(
-          s.parent instanceof Y.Node,
-          `${label}: integrated Item ${fmtId(s.id)} has non-YNode parent (${String(s.parent)})`
-        )
+        if (!(s.parent instanceof Y.Node)) {
+          assertInvariant(
+            false,
+            `${label}: integrated Item ${fmtId(s.id)} has non-YNode parent (${String(s.parent)})`
+          )
+        }
         const parentNode = /** @type {Y.Node} */ (s.parent)
         nodes.add(parentNode)
         if (s.content instanceof Y.ContentType) {

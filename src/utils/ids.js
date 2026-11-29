@@ -1140,8 +1140,28 @@ export const applyDeleteSet = (ds, transaction, store) => {
   const unappliedDS = new IdSet()
   ds.clients.forEach((idRanges, client) => {
     const ranges = idRanges.getIds()
-    const structs = store.clients.get(client) || []
+    const structs = store.clients.get(client)
+    if (structs === undefined || structs.length === 0) {
+      for (let i = 0; i < ranges.length; i++) {
+        const range = ranges[i]
+        unappliedDS.add(client, range.clock, range.len)
+      }
+      return
+    }
     const state = store.getClock(client)
+    /**
+     * Once cumulative `structs.splice` shift cost exceeds `max(256, structs.length)`, switch to
+     * single-cursor copy-on-split mode (`out !== null`) so worst-case delete storms stay O(N + R)
+     * instead of O(N * R).
+     * Invariant while `out !== null`:
+     *   logical structs === [...out, ...(cur !== null ? [cur] : []), ...structs.slice(readIdx)]
+     * @type {Array<GC | Item | Skip> | null}
+     */
+    let out = null
+    /** @type {GC | Item | Skip | null} */
+    let cur = null
+    let readIdx = 0
+    let shiftWork = 0
     for (let i = 0; i < ranges.length; i++) {
       const range = ranges[i]
       const clock = range.clock
@@ -1150,38 +1170,119 @@ export const applyDeleteSet = (ds, transaction, store) => {
         if (state < clockEnd) {
           unappliedDS.add(client, state, clockEnd - state)
         }
-        let index = findIndexSS(structs, clock)
-        /**
-         * We can ignore the case of GC and Delete structs, because we are going to skip them
-         * @type {Item | GC | Skip}
-         */
-        let struct = structs[index]
-        // split the first item if necessary
-        if (!struct.deleted && struct._clock < clock && struct.isItem) {
-          // increment index, we now want to use the next struct
-          structs.splice(++index, 0, /** @type {Item} */ (struct).split(transaction, clock - struct._clock))
-        }
-        while (index < structs.length) {
-          struct = structs[index++]
-          if (struct._clock < clockEnd) {
-            if (!struct.deleted) {
-              if (struct.isItem) {
-                if (clockEnd < struct._clock + struct.length) {
-                  structs.splice(index, 0, /** @type {Item} */ (struct).split(transaction, clockEnd - struct._clock))
+        if (out === null) {
+          let index = findIndexSS(structs, clock)
+          /**
+           * We can ignore the case of GC and Delete structs, because we are going to skip them
+           * @type {Item | GC | Skip}
+           */
+          let struct = structs[index]
+          // split the first item if necessary
+          if (!struct.deleted && struct._clock < clock && struct.isItem) {
+            const right = /** @type {Item} */ (struct).split(transaction, clock - struct._clock)
+            const tail = structs.length - (index + 1)
+            const budget = structs.length > 256 ? structs.length : 256
+            if (shiftWork + tail > budget) {
+              out = structs.slice(0, index + 1)
+              cur = right
+              readIdx = index + 1
+            } else {
+              shiftWork += tail
+              // increment index, we now want to use the next struct
+              structs.splice(++index, 0, right)
+            }
+          }
+          if (out === null) {
+            while (index < structs.length) {
+              struct = structs[index++]
+              if (struct._clock < clockEnd) {
+                if (!struct.deleted) {
+                  if (struct.isItem) {
+                    if (clockEnd < struct._clock + struct.length) {
+                      const right = /** @type {Item} */ (struct).split(transaction, clockEnd - struct._clock)
+                      const tail = structs.length - index
+                      const budget = structs.length > 256 ? structs.length : 256
+                      struct.delete(transaction)
+                      if (shiftWork + tail > budget) {
+                        out = structs.slice(0, index)
+                        cur = right
+                        readIdx = index
+                      } else {
+                        shiftWork += tail
+                        structs.splice(index, 0, right)
+                      }
+                      break
+                    }
+                    struct.delete(transaction)
+                  } else { // is a Skip - add range to unappliedDS
+                    const c = math.max(struct._clock, clock)
+                    unappliedDS.add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
+                  }
                 }
-                struct.delete(transaction)
-              } else { // is a Skip - add range to unappliedDS
-                const c = math.max(struct._clock, clock)
-                unappliedDS.add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
+              } else {
+                break
               }
             }
-          } else {
+            continue
+          }
+          // Transitioned at prefix split: fall through with `cur === right` positioned at `clock`.
+        } else {
+          // Copy-on-split mode: advance cursor monotonically to the struct containing `clock`.
+          if (cur !== null && cur._clock + cur.length <= clock) {
+            out.push(cur)
+            cur = null
+          }
+          if (cur === null) {
+            while (readIdx < structs.length && structs[readIdx]._clock + structs[readIdx].length <= clock) {
+              out.push(structs[readIdx++])
+            }
+            if (readIdx < structs.length) {
+              cur = structs[readIdx++]
+            }
+          }
+          if (cur !== null && !cur.deleted && cur._clock < clock && cur.isItem) {
+            const right = /** @type {Item} */ (cur).split(transaction, clock - cur._clock)
+            out.push(cur)
+            cur = right
+          }
+        }
+        // Copy-on-split consume loop for `[clock, clockEnd)`
+        while (cur !== null && cur._clock < clockEnd) {
+          if (!cur.deleted) {
+            if (cur.isItem) {
+              if (clockEnd < cur._clock + cur.length) {
+                const right = /** @type {Item} */ (cur).split(transaction, clockEnd - cur._clock)
+                cur.delete(transaction)
+                out.push(cur)
+                cur = right
+                break
+              }
+              cur.delete(transaction)
+            } else { // is a Skip - add range to unappliedDS
+              const c = math.max(cur._clock, clock)
+              unappliedDS.add(client, c, math.min(cur._clock + cur.length, clockEnd) - c)
+            }
+          }
+          if (cur._clock + cur.length > clockEnd) {
+            // Struct (Skip, GC, or already-deleted Item) extends past `clockEnd`: keep as `cur`
+            // so later disjoint ranges overlapping the same struct still see it.
             break
           }
+          out.push(cur)
+          cur = readIdx < structs.length ? structs[readIdx++] : null
         }
       } else {
         unappliedDS.add(client, clock, clockEnd - clock)
       }
+    }
+    if (out !== null) {
+      if (cur !== null) {
+        out.push(cur)
+      }
+      for (let k = readIdx; k < structs.length; k++) {
+        out.push(structs[k])
+      }
+      store.clients.set(client, out)
     }
   })
   if (unappliedDS.clients.size > 0) {
