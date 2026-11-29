@@ -12271,8 +12271,8 @@ export const REPRODUCERS = [
             }
 
             // J8 (DiffReviewer Re-Review P1): Remote same-key unformat strictly to the LEFT of a
-            // still-live local topStackItem opener (O3(red)@3) must NOT corrupt C1's recorded 'red'
-            // to null -> TX3's C4(red)@9 stays protected and preserves Doc B's 'red' on 'CCC'.
+            // still-live local topStackItem opener (O3(red)@6) must NOT corrupt C1's recorded 'red'
+            // to null -> TX3's C4(red)@12 stays protected and preserves Doc B's 'red' on 'CCC'.
             {
               const docA = new Y.Doc({ gc })
               docA.clientID = 1
@@ -12281,26 +12281,26 @@ export const REPRODUCERS = [
               const tA = docA.get('t')
               const tB = docB.get('t')
               tA.insert(0, '000', { color: 'purple' })
-              tA.insert(3, 'AAABBBCCCDDD')
+              tA.insert(3, '111AAABBBCCCDDD')
               Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
               const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
               try {
-                tA.format(3, 3, { color: 'red' }) // TX1: O1(red)@3, C1(null)@6
+                tA.format(6, 3, { color: 'red' }) // TX1: O1(red)@6, C1(null)@9
                 Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
-                tB.format(6, 6, { color: 'red' }) // Remote Tx 1: deletes C1@6, inserts C_B1(null)@12
+                tB.format(9, 6, { color: 'red' }) // Remote Tx 1: deletes C1@9, inserts C_B1(null)@15
                 Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
-                // TX2 (offline from B's Remote Tx 2): replaces O1(red) leaving live O3(red)@3 in ST1.inserts
-                tA.format(3, 9, { color: 'blue' })
-                tA.format(3, 9, { color: 'red' })
-                // Remote Tx 2 (offline from TX2): unformats only '000' (left of O3(red)@3)
+                // TX2 (offline from B's Remote Tx 2): replaces O1(red) leaving live O3(red)@6 in ST1.inserts
+                tA.format(6, 9, { color: 'blue' })
+                tA.format(6, 9, { color: 'red' })
+                // Remote Tx 2 (offline from TX2): unformats only '000' (strictly left of '111' and O3(red)@6)
                 tB.format(0, 3, { color: null })
                 Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
                 if (!multiCloser) {
-                  tA.format(6, 3, { color: 'green' }) // TX3: O4(green)@6, C4(red)@9
+                  tA.format(9, 3, { color: 'green' }) // TX3: O4(green)@9, C4(red)@12
                 } else {
                   docA.transact(() => {
                     tA.format(0, 1, { italic: true })
-                    tA.format(6, 3, { color: 'green' })
+                    tA.format(9, 3, { color: 'green' })
                   })
                 }
                 assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J8,gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
