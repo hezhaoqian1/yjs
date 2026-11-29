@@ -161,14 +161,15 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
   let depTarget = null
   let depIdx = -1
   /**
-   * Look up a non-Skip struct covering `id` inside `clientsStructRefs`.
+   * Look up a non-Skip struct covering `(client, clock)` inside `clientsStructRefs`.
    * Records owning target and index in `depTarget` / `depIdx` on hit.
    *
-   * @param {ID} id
+   * @param {number} client
+   * @param {number} clock
    * @return {Item | GC | null}
    */
-  const findStructInUpdate = id => {
-    const target = clientsStructRefs.clients.get(id.client)
+  const findStructInUpdate = (client, clock) => {
+    const target = clientsStructRefs.clients.get(client)
     if (target === undefined) {
       return null
     }
@@ -177,7 +178,6 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
     if (len === 0) {
       return null
     }
-    const clock = id.clock
     const last = depRefs[len - 1]
     if (clock < depRefs[0]._clock || clock >= last._clock + last.length) {
       return null
@@ -194,27 +194,39 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
 
   // caching the state (high-water clock per client) because it is used very often
   const state = new Map()
+  // Call-local scratch ID populated by `getMissing` on dependency miss (avoids per-miss `createID` allocs)
+  const missingId = createID(0, 0)
 
   let allowSoftCatchup = true
   /**
-   * Active one-shot sequential catch-up goals. For every valid Lamport history,
-   * `E_causal ∪ E_seq` is a strict DAG, so integrating earlier unread structs of a
-   * dependent client before jumping to `dep` eliminates `Skip`-splice storms entirely.
-   * If a crafted non-Lamport update introduces an `inStack` cycle through soft edges,
-   * `abortSoftCatchup` unwinds to the base hard dependency and switches permanently
-   * to pure hard-edge causal DFS.
+   * Active one-shot sequential catch-up goals stored as 3 parallel stacks to avoid per-push
+   * frame object allocations. For every valid Lamport history, `E_causal ∪ E_seq` is a strict
+   * DAG, so integrating earlier unread structs of a dependent client before jumping to `dep`
+   * eliminates `Skip`-splice storms entirely. If a crafted non-Lamport update introduces an
+   * `inStack` cycle through soft edges, `abortSoftCatchup` unwinds to the base hard dependency
+   * and switches permanently to pure hard-edge causal DFS.
    *
-   * @type {Array<{ stackDepth: number, target: { i: number, refs: Array<GC | Item | Skip> }, targetIdx: number }>}
+   * @type {Array<number>}
    */
-  const softFrames = []
+  const softDepths = []
+  /**
+   * @type {Array<{ i: number, refs: Array<GC | Item | Skip> }>}
+   */
+  const softTargets = []
+  /**
+   * @type {Array<number>}
+   */
+  const softTargetIdxs = []
 
   /**
    * @return {Item | GC}
    */
   const abortSoftCatchup = () => {
     allowSoftCatchup = false
-    const baseDepth = softFrames[0].stackDepth
-    softFrames.length = 0
+    const baseDepth = softDepths[0]
+    softDepths.length = 0
+    softTargets.length = 0
+    softTargetIdxs.length = 0
     const inStackSet = /** @type {Set<Item | GC>} */ (inStack)
     while (stack.length > baseDepth) {
       inStackSet.delete(/** @type {Item | GC} */ (stack.pop()))
@@ -255,10 +267,11 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
    * @return {Item | GC | null}
    */
   const popNext = () => {
-    while (softFrames.length > 0 && softFrames[softFrames.length - 1].stackDepth === stack.length) {
-      const sf = softFrames[softFrames.length - 1]
-      const target = sf.target
-      while (target.i < sf.targetIdx) {
+    while (softDepths.length > 0 && softDepths[softDepths.length - 1] === stack.length) {
+      const top = softDepths.length - 1
+      const target = softTargets[top]
+      const targetIdx = softTargetIdxs[top]
+      while (target.i < targetIdx) {
         const cand = target.refs[target.i]
         if (
           cand.constructor === Skip ||
@@ -273,7 +286,9 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         }
         return /** @type {Item | GC} */ (cand)
       }
-      softFrames.pop()
+      softDepths.pop()
+      softTargets.pop()
+      softTargetIdxs.pop()
     }
     if (stack.length > 0) {
       const next = /** @type {Item | GC} */ (stack.pop())
@@ -293,10 +308,10 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
    * @return {boolean}
    */
   const advanceIfAtHead = (struct, client) => {
-    const t = stack.length === 0 && softFrames.length === 0
+    const t = stack.length === 0 && softDepths.length === 0
       ? curStructsTarget
-      : (softFrames.length > 0 && softFrames[softFrames.length - 1].stackDepth === stack.length
-          ? softFrames[softFrames.length - 1].target
+      : (softDepths.length > 0 && softDepths[softDepths.length - 1] === stack.length
+          ? softTargets[softTargets.length - 1]
           : clientsStructRefs.clients.get(client))
     if (t !== null && t !== undefined && t.i < t.refs.length && t.refs[t.i] === struct) {
       t.i++
@@ -311,13 +326,14 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
   let stackHead = nextMainStruct()
   // iterate over all struct readers until we are done
   while (stackHead !== null) {
-    const missing = getMissing(/** @type {any} */ (stackHead), transaction, store)
-    if (missing !== null) {
-      const dep = findStructInUpdate(missing)
+    if (getMissing(/** @type {any} */ (stackHead), transaction, store, missingId)) {
+      const mClient = missingId.client
+      const mClock = missingId.clock
+      const dep = findStructInUpdate(mClient, mClock)
       if (
         dep === null ||
         dep === stackHead ||
-        (missing.client === stackHead._client && missing.clock >= stackHead._clock) ||
+        (mClient === stackHead._client && mClock >= stackHead._clock) ||
         (deferred !== null && deferred.has(dep))
       ) {
         // Externally missing, covered by a Skip, same-client future/self, or blocked on an
@@ -325,9 +341,9 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         if (missingSV === null) {
           missingSV = new Map()
         }
-        const mclock = missingSV.get(missing.client)
-        if (mclock == null || mclock > missing.clock) {
-          missingSV.set(missing.client, missing.clock)
+        const prevClock = missingSV.get(mClient)
+        if (prevClock == null || prevClock > mClock) {
+          missingSV.set(mClient, mClock)
         }
         if (deferred === null) {
           deferred = new Set()
@@ -335,7 +351,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         deferred.add(stackHead)
         advanceIfAtHead(stackHead, stackHead._client)
       } else if (inStack !== null && inStack.has(dep)) {
-        if (softFrames.length > 0) {
+        if (softDepths.length > 0) {
           // Cycle involves a soft sequential edge (non-Lamport update): unwind soft catch-up
           // cleanly to the base hard dep and continue in pure hard-edge causal DFS mode.
           stackHead = abortSoftCatchup()
@@ -345,9 +361,9 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         if (missingSV === null) {
           missingSV = new Map()
         }
-        const mclock = missingSV.get(missing.client)
-        if (mclock == null || mclock > missing.clock) {
-          missingSV.set(missing.client, missing.clock)
+        const prevClock = missingSV.get(mClient)
+        if (prevClock == null || prevClock > mClock) {
+          missingSV.set(mClient, mClock)
         }
         if (deferred === null) {
           deferred = new Set()
@@ -366,7 +382,9 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         if (allowSoftCatchup && dt !== null && depIdx > dt.i) {
           stack.push(dep)
           inStack.add(dep)
-          softFrames.push({ stackDepth: stack.length, target: dt, targetIdx: depIdx })
+          softDepths.push(stack.length)
+          softTargets.push(dt)
+          softTargetIdxs.push(depIdx)
           stackHead = popNext()
         } else {
           stackHead = dep
@@ -376,7 +394,10 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
     } else {
       // All causal dependencies resolved — integrate `stackHead`
       const client = stackHead._client
-      const localClock = map.setIfUndefined(state, client, () => store.getClock(client))
+      let localClock = state.get(client)
+      if (localClock === undefined) {
+        localClock = store.getClock(client)
+      }
       const offset = localClock - stackHead._clock
       if (offset < 0) {
         const skip = createSkipRaw(client, localClock, -offset)
@@ -862,15 +883,17 @@ export const encodeStateVectorV2 = (doc, encoder = new IdSetEncoderV2()) => {
 export const encodeStateVector = doc => encodeStateVectorV2(doc, new IdSetEncoderV1())
 
 /**
- * Return the ID of a missing causal dependency, or define missing items and return null.
+ * Check for a missing causal dependency, writing its `(client, clock)` into `missingOut` and
+ * returning `true` if missing; otherwise resolve `left`/`right`/`parent` and return `false`.
  *
  * @param {Item} struct
  * @param {Transaction} transaction
  * @param {StructStore} store
- * @return {null | ID}
+ * @param {ID} missingOut
+ * @return {boolean}
  */
-const getMissing = (struct, transaction, store) => {
-  if (struct.constructor !== Item) return null
+const getMissing = (struct, transaction, store, missingOut) => {
+  if (struct.constructor !== Item) return false
   // we may not access these variables anymore after they have been written!
   const hasOrigin = (struct.info & binary.BIT8) !== 0
   const originClient = struct._originClient
@@ -880,13 +903,19 @@ const getMissing = (struct, transaction, store) => {
   const rightOriginClock = struct._rightOriginClock
   const parent = struct.parent
   if (hasOrigin && (originClock >= store.getClock(originClient) || store.skips.has(originClient, originClock))) {
-    return createID(originClient, originClock)
+    missingOut.client = originClient
+    missingOut.clock = originClock
+    return true
   }
   if (hasRightOrigin && (rightOriginClock >= store.getClock(rightOriginClient) || store.skips.has(rightOriginClient, rightOriginClock))) {
-    return createID(rightOriginClient, rightOriginClock)
+    missingOut.client = rightOriginClient
+    missingOut.clock = rightOriginClock
+    return true
   }
   if (parent && parent.constructor === ID && (parent.clock >= store.getClock(parent.client) || store.skips.has(parent.client, parent.clock))) {
-    return parent
+    missingOut.client = parent.client
+    missingOut.clock = parent.clock
+    return true
   }
   // We have all missing ids, now find the items
   if (hasOrigin) {
@@ -910,7 +939,7 @@ const getMissing = (struct, transaction, store) => {
       struct.parentSub = struct.right.parentSub
     }
   } else if (parent.constructor === ID) {
-    const parentItem = store.getItem(parent)
+    const parentItem = store.getItemRaw(parent.client, parent.clock)
     if (parentItem.constructor === GC) {
       struct.parent = null
     } else {
@@ -919,7 +948,7 @@ const getMissing = (struct, transaction, store) => {
   } else if (typeof parent === 'string') {
     struct.parent = transaction.doc.get(parent)
   }
-  return null
+  return false
 }
 
 /**

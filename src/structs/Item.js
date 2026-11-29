@@ -26,6 +26,19 @@ const isDevMode = env.getVariable('node_env') === 'development'
 const _redoneMap = new WeakMap()
 
 /**
+ * Module-level scratch sets reused by `Item.prototype.integrate` for multi-sibling YATA conflict
+ * resolution (non-reentrant synchronous loop; always cleared in `finally` so zero `Item` refs
+ * are retained across calls).
+ *
+ * @type {Set<Item>}
+ */
+const _conflictingItems = new Set()
+/**
+ * @type {Set<Item>}
+ */
+const _itemsBeforeOrigin = new Set()
+
+/**
  * Clear all search markers on `parent` and reset the `marker` bit on each referenced Item.
  * Preserves `parent._searchMarker` as an array (never sets it to `null`) so formatted types
  * retain search-marker acceleration.
@@ -306,58 +319,70 @@ export class Item extends AbstractStruct {
         } else {
           o = /** @type {YNode} */ (this.parent)._start
         }
-        // TODO: use something like DeleteSet here (a tree implementation would be best)
-        // @todo use global set definitions
-        /**
-         * @type {Set<Item>}
-         */
-        const conflictingItems = new Set()
-        /**
-         * @type {Set<Item>}
-         */
-        const itemsBeforeOrigin = new Set()
-        // Let c in conflictingItems, b in itemsBeforeOrigin
-        // ***{origin}bbbb{this}{c,b}{c,b}{o}***
-        // Note that conflictingItems is a subset of itemsBeforeOrigin
-        const thisHasOrigin = (this.info & binary.BIT8) !== 0
-        const thisOriginClient = this._originClient
-        const thisOriginClock = this._originClock
-        const thisHasRightOrigin = (this.info & binary.BIT7) !== 0
-        const thisRightOriginClient = this._rightOriginClient
-        const thisRightOriginClock = this._rightOriginClock
-        const store = transaction.doc.store
-        while (o !== null && o !== this.right) {
-          itemsBeforeOrigin.add(o)
-          conflictingItems.add(o)
-          const oHasOrigin = (o.info & binary.BIT8) !== 0
-          if (thisHasOrigin === oHasOrigin && (!thisHasOrigin || (thisOriginClient === o._originClient && thisOriginClock === o._originClock))) {
-            // case 1
-            if (o._client < this._client) {
-              left = o
-              conflictingItems.clear()
-            } else if (
-              thisHasRightOrigin === ((o.info & binary.BIT7) !== 0) &&
-              (!thisHasRightOrigin || (thisRightOriginClient === o._rightOriginClient && thisRightOriginClock === o._rightOriginClock))
+        if (o !== null && o !== this.right) {
+          const thisHasOrigin = (this.info & binary.BIT8) !== 0
+          const thisOriginClient = this._originClient
+          const thisOriginClock = this._originClock
+          const thisHasRightOrigin = (this.info & binary.BIT7) !== 0
+          const thisRightOriginClient = this._rightOriginClient
+          const thisRightOriginClock = this._rightOriginClock
+          if (o.right === this.right) {
+            // Single conflicting sibling fast path: on iteration 0 `conflictingItems` contains `o`,
+            // so Case 2 (`!conflictingItems.has(oOriginItem)`) can never advance `left`.
+            const oHasOrigin = (o.info & binary.BIT8) !== 0
+            if (
+              thisHasOrigin === oHasOrigin &&
+              (!thisHasOrigin || (thisOriginClient === o._originClient && thisOriginClock === o._originClock)) &&
+              o._client < this._client
             ) {
-              // this and o are conflicting and point to the same integration points. The id decides which item comes first.
-              // Since this is to the left of o, we can break here
-              break
-            } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
-          } else if (oHasOrigin) {
-            const oOriginItem = store.getItemRaw(o._originClient, o._originClock)
-            if (itemsBeforeOrigin.has(oOriginItem)) { // use getItemRaw instead of getItemCleanEnd because we don't want / need to split items.
-              // case 2
-              if (!conflictingItems.has(oOriginItem)) {
-                left = o
-                conflictingItems.clear()
-              }
-            } else {
-              break
+              left = o
             }
           } else {
-            break
+            // Let c in conflictingItems, b in itemsBeforeOrigin
+            // ***{origin}bbbb{this}{c,b}{c,b}{o}***
+            // Note that conflictingItems is a subset of itemsBeforeOrigin
+            const conflictingItems = _conflictingItems
+            const itemsBeforeOrigin = _itemsBeforeOrigin
+            const store = transaction.doc.store
+            try {
+              while (o !== null && o !== this.right) {
+                itemsBeforeOrigin.add(o)
+                conflictingItems.add(o)
+                const oHasOrigin = (o.info & binary.BIT8) !== 0
+                if (thisHasOrigin === oHasOrigin && (!thisHasOrigin || (thisOriginClient === o._originClient && thisOriginClock === o._originClock))) {
+                  // case 1
+                  if (o._client < this._client) {
+                    left = o
+                    conflictingItems.clear()
+                  } else if (
+                    thisHasRightOrigin === ((o.info & binary.BIT7) !== 0) &&
+                    (!thisHasRightOrigin || (thisRightOriginClient === o._rightOriginClient && thisRightOriginClock === o._rightOriginClock))
+                  ) {
+                    // this and o are conflicting and point to the same integration points. The id decides which item comes first.
+                    // Since this is to the left of o, we can break here
+                    break
+                  } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
+                } else if (oHasOrigin) {
+                  const oOriginItem = store.getItemRaw(o._originClient, o._originClock)
+                  if (itemsBeforeOrigin.has(oOriginItem)) { // use getItemRaw instead of getItemCleanEnd because we don't want / need to split items.
+                    // case 2
+                    if (!conflictingItems.has(oOriginItem)) {
+                      left = o
+                      conflictingItems.clear()
+                    }
+                  } else {
+                    break
+                  }
+                } else {
+                  break
+                }
+                o = o.right
+              }
+            } finally {
+              itemsBeforeOrigin.clear()
+              conflictingItems.clear()
+            }
           }
-          o = o.right
         }
         this.left = left
       }

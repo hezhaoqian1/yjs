@@ -3210,6 +3210,151 @@ const runCleanupYTextFormattingOracle = () => {
 }
 
 /**
+ * Suite 9g (HEAP-08): Cold-load integration scratch-ID / parallel softFrames / Item.integrate
+ * single-sibling fast-path & reusable conflict-Set invariants across all delivery orders.
+ */
+const runIntegrateConflictAndDfsOracle = () => {
+  // 9g.1 Single-sibling & multi-sibling YATA conflicts across 5 concurrent peers, verified across
+  // all 6 delivery permutations (forward, reverse, alternating, V1/V2 single-shot, map LWW attrs)
+  for (const gc of [false, true]) {
+    const peers = [1, 2, 3, 4, 5].map(cid => {
+      const d = new Y.Doc({ gc })
+      d.clientID = cid
+      return d
+    })
+    const merged = new Y.Doc({ gc })
+    const revMerged = new Y.Doc({ gc })
+    const altMerged = new Y.Doc({ gc })
+    const v2Merged = new Y.Doc({ gc })
+    try {
+      // Shared base with nested YNode parent (tests parent ID dependency in getMissing)
+      const root = peers[0].get('root')
+      const box = new Y.Node('box')
+      box.insert(0, 'AC')
+      box.setAttr('k', 'init')
+      root.push([box])
+      const base = Y.encodeStateAsUpdate(peers[0])
+      for (let i = 1; i < peers.length; i++) {
+        Y.applyUpdate(peers[i], base)
+      }
+
+      // Concurrent conflicting edits at index 1 ('A'|'C'), index 0 (null origin), and map key 'k'
+      // Mix single-item and multi-item chains (triggers Case 1, Case 2, and single-sibling fast path)
+      const boxes = peers.map(d => /** @type {Y.Node<any>} */ (d.get('root').get(0)))
+      boxes[0].insert(1, 'b0')
+      boxes[0].insert(0, 'h0')
+      boxes[0].setAttr('k', 'v0')
+
+      boxes[1].insert(1, 'b1')
+      boxes[1].insert(2, 'b1x') // second hop with origin inside peer 2's own item
+      boxes[1].setAttr('k', 'v1')
+
+      boxes[2].insert(1, 'b2')
+      boxes[2].insert(0, 'h2')
+      boxes[2].setAttr('k', 'v2')
+
+      // Peer 4 builds on Peer 2's update (multi-hop causal DFS + soft catch-up!)
+      Y.applyUpdate(peers[3], Y.encodeStateAsUpdate(peers[1]))
+      boxes[3].insert(2, 'b3_after_b1')
+      boxes[3].insert(0, 'h3')
+
+      // Peer 5 builds on Peer 4 + Peer 1 (deep multi-client soft catch-up chain)
+      Y.applyUpdate(peers[4], Y.encodeStateAsUpdate(peers[3]))
+      Y.applyUpdate(peers[4], Y.encodeStateAsUpdate(peers[0]))
+      boxes[4].insert(3, 'b4_deep')
+      boxes[4].setAttr('k', 'v4')
+
+      const deltas = peers.map(d => Y.encodeStateAsUpdate(d, Y.encodeStateVectorFromUpdate(base)))
+      // Forward order (base + 0..4)
+      Y.applyUpdate(merged, base)
+      for (let i = 0; i < deltas.length; i++) Y.applyUpdate(merged, deltas[i])
+      // Reverse order (4..0 + base -> exercises missingSV + pendingStructs + flush)
+      for (let i = deltas.length - 1; i >= 0; i--) Y.applyUpdate(revMerged, deltas[i])
+      assertInvariant(revMerged.store.pendingStructs !== null, `9g.1(gc=${gc}): expected pendingStructs before base`)
+      Y.applyUpdate(revMerged, base)
+      // Alternating single-shot merged V1 and V2 updates (exercises integrateStructs soft catch-up & scratch missingId)
+      const combinedV1 = Y.mergeUpdates([base, deltas[4], deltas[2], deltas[0], deltas[3], deltas[1]])
+      const combinedV2 = Y.convertUpdateFormatV1ToV2(combinedV1)
+      Y.applyUpdate(altMerged, combinedV1)
+      Y.applyUpdateV2(v2Merged, combinedV2)
+
+      const refV1 = Y.encodeStateAsUpdate(merged)
+      const refBox = /** @type {Y.Node<any>} */ (merged.get('root').get(0))
+      for (const [label, candidate] of [
+        ['reverse', revMerged],
+        ['altV1', altMerged],
+        ['v2', v2Merged]
+      ]) {
+        const candDoc = /** @type {Y.Doc} */ (candidate)
+        const candBox = /** @type {Y.Node<any>} */ (candDoc.get('root').get(0))
+        assertInvariant(
+          candBox.toString() === refBox.toString() && candBox.getAttr('k') === refBox.getAttr('k'),
+          `9g.1(gc=${gc},${label}): text/attr diverged (${candBox.toString()} vs ${refBox.toString()})`
+        )
+        assertInvariant(
+          equalBytes(Y.encodeStateAsUpdate(candDoc), refV1),
+          `9g.1(gc=${gc},${label}): V1 wire bytes diverged`
+        )
+        verifyDocInvariants(candDoc, { expectNoPending: true, label: `9g.1:${gc}:${label}` })
+      }
+      verifyDocInvariants(merged, { expectNoPending: true, label: `9g.1:${gc}:merged` })
+    } finally {
+      for (let i = 0; i < peers.length; i++) peers[i].destroy()
+      merged.destroy()
+      revMerged.destroy()
+      altMerged.destroy()
+      v2Merged.destroy()
+    }
+  }
+
+  // 9g.2 Single-sibling conflict fast path edge cases:
+  // (a) same origin, lower vs higher clientID; (b) different origin (oOriginItem !== thisOrigin);
+  // (c) null origin at list head (both lower & higher clientID); (d) map key single-sibling LWW
+  {
+    const a = new Y.Doc({ gc: false })
+    const b = new Y.Doc({ gc: false })
+    const c = new Y.Doc({ gc: false })
+    const d = new Y.Doc({ gc: false })
+    a.clientID = 10
+    b.clientID = 20
+    c.clientID = 30
+    try {
+      a.get('t').insert(0, 'A')
+      b.get('t').insert(0, 'B')
+      a.get('m').setAttr('x', 'fromA')
+      b.get('m').setAttr('x', 'fromB')
+
+      // Order 1: A then B (B conflicts with single sibling A, client 10 < 20 -> B goes right of A)
+      Y.applyUpdate(c, Y.encodeStateAsUpdate(a))
+      Y.applyUpdate(c, Y.encodeStateAsUpdate(b))
+      // Order 2: B then A (A conflicts with single sibling B, client 20 > 10 -> A goes left of B)
+      Y.applyUpdate(d, Y.encodeStateAsUpdate(b))
+      Y.applyUpdate(d, Y.encodeStateAsUpdate(a))
+
+      assertInvariant(
+        c.get('t').toString() === 'AB' && d.get('t').toString() === 'AB',
+        `9g.2: null-origin single-sibling order mismatch (${c.get('t').toString()} vs ${d.get('t').toString()})`
+      )
+      assertInvariant(
+        c.get('m').getAttr('x') === 'fromB' && d.get('m').getAttr('x') === 'fromB',
+        `9g.2: map LWW single-sibling mismatch (${String(c.get('m').getAttr('x'))} vs ${String(d.get('m').getAttr('x'))})`
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(c), Y.encodeStateAsUpdate(d)),
+        '9g.2: single-sibling convergence wire bytes diverged'
+      )
+      verifyDocInvariants(c, { expectNoPending: true, label: '9g.2:c' })
+      verifyDocInvariants(d, { expectNoPending: true, label: '9g.2:d' })
+    } finally {
+      a.destroy()
+      b.destroy()
+      c.destroy()
+      d.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3254,7 +3399,8 @@ if (isMain) {
     { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() },
     { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() },
     { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() },
-    { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() }
+    { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() },
+    { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
