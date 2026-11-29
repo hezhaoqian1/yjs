@@ -3075,6 +3075,141 @@ const runContentDeletedFlyweightOracle = () => {
 }
 
 /**
+ * Suite 9f (HEAP-07): `cleanupYTextFormatting` zero-copy Map reuse invariants.
+ * Verifies overwritten leading formats, cancelled format pairs (non-empty -> empty),
+ * object-valued formats (`equalFormats`), deleted-only gaps, unformatted runs,
+ * `cleanupFormatting: false` no-op, and byte-exact V1/V2 roundtrip parity.
+ */
+const runCleanupYTextFormattingOracle = () => {
+  // 9f.1 Overwritten & cancelled formats at leading gap (including object-valued marks)
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.cleanupFormatting = false
+    doc.clientID = 1
+    const doc2 = new Y.Doc({ gc: false })
+    const docRt = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      // Build redundant leading formats via two peers before cleanup runs
+      const p1 = new Y.Doc({ gc: false })
+      p1.cleanupFormatting = false
+      p1.clientID = 10
+      const p2 = new Y.Doc({ gc: false })
+      p2.cleanupFormatting = false
+      p2.clientID = 20
+      p1.get('t').insert(0, 'hello')
+      p1.get('t').format(0, 5, { bold: true, link: { href: 'https://a.test' } })
+      const base = Y.encodeStateAsUpdate(p1)
+      Y.applyUpdate(p2, base)
+      // Concurrent format + delete of prefix creates stacked redundant/cancelled formats at head
+      p1.get('t').format(0, 5, { bold: false, italic: true })
+      p2.get('t').format(0, 5, { italic: null, link: { href: 'https://a.test' } })
+      p1.get('t').insert(5, ' plain1')
+      p1.get('t').insert(12, ' plain2')
+      p1.get('t').insert(19, ' plain3')
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(p1))
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(p2))
+      p1.destroy()
+      p2.destroy()
+
+      // cleanupFormatting: false must be a strict no-op
+      assertInvariant(
+        Y.cleanupYTextFormatting(t) === 0,
+        '9f.1: cleanupYTextFormatting must return 0 when doc.cleanupFormatting is false'
+      )
+
+      // Applying the uncleaned state to doc2 (cleanupFormatting: true) triggers automatic cleanupYTextFormatting
+      const rawV1 = Y.encodeStateAsUpdate(doc)
+      const rawV2 = Y.encodeStateAsUpdateV2(doc)
+      Y.applyUpdate(doc2, rawV1)
+      Y.applyUpdateV2(docRt, rawV2)
+
+      // Idempotence: a second explicit cleanupYTextFormatting call cleans 0 extra items
+      const secondPass = Y.cleanupYTextFormatting(doc2.get('t'))
+      assertInvariant(
+        secondPass === 0,
+        `9f.1: second cleanupYTextFormatting pass should clean 0 items, got ${secondPass}`
+      )
+      // V1 and V2 loads must produce byte-identical cleaned states and identical deltas
+      const cmpDelta = deepEqualValues(doc2.get('t').toDeltaDeep().toJSON(), docRt.get('t').toDeltaDeep().toJSON(), '9f.1.delta')
+      assertInvariant(cmpDelta.equal, `9f.1: V1/V2 cleaned delta diverged (${cmpDelta.reason})`)
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(doc2), Y.encodeStateAsUpdate(docRt)),
+        '9f.1: V1/V2 cleaned updates diverged'
+      )
+      // Redundant leading formats before 'hello' must have been cleaned up (only surviving openers remain)
+      let leadingLiveFormats = 0
+      for (let cur = doc2.get('t')._start; cur !== null && (!cur.countable || cur.deleted); cur = cur.right) {
+        if (!cur.deleted && cur.content instanceof Y.ContentFormat) {
+          leadingLiveFormats++
+        }
+      }
+      assertInvariant(
+        leadingLiveFormats <= 3,
+        `9f.1: expected redundant leading formats to be cleaned (<=3), got ${leadingLiveFormats}`
+      )
+      verifyDocInvariants(doc2, { expectNoPending: true, label: '9f.1:doc2' })
+      verifyDocInvariants(docRt, { expectNoPending: true, label: '9f.1:docRt' })
+    } finally {
+      doc.destroy()
+      doc2.destroy()
+      docRt.destroy()
+    }
+  }
+
+  // 9f.2 Cancelled leading format pair (bold=true followed by bold=null before first countable char)
+  // proves `formatDirty` triggers cleanup even when `currentFormats` returns to empty!
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.cleanupFormatting = false
+    doc.clientID = 7
+    try {
+      const t = doc.get('t')
+      t.insert(0, 'A', { bold: true })
+      t.insert(1, 'B')
+      // Delete 'A' without cleanup so [bold=true, X('A'), bold=null, 'B'] sits at head
+      t.delete(0, 1)
+      doc.cleanupFormatting = true
+      const cleaned = Y.cleanupYTextFormatting(t)
+      assertInvariant(
+        cleaned === 2,
+        `9f.2: cancelled leading format pair should clean 2 items, got ${cleaned}`
+      )
+      let liveFormats = 0
+      for (let cur = t._start; cur !== null; cur = cur.right) {
+        if (!cur.deleted && cur.content instanceof Y.ContentFormat) liveFormats++
+      }
+      assertInvariant(
+        liveFormats === 0 && t.toString() === 'B',
+        `9f.2: expected 0 live formats and text 'B', got liveFormats=${liveFormats}, text=${JSON.stringify(t.toString())}`
+      )
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9f.2' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9f.3 Empty text & deleted-only prefix without any live ContentFormat
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 8
+    try {
+      const t = doc.get('t')
+      assertInvariant(Y.cleanupYTextFormatting(t) === 0, '9f.3: empty text should return 0')
+      t.insert(0, 'gone')
+      t.insert(4, 'stay1')
+      t.insert(9, 'stay2')
+      t.delete(0, 4)
+      assertInvariant(Y.cleanupYTextFormatting(t) === 0, '9f.3: unformatted deleted prefix should return 0')
+      assertInvariant(t.toString() === 'stay1stay2', `9f.3: unexpected text ${JSON.stringify(t.toString())}`)
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9f.3' })
+    } finally {
+      doc.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3118,7 +3253,8 @@ if (isMain) {
     { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() },
     { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() },
     { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() },
-    { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() }
+    { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() },
+    { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

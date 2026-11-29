@@ -224,19 +224,33 @@ export const cleanupYTextFormatting = type => {
   transact(/** @type {Doc} */ (type.doc), transaction => {
     let start = /** @type {Item} */ (type._start)
     let end = type._start
-    let startFormats = map.create()
-    const currentFormats = map.copy(startFormats)
+    const startFormats = map.create()
+    const currentFormats = map.create()
+    /**
+     * @param {any} val
+     * @param {string} key
+     */
+    const copyFormatEntry = (val, key) => {
+      startFormats.set(key, val)
+    }
+    let formatDirty = false
     while (end) {
       if (end.deleted === false) {
-        switch (end.content.constructor) {
-          case ContentFormat:
-            updateCurrentFormats(currentFormats, /** @type {ContentFormat} */ (end.content))
-            break
-          default:
+        if (end.content.constructor === ContentFormat) {
+          updateCurrentFormats(currentFormats, /** @type {ContentFormat} */ (end.content))
+          formatDirty = true
+        } else {
+          if (formatDirty || !end.countable) {
             res += cleanupFormattingGap(transaction, start, end, startFormats, currentFormats)
-            startFormats = map.copy(currentFormats)
-            start = end
-            break
+            if (startFormats.size > 0) {
+              startFormats.clear()
+            }
+            if (currentFormats.size > 0) {
+              currentFormats.forEach(copyFormatEntry)
+            }
+            formatDirty = false
+          }
+          start = end
         }
       }
       end = end.right
