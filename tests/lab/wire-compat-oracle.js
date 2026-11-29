@@ -4,7 +4,7 @@ import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
-import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard } from '../../src/utils/UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
@@ -4707,6 +4707,112 @@ export const runUpdateEncoderFastParityOracle = () => {
 }
 
 /**
+ * Suite 9p (`HEAP-13`): `_readSafeAny` case 118 per-decoder 64-slot ASCII key interning cache
+ * (including `__proto__` safety, collision churn, and shared V2 `_keyCache` interoperability)
+ * plus extended `skipJSONV1` fast-skip `SyntaxError` & cursor parity.
+ */
+export const runReadSafeAnyKeyCacheAndSkipJsonOracle = () => {
+  // 9p.1 UpdateDecoderV1.readAny & UpdateDecoderV2.readAny/readJSON with recurring keys, >64 collisions, __proto__, Unicode
+  {
+    /** @type {Record<string, any>} */
+    const bigObj = { '': 0, ['k'.repeat(64)]: 64, ['k'.repeat(65)]: 65, '键-中文-😀': 'u' }
+    for (let i = 0; i < 80; i++) bigObj[`prop_${i}`] = i
+    const protoObj = Object.create(null)
+    Object.defineProperty(protoObj, '__proto__', { value: { polluted: true }, enumerable: true, writable: true, configurable: true })
+    protoObj.author = 'alice'
+    const payloads = [
+      { author: 'alice', body: 'hi', nested: [{ href: 'https://yjs.dev', target: '_blank' }] },
+      { author: 'bob', body: 'yo', nested: [{ href: 'https://yjs.dev', target: '_self' }] },
+      bigObj,
+      bigObj,
+      protoObj
+    ]
+    const e1 = new UpdateEncoderV1()
+    const e2 = new UpdateEncoderV2()
+    // Pre-seed V2 string key table with Unicode + ASCII keys to test shared _keyCache interop
+    e2.writeKey('键-中文-😀')
+    e2.writeKey('author')
+    for (let i = 0; i < payloads.length; i++) {
+      e1.writeAny(payloads[i])
+      e2.writeAny(payloads[i])
+      e2.writeJSON(payloads[i])
+    }
+    const d1 = new UpdateDecoderV1(decoding.createDecoder(e1.toUint8Array()))
+    const d2 = new UpdateDecoderV2(decoding.createDecoder(e2.toUint8Array()))
+    assertInvariant(d2.readKey() === '键-中文-😀' && d2.readKey() === 'author', '9p.1(V2 keys): mismatch')
+    for (let i = 0; i < payloads.length; i++) {
+      const g1 = d1.readAny()
+      const g2a = d2.readAny()
+      const g2j = d2.readJSON()
+      for (const [tag, got] of /** @type {Array<[string, any]>} */ ([['V1', g1], ['V2.any', g2a], ['V2.json', g2j]])) {
+        if (i === payloads.length - 1) {
+          assertInvariant(
+            Object.getPrototypeOf(got) === Object.prototype &&
+            Object.prototype.hasOwnProperty.call(got, '__proto__') &&
+            got.author === 'alice' &&
+            /** @type {any} */ ({}).polluted === undefined,
+            `9p.1(${tag}:proto): __proto__ safety broken`
+          )
+        } else {
+          const cmp = deepEqualValues(got, payloads[i], `9p.1(${tag})[${i}]`)
+          assertInvariant(cmp.equal, `9p.1(${tag})[${i}]: mismatch (${cmp.reason})`)
+        }
+      }
+    }
+  }
+
+  // 9p.2 skipJSONV1 cursor & SyntaxError parity across extended ints/strings and malformed inputs
+  {
+    const validJsons = [
+      'null', 'true', 'false', '0', '9', '10', '99', '100', '-0', '-1',
+      '""', '"a"', '"ab"', '"abc"', '"\x7f"',
+      JSON.stringify('a'.repeat(125)),
+      JSON.stringify('a'.repeat(126)),
+      JSON.stringify('escaped"quote\\slash\n'),
+      JSON.stringify('中文-😀'),
+      JSON.stringify({ href: 'https://yjs.dev' })
+    ]
+    const enc = encoding.createEncoder()
+    for (let i = 0; i < validJsons.length; i++) encoding.writeVarString(enc, validJsons[i])
+    const buf = encoding.toUint8Array(enc)
+    const dSkip = decoding.createDecoder(buf)
+    const dRef = decoding.createDecoder(buf)
+    for (let i = 0; i < validJsons.length; i++) {
+      skipJSONV1(dSkip)
+      JSON.parse(decoding.readVarString(dRef))
+      assertInvariant(dSkip.pos === dRef.pos, `9p.2(valid)[${i}]: cursor drift ${dSkip.pos} !== ${dRef.pos}`)
+    }
+    const badJsons = ['', '00', '01', '9a', '"unterminated', '"bad\x01ctrl"', '"bad"mid"', '"bad\\', '{bad}']
+    for (let i = 0; i < badJsons.length; i++) {
+      const bEnc = encoding.createEncoder()
+      encoding.writeVarString(bEnc, badJsons[i])
+      let threwSyntax = false
+      try {
+        skipJSONV1(decoding.createDecoder(encoding.toUint8Array(bEnc)))
+      } catch (err) {
+        threwSyntax = err instanceof SyntaxError
+      }
+      assertInvariant(threwSyntax, `9p.2(bad)[${i}]: expected SyntaxError for ${JSON.stringify(badJsons[i])}`)
+    }
+  }
+
+  // 9p.3 Audit R8 Finding 2 (P2): pre-seeded public UpdateDecoderV2.keys dictionary must stay in sync
+  {
+    const e2 = new UpdateEncoderV2()
+    e2.keyMap.set('bold', 0)
+    e2.keyClock = 1
+    e2.writeKey('bold')
+    e2.writeKey('italic')
+    const d2 = new UpdateDecoderV2(decoding.createDecoder(e2.toUint8Array()))
+    d2.keys.push('bold')
+    assertInvariant(
+      d2.readKey() === 'bold' && d2.readKey() === 'italic' && d2.keys.length === 2,
+      `9p.3(preseed): pre-seeded UpdateDecoderV2.keys failed (keys=${JSON.stringify(d2.keys)})`
+    )
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4760,7 +4866,8 @@ if (isMain) {
     { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() },
     { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() },
     { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() },
-    { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() }
+    { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() },
+    { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

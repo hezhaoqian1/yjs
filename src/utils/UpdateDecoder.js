@@ -360,15 +360,105 @@ const readFastVarString = decoder => {
 }
 
 /**
+ * Decode `len` verified pure-ASCII bytes starting at `arr[pos]` (`1 <= len <= 64`) using the
+ * pooled char-code fast path.
+ *
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {string}
+ */
+const decodeAsciiSlice = (arr, pos, len) => {
+  if (len <= 4) {
+    if (len === 1) return String.fromCharCode(arr[pos])
+    if (len === 2) return String.fromCharCode(arr[pos], arr[pos + 1])
+    if (len === 3) return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2])
+    return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2], arr[pos + 3])
+  }
+  let buf = _charCodePool[len]
+  if (buf === undefined) {
+    buf = []
+    for (let i = 0; i < len; i++) buf.push(0)
+    _charCodePool[len] = buf
+  }
+  for (let i = 0; i < len; i++) {
+    buf[i] = arr[pos + i]
+  }
+  return String.fromCharCode.apply(null, buf)
+}
+
+/**
+ * Read a length-prefixed UTF-8 key using a lazily-allocated 64-slot direct-mapped packed ASCII
+ * interning cache (`''`-sentinel) scoped to `owner`, avoiding repeated transient string
+ * allocations and V8 `StringTable` re-internalization on recurring object/format keys.
+ *
+ * @param {decoding.Decoder} decoder
+ * @param {{ _keyCache: Array<string> | null }} owner
+ * @return {string}
+ */
+const readInternedVarKey = (decoder, owner) => {
+  const startPos = decoder.pos
+  const len = decoding.readVarUint(decoder)
+  if (len === 0) {
+    return ''
+  }
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (len > arr.length - pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (len <= 64) {
+    let h = 0
+    let mask = 0
+    for (let i = 0; i < len; i++) {
+      const b = arr[pos + i]
+      h = ((h << 5) - h + b) | 0
+      mask |= b
+    }
+    if (mask < 0x80) {
+      const slot = h & 63
+      let cache = owner._keyCache
+      if (cache !== null) {
+        const cached = cache[slot]
+        if (cached.length === len) {
+          let match = true
+          for (let i = 0; i < len; i++) {
+            if (cached.charCodeAt(i) !== arr[pos + i]) {
+              match = false
+              break
+            }
+          }
+          if (match) {
+            decoder.pos = pos + len
+            return cached
+          }
+        }
+      } else {
+        cache = []
+        for (let i = 0; i < 64; i++) cache.push('')
+        owner._keyCache = cache
+      }
+      const str = decodeAsciiSlice(arr, pos, len)
+      cache[slot] = str
+      decoder.pos = pos + len
+      return str
+    }
+  }
+  decoder.pos = startPos
+  return decoding.readVarString(decoder)
+}
+
+/**
  * Guarded replacement for `lib0/decoding.readAny` with EOF checks, tag validation,
  * container-length bounds checks, and nesting depth limits.
  *
  * @param {decoding.Decoder} decoder
  * @param {number} maxDepth
  * @param {number} depth
+ * @param {{ _keyCache: Array<string> | null } | null} owner
  * @return {any}
  */
-const _readSafeAny = (decoder, maxDepth, depth) => {
+const _readSafeAny = (decoder, maxDepth, depth, owner) => {
   if (decoder.pos >= decoder.arr.length) {
     throw error.create('Unexpected end of array')
   }
@@ -409,8 +499,8 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
       const obj = {}
       const nextDepth = depth + 1
       for (let i = 0; i < len; i++) {
-        const key = readFastVarString(decoder)
-        const val = _readSafeAny(decoder, maxDepth, nextDepth)
+        const key = owner !== null ? readInternedVarKey(decoder, owner) : readFastVarString(decoder)
+        const val = _readSafeAny(decoder, maxDepth, nextDepth, owner)
         if (key === '__proto__') {
           Object.defineProperty(obj, key, { value: val, enumerable: true, writable: true, configurable: true })
         } else {
@@ -432,21 +522,21 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
         return []
       }
       if (len === 1) {
-        return [_readSafeAny(decoder, maxDepth, nextDepth)]
+        return [_readSafeAny(decoder, maxDepth, nextDepth, owner)]
       }
       if (len === 2) {
-        return [_readSafeAny(decoder, maxDepth, nextDepth), _readSafeAny(decoder, maxDepth, nextDepth)]
+        return [_readSafeAny(decoder, maxDepth, nextDepth, owner), _readSafeAny(decoder, maxDepth, nextDepth, owner)]
       }
       if (len <= 256) {
         const arr = new Array(len)
         for (let i = 0; i < len; i++) {
-          arr[i] = _readSafeAny(decoder, maxDepth, nextDepth)
+          arr[i] = _readSafeAny(decoder, maxDepth, nextDepth, owner)
         }
         return arr
       }
       const arr = []
       for (let i = 0; i < len; i++) {
-        arr.push(_readSafeAny(decoder, maxDepth, nextDepth))
+        arr.push(_readSafeAny(decoder, maxDepth, nextDepth, owner))
       }
       return arr
     }
@@ -462,7 +552,7 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
  * @param {number} [maxDepth]
  * @return {any}
  */
-export const readSafeAny = (decoder, maxDepth = 128) => _readSafeAny(decoder, maxDepth, 0)
+export const readSafeAny = (decoder, maxDepth = 128) => _readSafeAny(decoder, maxDepth, 0, null)
 
 /**
  * Skip a V1 var-length UTF-8 string without allocating a JS string, returning its exact UTF-16
@@ -624,6 +714,30 @@ export const skipJSONV1 = decoder => {
         decoder.pos = pos + 1
         return
       }
+    } else if (byteLen === 2) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      if ((b0 >= 0x31 && b0 <= 0x39 && b1 >= 0x30 && b1 <= 0x39) || // '10'..'99'
+          (b0 === 0x22 && b1 === 0x22)) { // ""
+        decoder.pos = pos + 2
+        return
+      }
+    }
+    if (byteLen >= 3 && byteLen <= 127 && arr[pos] === 0x22 && arr[pos + byteLen - 1] === 0x22) {
+      const innerPos = pos + 1
+      const innerLen = byteLen - 2
+      let ok = true
+      for (let i = 0; i < innerLen; i++) {
+        const b = arr[innerPos + i]
+        if (b < 0x20 || b >= 0x80 || b === 0x22 || b === 0x5c) {
+          ok = false
+          break
+        }
+      }
+      if (ok) {
+        decoder.pos = pos + byteLen
+        return
+      }
     }
   }
   decoder.pos = startPos
@@ -750,34 +864,6 @@ export class IdSetDecoderV1 {
   readDsLen () {
     return readSafeVarUint(this.restDecoder)
   }
-}
-
-/**
- * Decode `len` verified pure-ASCII bytes starting at `arr[pos]` (`1 <= len <= 64`) using the
- * pooled char-code fast path.
- *
- * @param {Uint8Array} arr
- * @param {number} pos
- * @param {number} len
- * @return {string}
- */
-const decodeAsciiSlice = (arr, pos, len) => {
-  if (len <= 4) {
-    if (len === 1) return String.fromCharCode(arr[pos])
-    if (len === 2) return String.fromCharCode(arr[pos], arr[pos + 1])
-    if (len === 3) return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2])
-    return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2], arr[pos + 3])
-  }
-  let buf = _charCodePool[len]
-  if (buf === undefined) {
-    buf = []
-    for (let i = 0; i < len; i++) buf.push(0)
-    _charCodePool[len] = buf
-  }
-  for (let i = 0; i < len; i++) {
-    buf[i] = arr[pos + i]
-  }
-  return String.fromCharCode.apply(null, buf)
 }
 
 /**
@@ -937,7 +1023,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {any}
    */
   readAny () {
-    return readSafeAny(this.restDecoder)
+    return _readSafeAny(this.restDecoder, 128, 0, this)
   }
 
   /**
@@ -960,56 +1046,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {string}
    */
   readKey () {
-    const decoder = this.restDecoder
-    const startPos = decoder.pos
-    const len = decoding.readVarUint(decoder)
-    if (len === 0) {
-      return ''
-    }
-    const pos = decoder.pos
-    const arr = decoder.arr
-    if (len > arr.length - pos) {
-      throw error.create('Unexpected end of array')
-    }
-    if (len <= 64) {
-      let h = 0
-      let mask = 0
-      for (let i = 0; i < len; i++) {
-        const b = arr[pos + i]
-        h = ((h << 5) - h + b) | 0
-        mask |= b
-      }
-      if (mask < 0x80) {
-        const slot = h & 63
-        let cache = this._keyCache
-        if (cache !== null) {
-          const cached = cache[slot]
-          if (cached.length === len) {
-            let match = true
-            for (let i = 0; i < len; i++) {
-              if (cached.charCodeAt(i) !== arr[pos + i]) {
-                match = false
-                break
-              }
-            }
-            if (match) {
-              decoder.pos = pos + len
-              return cached
-            }
-          }
-        } else {
-          cache = []
-          for (let i = 0; i < 64; i++) cache.push('')
-          this._keyCache = cache
-        }
-        const str = decodeAsciiSlice(arr, pos, len)
-        cache[slot] = str
-        decoder.pos = pos + len
-        return str
-      }
-    }
-    decoder.pos = startPos
-    return decoding.readVarString(decoder)
+    return readInternedVarKey(this.restDecoder, this)
   }
 }
 
@@ -1176,7 +1213,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {any}
    */
   readAny () {
-    return readSafeAny(this.restDecoder)
+    return _readSafeAny(this.restDecoder, 128, 0, this)
   }
 
   /**
@@ -1194,7 +1231,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {any}
    */
   readJSON () {
-    return readSafeAny(this.restDecoder)
+    return _readSafeAny(this.restDecoder, 128, 0, this)
   }
 
   /**
@@ -1202,9 +1239,10 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    */
   readKey () {
     const keyClock = readIntDiffOptRle(this.keyClockDecoder)
-    if (keyClock < this._keyCount) {
+    const keyCount = this._discardKeys ? this._keyCount : this.keys.length
+    if (keyClock < keyCount) {
       return this.keys[keyClock]
-    } else if (keyClock === this._keyCount) {
+    } else if (keyClock === keyCount) {
       /** @type {string | undefined} */
       let key
       if (this.readString === UpdateDecoderV2.prototype.readString) {
@@ -1258,7 +1296,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
       if (!this._discardKeys || this.keyClockDecoder.pos < this.keyClockDecoder.arr.length || this.keyClockDecoder.diff <= 0) {
         this.keys.push(key)
       }
-      this._keyCount++
+      this._keyCount = keyCount + 1
       return key
     } else {
       throw error.unexpectedCase()
@@ -1274,5 +1312,6 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
  * @private
  */
 export const enableV2KeyDiscard = decoder => {
+  decoder._keyCount = decoder.keys.length
   decoder._discardKeys = true
 }
