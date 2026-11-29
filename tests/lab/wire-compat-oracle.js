@@ -4,6 +4,7 @@ import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
+import * as binary from 'lib0/binary'
 import * as delta from 'lib0/delta'
 import * as decoding from 'lib0/decoding'
 import {
@@ -2223,6 +2224,189 @@ const runV2ReadStringNonPinningOracle = () => {
 }
 
 /**
+ * Suite 9a: `Item.redone` BIT5-gated WeakMap invariants (HEAP-01).
+ * Verifies own-property removal, getter/setter lifecycle (`null <-> ID`), `split()`, `mergeWith()`,
+ * `gc()` + `hasProtectedDescendant` protection, and full `UndoManager` undo/redo wire equivalence.
+ */
+const runItemRedoneWeakMapOracle = () => {
+  // 9a.1: Getter/setter lifecycle, BIT5 gating, and own-property absence
+  {
+    const item = new Y.Item(Y.createID(1, 0), null, null, null, null, 't', null, new Y.ContentString('hello'))
+    assertInvariant(!Object.prototype.hasOwnProperty.call(item, 'redone'), '9a.1: redone must not be an own property on Item')
+    assertInvariant(item.redone === null, '9a.1: initial redone must be null')
+    assertInvariant((item.info & binary.BIT5) === 0, '9a.1: initial BIT5 must be 0')
+
+    const id1 = Y.createID(2, 10)
+    const id2 = Y.createID(3, 20)
+    item.redone = id1
+    assertInvariant((item.info & binary.BIT5) !== 0, '9a.1: BIT5 must be set after assigning redone')
+    assertInvariant(item.redone === id1, '9a.1: getter must return assigned ID')
+
+    item.redone = id2
+    assertInvariant((item.info & binary.BIT5) !== 0 && item.redone === id2, '9a.1: overwriting redone must update stored ID')
+
+    item.redone = null
+    assertInvariant((item.info & binary.BIT5) === 0 && item.redone === null, '9a.1: setting redone=null must clear BIT5 and return null')
+
+    // Idempotent null clear
+    item.redone = null
+    assertInvariant((item.info & binary.BIT5) === 0 && item.redone === null, '9a.1: repeat redone=null must stay clean')
+  }
+
+  // 9a.2: split() propagation (with and without redone) and mergeWith() blocking/unblocking
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 10
+    try {
+      const t = doc.get('t')
+      t.insert(0, 'abcdef') // single Item (10, 0..6)
+      const structs = /** @type {Array<Y.Item>} */ (doc.store.clients.get(10))
+      const left = structs[0]
+      left.redone = Y.createID(20, 100)
+
+      /** @type {Y.Item | null} */
+      let right = null
+      doc.transact(tr => {
+        right = Y.getItemCleanStart(tr, Y.createID(10, 2))
+      })
+      const rightItem = /** @type {Y.Item} */ (/** @type {unknown} */ (right))
+      assertInvariant(
+        structs.length === 2 && structs[0] === left && structs[1] === rightItem,
+        `9a.2: split with redone must resist cleanup tryMerge (structs.length=${structs.length})`
+      )
+      assertInvariant(
+        left.redone !== null && Y.compareIDs(left.redone, Y.createID(20, 100)),
+        '9a.2: left half must keep original redone ID after split'
+      )
+      assertInvariant(
+        rightItem.redone !== null && Y.compareIDs(rightItem.redone, Y.createID(20, 102)) && (rightItem.info & binary.BIT5) !== 0,
+        `9a.2: right half must propagate redone clock+diff, got ${String(rightItem.redone?.client)}:${String(rightItem.redone?.clock)}`
+      )
+      // Must NOT merge while either half has redone
+      assertInvariant(!left.mergeWith(rightItem), '9a.2: mergeWith must fail when both halves have redone')
+      left.redone = null
+      assertInvariant(!left.mergeWith(rightItem), '9a.2: mergeWith must fail when right half still has redone')
+      left.redone = Y.createID(20, 100)
+      rightItem.redone = null
+      assertInvariant(!left.mergeWith(rightItem), '9a.2: mergeWith must fail when left half still has redone')
+      // Clearing both unblocks merge via cleanup tryMerge
+      left.redone = null
+      doc.transact(tr => {
+        tr._mergeStructs.push(rightItem)
+      })
+      assertInvariant(
+        structs.length === 1 && structs[0] === left && left.length === 6 && (left.info & binary.BIT5) === 0,
+        `9a.2: mergeWith must succeed once both redone pointers are cleared (len=${structs.length}, itemLen=${left.length})`
+      )
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9a.2:merged' })
+
+      // Detached split without redone keeps BIT5=0 on both halves
+      const plain = new Y.Item(Y.createID(99, 0), null, null, null, null, 't', null, new Y.ContentString('abcdef'))
+      const plainRight = plain.split(null, 3)
+      assertInvariant(
+        (plain.info & binary.BIT5) === 0 && (plainRight.info & binary.BIT5) === 0 && plainRight.redone === null,
+        '9a.2: plain split must keep BIT5=0'
+      )
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9a.3: gc() downgrade-not-GC protection + nested ContentType hasProtectedDescendant + UndoManager wire roundtrip
+  for (const gc of [false, true]) {
+    const doc = new Y.Doc({ gc })
+    doc.clientID = 30
+    const root = doc.get('r')
+    const um = new Y.UndoManager(root, { captureTimeout: 0 })
+    try {
+      const box = new Y.Node('box')
+      box.insert(0, 'alpha')
+      root.push([box])
+      box.delete(1, 3) // delete 'lph' -> 'aa'
+      um.undo() // restores 'lph' -> sets redone on deleted 'lph'
+      root.delete(0, 1) // delete box containing redone descendant!
+      um.undo() // restores box -> sets redone on deleted box
+      um.redo() // re-deletes restored box
+      um.undo() // restores box again (multi-hop redone chain!)
+      assertInvariant(root.length === 1 && root.get(0).toString() === '<box>alpha</box>', `9a.3(gc=${gc}): unexpected state ${root.get(0)?.toString()}`)
+
+      // Inspect struct store: every deleted item with redone must still be an Item (never GC)
+      const structs = doc.store.clients.get(30) || []
+      let redoneItems = 0
+      for (let i = 0; i < structs.length; i++) {
+        const s = structs[i]
+        if (s instanceof Y.Item) {
+          assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'redone'), `9a.3(gc=${gc}): own redone slot found`)
+          if (s.redone !== null) {
+            redoneItems++
+            assertInvariant((s.info & binary.BIT5) !== 0, `9a.3(gc=${gc}): BIT5 out of sync with redone`)
+          } else {
+            assertInvariant((s.info & binary.BIT5) === 0, `9a.3(gc=${gc}): stale BIT5 on null redone`)
+          }
+        }
+      }
+      assertInvariant(redoneItems >= 2, `9a.3(gc=${gc}): expected >= 2 redone items, got ${redoneItems}`)
+
+      // Verify V1 & V2 roundtrips converge identically to doc's delta and to each other byte-for-byte
+      const u1 = Y.encodeStateAsUpdate(doc)
+      const u2 = Y.encodeStateAsUpdateV2(doc)
+      const d1 = new Y.Doc({ gc })
+      const d2 = new Y.Doc({ gc })
+      try {
+        Y.applyUpdate(d1, u1)
+        Y.applyUpdateV2(d2, u2)
+        const d1Delta = deepEqualValues(d1.get('r').toDeltaDeep().toJSON(), root.toDeltaDeep().toJSON(), `9a.3:d1:gc=${gc}`)
+        const d2Delta = deepEqualValues(d2.get('r').toDeltaDeep().toJSON(), root.toDeltaDeep().toJSON(), `9a.3:d2:gc=${gc}`)
+        assertInvariant(d1Delta.equal, `9a.3(gc=${gc}): V1 roundtrip delta mismatch (${d1Delta.reason})`)
+        assertInvariant(d2Delta.equal, `9a.3(gc=${gc}): V2 roundtrip delta mismatch (${d2Delta.reason})`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), Y.encodeStateAsUpdate(d2)), `9a.3(gc=${gc}): V1 vs V2 re-encode V1 mismatch`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d1), Y.encodeStateAsUpdateV2(d2)), `9a.3(gc=${gc}): V1 vs V2 re-encode V2 mismatch`)
+        verifyDocInvariants(d1, { expectNoPending: true, label: `9a.3:d1:gc=${gc}` })
+        verifyDocInvariants(d2, { expectNoPending: true, label: `9a.3:d2:gc=${gc}` })
+      } finally {
+        d1.destroy()
+        d2.destroy()
+      }
+      verifyDocInvariants(doc, { expectNoPending: true, label: `9a.3:doc:gc=${gc}` })
+    } finally {
+      um.destroy()
+      doc.destroy()
+    }
+  }
+
+  // 9a.4: Clearing redone on child of deleted ContentType unblocks GC replacement (Item -> GC)
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 40
+    const root = doc.get('r')
+    try {
+      const box = new Y.Node('box')
+      box.insert(0, 'xyz')
+      root.push([box])
+      const structs = /** @type {Array<Y.Item | Y.GC>} */ (doc.store.clients.get(40))
+      const boxItem = /** @type {Y.Item} */ (structs[0])
+      const childItem = /** @type {Y.Item} */ (structs[1])
+      childItem.redone = Y.createID(40, 10)
+      root.delete(0, 1) // gc:true runs tryGc -> childItem has redone (BIT5) so it downgrades to ContentDeleted and protects boxItem
+      assertInvariant(
+        structs[0] === boxItem && boxItem.content instanceof Y.ContentType &&
+          structs[1] === childItem && childItem.content instanceof Y.ContentDeleted && (childItem.info & binary.BIT5) !== 0,
+        '9a.4: deleted child with redone must downgrade to ContentDeleted (not GC) and protect parent ContentType'
+      )
+      childItem.redone = null
+      Y.gcIdSet(doc, doc.store.ds)
+      assertInvariant(
+        structs[1] instanceof Y.GC && boxItem.content instanceof Y.ContentDeleted,
+        '9a.4: clearing redone must allow gcIdSet to replace deleted child Item with GC and downgrade parent box'
+      )
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9a.4:afterGc' })
+    } finally {
+      doc.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -2261,7 +2445,8 @@ if (isMain) {
     { name: 'contentFormat-flyweight-safety-bounds', fn: () => runContentFormatFlyweightOracle() },
     { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() },
     { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() },
-    { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() }
+    { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() },
+    { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

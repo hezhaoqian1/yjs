@@ -17,6 +17,14 @@ import {
 const isDevMode = env.getVariable('node_env') === 'development'
 
 /**
+ * Sparse storage for `Item.redone` pointers, gated by `binary.BIT5` on `item.info`.
+ * Avoids an own property slot on every `Item` (0 entries on documents without undo/redo).
+ *
+ * @type {WeakMap<Item, ID>}
+ */
+const _redoneMap = new WeakMap()
+
+/**
  * Clear all search markers on `parent` and reset the `marker` bit on each referenced Item.
  * Preserves `parent._searchMarker` as an array (never sets it to `null`) so formatted types
  * retain search-marker acceleration.
@@ -109,12 +117,6 @@ export class Item extends AbstractStruct {
      */
     this.parentSub = parentSub
     /**
-     * If this type's effect is redone this type refers to the type that undid
-     * this operation.
-     * @type {ID | null}
-     */
-    this.redone = null
-    /**
      * @type {AbstractContent}
      */
     this.content = content
@@ -123,6 +125,7 @@ export class Item extends AbstractStruct {
      * bit2: countable
      * bit3: deleted
      * bit4: mark - mark node as fast-search-marker
+     * bit5: hasRedone - item has an entry in `_redoneMap`
      * @type {number} byte
      */
     this.info = this.content.isCountable() ? binary.BIT2 : 0
@@ -176,6 +179,31 @@ export class Item extends AbstractStruct {
 
   markDeleted () {
     this.info |= binary.BIT3
+  }
+
+  /**
+   * If this item's effect is redone this refers to the item that undid
+   * this operation.
+   *
+   * @type {ID | null}
+   */
+  get redone () {
+    return (this.info & binary.BIT5) !== 0 ? (_redoneMap.get(this) || null) : null
+  }
+
+  /**
+   * @param {ID | null} id
+   */
+  set redone (id) {
+    if (id == null) {
+      if ((this.info & binary.BIT5) !== 0) {
+        this.info ^= binary.BIT5
+        _redoneMap.delete(this)
+      }
+    } else {
+      this.info |= binary.BIT5
+      _redoneMap.set(this, id)
+    }
   }
 
   /**
@@ -350,8 +378,7 @@ export class Item extends AbstractStruct {
       this.id.client === right.id.client &&
       this.id.clock + this.length === right.id.clock &&
       this.deleted === right.deleted &&
-      this.redone === null &&
-      right.redone === null &&
+      ((this.info | right.info) & binary.BIT5) === 0 &&
       this.content.constructor === right.content.constructor &&
       this.content.mergeWith(right.content)
     ) {
@@ -423,7 +450,7 @@ export class Item extends AbstractStruct {
     if (!this.deleted) {
       throw error.unexpectedCase()
     }
-    if ((!parentGCd || this.redone !== null) && this.content.constructor === ContentDeleted) {
+    if ((!parentGCd || (this.info & binary.BIT5) !== 0) && this.content.constructor === ContentDeleted) {
       return
     }
     if (this.keep || (this.content.constructor !== ContentDeleted && !gcFilter(this)) || (this.content.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (this.content).type, gcFilter, protectedTypes))) {
@@ -433,7 +460,7 @@ export class Item extends AbstractStruct {
     if (this.marker && this.parent !== null) {
       clearParentSearchMarkers(/** @type {YNode} */ (this.parent))
     }
-    if (parentGCd && this.redone === null) {
+    if (parentGCd && (this.info & binary.BIT5) === 0) {
       replaceStruct(tr, this, new GC(this.id, this.length))
     } else {
       this.content = new ContentDeleted(this.length)
@@ -465,8 +492,11 @@ export class Item extends AbstractStruct {
     if (this.keep) {
       rightItem.keep = true
     }
-    if (this.redone !== null) {
-      rightItem.redone = createID(this.redone.client, this.redone.clock + diff)
+    if ((this.info & binary.BIT5) !== 0) {
+      const redone = _redoneMap.get(this)
+      if (redone !== undefined) {
+        rightItem.redone = createID(redone.client, redone.clock + diff)
+      }
     }
     if (transaction != null) {
       // update left (do not set leftItem.rightOrigin as it will lead to problems when syncing)
@@ -1643,7 +1673,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
     let descendRedoneType = false
     if (item.keep) {
       itemProtected = true
-    } else if (item.redone !== null) {
+    } else if ((item.info & binary.BIT5) !== 0) {
       if (item.deleted && item.content.constructor !== ContentDeleted && gcFilter(item)) {
         if (isContentType) {
           descendRedoneType = true
