@@ -15383,6 +15383,140 @@ export const REPRODUCERS = [
         dst.destroy()
       }
     }
+  },
+  {
+    id: 'BUG-PERF-SEARCHMARKER-QUADRATIC',
+    targetPr: 'PERF-SEARCHMARKER',
+    title: 'findMarker walk-left loop disables search markers on YNode child lists and causes O(N^2) push/insert in transact',
+    run: () => {
+      // Part A: YArray<Y.Node> separate transactions (ContentType is never mergeable, yet findMarker
+      // walked all the way back to index 0 on every push/get -> O(N^2) and markers.length === 1!)
+      {
+        const N = 8000
+        const d = new Y.Doc()
+        d.clientID = 1
+        const a = d.get('a')
+        const t0 = performance.now()
+        for (let i = 0; i < N; i++) {
+          a.push([new Y.Node()])
+        }
+        const elapsed = performance.now() - t0
+        assertInvariant(
+          a._searchMarker !== null && a._searchMarker.length >= 20,
+          `BUG-PERF-SEARCHMARKER(PartA): searchMarker collapsed to ${String(a._searchMarker?.length)} on YArray<Y.Node>`
+        )
+        assertInvariant(
+          elapsed < 350,
+          `BUG-PERF-SEARCHMARKER(PartA): YArray<Y.Node> push (N=${N}) O(N^2) took ${elapsed.toFixed(1)}ms (expected <350ms)`
+        )
+        assertInvariant(a.length === N && a.get(0) instanceof Y.Node && a.get(N / 2) instanceof Y.Node && a.get(N - 1) instanceof Y.Node, 'BUG-PERF-SEARCHMARKER(PartA): lookup mismatch')
+        a.delete(N / 2, 10)
+        a.insert(N / 2, [new Y.Node()])
+        assertInvariant(a.length === N - 9, 'BUG-PERF-SEARCHMARKER(PartA): post-edit length mismatch')
+        verifyDocInvariants(d, { expectNoPending: true, label: 'BUG-PERF-SEARCHMARKER:PartA' })
+        d.destroy()
+      }
+
+      // Part B: YArray.push([i]) inside a single transact + mergeWith marker folding + parity vs _searchMarker = null
+      {
+        const N = 12000
+        const d = new Y.Doc()
+        d.clientID = 1
+        const a = d.get('a')
+        let midTxMarkers = 0
+        const t0 = performance.now()
+        d.transact(() => {
+          for (let i = 0; i < N; i++) {
+            a.push([i])
+          }
+          midTxMarkers = a._searchMarker !== null ? a._searchMarker.length : 0
+        })
+        const elapsed = performance.now() - t0
+        assertInvariant(
+          midTxMarkers >= 20,
+          `BUG-PERF-SEARCHMARKER(PartB): mid-transact searchMarker collapsed to ${midTxMarkers}`
+        )
+        assertInvariant(
+          elapsed < 250,
+          `BUG-PERF-SEARCHMARKER(PartB): YArray.push inside transact (N=${N}) O(N^2) took ${elapsed.toFixed(1)}ms (expected <250ms)`
+        )
+        assertInvariant(
+          a._searchMarker !== null && a._searchMarker.length === 1,
+          `BUG-PERF-SEARCHMARKER(PartB): expected merged ContentAny to fold markers to 1, got ${String(a._searchMarker?.length)}`
+        )
+        assertInvariant(a.length === N && a.get(0) === 0 && a.get(N / 2) === N / 2 && a.get(N - 1) === N - 1, 'BUG-PERF-SEARCHMARKER(PartB): content mismatch')
+        verifyDocInvariants(d, { expectNoPending: true, label: 'BUG-PERF-SEARCHMARKER:PartB' })
+        d.destroy()
+      }
+
+      // Part C: Formatted YText.insert(end) with alternating formats + mid-transact & post-transact edits
+      {
+        const N = 8000
+        const dFast = new Y.Doc()
+        dFast.clientID = 1
+        const tFast = dFast.get('t')
+        let midTxMarkers = 0
+        const t0 = performance.now()
+        dFast.transact(() => {
+          for (let i = 0; i < N; i++) {
+            const fmt = i % 500 === 0 ? { bold: true } : i % 500 === 250 ? { bold: null } : undefined
+            tFast.insert(tFast.length, 'a', fmt)
+          }
+          midTxMarkers = tFast._searchMarker !== null ? tFast._searchMarker.length : 0
+          // Exercise mid-transact delete & interior insert while unmerged items hold markers
+          tFast.delete(1000, 200)
+          tFast.insert(2500, 'XYZ', { italic: true })
+        })
+        const elapsed = performance.now() - t0
+        assertInvariant(
+          midTxMarkers >= 20,
+          `BUG-PERF-SEARCHMARKER(PartC): mid-transact formatted searchMarker collapsed to ${midTxMarkers}`
+        )
+        assertInvariant(
+          elapsed < 250,
+          `BUG-PERF-SEARCHMARKER(PartC): formatted YText.insert inside transact (N=${N}) O(N^2) took ${elapsed.toFixed(1)}ms (expected <250ms)`
+        )
+        verifyDocInvariants(dFast, { expectNoPending: true, label: 'BUG-PERF-SEARCHMARKER:PartC:afterTx1' })
+        // Follow-up post-merge edits exercising migrated markers + marker.formats
+        tFast.insert(3200, 'Q', { underline: true })
+        tFast.delete(4100, 150)
+        verifyDocInvariants(dFast, { expectNoPending: true, label: 'BUG-PERF-SEARCHMARKER:PartC:afterTx2' })
+        dFast.destroy()
+      }
+
+      // Part D: Byte-exact wire parity vs `_searchMarker = null` reference on alternating-format transact + follow-up edits
+      {
+        const N = 1500
+        /** @param {Y.Doc} doc @param {boolean} disableMarkers */
+        const runScenario = (doc, disableMarkers) => {
+          doc.clientID = 1
+          const t = doc.get('t')
+          if (disableMarkers) t._searchMarker = null
+          doc.transact(() => {
+            for (let i = 0; i < N; i++) {
+              const fmt = i % 100 === 0 ? { bold: true } : i % 100 === 50 ? { bold: null } : undefined
+              t.insert(t.length, 'a', fmt)
+            }
+            t.delete(300, 80)
+            t.insert(700, 'XYZ', { italic: true })
+          })
+          t.insert(900, 'Q', { underline: true })
+          t.delete(1100, 75)
+          return Y.encodeStateAsUpdate(doc)
+        }
+        const dFast = new Y.Doc()
+        const dRef = new Y.Doc()
+        const wireFast = runScenario(dFast, false)
+        const wireRef = runScenario(dRef, true)
+        assertInvariant(
+          wireFast.length === wireRef.length && wireFast.every((b, i) => b === wireRef[i]),
+          'BUG-PERF-SEARCHMARKER(PartD): wire bytes diverged from _searchMarker=null reference'
+        )
+        verifyDocInvariants(dFast, { expectNoPending: true, label: 'BUG-PERF-SEARCHMARKER:PartD:fast' })
+        dFast.destroy()
+        dRef.destroy()
+      }
+    }
   }
 ]
 

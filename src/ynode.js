@@ -764,20 +764,12 @@ export const findMarker = (yarray, index) => {
       return null
     }
   }
-  // we want to make sure that p can't be merged with left, because that would screw up everything
-  // iterate to left only across mergeable same-kind same-deleted siblings (never crosses ContentFormat)
-  while (
-    p.left !== null &&
-    p.left.deleted === p.deleted &&
-    p.left.content.constructor === p.content.constructor &&
-    p.left._client === p._client &&
-    p.left._clock + p.left.length === p._clock
-  ) {
-    p = p.left
-    if (!p.deleted && p.countable) {
-      pindex -= p.length
-    }
-  }
+  // Note: we intentionally do NOT walk left across same-client contiguous siblings here.
+  // `Item.prototype.mergeWith` safely migrates and deduplicates `searchMarker` entries when
+  // adjacent items merge at transaction cleanup (adjusting `marker.index` and preserving
+  // `marker.formats` because `mergeWith` never merges across `ContentFormat`). Walking left
+  // collapses `_searchMarker` to index 0 on non-mergeable siblings (`ContentType` / `YNode`,
+  // `ContentBinary`, `ContentEmbed`) and degrades sequential edits inside `transact` to O(N^2).
   // Preserve 1-to-1 bijection between `Item.marker` and `searchMarker` entries
   if (marker !== null && marker.p === p) {
     return marker
