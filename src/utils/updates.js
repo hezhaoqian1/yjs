@@ -119,120 +119,176 @@ export const getDecoderRemainingBytes = decoder => {
   return math.max(0, decoder.restDecoder.arr.length - decoder.restDecoder.pos)
 }
 
-/**
- * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
- */
-function * lazyStructReaderGenerator (decoder) {
-  const restDecoder = decoder.restDecoder
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
-  if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
-    throw error.create('Unexpected end of array')
+export class LazyStructReader {
+  /**
+   * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+   * @param {boolean} filterSkips
+   */
+  constructor (decoder, filterSkips) {
+    const restDecoder = decoder.restDecoder
+    const numOfStateUpdates = decoding.readVarUint(restDecoder)
+    if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
+      throw error.create('Unexpected end of array')
+    }
+    const isV1 = decoder instanceof UpdateDecoderV1
+    const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+    const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+    const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
+    const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+    this._decoder = decoder
+    this._restDecoder = restDecoder
+    this._numOfStateUpdates = numOfStateUpdates
+    this._isV1 = isV1
+    this._fastLeftV1 = fastLeftV1
+    this._fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
+    this._fastRightV1 = fastRightV1
+    this._fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+    /** @type {Map<number, number> | null} */
+    this._clientCache = null
+    this._enforceV2Limit = enforceV2Limit
+    this._maxStructs = enforceV2Limit
+      ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+      : 0
+    this._lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
+    this._totalStructs = 0
+    this._decodedStructs = 0
+    this._v2Budget = maxV2BlocksBase
+    this._v2WindowExtraCost = 0
+    /** @type {Set<number> | null} */
+    this._seenClients = numOfStateUpdates > 1 ? new Set() : null
+    this._clientIdx = 0
+    this._remainingStructs = 0
+    this._client = 0
+    this._clock = 0
+    /**
+     * @type {null | Item | Skip | GC}
+     */
+    this.curr = null
+    this.done = false
+    this.filterSkips = filterSkips
+    this.next()
   }
-  const isV1 = decoder instanceof UpdateDecoderV1
-  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
-  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
-  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
-  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
-  /** @type {Map<number, number> | null} */
-  let clientCache = null
-  /** @param {number} c */
-  const canonClient = c => {
-    if (c <= 0x3fffffff) return c
-    if (clientCache === null) clientCache = new Map()
-    const cached = clientCache.get(c)
+
+  /**
+   * Deduplicate HeapNumber client IDs (> 30-bit Smi) within a reader instance.
+   *
+   * @param {number} c
+   * @return {number}
+   */
+  _canonClientSlow (c) {
+    if (this._clientCache === null) this._clientCache = new Map()
+    const cached = this._clientCache.get(c)
     if (cached !== undefined) return cached
-    clientCache.set(c, c)
+    this._clientCache.set(c, c)
     return c
   }
-  const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
-  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
-  const maxStructs = enforceV2Limit
-    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
-    : 0
-  let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
-  let totalStructs = 0
-  let decodedStructs = 0
-  let v2Budget = maxV2BlocksBase
-  let v2WindowExtraCost = 0
+
   /**
-   * @type {Set<number>}
+   * @return {Item | GC | Skip | null}
    */
-  const seenClients = new Set()
-  for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
-    const client = canonClient(decoder.readClient())
-    let clock = decoding.readVarUint(restDecoder)
-    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || seenClients.has(client)) {
-      throw error.unexpectedCase()
+  next () {
+    if (this.done) {
+      this.curr = null
+      return null
     }
-    if (isV1) {
-      if (numberOfStructs * 2 > restDecoder.arr.length - restDecoder.pos) {
-        throw error.create('Unexpected end of array')
-      }
-    } else if (enforceV2Limit) {
-      totalStructs += numberOfStructs
-      if (!(numberOfStructs >= 0) || !(totalStructs <= maxStructs)) {
-        throw error.create('Update exceeds maximum block limit')
-      }
-    }
-    if (numberOfStructs === 0) {
-      continue
-    }
-    seenClients.add(client)
-    for (let j = 0; j < numberOfStructs; j++) {
-      const info = decoder.readInfo()
-      const ref = binary.BITS5 & info
-      if (enforceV2Limit) {
-        decodedStructs++
-        if (ref === 7) {
-          v2WindowExtraCost += v2ContentTypeExtraCost
+    const decoder = this._decoder
+    const restDecoder = this._restDecoder
+    try {
+      while (true) {
+        while (this._remainingStructs === 0) {
+          if (this._clientIdx >= this._numOfStateUpdates) {
+            this.done = true
+            this.curr = null
+            return null
+          }
+          this._clientIdx++
+          const numberOfStructs = decoding.readVarUint(restDecoder)
+          const rawClient = decoder.readClient()
+          const client = rawClient <= 0x3fffffff ? rawClient : this._canonClientSlow(rawClient)
+          const clock = decoding.readVarUint(restDecoder)
+          if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (this._seenClients !== null && this._seenClients.has(client))) {
+            throw error.unexpectedCase()
+          }
+          if (this._isV1) {
+            if (numberOfStructs * 2 > restDecoder.arr.length - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+          } else if (this._enforceV2Limit) {
+            this._totalStructs += numberOfStructs
+            if (!(numberOfStructs >= 0) || !(this._totalStructs <= this._maxStructs)) {
+              throw error.create('Update exceeds maximum block limit')
+            }
+          }
+          if (numberOfStructs === 0) {
+            continue
+          }
+          if (this._seenClients !== null) {
+            this._seenClients.add(client)
+          }
+          this._client = client
+          this._clock = clock
+          this._remainingStructs = numberOfStructs
         }
-        if ((decodedStructs & v2BlockBudgetCheckMask) === 0) {
-          const readPos = getDecoderReadPos(decoder)
-          const deltaConsumed = readPos - lastReadPos
-          lastReadPos = readPos
-          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + v2WindowExtraCost))
-          v2WindowExtraCost = 0
-          if (!(v2Budget >= 0)) {
-            throw error.create('Update exceeds maximum block limit')
+        this._remainingStructs--
+        const info = decoder.readInfo()
+        const ref = binary.BITS5 & info
+        if (this._enforceV2Limit) {
+          this._decodedStructs++
+          if (ref === 7) {
+            this._v2WindowExtraCost += v2ContentTypeExtraCost
+          }
+          if ((this._decodedStructs & v2BlockBudgetCheckMask) === 0) {
+            const readPos = getDecoderReadPos(decoder)
+            const deltaConsumed = readPos - this._lastReadPos
+            this._lastReadPos = readPos
+            this._v2Budget = math.min(maxV2BlocksBase, this._v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + this._v2WindowExtraCost))
+            this._v2WindowExtraCost = 0
+            if (!(this._v2Budget >= 0)) {
+              throw error.create('Update exceeds maximum block limit')
+            }
           }
         }
-      }
-      switch (ref) {
-        case 0: { // GC
+        const client = this._client
+        const clock = this._clock
+        if (ref === 0) { // GC
           const len = decoder.readLen()
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          yield createGCRaw(client, clock, len)
-          clock += len
-          break
-        }
-        case 10: { // Skip
+          this._clock = clock + len
+          const struct = createGCRaw(client, clock, len)
+          this.curr = struct
+          return struct
+        } else if (ref === 10) { // Skip
           const len = decoding.readVarUint(restDecoder)
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          yield createSkipRaw(client, clock, len)
-          clock += len
-          break
-        }
-        default: { // Item with content
+          this._clock = clock + len
+          if (this.filterSkips) {
+            continue
+          }
+          const struct = createSkipRaw(client, clock, len)
+          this.curr = struct
+          return struct
+        } else { // Item with content
           const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
           const hasOrigin = (info & binary.BIT8) === binary.BIT8
           let originClient = 0
           let originClock = 0
           if (hasOrigin) {
-            if (fastLeftV1) {
-              originClient = canonClient(readSafeVarUint(restDecoder))
+            if (this._fastLeftV1) {
+              const rc = readSafeVarUint(restDecoder)
+              originClient = rc <= 0x3fffffff ? rc : this._canonClientSlow(rc)
               originClock = readSafeVarUint(restDecoder)
-            } else if (fastLeftV2) {
+            } else if (this._fastLeftV2) {
               const d2 = /** @type {UpdateDecoderV2} */ (decoder)
-              originClient = canonClient(readUintOptRle(d2.clientDecoder))
+              const rc = readUintOptRle(d2.clientDecoder)
+              originClient = rc <= 0x3fffffff ? rc : this._canonClientSlow(rc)
               originClock = readIntDiffOptRle(d2.leftClockDecoder)
             } else {
               const oid = decoder.readLeftID()
-              originClient = canonClient(oid.client)
+              originClient = oid.client <= 0x3fffffff ? oid.client : this._canonClientSlow(oid.client)
               originClock = oid.clock
             }
           }
@@ -240,16 +296,18 @@ function * lazyStructReaderGenerator (decoder) {
           let rightOriginClient = 0
           let rightOriginClock = 0
           if (hasRightOrigin) {
-            if (fastRightV1) {
-              rightOriginClient = canonClient(readSafeVarUint(restDecoder))
+            if (this._fastRightV1) {
+              const rc = readSafeVarUint(restDecoder)
+              rightOriginClient = rc <= 0x3fffffff ? rc : this._canonClientSlow(rc)
               rightOriginClock = readSafeVarUint(restDecoder)
-            } else if (fastRightV2) {
+            } else if (this._fastRightV2) {
               const d2 = /** @type {UpdateDecoderV2} */ (decoder)
-              rightOriginClient = canonClient(readUintOptRle(d2.clientDecoder))
+              const rc = readUintOptRle(d2.clientDecoder)
+              rightOriginClient = rc <= 0x3fffffff ? rc : this._canonClientSlow(rc)
               rightOriginClock = readIntDiffOptRle(d2.rightClockDecoder)
             } else {
               const roid = decoder.readRightID()
-              rightOriginClient = canonClient(roid.client)
+              rightOriginClient = roid.client <= 0x3fffffff ? roid.client : this._canonClientSlow(roid.client)
               rightOriginClock = roid.clock
             }
           }
@@ -274,39 +332,16 @@ function * lazyStructReaderGenerator (decoder) {
           if (struct.length <= 0 || struct.length > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          yield struct
-          clock += struct.length
+          this._clock = clock + struct.length
+          this.curr = struct
+          return struct
         }
       }
+    } catch (err) {
+      this.done = true
+      this.curr = null
+      throw err
     }
-  }
-}
-
-export class LazyStructReader {
-  /**
-   * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
-   * @param {boolean} filterSkips
-   */
-  constructor (decoder, filterSkips) {
-    this.gen = lazyStructReaderGenerator(decoder)
-    /**
-     * @type {null | Item | Skip | GC}
-     */
-    this.curr = null
-    this.done = false
-    this.filterSkips = filterSkips
-    this.next()
-  }
-
-  /**
-   * @return {Item | GC | Skip |null}
-   */
-  next () {
-    // ignore "Skip" structs
-    do {
-      this.curr = this.gen.next().value || null
-    } while (this.filterSkips && this.curr !== null && this.curr.constructor === Skip)
-    return this.curr
   }
 }
 

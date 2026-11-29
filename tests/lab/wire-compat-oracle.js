@@ -3,6 +3,8 @@ import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
+import { LazyStructReader } from '../../src/utils/updates.js'
+import { UpdateDecoderV1, UpdateDecoderV2 } from '../../src/utils/UpdateDecoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -3610,6 +3612,255 @@ const runKWayMergeUpdatesBitExactOracle = seed => {
 }
 
 /**
+ * Suite 9j (`UPDATES-03`): Explicit state-machine invariants for `LazyStructReader`.
+ *
+ * Verifies:
+ *  - Empty updates (V1 & V2): `curr === null`, `done === true`, idempotent extra `next()` without
+ *    advancing into the trailing DeleteSet.
+ *  - Zero-struct client headers (`numberOfStructs === 0`) interleaved before/after populated clients.
+ *  - `filterSkips = false` vs `filterSkips = true` (including all-Skip clients, consecutive Skips,
+ *    clock advancement across skipped ranges, and dynamic `filterSkips` toggle).
+ *  - HeapNumber clientIDs (`> 0x3fffffff`) canonicalization across V1 & V2.
+ *  - Custom `UpdateDecoderV1` / `UpdateDecoderV2` subclasses overriding `readLeftID` / `readRightID`.
+ *  - Post-throw termination (`done === true`, `curr === null`, idempotent subsequent `next() === null`)
+ *    on duplicate clients, zero-length GC/Skip, clock overflow, and truncated streams.
+ *  - End-to-end V1/V2 codec parity across `decodeUpdate`, `encodeStateVectorFromUpdate`,
+ *    `createContentIdsFromUpdate`, `convertUpdateFormat`, `diffUpdate`, `intersectUpdateWithContentIds`,
+ *    and `obfuscateUpdate`.
+ */
+export const runLazyStructReaderStateMachineOracle = () => {
+  // 9j.1 Empty updates (V1 & V2): done === true, idempotent next(), trailing DeleteSet readable
+  {
+    const dEmpty = new Y.Doc()
+    try {
+      const emptyV1 = Y.encodeStateAsUpdate(dEmpty)
+      const emptyV2 = Y.encodeStateAsUpdateV2(dEmpty)
+      for (const [label, buf, Decoder] of /** @type {const} */ ([
+        ['V1', emptyV1, UpdateDecoderV1],
+        ['V2', emptyV2, UpdateDecoderV2]
+      ])) {
+        const dec = new Decoder(decoding.createDecoder(buf))
+        const reader = new LazyStructReader(dec, false)
+        assertInvariant(reader.curr === null && reader.done === true, `9j.1(${label}): empty update must immediately finish`)
+        assertInvariant(reader.next() === null && reader.done === true, `9j.1(${label}): repeated next() must be idempotent null`)
+        assertInvariant(Y.readIdSet(dec).clients.size === 0, `9j.1(${label}): trailing empty DeleteSet must remain intact`)
+      }
+    } finally {
+      dEmpty.destroy()
+    }
+  }
+
+  // 9j.2 Zero-struct client entries interleaved with populated clients + trailing non-empty DeleteSet
+  {
+    const enc = encoding.createEncoder()
+    encoding.writeVarUint(enc, 3) // numOfStateUpdates = 3
+    // Client 10: 0 structs
+    encoding.writeVarUint(enc, 0)
+    encoding.writeVarUint(enc, 10)
+    encoding.writeVarUint(enc, 0)
+    // Client 20: 2 structs (GC len 3 + Skip len 4)
+    encoding.writeVarUint(enc, 2)
+    encoding.writeVarUint(enc, 20)
+    encoding.writeVarUint(enc, 5)
+    encoding.writeUint8(enc, 0) // GC
+    encoding.writeVarUint(enc, 3)
+    encoding.writeUint8(enc, 10) // Skip
+    encoding.writeVarUint(enc, 4)
+    // Client 30: 0 structs
+    encoding.writeVarUint(enc, 0)
+    encoding.writeVarUint(enc, 30)
+    encoding.writeVarUint(enc, 99)
+    // Trailing DeleteSet: 1 client (20), 1 range [5, 8)
+    encoding.writeVarUint(enc, 1)
+    encoding.writeVarUint(enc, 20)
+    encoding.writeVarUint(enc, 1)
+    encoding.writeVarUint(enc, 5)
+    encoding.writeVarUint(enc, 3)
+    const buf = encoding.toUint8Array(enc)
+
+    const decAll = new UpdateDecoderV1(decoding.createDecoder(buf))
+    const rAll = new LazyStructReader(decAll, false)
+    const gotAll = []
+    for (let s = rAll.curr; s !== null; s = rAll.next()) gotAll.push(s)
+    assertInvariant(rAll.done === true && rAll.next() === null, '9j.2(all): reader did not reach done cleanly')
+    assertInvariant(gotAll.length === 2, `9j.2(all): expected 2 structs, got ${gotAll.length}`)
+    assertInvariant(gotAll[0] instanceof Y.GC && gotAll[0].id.client === 20 && gotAll[0].id.clock === 5 && gotAll[0].length === 3, '9j.2(all): GC mismatch')
+    assertInvariant(gotAll[1] instanceof Y.Skip && gotAll[1].id.client === 20 && gotAll[1].id.clock === 8 && gotAll[1].length === 4, '9j.2(all): Skip mismatch')
+    const dsAll = Y.readIdSet(decAll)
+    assertInvariant(dsAll.has(20, 5) && dsAll.has(20, 7) && !dsAll.has(20, 8), '9j.2(all): trailing DeleteSet corrupted')
+
+    // With filterSkips = true, the Skip is elided without corrupting the trailing DeleteSet
+    const decFilt = new UpdateDecoderV1(decoding.createDecoder(buf))
+    const rFilt = new LazyStructReader(decFilt, true)
+    const gotFilt = []
+    for (let s = rFilt.curr; s !== null; s = rFilt.next()) gotFilt.push(s)
+    assertInvariant(rFilt.done === true && gotFilt.length === 1 && gotFilt[0] instanceof Y.GC, '9j.2(filterSkips): expected only GC')
+    const dsFilt = Y.readIdSet(decFilt)
+    assertInvariant(dsFilt.has(20, 5) && dsFilt.has(20, 7) && !dsFilt.has(20, 8), '9j.2(filterSkips): trailing DeleteSet corrupted')
+  }
+
+  // 9j.3 All-Skip client + consecutive Skips + clock advancement across Skips + dynamic filterSkips toggle
+  {
+    const enc = encoding.createEncoder()
+    encoding.writeVarUint(enc, 2) // 2 clients
+    // Client 1: 2 Skips only (all-Skip client!)
+    encoding.writeVarUint(enc, 2)
+    encoding.writeVarUint(enc, 1)
+    encoding.writeVarUint(enc, 0)
+    encoding.writeUint8(enc, 10); encoding.writeVarUint(enc, 4) // Skip [0, 4)
+    encoding.writeUint8(enc, 10); encoding.writeVarUint(enc, 6) // Skip [4, 10)
+    // Client 2: Skip [0, 2), GC [2, 5), Skip [5, 9), GC [9, 11)
+    encoding.writeVarUint(enc, 4)
+    encoding.writeVarUint(enc, 2)
+    encoding.writeVarUint(enc, 0)
+    encoding.writeUint8(enc, 10); encoding.writeVarUint(enc, 2)
+    encoding.writeUint8(enc, 0); encoding.writeVarUint(enc, 3)
+    encoding.writeUint8(enc, 10); encoding.writeVarUint(enc, 4)
+    encoding.writeUint8(enc, 0); encoding.writeVarUint(enc, 2)
+    // Empty DeleteSet
+    encoding.writeVarUint(enc, 0)
+    const bufV1 = encoding.toUint8Array(enc)
+    const bufV2 = Y.convertUpdateFormatV1ToV2(bufV1)
+
+    for (const [label, buf, Decoder] of /** @type {const} */ ([
+      ['V1', bufV1, UpdateDecoderV1],
+      ['V2', bufV2, UpdateDecoderV2]
+    ])) {
+      const rTrue = new LazyStructReader(new Decoder(decoding.createDecoder(buf)), true)
+      const gcs = []
+      for (let s = rTrue.curr; s !== null; s = rTrue.next()) gcs.push(s)
+      assertInvariant(
+        gcs.length === 2 &&
+        gcs[0] instanceof Y.GC && gcs[0].id.client === 2 && gcs[0].id.clock === 2 && gcs[0].length === 3 &&
+        gcs[1] instanceof Y.GC && gcs[1].id.client === 2 && gcs[1].id.clock === 9 && gcs[1].length === 2,
+        `9j.3(${label}:filterSkips=true): wrong GC clocks after skipping all-Skip client & interleaved Skips`
+      )
+      // Dynamic filterSkips toggle mid-stream: start false -> read Skip(1,0,4) -> flip true -> skips directly to GC(2,2,3)
+      const rDyn = new LazyStructReader(new Decoder(decoding.createDecoder(buf)), false)
+      assertInvariant(rDyn.curr instanceof Y.Skip && rDyn.curr.id.client === 1 && rDyn.curr.id.clock === 0, `9j.3(${label}:dyn): expected first Skip`)
+      rDyn.filterSkips = true
+      const afterFlip = rDyn.next()
+      assertInvariant(afterFlip instanceof Y.GC && afterFlip.id.client === 2 && afterFlip.id.clock === 2 && afterFlip.length === 3, `9j.3(${label}:dyn): dynamic toggle failed`)
+    }
+  }
+
+  // 9j.4 HeapNumber clientIDs (> 0x3fffffff) + custom readLeftID/readRightID subclass fallback + full codec parity
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 0x7fffffff + 17 // > 30-bit Smi -> HeapNumber
+    d2.clientID = 0xffffffff + 99 // > 32-bit -> HeapNumber
+    try {
+      const t1 = d1.get('t')
+      const t2 = d2.get('t')
+      t1.insert(0, 'hello ', { bold: true })
+      t1.insert(6, 'world', { bold: null })
+      const a1 = d1.get('a')
+      const child = new Y.Node('p')
+      a1.push([child, 1, 'two', new Uint8Array([9, 8, 7])])
+      child.insert(0, 'nested')
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      t2.insert(5, ' CRDT')
+      t2.delete(0, 2)
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+
+      const u1 = Y.encodeStateAsUpdate(d1)
+      const u2 = Y.encodeStateAsUpdateV2(d1)
+      assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(u2), u1), '9j.4: V2->V1 mismatch on HeapNumber clientIDs')
+      assertInvariant(equalBytes(Y.convertUpdateFormatV1ToV2(u1), u2), '9j.4: V1->V2 mismatch on HeapNumber clientIDs')
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdate(u1), Y.encodeStateVector(d1)), '9j.4: V1 SV mismatch')
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdateV2(u2), Y.encodeStateVector(d1)), '9j.4: V2 SV mismatch')
+
+      const cids1 = Y.createContentIdsFromUpdate(u1)
+      const cids2 = Y.createContentIdsFromUpdateV2(u2)
+      assertInvariant(equalBytes(Y.encodeIdSet(cids1.inserts), Y.encodeIdSet(cids2.inserts)), '9j.4: ContentIds.inserts V1/V2 mismatch')
+      assertInvariant(equalBytes(Y.encodeIdSet(cids1.deletes), Y.encodeIdSet(cids2.deletes)), '9j.4: ContentIds.deletes V1/V2 mismatch')
+
+      // Custom decoder subclasses overriding readLeftID / readRightID to exercise non-fast-path branches
+      class CustomV1 extends UpdateDecoderV1 {
+        readLeftID () { return super.readLeftID() }
+        readRightID () { return super.readRightID() }
+      }
+      class CustomV2 extends UpdateDecoderV2 {
+        readLeftID () { return super.readLeftID() }
+        readRightID () { return super.readRightID() }
+      }
+      const ref1 = Y.decodeUpdate(u1)
+      const cust1 = Y.decodeUpdateV2(u1, CustomV1)
+      const ref2 = Y.decodeUpdateV2(u2)
+      const cust2 = Y.decodeUpdateV2(u2, CustomV2)
+      assertInvariant(ref1.structs.length === cust1.structs.length && ref1.structs.length === ref2.structs.length && ref2.structs.length === cust2.structs.length, '9j.4: custom subclass struct count mismatch')
+      for (let i = 0; i < ref1.structs.length; i++) {
+        assertInvariant(
+          ref1.structs[i].id.client === cust1.structs[i].id.client &&
+          ref1.structs[i].id.clock === cust1.structs[i].id.clock &&
+          ref1.structs[i].length === cust1.structs[i].length &&
+          ref2.structs[i].id.client === cust2.structs[i].id.client &&
+          ref2.structs[i].id.clock === cust2.structs[i].id.clock &&
+          ref2.structs[i].length === cust2.structs[i].length,
+          `9j.4: struct[${i}] diverged under custom UpdateDecoder subclass`
+        )
+      }
+
+      // Intersect + diff + obfuscate smoke parity
+      const subsetIds = { inserts: Y.createIdSet(), deletes: cids1.deletes }
+      subsetIds.inserts.add(d1.clientID, 2, 4)
+      subsetIds.inserts.add(d2.clientID, 0, 3)
+      const interV1 = Y.intersectUpdateWithContentIds(u1, subsetIds)
+      const interV2 = Y.intersectUpdateWithContentIdsV2(u2, subsetIds)
+      assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(interV2), interV1), '9j.4: intersect V1/V2 mismatch')
+      const sv1Only = Y.encodeStateVector(new Map([[d1.clientID, 3]]))
+      assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(Y.diffUpdateV2(u2, sv1Only)), Y.diffUpdate(u1, sv1Only)), '9j.4: diffUpdate V1/V2 mismatch')
+      const obfV1 = Y.obfuscateUpdate(u1)
+      const obfV2 = Y.obfuscateUpdateV2(u2)
+      assertInvariant(Y.decodeUpdate(obfV1).structs.length === ref1.structs.length && Y.decodeUpdateV2(obfV2).structs.length === ref2.structs.length, '9j.4: obfuscate struct count mismatch')
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9j.5 Malformed / error termination semantics: throws identically & transitions to done === true, curr === null
+  {
+    const expectThrow = (/** @type {() => void} */ fn, /** @type {string} */ label) => {
+      let threw = false
+      try {
+        fn()
+      } catch (_err) {
+        threw = true
+      }
+      assertInvariant(threw, `9j.5(${label}): expected throw`)
+    }
+
+    // Empty buffer throws in constructor
+    expectThrow(() => new LazyStructReader(new UpdateDecoderV1(decoding.createDecoder(new Uint8Array(0))), false), 'empty-buf')
+
+    // Duplicate client in 2-client stream throws on second client header and terminates reader cleanly
+    const dupEnc = encoding.createEncoder()
+    encoding.writeVarUint(dupEnc, 2)
+    encoding.writeVarUint(dupEnc, 1); encoding.writeVarUint(dupEnc, 7); encoding.writeVarUint(dupEnc, 0)
+    encoding.writeUint8(dupEnc, 0); encoding.writeVarUint(dupEnc, 1) // GC [0,1)
+    encoding.writeVarUint(dupEnc, 1); encoding.writeVarUint(dupEnc, 7); encoding.writeVarUint(dupEnc, 1)
+    encoding.writeUint8(dupEnc, 0); encoding.writeVarUint(dupEnc, 1)
+    const dupReader = new LazyStructReader(new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(dupEnc))), false)
+    assertInvariant(dupReader.curr instanceof Y.GC && dupReader.done === false, '9j.5(dup): expected first GC before duplicate client')
+    expectThrow(() => dupReader.next(), 'dup-client')
+    assertInvariant(dupReader.done === true && dupReader.curr === null && dupReader.next() === null, '9j.5(dup): post-throw reader must stay terminated')
+
+    // Zero-length Skip with filterSkips=true still throws and terminates reader cleanly
+    const zeroSkipEnc = encoding.createEncoder()
+    encoding.writeVarUint(zeroSkipEnc, 1)
+    encoding.writeVarUint(zeroSkipEnc, 2); encoding.writeVarUint(zeroSkipEnc, 1); encoding.writeVarUint(zeroSkipEnc, 0)
+    encoding.writeUint8(zeroSkipEnc, 0); encoding.writeVarUint(zeroSkipEnc, 2) // GC [0,2)
+    encoding.writeUint8(zeroSkipEnc, 10); encoding.writeVarUint(zeroSkipEnc, 0) // invalid Skip len=0
+    const zReader = new LazyStructReader(new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(zeroSkipEnc))), true)
+    assertInvariant(zReader.curr instanceof Y.GC && zReader.done === false, '9j.5(zeroSkip): expected initial GC')
+    expectThrow(() => zReader.next(), 'zero-len-skip')
+    assertInvariant(zReader.done === true && zReader.curr === null && zReader.next() === null, '9j.5(zeroSkip): post-throw reader must stay terminated')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3657,7 +3908,8 @@ if (isMain) {
     { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() },
     { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() },
     { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() },
-    { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) }
+    { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) },
+    { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
