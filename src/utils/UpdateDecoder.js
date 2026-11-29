@@ -632,7 +632,120 @@ export class IdSetDecoderV1 {
   }
 }
 
+/**
+ * Decode `len` verified pure-ASCII bytes starting at `arr[pos]` (`1 <= len <= 64`) using the
+ * pooled char-code fast path.
+ *
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {string}
+ */
+const decodeAsciiSlice = (arr, pos, len) => {
+  if (len <= 4) {
+    if (len === 1) return String.fromCharCode(arr[pos])
+    if (len === 2) return String.fromCharCode(arr[pos], arr[pos + 1])
+    if (len === 3) return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2])
+    return String.fromCharCode(arr[pos], arr[pos + 1], arr[pos + 2], arr[pos + 3])
+  }
+  let buf = _charCodePool[len]
+  if (buf === undefined) {
+    buf = []
+    for (let i = 0; i < len; i++) buf.push(0)
+    _charCodePool[len] = buf
+  }
+  for (let i = 0; i < len; i++) {
+    buf[i] = arr[pos + i]
+  }
+  return String.fromCharCode.apply(null, buf)
+}
+
+/**
+ * Decode a V1 JSON-encoded value (`ContentFormat` / `ContentEmbed`) with a zero-allocation fast
+ * path for common primitives (`null`, `true`, `false`, non-leading-zero ints `0..99`, and short
+ * unescaped ASCII string literals) while delegating all other values and malformed inputs to
+ * `JSON.parse(readFastVarString(decoder))` for 100% value & `SyntaxError` parity.
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {any}
+ */
+const readJSONV1 = decoder => {
+  const startPos = decoder.pos
+  const byteLen = decoding.readVarUint(decoder)
+  const arr = decoder.arr
+  const pos = decoder.pos
+  if (byteLen <= arr.length - pos) {
+    if (byteLen === 4) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      const b2 = arr[pos + 2]
+      const b3 = arr[pos + 3]
+      if (b0 === 0x6e && b1 === 0x75 && b2 === 0x6c && b3 === 0x6c) { // null
+        decoder.pos = pos + 4
+        return null
+      }
+      if (b0 === 0x74 && b1 === 0x72 && b2 === 0x75 && b3 === 0x65) { // true
+        decoder.pos = pos + 4
+        return true
+      }
+    } else if (byteLen === 5) {
+      if (arr[pos] === 0x66 && arr[pos + 1] === 0x61 && arr[pos + 2] === 0x6c && arr[pos + 3] === 0x73 && arr[pos + 4] === 0x65) { // false
+        decoder.pos = pos + 5
+        return false
+      }
+    } else if (byteLen === 1) {
+      const b0 = arr[pos]
+      if (b0 >= 0x30 && b0 <= 0x39) { // '0'..'9'
+        decoder.pos = pos + 1
+        return b0 - 0x30
+      }
+    } else if (byteLen === 2) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      if (b0 >= 0x31 && b0 <= 0x39 && b1 >= 0x30 && b1 <= 0x39) { // '10'..'99' (no leading zero)
+        decoder.pos = pos + 2
+        return (b0 - 0x30) * 10 + (b1 - 0x30)
+      }
+      if (b0 === 0x22 && b1 === 0x22) { // ""
+        decoder.pos = pos + 2
+        return ''
+      }
+    }
+    if (byteLen >= 3 && byteLen <= 34 && arr[pos] === 0x22 && arr[pos + byteLen - 1] === 0x22) {
+      const innerPos = pos + 1
+      const innerLen = byteLen - 2
+      let ok = true
+      for (let i = 0; i < innerLen; i++) {
+        const b = arr[innerPos + i]
+        if (b < 0x20 || b >= 0x80 || b === 0x22 || b === 0x5c) {
+          ok = false
+          break
+        }
+      }
+      if (ok) {
+        decoder.pos = pos + byteLen
+        return decodeAsciiSlice(arr, innerPos, innerLen)
+      }
+    }
+  }
+  decoder.pos = startPos
+  return JSON.parse(readFastVarString(decoder))
+}
+
 export class UpdateDecoderV1 extends IdSetDecoderV1 {
+  /**
+   * @param {decoding.Decoder} decoder
+   */
+  constructor (decoder) {
+    super(decoder)
+    /**
+     * Direct-mapped 64-slot packed ASCII key interning cache (lazily initialized on first
+     * `readKey()` call) avoiding transient string allocations on recurring format/type keys.
+     * @type {Array<string> | null}
+     */
+    this._keyCache = null
+  }
+
   /**
    * @return {ID}
    */
@@ -720,14 +833,63 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {any}
    */
   readJSON () {
-    return JSON.parse(readFastVarString(this.restDecoder))
+    return readJSONV1(this.restDecoder)
   }
 
   /**
    * @return {string}
    */
   readKey () {
-    return readFastVarString(this.restDecoder)
+    const decoder = this.restDecoder
+    const startPos = decoder.pos
+    const len = decoding.readVarUint(decoder)
+    if (len === 0) {
+      return ''
+    }
+    const pos = decoder.pos
+    const arr = decoder.arr
+    if (len > arr.length - pos) {
+      throw error.create('Unexpected end of array')
+    }
+    if (len <= 64) {
+      let h = 0
+      let mask = 0
+      for (let i = 0; i < len; i++) {
+        const b = arr[pos + i]
+        h = ((h << 5) - h + b) | 0
+        mask |= b
+      }
+      if (mask < 0x80) {
+        const slot = h & 63
+        let cache = this._keyCache
+        if (cache !== null) {
+          const cached = cache[slot]
+          if (cached.length === len) {
+            let match = true
+            for (let i = 0; i < len; i++) {
+              if (cached.charCodeAt(i) !== arr[pos + i]) {
+                match = false
+                break
+              }
+            }
+            if (match) {
+              decoder.pos = pos + len
+              return cached
+            }
+          }
+        } else {
+          cache = []
+          for (let i = 0; i < 64; i++) cache.push('')
+          this._keyCache = cache
+        }
+        const str = decodeAsciiSlice(arr, pos, len)
+        cache[slot] = str
+        decoder.pos = pos + len
+        return str
+      }
+    }
+    decoder.pos = startPos
+    return decoding.readVarString(decoder)
   }
 }
 

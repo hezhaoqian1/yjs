@@ -4262,6 +4262,120 @@ export const runUpdatesFastMetadataScanOracle = () => {
 }
 
 /**
+ * Suite 9m (`HEAP-11`): `UpdateDecoderV1.readJSON()` primitive/ASCII fast path and
+ * `UpdateDecoderV1.readKey()` direct-mapped ASCII interning cache invariants.
+ */
+export const runUpdateDecoderV1JsonAndKeyOracle = () => {
+  // 9m.1 readJSON valid values parity vs JSON.parse across primitives, strings, escapes, unicode, objects
+  const validValues = [
+    null,
+    true,
+    false,
+    0,
+    1,
+    9,
+    10,
+    42,
+    99,
+    100,
+    -1,
+    -0,
+    3.14,
+    '',
+    'a',
+    'ab',
+    'abc',
+    '00',
+    '#c00',
+    'left',
+    'https://yjs.dev/docs/v14',
+    'a'.repeat(32),
+    'a'.repeat(33),
+    'escaped"quote\\slash\nline',
+    'unicode-中文-😀',
+    '\x7f',
+    { href: 'https://yjs.dev', target: '_blank' },
+    [1, null, true, 'x']
+  ]
+  {
+    const enc = encoding.createEncoder()
+    for (let i = 0; i < validValues.length; i++) {
+      encoding.writeVarString(enc, Object.is(validValues[i], -0) ? '-0' : JSON.stringify(validValues[i]))
+    }
+    const dec = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(enc)))
+    for (let i = 0; i < validValues.length; i++) {
+      const got = dec.readJSON()
+      const exp = validValues[i]
+      if (Object.is(exp, -0)) {
+        assertInvariant(Object.is(got, -0), `9m.1: expected -0, got ${String(got)}`)
+      } else {
+        const cmp = deepEqualValues(got, exp, `9m.1[${i}]`)
+        assertInvariant(cmp.equal, `9m.1[${i}]: readJSON mismatch (${cmp.reason})`)
+      }
+    }
+  }
+
+  // 9m.2 readJSON malformed JSON inputs must throw SyntaxError (exact JSON.parse parity)
+  const invalidJsonStrings = [
+    '',
+    '-',
+    '00',
+    '01',
+    '9a',
+    'nul',
+    'tru',
+    'fals',
+    '"unterminated',
+    '"bad\x01ctrl"',
+    '"bad\nnewline"',
+    '"bad"mid"',
+    '"trailing\\',
+    '{bad}'
+  ]
+  for (let i = 0; i < invalidJsonStrings.length; i++) {
+    const enc = encoding.createEncoder()
+    encoding.writeVarString(enc, invalidJsonStrings[i])
+    const dec = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(enc)))
+    let threwSyntax = false
+    try {
+      dec.readJSON()
+    } catch (err) {
+      threwSyntax = err instanceof SyntaxError
+    }
+    assertInvariant(threwSyntax, `9m.2[${i}]: expected SyntaxError for ${JSON.stringify(invalidJsonStrings[i])}`)
+  }
+  {
+    const truncJson = new Uint8Array([4, 0x74, 0x72])
+    const decTruncJson = new UpdateDecoderV1(decoding.createDecoder(truncJson))
+    let threwJsonEof = false
+    try { decTruncJson.readJSON() } catch (_e) { threwJsonEof = true }
+    assertInvariant(threwJsonEof, '9m.2(eof): expected throw on truncated JSON')
+  }
+
+  // 9m.3 readKey interning cache: repeated hits, >64 collision churn, empty key, >64B key, non-ASCII key, EOF
+  {
+    /** @type {Array<string>} */
+    const keys = ['', 'bold', 'italic', 'link', 'heading', 'bold', 'italic', 'a'.repeat(64), 'a'.repeat(65), '键-中文-😀']
+    // Add 120 distinct keys (forcing direct-mapped 64-slot cache collisions) and repeat them
+    for (let i = 0; i < 120; i++) keys.push(`fmt_key_${i}`)
+    for (let i = 0; i < 120; i++) keys.push(`fmt_key_${i}`)
+    const enc = encoding.createEncoder()
+    for (let i = 0; i < keys.length; i++) encoding.writeVarString(enc, keys[i])
+    const dec = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(enc)))
+    for (let i = 0; i < keys.length; i++) {
+      const got = dec.readKey()
+      assertInvariant(got === keys[i], `9m.3[${i}]: readKey mismatch (${JSON.stringify(got)} !== ${JSON.stringify(keys[i])})`)
+    }
+    // Truncated EOF throws cleanly
+    const trunc = new Uint8Array([10, 0x61, 0x62])
+    const decTrunc = new UpdateDecoderV1(decoding.createDecoder(trunc))
+    let threwEof = false
+    try { decTrunc.readKey() } catch (_e) { threwEof = true }
+    assertInvariant(threwEof, '9m.3(eof): expected throw on truncated key')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4312,7 +4426,8 @@ if (isMain) {
     { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) },
     { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() },
     { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() },
-    { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() }
+    { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() },
+    { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
