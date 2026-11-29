@@ -9,7 +9,7 @@ import * as math from 'lib0/math'
 
 import { createItemRaw } from '../structs/Item.js'
 import { readItemContent } from '../ynode.js'
-import { findIndexCleanStart } from './transaction-helpers.js'
+import { splitStruct } from './transaction-helpers.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { createIdSet, IdRange } from './ids.js'
 import {
@@ -508,27 +508,107 @@ export class BlockSet {
       if (range == null || blockRange == null || blockRange.refs.length === 0) continue
       const structs = blockRange.refs
       const startClock = structs[0]._clock
+      const lastStruct = structs[structs.length - 1]
+      const endClock = lastStruct._clock + lastStruct.length
       const idranges = range.getIds()
-      for (let i = 0; i < idranges.length; i++) {
-        // Splitting a struct shortens it in place and inserts the remainder after it. Hence, the
-        // last struct must be read again in every iteration.
-        const lastStruct = structs[structs.length - 1]
-        const endClock = lastStruct._clock + lastStruct.length
-        const range = idranges[i]
-        // only exclude the part of the range that overlaps with structs
-        const start = math.max(range.clock, startClock)
-        const end = math.min(range.clock + range.len, endClock)
-        if (start >= endClock) break // idranges are sorted, the remaining ranges don't overlap either
-        if (start >= end) continue
-        const startIndex = findIndexCleanStart(null, structs, start)
-        const endIndex = end < endClock ? findIndexCleanStart(null, structs, end) : structs.length
-        structs[startIndex] = createSkipRaw(client, start, end - start)
-        const d = endIndex - startIndex
-        if (d > 1) {
-          structs.splice(startIndex + 1, d - 1)
+      const rLen = idranges.length
+      if (rLen === 0) continue
+
+      // Advance `ri` to first exclude range overlapping `[startClock, endClock)`
+      let ri = 0
+      if (rLen > 8 && idranges[0].clock + idranges[0].len <= startClock) {
+        let lo = 0
+        let hi = rLen
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (idranges[mid].clock + idranges[mid].len <= startClock) {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        ri = lo
+      } else {
+        while (ri < rLen && idranges[ri].clock + idranges[ri].len <= startClock) {
+          ri++
         }
       }
-      trimBlockRangeSkips(this.clients, client, blockRange)
+      if (ri >= rLen || idranges[ri].clock >= endClock) continue
+
+      // Single-pass O(N + M) two-pointer scan emitting kept structs and coalesced interior Skips
+      // (leading and trailing Skips are omitted directly without an extra trim pass)
+      /** @type {Array<GC|Item|Skip>} */
+      const out = []
+      let si = 0
+      /** @type {GC|Item|Skip|undefined} */
+      let cur = structs[0]
+      let pendingSkipStart = -1
+      let pendingSkipEnd = -1
+
+      const canonClient = structs[0]._client
+      const flushPendingSkip = () => {
+        if (pendingSkipStart !== -1) {
+          if (out.length > 0) {
+            out.push(createSkipRaw(canonClient, pendingSkipStart, pendingSkipEnd - pendingSkipStart))
+          }
+          pendingSkipStart = -1
+          pendingSkipEnd = -1
+        }
+      }
+      /**
+       * @param {number} sStart
+       * @param {number} sEnd
+       */
+      const addSkipSpan = (sStart, sEnd) => {
+        if (out.length === 0) return
+        if (pendingSkipStart === -1) {
+          pendingSkipStart = sStart
+          pendingSkipEnd = sEnd
+        } else {
+          pendingSkipEnd = sEnd
+        }
+      }
+
+      while (cur !== undefined) {
+        const cStart = cur._clock
+        const cEnd = cStart + cur.length
+        while (ri < rLen && idranges[ri].clock + idranges[ri].len <= cStart) {
+          ri++
+        }
+        if (cur.constructor === Skip) {
+          addSkipSpan(cStart, cEnd)
+          cur = structs[++si]
+          continue
+        }
+        if (ri >= rLen || idranges[ri].clock >= cEnd) {
+          flushPendingSkip()
+          out.push(cur)
+          cur = structs[++si]
+          continue
+        }
+        const exStart = idranges[ri].clock
+        const exEnd = exStart + idranges[ri].len
+        if (exStart > cStart) {
+          const right = splitStruct(null, cur, exStart - cStart)
+          flushPendingSkip()
+          out.push(cur)
+          cur = right
+          continue
+        }
+        if (exEnd >= cEnd) {
+          addSkipSpan(cStart, cEnd)
+          cur = structs[++si]
+        } else {
+          const right = splitStruct(null, cur, exEnd - cStart)
+          addSkipSpan(cStart, exEnd)
+          cur = right
+        }
+      }
+      if (out.length === 0) {
+        this.clients.delete(client)
+      } else {
+        blockRange.refs = out
+      }
     }
   }
 

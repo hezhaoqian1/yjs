@@ -15292,6 +15292,97 @@ export const REPRODUCERS = [
       )
       d.destroy()
     }
+  },
+  {
+    id: 'BUG-UPDATES-02-EXCLUDE-SPLICE',
+    targetPr: 'UPDATES-02',
+    title: 'BlockSet.exclude suffers O(N^2) structs.splice DoS on many disjoint excluded ranges during sync',
+    run: () => {
+      // Part A: End-to-end applyUpdate sync when receiver has 7,999 real disjoint Skips (triggers
+      // ss.exclude(knownState) with 8,000 d=2 structs.splice shifts over 24,000 independent map attrs)
+      {
+        const N = 24000
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 1
+        const m = src.get('m')
+        src.transact(() => {
+          for (let i = 0; i < N; i++) {
+            m.setAttr('k' + i, i)
+          }
+        })
+        const fullUpdate = Y.encodeStateAsUpdate(src)
+
+        // Receiver already has clocks [0..2), [3..5), [6..8), ... (8,000 disjoint len-2 known ranges, 7,999 Skips)
+        const knownIds = Y.createIdSet()
+        for (let i = 0; i < N; i += 3) {
+          knownIds.add(1, i, 2)
+        }
+        const partial = Y.intersectUpdateWithContentIds(fullUpdate, { inserts: knownIds, deletes: Y.createIdSet() })
+
+        const dst = new Y.Doc({ gc: false })
+        dst.clientID = 2
+        Y.applyUpdate(dst, partial)
+        assertInvariant(
+          dst.store.pendingStructs === null && dst.store.skips.clients.get(1)?.getIds().length === 7999,
+          `BUG-UPDATES-02(PartA): expected 7999 integrated Skips with no pending, got skips=${String(dst.store.skips.clients.get(1)?.getIds().length)}`
+        )
+
+        const t0 = performance.now()
+        Y.applyUpdate(dst, fullUpdate) // triggers ss.exclude(knownState) with 8,000 d=2 splices!
+        const elapsed = performance.now() - t0
+
+        const wireSrc = Y.encodeStateAsUpdate(src)
+        const wireDst = Y.encodeStateAsUpdate(dst)
+        assertInvariant(
+          wireSrc.length === wireDst.length && wireSrc.every((b, i) => b === wireDst[i]),
+          'BUG-UPDATES-02(PartA): wire bytes diverged after applyUpdate over 7,999 disjoint Skips'
+        )
+        assertInvariant(
+          elapsed < 120,
+          `BUG-UPDATES-02(PartA): applyUpdate/BlockSet.exclude O(N^2) took ${elapsed.toFixed(1)}ms (expected <120ms)`
+        )
+        verifyDocInvariants(dst, { expectNoPending: true, label: 'BUG-UPDATES-02:PartA:dst' })
+        src.destroy()
+        dst.destroy()
+      }
+
+      // Part B: Multi-range splits on single multi-char Item + leading/trailing/full exclusion parity
+      {
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 1
+        src.get('t').insert(0, '0123456789') // single Item(1, 0, 10)
+        const fullUpdate = Y.encodeStateAsUpdate(src)
+
+        // Receiver already has clocks [0..2), [4..6), [8..10) -> exclude splits single Item(0,10) 4 times!
+        const knownIds = Y.createIdSet()
+        knownIds.add(1, 0, 2)
+        knownIds.add(1, 4, 2)
+        knownIds.add(1, 8, 2)
+        const partial = Y.intersectUpdateWithContentIds(fullUpdate, { inserts: knownIds, deletes: Y.createIdSet() })
+
+        const dst = new Y.Doc({ gc: false })
+        dst.clientID = 2
+        Y.applyUpdate(dst, partial)
+        Y.applyUpdate(dst, fullUpdate)
+
+        const wireSrc = Y.encodeStateAsUpdate(src)
+        const wireDst = Y.encodeStateAsUpdate(dst)
+        assertInvariant(
+          wireSrc.length === wireDst.length && wireSrc.every((b, i) => b === wireDst[i]),
+          'BUG-UPDATES-02(PartB): wire bytes diverged on multi-split single-Item exclusion'
+        )
+        // Re-applying fullUpdate when 100% already known (full exclusion -> empty client) must be a clean no-op
+        Y.applyUpdate(dst, fullUpdate)
+        const wireDst2 = Y.encodeStateAsUpdate(dst)
+        assertInvariant(
+          wireSrc.length === wireDst2.length && wireSrc.every((b, i) => b === wireDst2[i]),
+          'BUG-UPDATES-02(PartB): wire bytes diverged after 100% known replay'
+        )
+        verifyDocInvariants(dst, { expectNoPending: true, label: 'BUG-UPDATES-02:PartB:dst' })
+        src.destroy()
+        dst.destroy()
+      }
+    }
   }
 ]
 
