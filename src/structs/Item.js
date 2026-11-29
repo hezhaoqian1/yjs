@@ -714,30 +714,6 @@ export const createItemRaw = (client, clock, left, originClient, originClock, ha
 }
 
 /**
- * Construct an `Item` from an `ID` plus primitive origin/rightOrigin coordinates without allocating
- * origin/rightOrigin `ID` objects.
- *
- * @param {ID} id
- * @param {Item | null} left
- * @param {number} originClient
- * @param {number} originClock
- * @param {boolean} hasOrigin
- * @param {Item | null} right
- * @param {number} rightOriginClient
- * @param {number} rightOriginClock
- * @param {boolean} hasRightOrigin
- * @param {YNode | ID | string | null} parent
- * @param {string | null} parentSub
- * @param {AbstractContent} content
- * @return {Item}
- *
- * @private
- * @function
- */
-export const createItemRawOrigin = (id, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content) =>
-  createItemRaw(id.client, id.clock, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content)
-
-/**
  * Do not implement this class!
  */
 export class AbstractContent {

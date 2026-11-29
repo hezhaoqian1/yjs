@@ -110,7 +110,7 @@ export class AbstractRenderer extends ObservableV2 {
    * @return {0|1|2|boolean}
    */
   hasItem (item) {
-    return this.attributed.intersects(item.id.client, item.id.clock, item.length) ? 1 : 0
+    return this.attributed.intersects(item._client, item._clock, item.length) ? 1 : 0
   }
 
   /**

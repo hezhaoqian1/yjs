@@ -3,11 +3,10 @@ import * as encoding from 'lib0/encoding'
 import * as binary from 'lib0/binary'
 import * as math from 'lib0/math'
 
-import { findIndexSS, getItemCleanStart } from './transaction-helpers.js'
+import { findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
-import { ContentDeleted, ContentFormat, ContentType, Item, createItemRawOrigin } from '../structs/Item.js'
-import { createID } from './ID.js'
+import { ContentDeleted, ContentFormat, ContentType, Item, createItemRaw } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
 import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
 import { UpdateEncoderV1 } from './UpdateEncoder.js'
@@ -120,7 +119,8 @@ export class AttributionsRenderer extends ObservableV2 {
    * @return {0|1|2}
    */
   hasItem (item) {
-    const { client, clock } = item.id
+    const client = item._client
+    const clock = item._clock
     if (this.attributed.intersects(client, clock, item.length)) return 1
     const rc = this.renderedContent
     if (rc === null) return 0
@@ -195,7 +195,8 @@ export class AttributionsRenderer extends ObservableV2 {
     if (!item.content.isCountable()) {
       return 0
     }
-    const { client, clock } = item.id
+    const client = item._client
+    const clock = item._clock
     if (this.renderedContent === null) {
       // Default: alive content renders in full; deleted content only where attributed.
       return item.deleted ? this.renderAs.coveredLength(client, clock, item.length) : item.length
@@ -224,11 +225,11 @@ const getItemContent = (store, client, clock, len) => {
   if (clock >= store.getClock(client) || store.skips.has(client, clock)) {
     return null
   }
-  const prevItem = store.get(createID(client, clock))
+  const prevItem = store.getRaw(client, clock)
   if (!(prevItem instanceof Item) || prevItem.content instanceof ContentDeleted) {
     return null
   }
-  const diffStart = clock - prevItem.id.clock
+  const diffStart = clock - prevItem._clock
   let content = prevItem.content.copy()
   // trim itemContent to the correct size.
   if (diffStart > 0) {
@@ -268,9 +269,9 @@ const collectSubtree = (type, inserts, deletes) => {
     for (let ci = 0; ci < chains.length; ci++) {
       // list items chain to the right, map entries to the left (their overwritten values)
       for (let item = chains[ci]; item != null; item = item.parentSub != null ? item.left : item.right) {
-        inserts.add(item.id.client, item.id.clock, item.length)
+        inserts.add(item._client, item._clock, item.length)
         if (item.deleted) {
-          deletes.add(item.id.client, item.id.clock, item.length)
+          deletes.add(item._client, item._clock, item.length)
         }
         if (item.content instanceof ContentType) {
           stack.push(item.content.type)
@@ -305,11 +306,12 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
       if (srcItem.deleted) continue
       const content = srcItem.content.copy()
       /** @type {Item} */
-      const newItem = createItemRawOrigin(
-        createID(ownClientID, store.getClock(ownClientID)),
+      const newItem = createItemRaw(
+        ownClientID,
+        store.getClock(ownClientID),
         left,
-        left !== null ? left.id.client : 0,
-        left !== null ? left.id.clock + left.length - 1 : 0,
+        left !== null ? left._client : 0,
+        left !== null ? left._clock + left.length - 1 : 0,
         left !== null,
         null, 0, 0, false,
         dst,
@@ -325,10 +327,11 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
     src._map.forEach((srcItem, key) => {
       if (srcItem.deleted) return
       const content = srcItem.content.copy()
-      const newItem = new Item(
-        createID(ownClientID, store.getClock(ownClientID)),
-        null, null,
-        null, null,
+      const newItem = createItemRaw(
+        ownClientID,
+        store.getClock(ownClientID),
+        null, 0, 0, false,
+        null, 0, 0, false,
         dst,
         key,
         content
@@ -359,7 +362,7 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
   let cClock = sClock
   const endClock = sClock + sLen
   while (cClock < endClock) {
-    const splicedItem = getItemCleanStart(tr, createID(itemClient, cClock))
+    const splicedItem = getItemCleanStartRaw(tr, itemClient, cClock)
     if (!(splicedItem.content instanceof ContentDeleted)) {
       if (splicedItem.content instanceof ContentType) {
         deletedTypesStack.push(splicedItem.content.type)
@@ -383,13 +386,13 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
     }
     if (clen < splicedItem.length) {
       // prevDoc split this item into smaller fragments; split splicedItem to preserve length === content.getLength()
-      getItemCleanStart(tr, createID(itemClient, cClock + clen))
+      getItemCleanStartRaw(tr, itemClient, cClock + clen)
     }
     splicedItem.content = content
     if (content instanceof ContentType) {
       content.type._integrate(tr.doc, splicedItem)
       if (rehydratedTypes !== null) {
-        const prevItem = renderer._prevDocStore.get(createID(itemClient, cClock))
+        const prevItem = renderer._prevDocStore.getRaw(itemClient, cClock)
         if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
           rehydratedTypes.push({ item: splicedItem, prevType: prevItem.content.type })
         }
@@ -424,8 +427,8 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
  * @param {IdSet | null} rejectedDeletedInserts
  */
 const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts) => {
-  const itemClient = item.id.client
-  const insSlice = renderer.inserts.slice(itemClient, item.id.clock, item.length)
+  const itemClient = item._client
+  const insSlice = renderer.inserts.slice(itemClient, item._clock, item.length)
   for (let ii = insSlice.length - 1; ii >= 0; ii--) {
     const insSeg = insSlice[ii]
     if (insSeg.attrs != null) {
@@ -433,7 +436,7 @@ const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, delet
       if (rejectedDeletedInserts !== null) {
         rejectedDeletedInserts.add(itemClient, insSeg.clock, insSeg.len)
       }
-      const splitIns = getItemCleanStart(tr, createID(itemClient, insSeg.clock))
+      const splitIns = getItemCleanStartRaw(tr, itemClient, insSeg.clock)
       if (splitIns.content instanceof ContentType) {
         deletedTypesStack.push(splitIns.content.type)
       }
@@ -445,7 +448,7 @@ const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, delet
           deletes.add(itemClient, ds.clock, ds.len)
           rehydrateDeletedSlice(tr, renderer, itemClient, ds.clock, ds.len, deletedTypesStack, rehydratedTypes)
         } else {
-          getItemCleanStart(tr, createID(itemClient, ds.clock))
+          getItemCleanStartRaw(tr, itemClient, ds.clock)
         }
       }
     }
@@ -520,12 +523,12 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
       break
     }
     if (!item.deleted) {
-      const slice = renderer.inserts.slice(item.id.client, item.id.clock, item.length)
+      const slice = renderer.inserts.slice(item._client, item._clock, item.length)
       if (slice.some(s => s.attrs === null)) {
         for (let i = slice.length - 1; i >= 0; i--) {
           const s = slice[i]
           if (s.attrs == null) break
-          inserts.add(item.id.client, s.clock, s.len)
+          inserts.add(item._client, s.clock, s.len)
           if (item.content instanceof ContentType) {
             if (collectAll) {
               collectSubtree(item.content.type, inserts, deletes)
@@ -545,14 +548,14 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
   let foundEndItem = false
   // eslint-disable-next-line
   itemLoop: while (item != null) {
-    const itemClient = item.id.client
+    const itemClient = item._client
     const nextRight = item.right
     foundEndItem ||= item === endItem
     if (item.deleted) {
       if (tr != null && !collectAll) {
         processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts)
       } else {
-        const slice = renderer.deletes.slice(itemClient, item.id.clock, item.length)
+        const slice = renderer.deletes.slice(itemClient, item._clock, item.length)
         // item probably gc'd content. Need to split item and fill with content again
         for (let i = slice.length - 1; i >= 0; i--) {
           const s = slice[i]
@@ -568,7 +571,7 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
             if (s.attrs != null) {
               rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes)
             } else {
-              getItemCleanStart(tr, createID(itemClient, s.clock))
+              getItemCleanStartRaw(tr, itemClient, s.clock)
             }
           }
         }
@@ -577,7 +580,7 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
         }
       }
     } else {
-      const slice = renderer.inserts.slice(itemClient, item.id.clock, item.length)
+      const slice = renderer.inserts.slice(itemClient, item._clock, item.length)
       if (item.content instanceof ContentFormat) {
         const { key, value } = item.content
         if (value == null) {
@@ -631,9 +634,9 @@ const collectGcInsertsForPrevDoc = (renderer, inserts, deletes) => {
   renderer.inserts.clients.forEach((attrRanges, client) => {
     const structs = nextStore.clients.get(client)
     if (structs == null || structs.length === 0) return
-    const firstClock = structs[0].id.clock
+    const firstClock = structs[0]._clock
     const lastStruct = structs[structs.length - 1]
-    const storeEnd = lastStruct.id.clock + lastStruct.length
+    const storeEnd = lastStruct._clock + lastStruct.length
     let highWater = prevStore.getClock(client)
     const shippedRanges = inserts.clients.get(client)
     if (shippedRanges !== undefined) {
@@ -656,7 +659,7 @@ const collectGcInsertsForPrevDoc = (renderer, inserts, deletes) => {
       let si = findIndexSS(structs, rStart)
       for (; si < structs.length; si++) {
         const s = structs[si]
-        const sStart = s.id.clock
+        const sStart = s._clock
         if (sStart >= rEnd || sStart > highWater) break
         if (s instanceof GC) {
           const segStart = sStart < rStart ? rStart : sStart
@@ -707,40 +710,40 @@ const addAttributedInserts = (renderer, target, client, clock, len) => {
 }
 
 /**
- * Follow a chain of `.redone` pointers starting at `id` while clamping the covered span
- * against every hop's remaining length, returning every redone hop visited after `id`
+ * Follow a chain of `.redone` pointers starting at `(client, clock)` while clamping the covered span
+ * against every hop's remaining length, returning every redone hop visited after `(client, clock)`
  * together with the final clamped length (valid uniformly across all returned hops).
  *
  * @param {StructStore} store
- * @param {ID} id
+ * @param {number} client
+ * @param {number} clock
  * @param {number} maxLen
  * @return {{ hops: Array<{ item: Item | GC | Skip, clock: number }>, len: number }}
  */
-const followRedoneRange = (store, id, maxLen) => {
+const followRedoneRange = (store, client, clock, maxLen) => {
   /** @type {Array<{ item: Item | GC | Skip, clock: number }>} */
   const hops = []
   /** @type {Item | GC | Skip} */
-  let item = store.get(id)
-  let diff = id.clock - item.id.clock
+  let item = store.getRaw(client, clock)
+  let diff = clock - item._clock
   let len = math.min(maxLen, item.length - diff)
   /** @type {ID | null} */
   let nextID = item.isItem ? /** @type {Item} */ (item).redone : null
   while (nextID !== null) {
-    if (diff > 0) {
-      nextID = createID(nextID.client, nextID.clock + diff)
-    }
-    const structs = store.clients.get(nextID.client)
+    const nextClient = nextID.client
+    const nextClock = nextID.clock + diff
+    const structs = store.clients.get(nextClient)
     if (structs == null || structs.length === 0) {
       break
     }
     const lastStruct = structs[structs.length - 1]
-    if (nextID.clock < structs[0].id.clock || nextID.clock >= lastStruct.id.clock + lastStruct.length) {
+    if (nextClock < structs[0]._clock || nextClock >= lastStruct._clock + lastStruct.length) {
       break
     }
-    item = store.get(nextID)
-    diff = nextID.clock - item.id.clock
+    item = store.getRaw(nextClient, nextClock)
+    diff = nextClock - item._clock
     len = math.min(len, item.length - diff)
-    hops.push({ item, clock: nextID.clock })
+    hops.push({ item, clock: nextClock })
     nextID = item.isItem ? /** @type {Item} */ (item).redone : null
   }
   return { hops, len }
@@ -825,12 +828,12 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
       if (!(struct instanceof Item) || struct.redone === null) {
         return
       }
-      const origClient = struct.id.client
-      const origClock = struct.id.clock
+      const origClient = struct._client
+      const origClock = struct._clock
       const origLen = struct.length
       let offset = 0
       while (offset < origLen) {
-        const { hops, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
+        const { hops, len } = followRedoneRange(store, origClient, origClock + offset, origLen - offset)
         if (hops.length === 0) {
           offset += len
           continue
@@ -843,16 +846,16 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         for (let hi = 0; hi < hops.length - 1; hi++) {
           const hop = hops[hi]
           const hItem = hop.item
-          recordDeletedHop(hItem, hItem.id.client, hop.clock, len)
-          if (!renderer.inserts.has(hItem.id.client, hop.clock) && isClockInStore(prevStore, hItem.id.client, hop.clock)) {
-            prevDocHopIds.push({ client: hItem.id.client, clock: hop.clock })
+          recordDeletedHop(hItem, hItem._client, hop.clock, len)
+          if (!renderer.inserts.has(hItem._client, hop.clock) && isClockInStore(prevStore, hItem._client, hop.clock)) {
+            prevDocHopIds.push({ client: hItem._client, clock: hop.clock })
           }
           if (hItem instanceof Item) {
             if (hItem.content instanceof ContentDeleted) {
               hasContentDeletedHop = true
             } else if (hItem.content instanceof ContentType) {
               intermediateTypes.push(hItem.content.type)
-              if (!renderer.inserts.hasId(hItem.id)) {
+              if (!renderer.inserts.has(hItem._client, hItem._clock)) {
                 prevDocHopTypes.push(hItem.content.type)
               }
             }
@@ -860,7 +863,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         }
         const lastHop = hops[hops.length - 1]
         const target = lastHop.item
-        const tClient = target.id.client
+        const tClient = target._client
         const tClock = lastHop.clock
         if (target instanceof Item) {
           if (!target.deleted) {
@@ -898,20 +901,20 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
       const { tClient, tClock, len, origClient, origClock, intermediateTypes, prevDocHopIds, hasContentDeletedHop } = targetsToRehydrate[i]
       let off = 0
       while (off < len) {
-        const splicedTarget = getItemCleanStart(tr, createID(tClient, tClock + off))
+        const splicedTarget = getItemCleanStartRaw(tr, tClient, tClock + off)
         const segLen = math.min(len - off, splicedTarget.length)
-        const origStruct = store.get(createID(origClient, origClock + off))
+        const origStruct = store.getRaw(origClient, origClock + off)
         if (!(splicedTarget.content instanceof ContentDeleted)) {
           if (
             splicedTarget.content instanceof ContentType &&
-            ((origStruct instanceof Item && origStruct.content instanceof ContentDeleted) || (hasContentDeletedHop && renderer.inserts.hasId(splicedTarget.id)))
+            ((origStruct instanceof Item && origStruct.content instanceof ContentDeleted) || (hasContentDeletedHop && renderer.inserts.has(splicedTarget._client, splicedTarget._clock)))
           ) {
             /** @type {Item | null} */
             let prevItem = null
             for (let hi = prevDocHopIds.length - 1; hi >= 0; hi--) {
               const hid = prevDocHopIds[hi]
               if (isClockInStore(prevStore, hid.client, hid.clock + off)) {
-                const cand = prevStore.get(createID(hid.client, hid.clock + off))
+                const cand = prevStore.getRaw(hid.client, hid.clock + off)
                 if (cand instanceof Item && cand.content instanceof ContentType) {
                   prevItem = cand
                   break
@@ -919,7 +922,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
               }
             }
             if (prevItem === null && isClockInStore(prevStore, origClient, origClock + off)) {
-              const cand = prevStore.get(createID(origClient, origClock + off))
+              const cand = prevStore.getRaw(origClient, origClock + off)
               if (cand instanceof Item && cand.content instanceof ContentType) {
                 prevItem = cand
               }
@@ -936,7 +939,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
                 strippedTypes.add(intermediateTypes[ti])
               }
             }
-          } else if (splicedTarget.content instanceof ContentType && !renderer.inserts.hasId(splicedTarget.id)) {
+          } else if (splicedTarget.content instanceof ContentType && !renderer.inserts.has(splicedTarget._client, splicedTarget._clock)) {
             prevDocHopTypes.push(splicedTarget.content.type)
           }
           off += segLen
@@ -981,13 +984,13 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
           break
         }
         if (clen < splicedTarget.length) {
-          getItemCleanStart(tr, createID(tClient, tClock + off + clen))
+          getItemCleanStartRaw(tr, tClient, tClock + off + clen)
         }
         splicedTarget.content = content
         if (content instanceof ContentType) {
           content.type._integrate(tr.doc, splicedTarget)
           if (isClockInStore(prevStore, srcClient, srcClock)) {
-            const prevItem = prevStore.get(createID(srcClient, srcClock))
+            const prevItem = prevStore.getRaw(srcClient, srcClock)
             if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
               rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
               if (!usedTargetSrc) {
@@ -1026,10 +1029,10 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
           prevHopDraftInserts.forEach((range, client) => {
             let off = 0
             while (off < range.len) {
-              const { hops, len: hopLen } = followRedoneRange(store, createID(client, range.clock + off), range.len - off)
+              const { hops, len: hopLen } = followRedoneRange(store, client, range.clock + off, range.len - off)
               const lastHop = hops.length > 0 ? hops[hops.length - 1] : null
               if (lastHop !== null && lastHop.item instanceof Item && !lastHop.item.deleted && hopLen > 0) {
-                const rSlices = renderer.inserts.slice(lastHop.item.id.client, lastHop.clock, hopLen)
+                const rSlices = renderer.inserts.slice(lastHop.item._client, lastHop.clock, hopLen)
                 for (let ri = 0; ri < rSlices.length; ri++) {
                   const rs = rSlices[ri]
                   if (rs.attrs !== null) {
@@ -1078,7 +1081,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
  * @return {{ start: number, end: number } | null}
  */
 const getMissingSegmentForClock = (prevStore, client, struct, clock) => {
-  const sStart = struct.id.clock
+  const sStart = struct._clock
   const sEnd = sStart + struct.length
   const prevClock = prevStore.getClock(client)
   if (sStart >= prevClock) {
@@ -1110,7 +1113,7 @@ const getWireDepsForSegment = (client, struct, segStart) => {
   /** @type {Array<[number, number]>} */
   const deps = []
   if (struct instanceof Item) {
-    const offset = segStart - struct.id.clock
+    const offset = segStart - struct._clock
     if (offset > 0) {
       deps.push([client, segStart - 1])
     } else if ((struct.info & binary.BIT8) !== 0) {
@@ -1120,8 +1123,8 @@ const getWireDepsForSegment = (client, struct, segStart) => {
       deps.push([struct._rightOriginClient, struct._rightOriginClock])
     }
     if (struct.parent !== null && /** @type {any} */ (struct.parent)._item != null) {
-      const pid = /** @type {ID} */ (/** @type {any} */ (struct.parent)._item.id)
-      deps.push([pid.client, pid.clock])
+      const parentItem = /** @type {Item} */ (/** @type {any} */ (struct.parent)._item)
+      deps.push([parentItem._client, parentItem._clock])
     }
   }
   return deps
@@ -1192,8 +1195,8 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
     const structs = nextStore.clients.get(client)
     if (structs == null || structs.length === 0) return null
     const last = structs[structs.length - 1]
-    if (clock < structs[0].id.clock || clock >= last.id.clock + last.length) return null
-    const dep = /** @type {Item | GC | Skip} */ (nextStore.get(createID(client, clock)))
+    if (clock < structs[0]._clock || clock >= last._clock + last.length) return null
+    const dep = /** @type {Item | GC | Skip} */ (nextStore.getRaw(client, clock))
     return dep instanceof Item || dep instanceof GC ? dep : null
   }
 
@@ -1369,9 +1372,9 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
   seedInserts.forEach((range, client) => {
     const structs = nextStore.clients.get(client)
     if (structs == null || structs.length === 0) return
-    const firstClock = structs[0].id.clock
+    const firstClock = structs[0]._clock
     const last = structs[structs.length - 1]
-    const storeEnd = last.id.clock + last.length
+    const storeEnd = last._clock + last.length
     const rStart = range.clock < firstClock ? firstClock : range.clock
     const rEnd = range.clock + range.len > storeEnd ? storeEnd : range.clock + range.len
     if (rStart >= rEnd) return
@@ -1380,7 +1383,7 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
     if (rEnd <= prevClock && !hasPrevSkips) return
     for (let si = findIndexSS(structs, rStart); si < structs.length; si++) {
       const s = structs[si]
-      const sStart = s.id.clock
+      const sStart = s._clock
       if (sStart >= rEnd) break
       if (!(s instanceof Item)) continue
       const segStart = sStart < rStart ? rStart : sStart
@@ -1462,16 +1465,16 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
       const hasPrevSkips = prevStore.skips.clients.has(client)
       const structs = nextStore.clients.get(client)
       if (structs == null || structs.length === 0) return
-      const firstClock = structs[0].id.clock
+      const firstClock = structs[0]._clock
       const last = structs[structs.length - 1]
-      const storeEnd = last.id.clock + last.length
+      const storeEnd = last._clock + last.length
       const rStart = range.clock < firstClock ? firstClock : range.clock
       const maxEnd = storeEnd < prevClock ? storeEnd : prevClock
       const rEnd = range.clock + range.len > maxEnd ? maxEnd : range.clock + range.len
       if (rStart >= rEnd) return
       for (let si = findIndexSS(structs, rStart); si < structs.length; si++) {
         const s = structs[si]
-        const sStart = s.id.clock
+        const sStart = s._clock
         if (sStart >= rEnd) break
         if (!(s instanceof Item) || !s.deleted || s.redone === null) continue
         const segStart = sStart < rStart ? rStart : sStart
@@ -1480,10 +1483,10 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
         const segLen = segEnd - segStart
         let off = 0
         while (off < segLen) {
-          const { hops, len: hopLen } = followRedoneRange(nextStore, createID(client, segStart + off), segLen - off)
+          const { hops, len: hopLen } = followRedoneRange(nextStore, client, segStart + off, segLen - off)
           const lastHop = hops.length > 0 ? hops[hops.length - 1] : null
           if (lastHop !== null && lastHop.item instanceof Item && !lastHop.item.deleted && hopLen > 0) {
-            const wSlices = withheldLive.slice(lastHop.item.id.client, lastHop.clock, hopLen)
+            const wSlices = withheldLive.slice(lastHop.item._client, lastHop.clock, hopLen)
             for (let wi = 0; wi < wSlices.length; wi++) {
               const ws = wSlices[wi]
               if (!ws.exists) continue
@@ -1491,7 +1494,7 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
               const origLen = ws.len
               if (!hasPrevSkips) {
                 deletes.delete(client, origStart, origLen)
-                const prevItem = prevStore.get(createID(client, origStart))
+                const prevItem = prevStore.getRaw(client, origStart)
                 if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
                   withheldSubtrees.push(prevItem.content.type)
                 }
@@ -1501,7 +1504,7 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
                   const ps = skipSlices[pi]
                   if (!ps.exists) {
                     deletes.delete(client, ps.clock, ps.len)
-                    const prevItem = prevStore.get(createID(client, ps.clock))
+                    const prevItem = prevStore.getRaw(client, ps.clock)
                     if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
                       withheldSubtrees.push(prevItem.content.type)
                     }
@@ -1668,7 +1671,7 @@ export class DiffRenderer extends ObservableV2 {
    * @return {0|1}
    */
   hasItem (item) {
-    return this.attributed.intersects(item.id.client, item.id.clock, item.length) ? 1 : 0
+    return this.attributed.intersects(item._client, item._clock, item.length) ? 1 : 0
   }
 
   destroy () {
@@ -1746,7 +1749,7 @@ export class DiffRenderer extends ObservableV2 {
             const next = tr.doc.store.get(target.redone)
             target = next instanceof Item ? next : null
           }
-          if (target !== null && !target.deleted && tr.insertSet.hasId(target.id) && target.content instanceof ContentType) {
+          if (target !== null && !target.deleted && tr.insertSet.has(target._client, target._clock) && target.content instanceof ContentType) {
             if (rehydratedTypes.length > 1) {
               if (clonedTargets === null) {
                 clonedTargets = new Set()
@@ -1780,7 +1783,7 @@ export class DiffRenderer extends ObservableV2 {
         const structs = nextStore.clients.get(client)
         if (structs == null || structs.length === 0) return
         const endClock = range.clock + range.len
-        for (let si = findIndexSS(structs, range.clock); si < structs.length && structs[si].id.clock < endClock; si++) {
+        for (let si = findIndexSS(structs, range.clock); si < structs.length && structs[si]._clock < endClock; si++) {
           const s = structs[si]
           if (s instanceof Item && !s.deleted && s.content instanceof ContentType) {
             collectSubtree(s.content.type, inserts, deletes)
@@ -1835,11 +1838,11 @@ export class DiffRenderer extends ObservableV2 {
         if (s.clock >= this._prevDocStore.getClock(client) || this._prevDocStore.skips.has(client, s.clock)) {
           continue
         }
-        const prevItem = this._prevDocStore.get(createID(client, s.clock))
+        const prevItem = this._prevDocStore.getRaw(client, s.clock)
         if (!(prevItem instanceof Item) || prevItem.content instanceof ContentDeleted) {
           continue
         }
-        const diffStart = s.clock - prevItem.id.clock
+        const diffStart = s.clock - prevItem._clock
         content = prevItem.length > 1 ? prevItem.content.copy() : prevItem.content
         // trim itemContent to the correct size.
         if (diffStart > 0) {
@@ -1876,7 +1879,7 @@ export class DiffRenderer extends ObservableV2 {
      * @type {Array<AttributedContent<any>>}
      */
     const cs = []
-    this.readContent(cs, item.id.client, item.id.clock, true, item.content, 0)
+    this.readContent(cs, item._client, item._clock, true, item.content, 0)
     return cs.reduce((cnt, c) => cnt + ((c.attrs != null && c.content.isCountable()) ? c.content.getLength() : 0), 0)
   }
 }

@@ -170,7 +170,7 @@ export const createRelativePositionsFromDeltaPositions = (root, positions, opts 
           if (item !== null) {
             const offset = eff - cum
             if (isLast) {
-              results[task.posIdx] = createRelativePosition(node, createID(item.id.client, item.id.clock + offset), task.pos.assoc === -1 ? -1 : 0)
+              results[task.posIdx] = createRelativePosition(node, createID(item._client, item._clock + offset), task.pos.assoc === -1 ? -1 : 0)
             } else {
               const child = contentTypeChild(item)
               if (child !== null) {

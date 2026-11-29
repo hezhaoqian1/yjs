@@ -135,7 +135,7 @@ export const createRelativePosition = (type, item, assoc) => {
   if (type._item === null) {
     tname = findRootTypeKey(type)
   } else {
-    typeid = createID(type._item.id.client, type._item.id.clock)
+    typeid = createID(type._item._client, type._item._clock)
   }
   return new RelativePosition(typeid, tname, item, assoc)
 }
@@ -164,7 +164,7 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
     const len = rendererContentLength(renderer, t)
     if (len > index) {
       // case 1: found position somewhere in the linked list
-      return createRelativePosition(type, createID(t.id.client, t.id.clock + index), assoc)
+      return createRelativePosition(type, createID(t._client, t._clock + index), assoc)
     }
     index -= len
     if (t.right === null && assoc < 0) {
@@ -255,7 +255,7 @@ export const decodeRelativePosition = uint8Array => readRelativePosition(decodin
  */
 const getItemWithOffset = (store, id) => {
   const item = store.getItem(id)
-  const diff = id.clock - item.id.clock
+  const diff = id.clock - item._clock
   return {
     item, diff
   }

@@ -6,12 +6,12 @@ import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet } from './ids.js'
-import { Item, createItemRawOrigin, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
+import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
 import { isParentOf } from './isParentOf.js'
-import { getItemCleanStart, getItemCleanEnd, equalFormats } from './transaction-helpers.js'
+import { getItemCleanStartRaw, getItemCleanEndRaw, equalFormats } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
 import { YNode, clearSearchMarkers } from '../ynode.js'
 
@@ -71,10 +71,10 @@ const getNextRedoneItem = (store, item) => {
     return null
   }
   const lastStruct = structs[structs.length - 1]
-  if (nextId.clock < structs[0].id.clock || nextId.clock >= lastStruct.id.clock + lastStruct.length) {
+  if (nextId.clock < structs[0]._clock || nextId.clock >= lastStruct._clock + lastStruct.length) {
     return null
   }
-  const next = store.get(nextId)
+  const next = store.getRaw(nextId.client, nextId.clock)
   return next.isItem ? /** @type {Item} */ (next) : null
 }
 
@@ -186,7 +186,7 @@ const setStackItemKeep = (tr, um, stackItem, keep, recordMapDeletes = null) => {
   iterateStructsByIdSet(tr, stackItem.deletes, item => {
     if (item instanceof Item && isItemInScope(tr.doc, um.scope, item)) {
       if (recordMapDeletes !== null && item.parentSub !== null) {
-        recordMapDeletes.add(item.id.client, item.id.clock, item.length)
+        recordMapDeletes.add(item._client, item._clock, item.length)
       }
       keepItem(item, keep)
     }
@@ -223,35 +223,36 @@ const rekeepDocUndoManagers = (tr, doc) => {
 }
 
 /**
- * Follow a chain of `redone` pointers starting at `id` while clamping the covered span
+ * Follow a chain of `redone` pointers starting at `(client, clock)` while clamping the covered span
  * against every hop's remaining length (so neither intermediate splits nor downstream merges
  * can widen the resolved range).
  *
  * @param {StructStore} store
- * @param {ID} id
+ * @param {number} client
+ * @param {number} clock
  * @param {number} maxLen
  * @return {{ item: Item | GC | Skip, diff: number, len: number }}
  */
-const followRedoneRange = (store, id, maxLen) => {
-  /**
-   * @type {ID|null}
-   */
-  let nextID = id
+const followRedoneRange = (store, client, clock, maxLen) => {
+  let nextClient = client
+  let nextClock = clock
   let diff = 0
   let len = maxLen
   /**
    * @type {Item | GC | Skip}
    */
   let item
-  do {
-    if (diff > 0) {
-      nextID = createID(nextID.client, nextID.clock + diff)
-    }
-    item = store.get(nextID)
-    diff = nextID.clock - item.id.clock
+  while (true) {
+    item = store.getRaw(nextClient, nextClock)
+    diff = nextClock - item._clock
     len = math.min(len, item.length - diff)
-    nextID = item.isItem ? /** @type {Item} */ (item).redone : null
-  } while (nextID !== null)
+    const nextID = item.isItem ? /** @type {Item} */ (item).redone : null
+    if (nextID === null) {
+      break
+    }
+    nextClient = nextID.client
+    nextClock = nextID.clock + diff
+  }
   return {
     item, diff, len
   }
@@ -304,7 +305,7 @@ const hasConflictedOriginSuffix = (conflictedMapHeads, stackItem, client, startC
  * @return {boolean}
  */
 const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => {
-  if (conflictedMapHeads !== null && !conflictedMapHeads.isEmpty() && conflictedMapHeads.intersects(item.id.client, item.id.clock, item.length)) {
+  if (conflictedMapHeads !== null && !conflictedMapHeads.isEmpty() && conflictedMapHeads.intersects(item._client, item._clock, item.length)) {
     return true
   }
   let hasOrigin = (item.info & binary.BIT8) !== 0
@@ -312,14 +313,15 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
   let originClock = item._originClock
   let cur = item.left
   while (cur !== null) {
-    if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
-      if (originClock < cur.id.clock + cur.length - 1 && !stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
+    const curLastClock = cur._clock + cur.length - 1
+    if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock <= curLastClock) {
+      if (originClock < curLastClock && !stackItem.inserts.has(cur._client, curLastClock) && !stackItem.deletes.has(cur._client, curLastClock)) {
         return true
       }
-      if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur.id.client, cur.id.clock, originClock)) {
+      if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur._client, cur._clock, originClock)) {
         return true
       }
-      if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
+      if (stackItem.inserts.covers(cur._client, cur._clock, cur.length) && stackItem.deletes.covers(cur._client, cur._clock, cur.length)) {
         hasOrigin = (cur.info & binary.BIT8) !== 0
         originClient = cur._originClient
         originClock = cur._originClock
@@ -328,7 +330,7 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
       }
       return false
     }
-    if (!stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
+    if (!stackItem.inserts.has(cur._client, curLastClock) && !stackItem.deletes.has(cur._client, curLastClock)) {
       return true
     }
     cur = cur.left
@@ -337,27 +339,23 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
 }
 
 /**
- * Walk every `Item` hop along a `redone` chain starting at `id` and check whether any hop
- * (initial, intermediate, or final) has a concurrent remote map sibling integrated between
+ * Walk every `Item` hop along a `redone` chain starting at `(client, clock)` and check whether any
+ * hop (initial, intermediate, or final) has a concurrent remote map sibling integrated between
  * its `origin` and itself, or was recorded in `conflictedMapHeads`.
  *
  * @param {StructStore} store
- * @param {ID} id
+ * @param {number} client
+ * @param {number} clock
  * @param {StackItem} stackItem
  * @param {IdSet | null} [conflictedMapHeads]
  * @return {boolean}
  */
-const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem, conflictedMapHeads = null) => {
-  /**
-   * @type {ID|null}
-   */
-  let nextID = id
+const hasConcurrentMapSiblingInRedoneChain = (store, client, clock, stackItem, conflictedMapHeads = null) => {
+  let nextClient = client
+  let nextClock = clock
   let diff = 0
-  while (nextID !== null) {
-    if (diff > 0) {
-      nextID = createID(nextID.client, nextID.clock + diff)
-    }
-    const struct = store.get(nextID)
+  while (true) {
+    const struct = store.getRaw(nextClient, nextClock)
     if (!struct.isItem) {
       break
     }
@@ -365,8 +363,13 @@ const hasConcurrentMapSiblingInRedoneChain = (store, id, stackItem, conflictedMa
     if (item.parentSub !== null && hasConcurrentMapSibling(item, stackItem, conflictedMapHeads)) {
       return true
     }
-    diff = nextID.clock - item.id.clock
-    nextID = item.redone
+    diff = nextClock - item._clock
+    const nextID = item.redone
+    if (nextID === null) {
+      break
+    }
+    nextClient = nextID.client
+    nextClock = nextID.clock + diff
   }
   return false
 }
@@ -398,33 +401,33 @@ const recordConcurrentMapConflicts = (um, transaction) => {
         return
       }
       const head = parent._map.get(sub)
-      if (head === undefined || insertSet.hasId(head.id)) {
+      if (head === undefined || insertSet.has(head._client, head._clock)) {
         return
       }
       if (!isItemInScope(transaction.doc, um.scope, head)) {
         return
       }
-      const headClient = head.id.client
+      const headClient = head._client
       let hasOrigin = (head.info & binary.BIT8) !== 0
       let originClient = head._originClient
       let originClock = head._originClock
       let cur = head.left
       while (cur !== null) {
-        if (insertSet.intersects(cur.id.client, cur.id.clock, cur.length)) {
+        if (insertSet.intersects(cur._client, cur._clock, cur.length)) {
           /** @type {Item | null} */
           let w = head
           /** @type {IdSet | null} */
           let overwrittenIds = null
           const checkRedoneDeletes = (head.deleted || head.left !== cur) && parentsWithRedoneMapItems.has(parent)
           while (w !== null && w !== cur) {
-            if (w.id.client === headClient) {
-              um._conflictedMapHeads.add(w.id.client, w.id.clock, w.length)
+            if (w._client === headClient) {
+              um._conflictedMapHeads.add(w._client, w._clock, w.length)
             }
             if (checkRedoneDeletes && (w !== head || head.deleted)) {
               if (overwrittenIds === null) {
                 overwrittenIds = createIdSet()
               }
-              overwrittenIds.add(w.id.client, w.id.clock, w.length)
+              overwrittenIds.add(w._client, w._clock, w.length)
             }
             w = w.left
           }
@@ -440,21 +443,20 @@ const recordConcurrentMapConflicts = (um, transaction) => {
                 let nextID = p.redone
                 let diff = 0
                 while (nextID !== null) {
-                  if (diff > 0) {
-                    nextID = createID(nextID.client, nextID.clock + diff)
+                  const nextClient = nextID.client
+                  const nextClock = nextID.clock + diff
+                  if (overwrittenIds.has(nextClient, nextClock)) {
+                    um._conflictedRedoneDeletes.add(nextClient, nextClock, 1)
                   }
-                  if (overwrittenIds.hasId(nextID)) {
-                    um._conflictedRedoneDeletes.add(nextID.client, nextID.clock, 1)
-                  }
-                  const structs = store.clients.get(nextID.client)
+                  const structs = store.clients.get(nextClient)
                   if (structs === undefined || structs.length === 0) {
                     break
                   }
                   const lastStruct = structs[structs.length - 1]
-                  if (nextID.clock < structs[0].id.clock || nextID.clock >= lastStruct.id.clock + lastStruct.length) {
+                  if (nextClock < structs[0]._clock || nextClock >= lastStruct._clock + lastStruct.length) {
                     break
                   }
-                  const hop = store.get(nextID)
+                  const hop = store.getRaw(nextClient, nextClock)
                   if (!hop.isItem) {
                     break
                   }
@@ -465,7 +467,7 @@ const recordConcurrentMapConflicts = (um, transaction) => {
                     break
                   }
                   visitedRedone.add(hopItem)
-                  diff = nextID.clock - hopItem.id.clock
+                  diff = nextClock - hopItem._clock
                   nextID = hopItem.redone
                 }
               }
@@ -474,8 +476,8 @@ const recordConcurrentMapConflicts = (um, transaction) => {
           }
           return
         }
-        if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
-          if (cur.deleted && cur.id.client === headClient) {
+        if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
+          if (cur.deleted && cur._client === headClient) {
             hasOrigin = (cur.info & binary.BIT8) !== 0
             originClient = cur._originClient
             originClock = cur._originClock
@@ -500,11 +502,11 @@ const getRedoneItem = (transaction, id) => {
   if (id.clock >= store.getClock(id.client)) {
     return null
   }
-  const struct = store.get(id)
+  const struct = store.getRaw(id.client, id.clock)
   if (!struct.isItem) {
     return null
   }
-  return getItemCleanStart(transaction, id)
+  return getItemCleanStartRaw(transaction, id.client, id.clock)
 }
 
 /**
@@ -593,11 +595,11 @@ const forEachResolvedFormatItem = (store, idSet, cb) => {
     }
     const sItem = /** @type {Item} */ (struct)
     if (sItem.redone !== null) {
-      const origClient = sItem.id.client
-      const origClock = sItem.id.clock + offset
+      const origClient = sItem._client
+      const origClock = sItem._clock + offset
       let off = 0
       while (off < len) {
-        const { item, len: hopLen } = followRedoneRange(store, createID(origClient, origClock + off), len - off)
+        const { item, len: hopLen } = followRedoneRange(store, origClient, origClock + off, len - off)
         if (item.isItem) {
           cb(/** @type {Item} */ (item))
         }
@@ -668,14 +670,14 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
    * @return {boolean}
    */
   const hasRemoteDeletedCloser = (closersForKey, item) => {
-    if (!item.deleted || closersForKey === null || !closersForKey.intersects(item.id.client, item.id.clock, item.length)) {
+    if (!item.deleted || closersForKey === null || !closersForKey.intersects(item._client, item._clock, item.length)) {
       return false
     }
-    const cSlices = closersForKey.slice(item.id.client, item.id.clock, item.length)
+    const cSlices = closersForKey.slice(item._client, item._clock, item.length)
     for (let i = 0; i < cSlices.length; i++) {
       const cs = cSlices[i]
       if (cs.exists) {
-        const dSlices = targetStackItem.deletes.slice(item.id.client, cs.clock, cs.len)
+        const dSlices = targetStackItem.deletes.slice(item._client, cs.clock, cs.len)
         for (let j = 0; j < dSlices.length; j++) {
           if (!dSlices[j].exists) {
             return true
@@ -694,21 +696,21 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       }
       if (opMeta.closers !== null) {
         forEachResolvedFormatItem(store, opMeta.closers, resolved => {
-          if (transaction.deleteSet.hasId(resolved.id)) {
+          if (transaction.deleteSet.has(resolved._client, resolved._clock)) {
             const m = ensureMeta()
             if (m.deletedClosers === null) {
               m.deletedClosers = createIdSet()
             }
-            m.deletedClosers.add(resolved.id.client, resolved.id.clock, 1)
+            m.deletedClosers.add(resolved._client, resolved._clock, 1)
             m.hasFormats = true
           }
         })
       }
       if (opMeta.deletedClosers !== null) {
         forEachResolvedFormatItem(store, opMeta.deletedClosers, resolved => {
-          if (transaction.insertSet.hasId(resolved.id) && resolved.content.constructor === ContentFormat) {
+          if (transaction.insertSet.has(resolved._client, resolved._clock) && resolved.content.constructor === ContentFormat) {
             const m = ensureMeta()
-            addCloserToMeta(m, (/** @type {ContentFormat} */ (resolved.content)).key, resolved.id.client, resolved.id.clock)
+            addCloserToMeta(m, (/** @type {ContentFormat} */ (resolved.content)).key, resolved._client, resolved._clock)
             m.hasFormats = true
           }
         })
@@ -730,7 +732,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
             continue
           }
-          addCloserToMeta(m, (/** @type {ContentFormat} */ (closer.content)).key, closer.id.client, closer.id.clock)
+          addCloserToMeta(m, (/** @type {ContentFormat} */ (closer.content)).key, closer._client, closer._clock)
         }
       } else if (closings.length === 1) {
         const closer = closings[0]
@@ -745,23 +747,23 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           while (cur !== null) {
             if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
               if (hitRemoteDeletedCloser) {
-                if (!transaction.insertSet.hasId(cur.id) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.hasId(cur.id)))) {
+                if (!transaction.insertSet.has(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.has(cur._client, cur._clock)))) {
                   extVal = (/** @type {ContentFormat} */ (cur.content)).value
                   break
                 }
               } else {
-                const isCloser = closersForKey !== null && closersForKey.hasId(cur.id)
-                const isExternal = !targetStackItem.inserts.hasId(cur.id)
+                const isCloser = closersForKey !== null && closersForKey.has(cur._client, cur._clock)
+                const isExternal = !targetStackItem.inserts.has(cur._client, cur._clock)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
                     extVal = (/** @type {ContentFormat} */ (cur.content)).value
                     break
-                  } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
+                  } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
                     // A remote peer deleted this StackItem's earlier closer, reverting the
                     // external state here to the format value that was live immediately before
                     // this transaction (including this StackItem's own pre-tx openers).
                     hitRemoteDeletedCloser = true
-                  } else if (cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
+                  } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
                     extVal = (/** @type {ContentFormat} */ (cur.content)).value
                     break
                   }
@@ -774,7 +776,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
             cur = cur.left
           }
           if (equalFormats(cf.value, extVal)) {
-            addCloserToMeta(m, key, closer.id.client, closer.id.clock)
+            addCloserToMeta(m, key, closer._client, closer._clock)
           }
         }
       } else {
@@ -814,25 +816,25 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                 if (entry.closers.has(cur)) {
                   remaining--
                   if (equalFormats(cf.value, st.extVal)) {
-                    addCloserToMeta(m, cf.key, cur.id.client, cur.id.clock)
+                    addCloserToMeta(m, cf.key, cur._client, cur._clock)
                   }
                 }
-                if (!transaction.insertSet.hasId(cur.id) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.hasId(cur.id)))) {
+                if (!transaction.insertSet.has(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.has(cur._client, cur._clock)))) {
                   st.preTxLiveVal = cf.value
                 }
-                const isCloser = m.closers !== null && m.closers.hasId(cur.id)
-                const isExternal = !targetStackItem.inserts.hasId(cur.id)
+                const isCloser = m.closers !== null && m.closers.has(cur._client, cur._clock)
+                const isExternal = !targetStackItem.inserts.has(cur._client, cur._clock)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
                     st.extVal = cf.value
-                  } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
+                  } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
                     st.extVal = st.preTxLiveVal
-                  } else if (cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
+                  } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
                     st.extVal = cf.value
                   }
                 }
               }
-            } else if (cur.deleted && m.closers !== null && m.closersByKey !== null && m.closers.intersects(cur.id.client, cur.id.clock, cur.length)) {
+            } else if (cur.deleted && m.closers !== null && m.closersByKey !== null && m.closers.intersects(cur._client, cur._clock, cur.length)) {
               const byKey = m.closersByKey
               const curItem = cur
               keyState.forEach((st, k) => {
@@ -1044,19 +1046,19 @@ const popStackItem = (undoManager, stack, eventType) => {
           iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
             if (struct instanceof Item) {
               if (struct.redone !== null) {
-                const origClient = struct.id.client
-                const origClock = struct.id.clock
+                const origClient = struct._client
+                const origClock = struct._clock
                 const origLen = struct.length
                 let offset = 0
                 while (offset < origLen) {
-                  const hopStartId = createID(origClient, origClock + offset)
-                  const { item, diff, len } = followRedoneRange(store, hopStartId, origLen - offset)
+                  const hopClock = origClock + offset
+                  const { item, diff, len } = followRedoneRange(store, origClient, hopClock, origLen - offset)
                   if (item.isItem && !item.deleted && isItemInScope(doc, scope, /** @type {Item} */ (item))) {
                     const liveItem = /** @type {Item} */ (item)
-                    if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, hopStartId, stackItem, undoManager._conflictedMapHeads)) {
+                    if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, origClient, hopClock, stackItem, undoManager._conflictedMapHeads)) {
                       markConflictedItem(liveItem)
                     } else {
-                      deleteIds.add(liveItem.id.client, liveItem.id.clock + diff, len)
+                      deleteIds.add(liveItem._client, liveItem._clock + diff, len)
                     }
                   }
                   offset += len
@@ -1065,7 +1067,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                 if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem, undoManager._conflictedMapHeads)) {
                   markConflictedItem(struct)
                 } else {
-                  deleteIds.add(struct.id.client, struct.id.clock, struct.length)
+                  deleteIds.add(struct._client, struct._clock, struct.length)
                 }
               }
             }
@@ -1089,7 +1091,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               // last clock holds the winning value. Split off the last clock so `redoItem`
               // never creates a live `length > 1` map head or leaks superseded values.
               if (!isGcdUnredone && struct.parentSub !== null && struct.length > 1) {
-                getItemCleanStart(transaction, struct.lastId)
+                getItemCleanStartRaw(transaction, struct._client, struct._clock + struct.length - 1)
                 return
               }
               if (struct.parentSub !== null) {
@@ -1118,7 +1120,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                     return
                   }
                   itemsToRedo.delete(prev.item)
-                  redoIds.delete(prev.item.id.client, prev.item.id.clock, prev.item.length)
+                  redoIds.delete(prev.item._client, prev.item._clock, prev.item.length)
                 }
                 bySub.set(struct.parentSub, { item: struct, hops })
               }
@@ -1126,7 +1128,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                 return
               }
               itemsToRedo.add(struct)
-              redoIds.add(struct.id.client, struct.id.clock, struct.length)
+              redoIds.add(struct._client, struct._clock, struct.length)
             }
           })
           /**
@@ -1490,7 +1492,7 @@ export class UndoManager extends ObservableV2 {
         } else if (shouldCapture && undoing && clearedTarget && this.undoStack.length > 0 && !transaction.deleteSet.isEmpty()) {
           iterateStructsByIdSetWithoutSplits(transaction.doc.store, transaction.deleteSet, (struct, offset, len) => {
             if (struct.isItem && /** @type {Item} */ (struct).parentSub !== null && isItemInScope(transaction.doc, this.scope, /** @type {Item} */ (struct))) {
-              this._evictedRedoDeletes.add(struct.id.client, struct.id.clock + offset, len)
+              this._evictedRedoDeletes.add(struct._client, struct._clock + offset, len)
             }
           })
         }
@@ -1748,8 +1750,8 @@ const isClockDeletedByUndoStack = (stack, client, clock) => array.some(stack, /*
  * @return {boolean}
  */
 const isMapItemCoveredByIdSet = (idSet, item) => item.length === 1
-  ? idSet.hasId(item.id)
-  : idSet.covers(item.id.client, item.id.clock, item.length)
+  ? idSet.has(item._client, item._clock)
+  : idSet.covers(item._client, item._clock, item.length)
 
 /**
  * Check whether a single clock `(client, clock)` is authorized by `itemsToDelete`
@@ -1778,8 +1780,8 @@ const isClockAuthorized = (client, clock, itemsToDelete, um) =>
  * @return {boolean}
  */
 const isMapItemAuthorized = (item, itemsToDelete, um) => {
-  const client = item.id.client
-  const start = item.id.clock
+  const client = item._client
+  const start = item._clock
   if (item.length === 1) {
     return isClockAuthorized(client, start, itemsToDelete, um)
   }
@@ -1805,8 +1807,8 @@ const isMapItemAuthorized = (item, itemsToDelete, um) => {
  * @return {boolean}
  */
 const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
-  const client = item.id.client
-  const lastClock = item.id.clock + item.length - 1
+  const client = item._client
+  const lastClock = item._clock + item.length - 1
   return (stackItemDeletes !== null && stackItemDeletes.has(client, lastClock)) ||
     isClockDeletedByUndoStack(um.undoStack, client, lastClock) ||
     isClockDeletedByUndoStack(um.redoStack, client, lastClock) ||
@@ -1824,7 +1826,7 @@ const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
  * @return {boolean}
  */
 const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
-  if (!um._conflictedMapHeads.isEmpty() && um._conflictedMapHeads.has(item.id.client, item.id.clock)) {
+  if (!um._conflictedMapHeads.isEmpty() && um._conflictedMapHeads.has(item._client, item._clock)) {
     return true
   }
   const hasOrigin = (item.info & binary.BIT8) !== 0
@@ -1832,9 +1834,9 @@ const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
   const originClock = item._originClock
   let cur = item.left
   while (cur !== null) {
-    if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
-      for (let c = originClock + 1, end = cur.id.clock + cur.length; c < end; c++) {
-        if (!isClockAuthorized(cur.id.client, c, itemsToDelete, um)) {
+    if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
+      for (let c = originClock + 1, end = cur._clock + cur.length; c < end; c++) {
+        if (!isClockAuthorized(cur._client, c, itemsToDelete, um)) {
           return true
         }
       }
@@ -1883,10 +1885,10 @@ const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
       return null
     }
   } else if (target !== cand && target.length > 1) {
-    // A 1-clock `.redone` hop authorizes `target.id.clock` only; verify any trailing
+    // A 1-clock `.redone` hop authorizes `target._clock` only; verify any trailing
     // clocks merged onto `target` via `tryMerge`.
-    const client = target.id.client
-    const tailStart = target.id.clock + 1
+    const client = target._client
+    const tailStart = target._clock + 1
     const tailLen = target.length - 1
     if (!itemsToDelete.covers(client, tailStart, tailLen)) {
       for (let c = tailStart, end = tailStart + tailLen; c < end; c++) {
@@ -1932,30 +1934,33 @@ const traceRedoneNeighborToParent = (transaction, startItem, parentItem, fromEnd
   let off = fromEnd ? len - 1 : 0
   while (fromEnd ? off >= 0 : off < len) {
     let span = fromEnd ? off + 1 : len - off
-    let nextId = off === 0 ? baseRedone : createID(baseRedone.client, baseRedone.clock + off)
+    let nextClient = baseRedone.client
+    let nextClock = baseRedone.clock + off
     while (true) {
-      const structs = store.clients.get(nextId.client)
+      const structs = store.clients.get(nextClient)
       if (structs == null || structs.length === 0) {
         return null
       }
       const lastStruct = structs[structs.length - 1]
-      if (nextId.clock < structs[0].id.clock || nextId.clock >= lastStruct.id.clock + lastStruct.length) {
+      if (nextClock < structs[0]._clock || nextClock >= lastStruct._clock + lastStruct.length) {
         return null
       }
-      const cur = store.get(nextId)
-      const diff = nextId.clock - cur.id.clock
+      const cur = store.getRaw(nextClient, nextClock)
+      const diff = nextClock - cur._clock
       span = math.min(span, fromEnd ? diff + 1 : cur.length - diff)
       if (!cur.isItem) {
         break
       }
       const curItem = /** @type {Item} */ (cur)
       if (/** @type {YNode} */ (curItem.parent)._item === parentItem) {
-        return fromEnd ? getItemCleanEnd(transaction, store, nextId) : getItemCleanStart(transaction, nextId)
+        return fromEnd ? getItemCleanEndRaw(transaction, store, nextClient, nextClock) : getItemCleanStartRaw(transaction, nextClient, nextClock)
       }
-      if (curItem.redone === null) {
+      const nextRedone = curItem.redone
+      if (nextRedone === null) {
         break
       }
-      nextId = diff === 0 ? curItem.redone : createID(curItem.redone.client, curItem.redone.clock + diff)
+      nextClient = nextRedone.client
+      nextClock = nextRedone.clock + diff
     }
     if (fromEnd) {
       off -= span
@@ -1994,7 +1999,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     return null
   }
   if (item.parentSub !== null && item.length > 1) {
-    item = getItemCleanStart(transaction, item.lastId)
+    item = getItemCleanStartRaw(transaction, item._client, item._clock + item.length - 1)
   }
   let parentItem = /** @type {YNode} */ (item.parent)._item
   /**
@@ -2060,7 +2065,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   } else {
     right = null
     if (!ignoreRemoteAttributeChanges) {
-      if (!um._conflictedRedoneDeletes.isEmpty() && um._conflictedRedoneDeletes.hasId(item.id)) {
+      if (!um._conflictedRedoneDeletes.isEmpty() && um._conflictedRedoneDeletes.has(item._client, item._clock)) {
         return null
       }
       left = item
@@ -2129,22 +2134,22 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
   }
   const nextClock = store.getClock(ownClientID)
-  const nextId = createID(ownClientID, nextClock)
-  const redoneItem = createItemRawOrigin(
-    nextId,
+  const redoneItem = createItemRaw(
+    ownClientID,
+    nextClock,
     left,
-    left !== null ? left.id.client : 0,
-    left !== null ? left.id.clock + left.length - 1 : 0,
+    left !== null ? left._client : 0,
+    left !== null ? left._clock + left.length - 1 : 0,
     left !== null,
     right,
-    right !== null ? right.id.client : 0,
-    right !== null ? right.id.clock : 0,
+    right !== null ? right._client : 0,
+    right !== null ? right._clock : 0,
     right !== null,
     parentType,
     item.parentSub,
     item.content.copy()
   )
-  item.redone = nextId
+  item.redone = createID(ownClientID, nextClock)
   redoneItem.integrate(transaction, 0)
   if (item.parentSub !== null) {
     parentsWithRedoneMapItems.add(parentType)
