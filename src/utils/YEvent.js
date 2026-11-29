@@ -67,7 +67,7 @@ export class YEvent {
    * @return {boolean}
    */
   deletes (struct) {
-    return this.transaction.deleteSet.hasId(struct.id)
+    return this.transaction.deleteSet.has(struct._client, struct._clock)
   }
 
   /**
@@ -79,7 +79,7 @@ export class YEvent {
    * @return {boolean}
    */
   adds (struct) {
-    return this.transaction.insertSet.hasId(struct.id)
+    return this.transaction.insertSet.has(struct._client, struct._clock)
   }
 
   /**

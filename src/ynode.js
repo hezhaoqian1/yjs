@@ -13,7 +13,7 @@ import * as traits from 'lib0/traits'
 import { ObservableV2 } from 'lib0/observable'
 import {
   Item,
-  createItemRawOrigin,
+  createItemRaw,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -32,9 +32,8 @@ import {
 } from './structs/Item.js'
 import { AttributedContent, rendererContentLength, rendererMode } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
-import { createID } from './utils/ID.js'
 import { createIdSet, iterateStructsByIdSetWithoutSplits } from './utils/ids.js'
-import { getItemCleanStart, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
+import { getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
@@ -45,9 +44,10 @@ import { $doc } from './utils/schemas.js'
 
 /**
  * Construct a local `Item` anchored between `left` and `right` without allocating
- * temporary `origin`/`rightOrigin` `ID` wrappers.
+ * any `ID` wrappers.
  *
- * @param {ID} id
+ * @param {number} client
+ * @param {number} clock
  * @param {Item | null} left
  * @param {Item | null} right
  * @param {YNode<any>} parent
@@ -55,16 +55,17 @@ import { $doc } from './utils/schemas.js'
  * @param {import('./structs/Item.js').AbstractContent} content
  * @return {Item}
  */
-const createLocalItem = (id, left, right, parent, parentSub, content) =>
-  createItemRawOrigin(
-    id,
+const createLocalItem = (client, clock, left, right, parent, parentSub, content) =>
+  createItemRaw(
+    client,
+    clock,
     left,
-    left !== null ? left.id.client : 0,
-    left !== null ? left.id.clock + left.length - 1 : 0,
+    left !== null ? left._client : 0,
+    left !== null ? left._clock + left.length - 1 : 0,
     left !== null,
     right,
-    right !== null ? right.id.client : 0,
-    right !== null ? right.id.clock : 0,
+    right !== null ? right._client : 0,
+    right !== null ? right._clock : 0,
     right !== null,
     parent,
     parentSub,
@@ -236,7 +237,7 @@ export class ItemTextListPosition {
                * @type {Array<AttributedContent<any>>}
                */
               const contents = []
-              this.renderer.readContent(contents, item.id.client, item.id.clock, item.deleted, item.content, 0)
+              this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
               let i = 0
               for (; i < contents.length && length > 0; i++) {
                 const c = contents[i]
@@ -246,11 +247,11 @@ export class ItemTextListPosition {
               }
               if (length < 0 || (length === 0 && i !== contents.length)) {
                 const c = contents[--i]
-                getItemCleanStart(transaction, createID(item.id.client, c.clock + c.content.getLength() + length))
+                getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
               }
             } else {
               // plain content: split directly at the offset
-              getItemCleanStart(transaction, createID(item.id.client, item.id.clock + length))
+              getItemCleanStartRaw(transaction, item._client, item._clock + length)
               length = 0
             }
           } else {
@@ -302,7 +303,7 @@ const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
   negatedFormats.forEach((val, key) => {
     const left = currPos.left
     const right = currPos.right
-    const nextFormat = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, createContentFormat(key, val))
+    const nextFormat = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, createContentFormat(key, val))
     nextFormat.integrate(transaction, 0)
     if (transaction._closingFormats === null) {
       transaction._closingFormats = []
@@ -375,7 +376,7 @@ const insertFormats = (transaction, parent, currPos, formats) => {
       // save negated format (set null if currentVal undefined)
       negatedFormats.set(key, currentVal)
       const { left, right } = currPos
-      currPos.right = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, createContentFormat(key, val))
+      currPos.right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, createContentFormat(key, val))
       currPos.right.integrate(transaction, 0)
       currPos.forward()
     }
@@ -414,7 +415,7 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
     updateMarkerChanges(parent._searchMarker, currPos.index, content.getLength())
   }
-  right = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, content)
+  right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, content)
   right.integrate(transaction, 0)
   currPos.right = right
   currPos.index = index
@@ -492,7 +493,7 @@ export const deleteText = (transaction, currPos, length) => {
       if (mode === 0 || r.contentLength(item) === item.length) {
         // rendered in full
         if (length < item.length) {
-          getItemCleanStart(transaction, createID(item.id.client, item.id.clock + length))
+          getItemCleanStartRaw(transaction, item._client, item._clock + length)
         }
         length -= item.length
         item.delete(transaction)
@@ -504,16 +505,16 @@ export const deleteText = (transaction, currPos, length) => {
          * @type {Array<AttributedContent<any>>}
          */
         const contents = []
-        r.readContent(contents, item.id.client, item.id.clock, false, item.content, 0)
-        let runEnd = item.id.clock
+        r.readContent(contents, item._client, item._clock, false, item.content, 0)
+        let runEnd = item._clock
         for (let i = 0; i < contents.length && contents[i].clock === runEnd && isRenderedCountable(contents[i]); i++) {
           runEnd += contents[i].content.getLength()
         }
-        if (runEnd > item.id.clock) {
+        if (runEnd > item._clock) {
           // a leading rendered run: delete (a prefix of) it
-          const len = math.min(runEnd - item.id.clock, length)
+          const len = math.min(runEnd - item._clock, length)
           if (len < item.length) {
-            getItemCleanStart(transaction, createID(item.id.client, item.id.clock + len))
+            getItemCleanStartRaw(transaction, item._client, item._clock + len)
           }
           length -= len
           item.delete(transaction)
@@ -521,7 +522,7 @@ export const deleteText = (transaction, currPos, length) => {
           // a leading ignored part: split it off — the cursor steps over it (rendered length 0)
           const next = contents.find(isRenderedCountable)
           if (next !== undefined) {
-            getItemCleanStart(transaction, createID(item.id.client, next.clock))
+            getItemCleanStartRaw(transaction, item._client, next.clock)
           }
         }
       }
@@ -530,7 +531,7 @@ export const deleteText = (transaction, currPos, length) => {
        * @type {Array<AttributedContent<any>>}
        */
       const contents = []
-      r.readContent(contents, item.id.client, item.id.clock, true, item.content, 0)
+      r.readContent(contents, item._client, item._clock, true, item.content, 0)
       let splitClock = -1
       for (let i = 0; i < contents.length; i++) {
         const c = contents[i]
@@ -546,7 +547,7 @@ export const deleteText = (transaction, currPos, length) => {
           // that information in a meta property, but do nothing
           const pieceLen = c.content.getLength()
           const contentLen = math.min(pieceLen, length)
-          map.setIfUndefined(transaction.meta, 'attributedDeletes', createIdSet).add(item.id.client, c.clock, contentLen)
+          map.setIfUndefined(transaction.meta, 'attributedDeletes', createIdSet).add(item._client, c.clock, contentLen)
           length -= contentLen
           if (contentLen < pieceLen) {
             splitClock = c.clock + contentLen
@@ -555,13 +556,13 @@ export const deleteText = (transaction, currPos, length) => {
         }
       }
       if (splitClock >= 0) {
-        getItemCleanStart(transaction, createID(item.id.client, splitClock))
+        getItemCleanStartRaw(transaction, item._client, splitClock)
       } else {
         const lastContent = contents.length > 0 ? contents[contents.length - 1] : null
-        const nextItemClock = item.id.clock + item.length
+        const nextItemClock = item._clock + item.length
         const nextContentClock = lastContent != null ? lastContent.clock + lastContent.content.getLength() : nextItemClock
         if (nextContentClock < nextItemClock) {
-          getItemCleanStart(transaction, createID(item.id.client, nextContentClock))
+          getItemCleanStartRaw(transaction, item._client, nextContentClock)
         }
       }
     }
@@ -768,8 +769,8 @@ export const findMarker = (yarray, index) => {
     p.left !== null &&
     p.left.deleted === p.deleted &&
     p.left.content.constructor === p.content.constructor &&
-    p.left.id.client === p.id.client &&
-    p.left.id.clock + p.left.length === p.id.clock
+    p.left._client === p._client &&
+    p.left._clock + p.left.length === p._clock
   ) {
     p = p.left
     if (!p.deleted && p.countable) {
@@ -1302,7 +1303,7 @@ export class YNode extends ObservableV2 {
     // to "render all" (which would re-emit every attr as a `setAttr`, with nested values rendered
     // change-scoped, i.e. partial). A type whose own item is in the change set is a fresh insert
     // and must render in full; `transaction.changed` never lists types created in that transaction.
-    const renderAttrs = modified?.get(this) || ((modified !== null && itemsToRender !== null && !(this._item !== null && itemsToRender.hasId(this._item.lastId))) ? emptyAttrSet : null)
+    const renderAttrs = modified?.get(this) || ((modified !== null && itemsToRender !== null && !(this._item !== null && itemsToRender.has(this._item._client, this._item._clock + this._item.length - 1))) ? emptyAttrSet : null)
     const renderChildren = modified == null || !modified.has(this) || /** @type {Set<string|null>} */ (modified.get(this)).has(null)
     /**
      * @type {delta.DeltaBuilderAny}
@@ -1696,13 +1697,13 @@ export class YNode extends ObservableV2 {
           // content slicing
           if (content.constructor === ContentFormat) {
             // format markers always flow through the shared state machine
-            processContent(new AttributedContent(content, item.id.clock, item.deleted, null,
-              itemsToRender == null ? 1 : (itemsToRender.has(item.id.client, item.id.clock) ? 2 : 0)))
+            processContent(new AttributedContent(content, item._clock, item.deleted, null,
+              itemsToRender == null ? 1 : (itemsToRender.has(item._client, item._clock) ? 2 : 0)))
           } else if (item.deleted) {
             // plain deleted content is invisible; in a change render, the ranges deleted by this
             // change emit `delete` ops — position-only, the content itself is not needed
-            if (itemsToRender !== null && itemsToRender.intersects(item.id.client, item.id.clock, item.length)) {
-              const rslice = itemsToRender.slice(item.id.client, item.id.clock, item.length)
+            if (itemsToRender !== null && itemsToRender.intersects(item._client, item._clock, item.length)) {
+              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
               for (let ir = 0; ir < rslice.length; ir++) {
                 const idrange = rslice[ir]
                 if (idrange.exists) {
@@ -1733,7 +1734,7 @@ export class YNode extends ObservableV2 {
             // change render on alive plain content: inserted ranges become inserts, everything
             // else retains (position-only). `retainInserts` (attribution-heal renders) retains
             // previously inserted content while clearing its former attribution.
-            const rslice = itemsToRender.slice(item.id.client, item.id.clock, item.length)
+            const rslice = itemsToRender.slice(item._client, item._clock, item.length)
             let itemContent = rslice.length > 1 ? content.copy() : content
             for (let ir = 0; ir < rslice.length; ir++) {
               const idrange = rslice[ir]
@@ -1779,7 +1780,7 @@ export class YNode extends ObservableV2 {
           const r = /** @type {AbstractRenderer} */ (renderer) // mode 1 implies a renderer
           cs.length = 0
           if (itemsToRender != null) {
-            const rslice = itemsToRender.slice(item.id.client, item.id.clock, item.length)
+            const rslice = itemsToRender.slice(item._client, item._clock, item.length)
             // fresh content deleted by the very change being rendered gets mode 3: it renders as
             // an insert even under `retainDeletes` — the consuming state (e.g. the maintained
             // `delta` cache) has never seen it, so there is nothing to retain. Freshness is
@@ -1790,7 +1791,7 @@ export class YNode extends ObservableV2 {
             // the whole-item check is exact): the format state machine treats fresh-deleted
             // markers exactly like before this change rendered.
             const checkFresh = item.deleted && insertedItems !== null && content.constructor !== ContentFormat
-            const freshFormat = item.deleted && insertedItems !== null && content.constructor === ContentFormat && insertedItems.hasId(item.id)
+            const freshFormat = item.deleted && insertedItems !== null && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
             let itemContent = rslice.length > 1 ? content.copy() : content
             for (let ir = 0; ir < rslice.length; ir++) {
               const idrange = rslice[ir]
@@ -1799,12 +1800,12 @@ export class YNode extends ObservableV2 {
                 itemContent = itemContent.splice(idrange.len)
               }
               if (!idrange.exists || !checkFresh) {
-                r.readContent(cs, item.id.client, idrange.clock, item.deleted, c,
+                r.readContent(cs, item._client, idrange.clock, item.deleted, c,
                   idrange.exists ? (freshFormat ? 0 : 2) : 0)
               } else {
                 // an exists range may itself straddle fresh and pre-existing ids (ranges from
                 // different sources merge in `itemsToRender`) — split it against `insertedItems`
-                const fslice = insertedItems.slice(item.id.client, idrange.clock, idrange.len)
+                const fslice = insertedItems.slice(item._client, idrange.clock, idrange.len)
                 let subContent = fslice.length > 1 ? c.copy() : c
                 for (let fi = 0; fi < fslice.length; fi++) {
                   const frange = fslice[fi]
@@ -1812,7 +1813,7 @@ export class YNode extends ObservableV2 {
                   if (fi !== fslice.length - 1) {
                     subContent = subContent.splice(frange.len)
                   }
-                  r.readContent(cs, item.id.client, frange.clock, item.deleted, c, frange.exists ? 3 : 2)
+                  r.readContent(cs, item._client, frange.clock, item.deleted, c, frange.exists ? 3 : 2)
                 }
               }
             }
@@ -1825,7 +1826,7 @@ export class YNode extends ObservableV2 {
               for (let i = 0; i < cs.length; i++) { cs[i].fresh = true }
             }
           } else {
-            r.readContent(cs, item.id.client, item.id.clock, item.deleted, content, 1)
+            r.readContent(cs, item._client, item._clock, item.deleted, content, 1)
           }
           for (let i = 0; i < cs.length; i++) {
             processContent(cs[i])
@@ -2588,7 +2589,7 @@ export const typeListInsertGenericsAfter = (transaction, parent, referenceItem, 
   let jsonContent = []
   const packJsonContent = () => {
     if (jsonContent.length > 0) {
-      left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentAny(jsonContent))
+      left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, new ContentAny(jsonContent))
       left.integrate(transaction, 0)
       jsonContent = []
     }
@@ -2613,15 +2614,15 @@ export const typeListInsertGenericsAfter = (transaction, parent, referenceItem, 
           switch (c.constructor) {
             case Uint8Array:
             case ArrayBuffer:
-              left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentBinary(new Uint8Array(/** @type {Uint8Array} */ (c))))
+              left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, new ContentBinary(new Uint8Array(/** @type {Uint8Array} */ (c))))
               left.integrate(transaction, 0)
               break
             default:
               if ($doc.check(c)) {
-                left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, createContentDocFromDoc(/** @type {Doc} */ (c)))
+                left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, createContentDocFromDoc(/** @type {Doc} */ (c)))
                 left.integrate(transaction, 0)
               } else if (c instanceof YNode) {
-                left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentType(/** @type {any} */ (c)))
+                left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, new ContentType(/** @type {any} */ (c)))
                 left.integrate(transaction, 0)
               } else {
                 throw new Error('Unexpected content type in insert operation')
@@ -2672,7 +2673,7 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
       if (index <= n.length) {
         if (index < n.length) {
           // insert in-between
-          getItemCleanStart(transaction, createID(n.id.client, n.id.clock + index))
+          getItemCleanStartRaw(transaction, n._client, n._clock + index)
         }
         break
       }
@@ -2731,7 +2732,7 @@ export const typeListDelete = (transaction, parent, index, length) => {
   for (; n !== null && index > 0; n = n.right) {
     if (!n.deleted && n.countable) {
       if (index < n.length) {
-        getItemCleanStart(transaction, createID(n.id.client, n.id.clock + index))
+        getItemCleanStartRaw(transaction, n._client, n._clock + index)
       }
       index -= n.length
     }
@@ -2740,7 +2741,7 @@ export const typeListDelete = (transaction, parent, index, length) => {
   while (length > 0 && n !== null) {
     if (!n.deleted) {
       if (length < n.length) {
-        getItemCleanStart(transaction, createID(n.id.client, n.id.clock + length))
+        getItemCleanStartRaw(transaction, n._client, n._clock + length)
       }
       n.delete(transaction)
       length -= n.length
@@ -2817,7 +2818,7 @@ export const nodeMapSet = (transaction, parent, key, value) => {
         }
     }
   }
-  createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, null, parent, key, content).integrate(transaction, 0)
+  createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, null, parent, key, content).integrate(transaction, 0)
 }
 
 /**
@@ -2871,7 +2872,7 @@ export const nodeMapGetAll = (parent) => {
 const mapKeyChangeItem = (item, itemsToRender, insertedItems) => {
   if (insertedItems === null) return item // churn can't be told apart from history
   let i = /** @type {Item?} */ (item)
-  while (i !== null && !itemsToRender.intersects(i.id.client, i.id.clock, i.length) && insertedItems.hasId(i.id)) i = i.left
+  while (i !== null && !itemsToRender.intersects(i._client, i._clock, i.length) && insertedItems.has(i._client, i._clock)) i = i.left
   return i
 }
 
@@ -2944,7 +2945,7 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
          */
         const cs = []
         const r = /** @type {AbstractRenderer} */ (renderer) // mode 1 implies a renderer
-        r.readContent(cs, item.id.client, item.id.clock, item.deleted, item.content, 1)
+        r.readContent(cs, item._client, item._clock, item.deleted, item.content, 1)
         // The pieces are the item's writes in clock order (overwrites by one client merge into a
         // single item), without the ignored ones. The newest decides: it renders, or it is a
         // tombstone (`renderContent` in `toDelta` uses the same predicate).
@@ -2957,13 +2958,13 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
       // Tombstone: the key is deleted in the rendered state. A change render emits the removal if
       // this change deleted it, so consumers (the `YEvent` delta, RDT bindings, the maintained
       // `delta` cache) can apply it; a full-state render omits the key.
-      if (itemsToRender != null && itemsToRender.intersects(item.id.client, item.id.clock, item.length)) d.deleteAttr(key)
+      if (itemsToRender != null && itemsToRender.intersects(item._client, item._clock, item.length)) d.deleteAttr(key)
       return
     }
     const { deleted, attrs, content } = lrc
     const attribution = createAttributionFromAttributionItems(attrs, deleted)
     let c = array.last(content.getContent())
-    const isNewAttrItem = itemsToRender != null && itemsToRender.hasId(item.lastId) && !opts?.retainInserts
+    const isNewAttrItem = itemsToRender != null && itemsToRender.has(item._client, item._clock + item.length - 1) && !opts?.retainInserts
     if (deleted) {
       // A deleted write renders only under attribution (suggestion view / diff renderer, in a
       // full-state or an event-driven render). The attribute is still observable in the rendered
@@ -2972,7 +2973,7 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
       // never `DeleteOp`). Also re-emit when the change happened *inside* the still-rendered value
       // (`modified` contains the value type but the attr's own map item is not part of the change):
       // the deleted value has no modifyAttr path, and a full-state `setAttr` replace is idempotent.
-      if (itemsToRender == null || itemsToRender.intersects(item.id.client, item.id.clock, item.length) || (c instanceof YNode && modified != null && modified.has(c))) {
+      if (itemsToRender == null || itemsToRender.intersects(item._client, item._clock, item.length) || (c instanceof YNode && modified != null && modified.has(c))) {
         if (deep && c instanceof YNode) {
           // full-state value render: a positive `setAttr` *replaces* the attr value on the
           // consuming side, so the nested type must render as its full attributed state
@@ -2985,7 +2986,7 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
       // the attr item itself may be part of the change too (e.g. its insert-suggestion was accepted
       // along with its content): carry its attribution as the `modifyAttr` tri-state — merge when
       // present, clear (`null`) when gone, skip (`undefined`) when the item is not in the change
-      d.modifyAttr(key, c.toDelta(opts), itemsToRender != null && itemsToRender.hasId(item.lastId) ? (attribution ?? null) : undefined)
+      d.modifyAttr(key, c.toDelta(opts), itemsToRender != null && itemsToRender.has(item._client, item._clock + item.length - 1) ? (attribution ?? null) : undefined)
     } else {
       if (deep && c instanceof YNode) {
         // full-state value render, as in the deleted case above: `setAttr` replaces the value on the

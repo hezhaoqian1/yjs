@@ -11,13 +11,12 @@ import * as string from 'lib0/string'
 
 import { readIdSet, writeIdSet, createIdSet, intersectSets } from './ids.js'
 
-import { createID } from './ID.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
-import { GC } from '../structs/GC.js'
+import { GC, createGCRaw } from '../structs/GC.js'
 import {
   Item,
-  createItemRawOrigin,
+  createItemRaw,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -31,7 +30,7 @@ import {
 import {
   readItemContent
 } from '../ynode.js'
-import { Skip } from '../structs/Skip.js'
+import { Skip, createSkipRaw } from '../structs/Skip.js'
 
 export const maxV2BlocksBase = 524288
 export const maxV2BlocksPerByte = 16
@@ -204,7 +203,7 @@ function * lazyStructReaderGenerator (decoder) {
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          yield new GC(createID(client, clock), len)
+          yield createGCRaw(client, clock, len)
           clock += len
           break
         }
@@ -213,7 +212,7 @@ function * lazyStructReaderGenerator (decoder) {
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          yield new Skip(createID(client, clock), len)
+          yield createSkipRaw(client, clock, len)
           clock += len
           break
         }
@@ -256,8 +255,9 @@ function * lazyStructReaderGenerator (decoder) {
           // If parent = null and neither left nor right are defined, then we know that `parent` is child of `y`
           // and we read the next string as parentYKey.
           // It indicates how we store/retrieve parent from `y.share`
-          const struct = createItemRawOrigin(
-            createID(client, clock),
+          const struct = createItemRaw(
+            client,
+            clock,
             null, // left
             originClient,
             originClock,
@@ -388,11 +388,11 @@ export const encodeStateVectorFromUpdateV2 = (update, YEncoder = IdSetEncoderV2,
   let curr = updateDecoder.curr
   if (curr !== null) {
     let size = 0
-    let currClient = curr.id.client
-    let stopCounting = curr.id.clock !== 0 // must start at 0
+    let currClient = curr._client
+    let stopCounting = curr._clock !== 0 // must start at 0
     let currClock = 0
     for (; curr !== null; curr = updateDecoder.next()) {
-      if (currClient !== curr.id.client) {
+      if (currClient !== curr._client) {
         if (currClock !== 0) {
           size++
           // We found a new client
@@ -400,16 +400,16 @@ export const encodeStateVectorFromUpdateV2 = (update, YEncoder = IdSetEncoderV2,
           encoding.writeVarUint(encoder.restEncoder, currClient)
           encoding.writeVarUint(encoder.restEncoder, currClock)
         }
-        currClient = curr.id.client
+        currClient = curr._client
         currClock = 0
-        stopCounting = curr.id.clock !== 0
+        stopCounting = curr._clock !== 0
       }
       // we ignore skips
       if (curr.constructor === Skip) {
         stopCounting = true
       }
       if (!stopCounting) {
-        currClock = curr.id.clock + curr.length
+        currClock = curr._clock + curr.length
       }
     }
     // write what we have
@@ -449,16 +449,15 @@ export const createContentIdsFromUpdateV2 = (update, YDecoder = UpdateDecoderV2)
   let lastClock = 0
   let lastLen = 0
   for (let curr = lazyDecoder.curr; curr !== null; curr = lazyDecoder.next()) {
-    const currId = curr.id
-    if (lastClientId === currId.client && lastClock + lastLen === currId.clock) {
+    if (lastClientId === curr._client && lastClock + lastLen === curr._clock) {
       // default case: extend prev entry
       lastLen += curr.length
     } else {
       if (lastClientId >= 0) {
         inserts.add(lastClientId, lastClock, lastLen)
       }
-      lastClientId = currId.client
-      lastClock = currId.clock
+      lastClientId = curr._client
+      lastClock = curr._clock
       lastLen = curr.length
     }
   }
@@ -485,16 +484,16 @@ export const createContentIdsFromUpdate = update => createContentIdsFromUpdateV2
  */
 export const sliceStruct = (left, diff) => {
   if (left.constructor === GC) {
-    const { client, clock } = left.id
-    return new GC(createID(client, clock + diff), left.length - diff)
+    return createGCRaw(left._client, left._clock + diff, left.length - diff)
   } else if (left.constructor === Skip) {
-    const { client, clock } = left.id
-    return new Skip(createID(client, clock + diff), left.length - diff)
+    return createSkipRaw(left._client, left._clock + diff, left.length - diff)
   } else {
     const leftItem = /** @type {Item} */ (left)
-    const { client, clock } = leftItem.id
-    return createItemRawOrigin(
-      createID(client, clock + diff),
+    const client = leftItem._client
+    const clock = leftItem._clock
+    return createItemRaw(
+      client,
+      clock + diff,
       null,
       client,
       clock + diff - 1,
@@ -529,15 +528,15 @@ const flushLazyStructWriter = lazyWriter => {
  */
 export const writeStructToLazyStructWriter = (lazyWriter, struct, offset, offsetEnd) => {
   // flush curr if we start another client
-  if (lazyWriter.written > 0 && lazyWriter.currClient !== struct.id.client) {
+  if (lazyWriter.written > 0 && lazyWriter.currClient !== struct._client) {
     flushLazyStructWriter(lazyWriter)
   }
   if (lazyWriter.written === 0) {
-    lazyWriter.currClient = struct.id.client
+    lazyWriter.currClient = struct._client
     // write next client
-    lazyWriter.encoder.writeClient(struct.id.client)
+    lazyWriter.encoder.writeClient(struct._client)
     // write startClock
-    encoding.writeVarUint(lazyWriter.encoder.restEncoder, struct.id.clock + offset)
+    encoding.writeVarUint(lazyWriter.encoder.restEncoder, struct._clock + offset)
   }
   struct.write(lazyWriter.encoder, offset, offsetEnd)
   lazyWriter.written++
@@ -749,20 +748,20 @@ export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = U
   const reader = new LazyStructReader(decoder, true)
 
   while (reader.curr) {
-    const currClientId = reader.curr.id.client
-    let nextClock = reader.curr.id.clock
+    const currClientId = reader.curr._client
+    let nextClock = reader.curr._clock
     let firstWrite = false
-    while (reader.curr != null && reader.curr.id.client === currClientId) {
+    while (reader.curr != null && reader.curr._client === currClientId) {
       const curr = reader.curr
-      for (const slice of inserts.slice(currClientId, curr.id.clock, curr.length)) {
+      for (const slice of inserts.slice(currClientId, curr._clock, curr.length)) {
         if (slice.exists) {
           const skipLen = slice.clock - nextClock
           if (skipLen > 0 && firstWrite) {
             // write missing skip
-            writeStructToLazyStructWriter(lazyStructWriter, new Skip(createID(currClientId, nextClock), skipLen), 0, 0)
+            writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(currClientId, nextClock, skipLen), 0, 0)
           }
           // write sliced content
-          writeStructToLazyStructWriter(lazyStructWriter, curr, slice.clock - curr.id.clock, (curr.id.clock + curr.length) - (slice.clock + slice.len))
+          writeStructToLazyStructWriter(lazyStructWriter, curr, slice.clock - curr._clock, (curr._clock + curr.length) - (slice.clock + slice.len))
           nextClock = slice.clock + slice.len
           firstWrite = true
         }

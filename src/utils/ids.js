@@ -525,9 +525,9 @@ export const iterateStructsByIdSet = (transaction, ds, f) =>
     const ranges = idRanges.getIds()
     const structs = /** @type {Array<GC|Item>} */ (transaction.doc.store.clients.get(clientid))
     if (structs != null && structs.length > 0) {
-      const firstClock = structs[0].id.clock
+      const firstClock = structs[0]._clock
       const lastStruct = structs[structs.length - 1]
-      const nextClock = lastStruct.id.clock + lastStruct.length
+      const nextClock = lastStruct._clock + lastStruct.length
       for (let i = 0; i < ranges.length; i++) {
         const del = ranges[i]
         const start = math.max(del.clock, firstClock)
@@ -557,7 +557,7 @@ export const gcIdSet = (doc, ids, gcFilter = doc.gcFilter) =>
     // Split structs exactly at the IdSet boundaries so that only the referenced content is
     // collected - an arbitrary IdSet need not align with struct boundaries.
     iterateStructsByIdSet(tr, ids, () => {})
-    tryGc(tr, ids, item => ids.hasId(item.id) && gcFilter(item))
+    tryGc(tr, ids, item => ids.has(item._client, item._clock) && gcFilter(item))
   })
 
 /**
@@ -572,9 +572,9 @@ export const iterateStructsByIdSetWithoutSplits = (store, ds, f) =>
     const ranges = idRanges.getIds()
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(clientid))
     if (structs != null && structs.length > 0) {
-      const firstClock = structs[0].id.clock
+      const firstClock = structs[0]._clock
       const lastStruct = structs[structs.length - 1]
-      const nextClock = lastStruct.id.clock + lastStruct.length
+      const nextClock = lastStruct._clock + lastStruct.length
       for (let i = 0; i < ranges.length; i++) {
         const del = ranges[i]
         const start = math.max(del.clock, firstClock)
@@ -966,7 +966,7 @@ export const createDeleteSetFromStructStore = ss => {
     for (let i = 0; i < structs.length; i++) {
       const struct = structs[i]
       if (struct.deleted) {
-        const clock = struct.id.clock
+        const clock = struct._clock
         let len = struct.length
         if (i + 1 < structs.length) {
           for (let next = structs[i + 1]; i + 1 < structs.length && next.deleted; next = structs[++i + 1]) {
@@ -996,7 +996,7 @@ export const _createInsertSliceFromStructs = (structs, filterDeleted) => {
   for (let i = 0; i < structs.length; i++) {
     const struct = structs[i]
     if (!(filterDeleted && struct.deleted)) {
-      const clock = struct.id.clock
+      const clock = struct._clock
       let len = struct.length
       if (i + 1 < structs.length) {
         // eslint-disable-next-line
@@ -1157,22 +1157,22 @@ export const applyDeleteSet = (ds, transaction, store) => {
          */
         let struct = structs[index]
         // split the first item if necessary
-        if (!struct.deleted && struct.id.clock < clock && struct.isItem) {
+        if (!struct.deleted && struct._clock < clock && struct.isItem) {
           // increment index, we now want to use the next struct
-          structs.splice(++index, 0, /** @type {Item} */ (struct).split(transaction, clock - struct.id.clock))
+          structs.splice(++index, 0, /** @type {Item} */ (struct).split(transaction, clock - struct._clock))
         }
         while (index < structs.length) {
           struct = structs[index++]
-          if (struct.id.clock < clockEnd) {
+          if (struct._clock < clockEnd) {
             if (!struct.deleted) {
               if (struct.isItem) {
-                if (clockEnd < struct.id.clock + struct.length) {
-                  structs.splice(index, 0, /** @type {Item} */ (struct).split(transaction, clockEnd - struct.id.clock))
+                if (clockEnd < struct._clock + struct.length) {
+                  structs.splice(index, 0, /** @type {Item} */ (struct).split(transaction, clockEnd - struct._clock))
                 }
                 struct.delete(transaction)
               } else { // is a Skip - add range to unappliedDS
-                const c = math.max(struct.id.clock, clock)
-                unappliedDS.add(client, c, math.min(struct.id.clock + struct.length, clockEnd) - c)
+                const c = math.max(struct._clock, clock)
+                unappliedDS.add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
               }
             }
           } else {

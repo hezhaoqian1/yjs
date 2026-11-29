@@ -358,9 +358,9 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         // @todo: it makes more sense to transform mergeStructs to a DS, sort it, and merge from right to left
         //        but at the moment DS does not handle duplicates
         for (let j = mergeStructs.length - 1; j >= 0; j--) {
-          const { client, clock } = mergeStructs[j].id
-          const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
-          const replacedStructPos = findIndexSS(structs, clock)
+          const mergeStruct = mergeStructs[j]
+          const structs = /** @type {Array<GC|Item>} */ (store.clients.get(mergeStruct._client))
+          const replacedStructPos = findIndexSS(structs, mergeStruct._clock)
           if (replacedStructPos + 1 < structs.length) {
             if (tryToMergeWithLefts(structs, replacedStructPos + 1) > 1) {
               continue // no need to perform next check, both are already merged
