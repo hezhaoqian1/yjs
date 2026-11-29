@@ -118,3 +118,20 @@ Records all architectural, prioritization, and engineering decisions from human 
   3. **Audit Round 4 / 4b / 4c / 4d Closure (`1fb17e1`, `dc5d393`, `79bb83e`)**: Resolved all 5 P1 collaborative rich-text undo edge cases in `refreshRemoteDeletedClosers` / `recordRemoteDeletedClosers` with `BUG-COLLAB-02` `J9`–`J17` coverage (`68/69` reproducers green; only deferred `BUG-RT-2`). `StrictReadOnlyAuditor` (`987b5318`) issued **`AUDIT VERDICT: CLEAN`** across the entire `0b42741..79bb83e` wave.
   4. **Rule Adopted**: Always inspect `bug-reproducers.js --report` `Summary:` counts explicitly (since `--report` exits 0); never preallocate `StructStore.clients` with `new Array(N)` (creates V8 `HOLEY_ELEMENTS` and breaks `structs.length` during `integrateStructs`).
 - **Next Priority Track**: Cold-load retained heap and transient allocations are at their practical floor. Empirical full-doc timing (`112.8p`) shows the next largest user-perceptible CPU + memory bottleneck is **`src/utils/updates.js`** (`mergeUpdates`/`mergeUpdatesV2`, `diffUpdate`/`diffUpdateV2`, `convertUpdateFormatV1ToV2`/`V2ToV1`: `26.8–46.9 ms` & `5.4–10.1 MB/iter`), plus server/sync compaction across `K = 500..2,000` incremental updates. Profile `updates.js` first and execute strictly one verified atomic optimization per round.
+
+## D-022 (2026-11-30 07:02 +08:00) — `UPDATES-01..04`, `PERF-SEARCHMARKER`, `HEAP-10..11` Physical Retained-Heap Floor Reached, Audit R5–R7 CLEAN (115 Commits)
+- **Outcome**:
+  1. **Audit Rounds 5, 6, 6b, 6c, 7 Closure (`9f6af1f`, `55fab57`, `c5eadcd`, `78353da`, `42f46e1`)**: Closed all P0/P1 findings across `StructStore.add`/`StructBTree.add` split-Skip overlap, `DiffRenderer.collectSuggestedChanges`/`rejectChanges` live/baseline format sync & multi-hop `.redone` delete pairing, `UndoManager` same-`StackItem` opener barrier, and `cleanupTransactions` $O(N^2)$ `mergeStructs` splice storm. `StrictReadOnlyAuditor` (`987b5318`) issued **`AUDIT VERDICT: CLEAN`** through `42bdc12`.
+  2. **`updates.js` & `ynode.js` Algorithmic + Codec Wave (`UPDATES-01..04`, `PERF-SEARCHMARKER`)**:
+     - `bd636ca`: K-way min-heap `mergeUpdates`/`mergeUpdatesV2` ($O(K^2) \to O(K \log K)$).
+     - `7d53bf0`: Single-pass two-pointer `BlockSet.exclude` ($O(N^2) \to O(N)$).
+     - `179fe59`: Removed obsolete `findMarker` walk-left loop (`YArray.push` in `transact` **97×**, `YArray<Y.Node>` / formatted `YText` **~20×**).
+     - `d97b1d3`: Replaced `LazyStructReader` generator with explicit state machine (**-20% to -46%** across all 12 codec ops).
+     - `d5508b9`: Zero-`Item` metadata fast scan for `encodeStateVectorFromUpdate` & `createContentIdsFromUpdate` (**4.9×–5.4×** faster vs baseline).
+  3. **Physical Retained-Heap Floor & V1 Decode Alloc Wave (`HEAP-10` `2cc06d9`, `HEAP-11` `42bdc12`)**:
+     - Inlining `ContentString` as raw `string` in `Item._content` (`HEAP-10`, single monomorphic 13-slot `128.00 B/Item` hidden class via `_warmItemMap`) cut retained heap by **`-1.15 / -1.16 MB`** down to **`10.98 / 11.15 MB`** (**`-36.2% / -38.1%`** vs original `17.22 / 18.02 MB`), reaching the true V8 64-bit physical floor without breaking public APIs.
+     - `UpdateDecoderV1` zero-alloc JSON primitive/ASCII fast path + 64-slot direct-mapped ASCII key cache (`HEAP-11`) pushed `v1.coldLoadAlloc` below 20 MB (**`19.98 MB`**, `-65.3%` vs v2 baseline) and `v1.coldLoadCpuMs` to **`219 ms`** (`-39.2%`).
+- **Next Priority Track**:
+  1. Close the **V2 cold-load gap vs V1** (`265 ms` / `21.80 MB` vs `219 ms` / `19.98 MB`) in `UpdateDecoderV2` / V2 string & JSON decoding.
+  2. Eliminate post-`HEAP-10` transient `ContentString` allocations in `UndoManager.js` & `Renderer.js` linked-list walks (Audit R7 P2 finding).
+  3. Optimize remaining `updates.js` (`diffUpdate`, `convertUpdateFormatV1ToV2`/`V2ToV1`, `LazyStructWriter`) and `UpdateEncoder.js` hot paths, keeping commits tight (2–3 files each).
