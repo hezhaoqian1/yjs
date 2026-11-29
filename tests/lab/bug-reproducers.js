@@ -15225,6 +15225,73 @@ export const REPRODUCERS = [
         doc1.destroy()
       }
     }
+  },
+  {
+    id: 'BUG-UPDATES-01-MERGE-QUADRATIC',
+    targetPr: 'UPDATES-01',
+    title: 'mergeUpdates/mergeUpdatesV2 suffer O(K^2) quadratic collapse on reverse, shuffled, and overlapping updates',
+    run: () => {
+      const K = 5000
+      const d = new Y.Doc()
+      d.clientID = 1
+      const t = d.get('t')
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const fwdV1 = []
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const fwdV2 = []
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const overlapV1 = []
+      d.on('update', u => fwdV1.push(u))
+      d.on('updateV2', u => fwdV2.push(u))
+      for (let i = 0; i < K; i++) {
+        t.insert(t.length, 'ab')
+        overlapV1.push(i > 0 ? Y.mergeUpdates([fwdV1[i - 1], fwdV1[i]]) : fwdV1[0])
+      }
+      const revV1 = fwdV1.slice().reverse()
+      const revV2 = fwdV2.slice().reverse()
+      // Deterministic Fisher-Yates shuffle of fwdV1
+      const shufV1 = fwdV1.slice()
+      let s = 20261130
+      for (let i = shufV1.length - 1; i > 0; i--) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+        const j = s % (i + 1)
+        const tmp = shufV1[i]
+        shufV1[i] = shufV1[j]
+        shufV1[j] = tmp
+      }
+
+      const refV1 = Y.mergeUpdates(fwdV1)
+      const refV2 = Y.mergeUpdatesV2(fwdV2)
+
+      const tRev1 = performance.now()
+      const gotRevV1 = Y.mergeUpdates(revV1)
+      const dtRev1 = performance.now() - tRev1
+
+      const tShuf1 = performance.now()
+      const gotShufV1 = Y.mergeUpdates(shufV1)
+      const dtShuf1 = performance.now() - tShuf1
+
+      const tOv1 = performance.now()
+      const gotOvV1 = Y.mergeUpdates(overlapV1)
+      const dtOv1 = performance.now() - tOv1
+
+      const tRev2 = performance.now()
+      const gotRevV2 = Y.mergeUpdatesV2(revV2)
+      const dtRev2 = performance.now() - tRev2
+
+      const eqBytes = (/** @type {Uint8Array} */ a, /** @type {Uint8Array} */ b) =>
+        a.length === b.length && a.every((v, i) => v === b[i])
+
+      assertInvariant(eqBytes(gotRevV1, refV1), 'BUG-UPDATES-01: revV1 merged bytes diverged from fwdV1')
+      assertInvariant(eqBytes(gotShufV1, refV1), 'BUG-UPDATES-01: shufV1 merged bytes diverged from fwdV1')
+      assertInvariant(eqBytes(gotOvV1, refV1), 'BUG-UPDATES-01: overlapV1 merged bytes diverged from fwdV1')
+      assertInvariant(eqBytes(gotRevV2, refV2), 'BUG-UPDATES-01: revV2 merged bytes diverged from fwdV2')
+      assertInvariant(
+        dtRev1 < 60 && dtShuf1 < 60 && dtOv1 < 80 && dtRev2 < 80,
+        `BUG-UPDATES-01: O(K^2) compaction regression (K=${K}): revV1=${dtRev1.toFixed(1)}ms, shufV1=${dtShuf1.toFixed(1)}ms, overlapV1=${dtOv1.toFixed(1)}ms, revV2=${dtRev2.toFixed(1)}ms`
+      )
+      d.destroy()
+    }
   }
 ]
 

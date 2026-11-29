@@ -253,6 +253,217 @@ class BlockRange {
   }
 }
 
+/**
+ * Merge two sorted, Skip-trimmed block arrays for a single client, retaining existing blocks
+ * from `localRanges` and filling gaps from `newRanges` (exact `BlockSet#insertInto` semantics).
+ *
+ * @param {number} clientid
+ * @param {Array<GC|Item|Skip>} localRanges
+ * @param {Array<GC|Item|Skip>} newRanges
+ * @return {Array<GC|Item|Skip>}
+ */
+const mergeTwoBlockRanges = (clientid, localRanges, newRanges) => {
+  if (localRanges.length === 0) return newRanges
+  if (newRanges.length === 0) return localRanges
+  const localIsLeft = localRanges[0]._clock < newRanges[0]._clock
+  const leftRanges = localIsLeft ? localRanges : newRanges
+  const rightRanges = localIsLeft ? newRanges : localRanges
+  const lastBlockLeft = array.last(leftRanges)
+  const firstBlockRight = rightRanges[0]
+  const gapSize = firstBlockRight._clock - lastBlockLeft._clock - lastBlockLeft.length
+  if (gapSize >= 0) {
+    // Disjoint fast path: append rightRanges onto leftRanges
+    if (gapSize > 0) {
+      leftRanges.push(createSkipRaw(clientid, lastBlockLeft._clock + lastBlockLeft.length, gapSize))
+    }
+    for (let i = 0; i < rightRanges.length; i++) {
+      leftRanges.push(rightRanges[i])
+    }
+    return leftRanges
+  }
+  // Overlapping path: retain localRanges and fill gaps from newRanges
+  /**
+   * @type {Array<GC|Item|Skip>}
+   */
+  const result = []
+  // everything before `clock` is already handled
+  let clock = leftRanges[0]._clock
+  let ni = 0
+  /**
+   * @type {Item|GC|Skip|undefined}
+   */
+  let nblock = newRanges[0]
+  const localLen = localRanges.length
+  for (let li = 0; li <= localLen; li++) {
+    const lblock = localRanges[li]
+    if (lblock !== undefined) {
+      if (lblock.constructor === Skip) continue
+      if (lblock._clock === clock) {
+        // default case: no gap
+        result.push(lblock)
+        clock += lblock.length
+        continue
+      }
+    }
+    // Fill the gap between `clock` and the next local block (`end`) using the new blocks.
+    // After the last local block, we add all remaining new blocks.
+    const end = lblock === undefined ? number.MAX_SAFE_INTEGER : lblock._clock
+    while (clock < end && nblock !== undefined) {
+      const nclock = nblock._clock
+      if (nclock >= end) break
+      const nend = nclock + nblock.length
+      if (nend <= clock || nblock.constructor === Skip) {
+        nblock = newRanges[++ni]
+        continue
+      }
+      if (nclock < clock) {
+        nblock = sliceStruct(nblock, clock - nclock)
+      } else if (nclock > clock) {
+        if (result.length > 0) {
+          result.push(createSkipRaw(clientid, clock, nclock - clock))
+        }
+        clock = nclock
+      }
+      result.push(nblock)
+      if (nend > end) {
+        // only the beginning fits into the gap, the rest might fit into another gap
+        const rest = sliceStruct(nblock, end - clock)
+        nblock.length = end - clock
+        nblock = rest
+        clock = end
+      } else {
+        clock = nend
+        nblock = newRanges[++ni]
+      }
+    }
+    if (lblock === undefined) break
+    if (clock < end && result.length > 0) {
+      result.push(createSkipRaw(clientid, clock, end - clock))
+    }
+    result.push(lblock)
+    clock = end + lblock.length
+  }
+  return result
+}
+
+/**
+ * Concatenate sorted pairwise-disjoint block runs for `clientid` in a single O(N) pass,
+ * inserting `Skip` structs across positive clock gaps.
+ *
+ * @param {number} clientid
+ * @param {Array<Array<GC|Item|Skip>>} sortedRuns
+ * @return {Array<GC|Item|Skip>}
+ */
+const concatDisjointRuns = (clientid, sortedRuns) => {
+  const out = sortedRuns[0]
+  let prevLast = out[out.length - 1]
+  let prevEnd = prevLast._clock + prevLast.length
+  for (let k = 1; k < sortedRuns.length; k++) {
+    const run = sortedRuns[k]
+    const gap = run[0]._clock - prevEnd
+    if (gap > 0) {
+      out.push(createSkipRaw(clientid, prevEnd, gap))
+    }
+    for (let i = 0; i < run.length; i++) {
+      out.push(run[i])
+    }
+    prevLast = run[run.length - 1]
+    prevEnd = prevLast._clock + prevLast.length
+  }
+  return out
+}
+
+/**
+ * Merge `M` ordered block runs for a single client (`runs[0]` has highest precedence, matching
+ * sequential `BlockSet#insertInto`) in O(N) for forward/reverse disjoint runs, O(N + M log M)
+ * for shuffled disjoint runs, and O(N log M) via balanced pairwise reduction for overlapping runs.
+ *
+ * @param {number} clientid
+ * @param {Array<Array<GC|Item|Skip>>} runs
+ * @return {Array<GC|Item|Skip>}
+ */
+const mergeBlockRangeRuns = (clientid, runs) => {
+  const m = runs.length
+  if (m === 0) return []
+  if (m === 1) return runs[0]
+  if (m === 2) return mergeTwoBlockRanges(clientid, runs[0], runs[1])
+
+  // Check O(M) forward-disjoint and reverse-disjoint fast paths
+  let fwdDisjoint = true
+  let revDisjoint = true
+  for (let k = 1; k < m; k++) {
+    const prev = runs[k - 1]
+    const curr = runs[k]
+    const prevLast = prev[prev.length - 1]
+    if (fwdDisjoint && prevLast._clock + prevLast.length > curr[0]._clock) {
+      fwdDisjoint = false
+    }
+    const currLast = curr[curr.length - 1]
+    if (revDisjoint && currLast._clock + currLast.length > prev[0]._clock) {
+      revDisjoint = false
+    }
+    if (!fwdDisjoint && !revDisjoint) break
+  }
+  if (fwdDisjoint) {
+    return concatDisjointRuns(clientid, runs)
+  }
+  if (revDisjoint) {
+    const reversed = runs.slice().reverse()
+    return concatDisjointRuns(clientid, reversed)
+  }
+
+  // Check O(M log M) arbitrary-order disjoint fast path
+  const sorted = runs.slice().sort((a, b) => a[0]._clock - b[0]._clock)
+  let anyDisjoint = true
+  for (let k = 1; k < m; k++) {
+    const prev = sorted[k - 1]
+    const prevLast = prev[prev.length - 1]
+    if (prevLast._clock + prevLast.length > sorted[k][0]._clock) {
+      anyDisjoint = false
+      break
+    }
+  }
+  if (anyDisjoint) {
+    return concatDisjointRuns(clientid, sorted)
+  }
+
+  // General overlapping case: balanced pairwise reduction (strictly associative, O(N log M))
+  let cur = runs
+  while (cur.length > 1) {
+    /** @type {Array<Array<GC|Item|Skip>>} */
+    const next = []
+    for (let i = 0; i < cur.length; i += 2) {
+      if (i + 1 < cur.length) {
+        const merged = mergeTwoBlockRanges(clientid, cur[i], cur[i + 1])
+        if (merged.length > 0) {
+          next.push(merged)
+        }
+      } else {
+        next.push(cur[i])
+      }
+    }
+    cur = next
+  }
+  return cur.length > 0 ? cur[0] : []
+}
+
+/**
+ * Build a merged `BlockSet` from per-client ordered block runs (`runs[0]` has highest precedence).
+ *
+ * @param {Map<number, Array<Array<GC|Item|Skip>>>} runsByClient
+ * @return {BlockSet}
+ */
+export const createBlockSetFromRuns = runsByClient => {
+  const merged = new BlockSet()
+  runsByClient.forEach((runs, clientid) => {
+    const refs = mergeBlockRangeRuns(clientid, runs)
+    if (refs.length > 0) {
+      merged.clients.set(clientid, new BlockRange(refs))
+    }
+  })
+  return merged
+}
+
 export class BlockSet {
   constructor () {
     /**
@@ -337,91 +548,11 @@ export class BlockSet {
       if (ranges == null || ranges.refs.length === 0) {
         this.clients.set(clientid, newranges)
       } else {
-        const localIsLeft = ranges.refs[0]._clock < newranges.refs[0]._clock
-        const leftRanges = (localIsLeft ? ranges : newranges).refs
-        const rightRanges = (localIsLeft ? newranges : ranges).refs
-        const lastBlockLeft = array.last(leftRanges)
-        const firstBlockRight = rightRanges[0]
-        const gapSize = firstBlockRight._clock - lastBlockLeft._clock - lastBlockLeft.length
-        if (gapSize >= 0) {
-          // we can do a simple efficient merge
-          if (gapSize > 0) {
-            leftRanges.push(createSkipRaw(clientid, lastBlockLeft._clock + lastBlockLeft.length, gapSize))
-          }
-          for (let i = 0; i < rightRanges.length; i++) {
-            leftRanges.push(rightRanges[i])
-          }
-          ranges.refs = leftRanges
+        const merged = mergeTwoBlockRanges(clientid, ranges.refs, newranges.refs)
+        if (merged.length === 0) {
+          this.clients.delete(clientid)
         } else {
-          // requires more computation because we need to filter duplicates
-          const localRanges = ranges.refs
-          const newRanges = newranges.refs
-          /**
-           * @type {Array<GC|Item|Skip>}
-           */
-          const result = []
-          // everything before `clock` is already handled
-          let clock = leftRanges[0]._clock
-          let ni = 0
-          /**
-           * @type {Item|GC|Skip|undefined}
-           */
-          let nblock = newRanges[0]
-          const localLen = localRanges.length
-          for (let li = 0; li <= localLen; li++) {
-            const lblock = localRanges[li]
-            if (lblock !== undefined) {
-              if (lblock.constructor === Skip) continue
-              if (lblock._clock === clock) {
-                // default case: no gap
-                result.push(lblock)
-                clock += lblock.length
-                continue
-              }
-            }
-            // Fill the gap between `clock` and the next local block (`end`) using the new blocks.
-            // After the last local block, we add all remaining new blocks.
-            const end = lblock === undefined ? number.MAX_SAFE_INTEGER : lblock._clock
-            while (clock < end && nblock !== undefined) {
-              const nclock = nblock._clock
-              if (nclock >= end) break
-              const nend = nclock + nblock.length
-              if (nend <= clock || nblock.constructor === Skip) {
-                nblock = newRanges[++ni]
-                continue
-              }
-              if (nclock < clock) {
-                nblock = sliceStruct(nblock, clock - nclock)
-              } else if (nclock > clock) {
-                if (result.length > 0) {
-                  result.push(createSkipRaw(clientid, clock, nclock - clock))
-                }
-                clock = nclock
-              }
-              result.push(nblock)
-              if (nend > end) {
-                // only the beginning fits into the gap, the rest might fit into another gap
-                const rest = sliceStruct(nblock, end - clock)
-                nblock.length = end - clock
-                nblock = rest
-                clock = end
-              } else {
-                clock = nend
-                nblock = newRanges[++ni]
-              }
-            }
-            if (lblock === undefined) break
-            if (clock < end && result.length > 0) {
-              result.push(createSkipRaw(clientid, clock, end - clock))
-            }
-            result.push(lblock)
-            clock = end + lblock.length
-          }
-          if (result.length === 0) {
-            this.clients.delete(clientid)
-          } else {
-            ranges.refs = result
-          }
+          ranges.refs = merged
         }
       }
     })

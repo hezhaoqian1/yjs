@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
+import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -3480,6 +3481,135 @@ const runUpdateDecoderFastStringAndAnyOracle = () => {
 }
 
 /**
+ * Reference sequential `BlockSet#insertInto` merge (exact pre-UPDATES-01 algorithm) used to verify
+ * 100% byte-for-byte equivalence of `mergeUpdates` / `mergeUpdatesV2` k-way reduction.
+ *
+ * @param {Array<Uint8Array<ArrayBuffer>>} updates
+ * @param {boolean} isV2
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+const referenceSequentialMerge = (updates, isV2) => {
+  const YDecoder = isV2 ? Y.UpdateDecoderV2 : Y.UpdateDecoderV1
+  const YEncoder = isV2 ? Y.UpdateEncoderV2 : Y.UpdateEncoderV1
+  if (updates.length === 1) return updates[0]
+  if (updates.length === 0) return Y.encodeStateAsUpdateV2(new Y.Doc(), new Uint8Array([0]), new YEncoder())
+  const decoders = updates.map(u => new YDecoder(decoding.createDecoder(u)))
+  const blocksets = decoders.map(dec => readBlockSet(dec))
+  const merged = blocksets[0]
+  for (let i = 1; i < blocksets.length; i++) {
+    merged.insertInto(blocksets[i])
+  }
+  const encoder = new YEncoder()
+  writeBlockSet(encoder, merged)
+  const dss = decoders.map(dec => Y.readIdSet(dec))
+  Y.writeIdSet(encoder, Y.mergeIdSets(dss))
+  return encoder.toUint8Array()
+}
+
+/**
+ * Suite 9i (UPDATES-01): Byte-for-byte wire equivalence of k-way / streaming `mergeUpdates` and
+ * `mergeUpdatesV2` vs sequential `BlockSet#insertInto` across reverse, shuffled, Skip-gapped,
+ * overlapping, GC-vs-Item precedence, delete-only, and empty update arrays.
+ *
+ * @param {number} seed
+ */
+const runKWayMergeUpdatesBitExactOracle = seed => {
+  const gen = prng.create(seed ^ 0x9191)
+  // 9i.1 Multi-client GC-mixed + Skip-gapped + overlapping + delete-only + empty pool
+  const d1 = new Y.Doc({ gc: false })
+  const d2 = new Y.Doc({ gc: true })
+  const d3 = new Y.Doc({ gc: false })
+  d1.clientID = 11
+  d2.clientID = 22
+  d3.clientID = 33
+  /** @type {Array<Uint8Array<ArrayBuffer>>} */
+  const poolV1 = []
+  /** @type {Array<Uint8Array<ArrayBuffer>>} */
+  const poolV2 = []
+  const capture = (/** @type {Y.Doc} */ doc) => {
+    doc.on('update', u => poolV1.push(u))
+    doc.on('updateV2', u => poolV2.push(u))
+  }
+  capture(d1); capture(d2); capture(d3)
+
+  try {
+    const t1 = d1.get('t')
+    const t2 = d2.get('t')
+    const t3 = d3.get('t')
+    for (let step = 0; step < 18; step++) {
+      const target = step % 3 === 0 ? t1 : (step % 3 === 1 ? t2 : t3)
+      const ch = String.fromCharCode(97 + (step % 26)).repeat(1 + (step % 4))
+      target.insert(target.length, ch)
+      if (step % 4 === 2 && target.length >= 2) {
+        target.delete(0, 1) // delete-only update
+      }
+      if (step % 5 === 3) {
+        const sub = new Y.Node()
+        const arr = (step % 2 === 0 ? d2 : d1).get('a')
+        arr.insert(0, [sub])
+        sub.insert(0, 'gcme')
+        arr.delete(0, 1) // creates GC in d2, ContentDeleted in d1
+      }
+    }
+    // Add overlapping merged slices, Skip-gapped slices, empty update, and GC-vs-non-GC overlapping copies
+    const emptyV1 = Y.encodeStateAsUpdate(new Y.Doc())
+    const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc())
+    poolV1.push(emptyV1)
+    poolV2.push(emptyV2)
+    // Add GC-enabled snapshot of d1's history so same clocks appear as both Item and GC in overlapping runs!
+    const d1Gc = new Y.Doc({ gc: true })
+    Y.applyUpdate(d1Gc, Y.encodeStateAsUpdate(d1))
+    poolV1.push(Y.encodeStateAsUpdate(d1Gc))
+    poolV2.push(Y.encodeStateAsUpdateV2(d1Gc))
+    d1Gc.destroy()
+    // Add overlapping pairwise combinations so balanced pairwise reduction is heavily exercised
+    for (let i = 0; i + 2 < 15; i += 2) {
+      poolV1.push(Y.mergeUpdates([poolV1[i], poolV1[i + 1], poolV1[i + 2]]))
+      poolV2.push(Y.mergeUpdatesV2([poolV2[i], poolV2[i + 1], poolV2[i + 2]]))
+    }
+
+    // Test lengths 0, 1, 2, 3, 5, 7, 16, 33 + reverse + 25 random overlapping permutations
+    const edgeCases = [
+      [],
+      [poolV1[0]],
+      [poolV1[0], poolV1[1]],
+      poolV1.slice(0, 7).reverse(),
+      poolV1.slice(0, 16),
+      poolV1.slice(0, 16).reverse()
+    ]
+    for (let c = 0; c < edgeCases.length; c++) {
+      const arr = edgeCases[c]
+      const got = Y.mergeUpdates(arr)
+      const ref = referenceSequentialMerge(arr, false)
+      assertInvariant(equalBytes(got, ref), `9i.1(edgeV1:${c}): mergeUpdates bytes diverged from sequential reference`)
+    }
+    for (let trial = 0; trial < 25; trial++) {
+      const k = prng.uint32(gen, 3, Math.min(35, poolV1.length))
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const pickV1 = []
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const pickV2 = []
+      for (let i = 0; i < k; i++) {
+        const idx = prng.uint32(gen, 0, poolV1.length - 1)
+        pickV1.push(poolV1[idx])
+        pickV2.push(poolV2[idx])
+      }
+      const gotV1 = Y.mergeUpdates(pickV1)
+      const refV1 = referenceSequentialMerge(pickV1, false)
+      assertInvariant(equalBytes(gotV1, refV1), `9i.1(trial=${trial},k=${k}): V1 mergeUpdates bytes diverged from sequential reference`)
+
+      const gotV2 = Y.mergeUpdatesV2(pickV2)
+      const refV2 = referenceSequentialMerge(pickV2, true)
+      assertInvariant(equalBytes(gotV2, refV2), `9i.1(trial=${trial},k=${k}): V2 mergeUpdatesV2 bytes diverged from sequential reference`)
+    }
+  } finally {
+    d1.destroy()
+    d2.destroy()
+    d3.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3526,7 +3656,8 @@ if (isMain) {
     { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() },
     { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() },
     { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() },
-    { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() }
+    { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() },
+    { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

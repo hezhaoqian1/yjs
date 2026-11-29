@@ -30,7 +30,7 @@ import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1 } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
-import { readBlockSet, writeBlockSet } from './BlockSet.js'
+import { createBlockSetFromRuns, readBlockSet, writeBlockSet } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
@@ -744,21 +744,34 @@ export const readStateVector = decoder => {
  * @return {Uint8Array<ArrayBuffer>}
  */
 export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
-  if (updates.length === 1) {
+  const n = updates.length
+  if (n === 1) {
     return updates[0]
-  } else if (updates.length === 0) {
+  } else if (n === 0) {
     return encodeStateAsUpdateV2(new Doc(), new Uint8Array([0]), new YEncoder())
   }
-  const updateDecoders = updates.map(update => new YDecoder(decoding.createDecoder(update)))
-  const blocksets = updateDecoders.map(dec => readBlockSet(dec))
-
-  const mergedBlockset = blocksets[0]
-  for (let i = 1; i < blocksets.length; i++) {
-    mergedBlockset.insertInto(blocksets[i])
+  /** @type {Map<number, Array<Array<GC | Item | Skip>>>} */
+  const runsByClient = new Map()
+  /** @type {Array<import('./ids.js').IdSet>} */
+  const dss = new Array(n)
+  // Stream each update decoder one by one so large multi-update merges never pin all K decoders simultaneously.
+  for (let i = 0; i < n; i++) {
+    const dec = new YDecoder(decoding.createDecoder(updates[i]))
+    const bs = readBlockSet(dec)
+    bs.clients.forEach((range, client) => {
+      if (range.refs.length === 0) return
+      const runs = runsByClient.get(client)
+      if (runs === undefined) {
+        runsByClient.set(client, [range.refs])
+      } else {
+        runs.push(range.refs)
+      }
+    })
+    dss[i] = readIdSet(dec)
   }
+  const mergedBlockset = createBlockSetFromRuns(runsByClient)
   const updateEncoder = new YEncoder()
   writeBlockSet(updateEncoder, mergedBlockset)
-  const dss = updateDecoders.map(decoder => readIdSet(decoder))
   const ds = mergeIdSets(dss)
   writeIdSet(updateEncoder, ds)
   return updateEncoder.toUint8Array()
