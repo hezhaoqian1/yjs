@@ -150,6 +150,14 @@ export class Transaction {
      */
     this._closingFormats = null
     /**
+     * Newly integrated `YNode` instances whose `ContentType` was integrated during this
+     * transaction, allowing `addChangedTypeToTransaction` to check membership in O(1)
+     * without sorting `insertSet`.
+     *
+     * @type {Set<YNode> | null}
+     */
+    this._insertedTypes = null
+    /**
      * Whether an incoming remote update integrated or deferred a non-Skip struct with
      * `doc.clientID` during this transaction (accurately detecting real clientID collisions
      * even when `applyUpdate` is nested inside a local transaction with local edits).

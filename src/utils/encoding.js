@@ -155,17 +155,23 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
    */
   let missingSV = null
   /**
+   * @type {{ i: number, refs: Array<GC | Item | Skip> } | null}
+   */
+  let depTarget = null
+  let depIdx = -1
+  /**
    * Look up a non-Skip struct covering `id` inside `clientsStructRefs`.
+   * Records owning target and index in `depTarget` / `depIdx` on hit.
    *
    * @param {ID} id
    * @return {Item | GC | null}
    */
   const findStructInUpdate = id => {
-    const depTarget = clientsStructRefs.clients.get(id.client)
-    if (depTarget === undefined) {
+    const target = clientsStructRefs.clients.get(id.client)
+    if (target === undefined) {
       return null
     }
-    const depRefs = depTarget.refs
+    const depRefs = target.refs
     const len = depRefs.length
     if (len === 0) {
       return null
@@ -175,37 +181,127 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
     if (clock < depRefs[0].id.clock || clock >= last.id.clock + last.length) {
       return null
     }
-    const dep = depRefs[findIndexSS(depRefs, clock)]
+    const idx = findIndexSS(depRefs, clock)
+    const dep = depRefs[idx]
     if (dep.constructor === Skip) {
       return null
     }
+    depTarget = target
+    depIdx = idx
     return /** @type {Item | GC} */ (dep)
   }
 
   // caching the state (high-water clock per client) because it is used very often
   const state = new Map()
 
+  let allowSoftCatchup = true
+  /**
+   * Active one-shot sequential catch-up goals. For every valid Lamport history,
+   * `E_causal ∪ E_seq` is a strict DAG, so integrating earlier unread structs of a
+   * dependent client before jumping to `dep` eliminates `Skip`-splice storms entirely.
+   * If a crafted non-Lamport update introduces an `inStack` cycle through soft edges,
+   * `abortSoftCatchup` unwinds to the base hard dependency and switches permanently
+   * to pure hard-edge causal DFS.
+   *
+   * @type {Array<{ stackDepth: number, target: { i: number, refs: Array<GC | Item | Skip> }, targetIdx: number }>}
+   */
+  const softFrames = []
+
+  /**
+   * @return {Item | GC}
+   */
+  const abortSoftCatchup = () => {
+    allowSoftCatchup = false
+    const baseDepth = softFrames[0].stackDepth
+    softFrames.length = 0
+    const inStackSet = /** @type {Set<Item | GC>} */ (inStack)
+    while (stack.length > baseDepth) {
+      inStackSet.delete(/** @type {Item | GC} */ (stack.pop()))
+    }
+    const next = /** @type {Item | GC} */ (stack.pop())
+    inStackSet.delete(next)
+    return next
+  }
+
   /**
    * Advance main loop to the next unprocessed non-Skip struct, or return `null` if done.
+   * Does not increment `curStructsTarget.i` past the returned struct; `advanceIfAtHead`
+   * advances `i` strictly after integration or deferral so soft-catchup aborts never skip
+   * an unwound struct.
    *
    * @return {Item | GC | null}
    */
   const nextMainStruct = () => {
     while (curStructsTarget !== null) {
       while (curStructsTarget.i < curStructsTarget.refs.length) {
-        const candidate = curStructsTarget.refs[curStructsTarget.i++]
-        if (candidate.constructor === Skip) {
+        const candidate = curStructsTarget.refs[curStructsTarget.i]
+        if (
+          candidate.constructor === Skip ||
+          (integratedOutOfOrder !== null && integratedOutOfOrder.has(/** @type {Item | GC} */ (candidate))) ||
+          (deferred !== null && deferred.has(/** @type {Item | GC} */ (candidate)))
+        ) {
+          curStructsTarget.i++
           continue
         }
-        const s = /** @type {Item | GC} */ (candidate)
-        if ((integratedOutOfOrder !== null && integratedOutOfOrder.has(s)) || (deferred !== null && deferred.has(s))) {
-          continue
-        }
-        return s
+        return /** @type {Item | GC} */ (candidate)
       }
       curStructsTarget = getNextStructTarget()
     }
     return null
+  }
+
+  /**
+   * @return {Item | GC | null}
+   */
+  const popNext = () => {
+    while (softFrames.length > 0 && softFrames[softFrames.length - 1].stackDepth === stack.length) {
+      const sf = softFrames[softFrames.length - 1]
+      const target = sf.target
+      while (target.i < sf.targetIdx) {
+        const cand = target.refs[target.i]
+        if (
+          cand.constructor === Skip ||
+          (integratedOutOfOrder !== null && integratedOutOfOrder.has(/** @type {Item | GC} */ (cand))) ||
+          (deferred !== null && deferred.has(/** @type {Item | GC} */ (cand)))
+        ) {
+          target.i++
+          continue
+        }
+        if (inStack !== null && inStack.has(/** @type {Item | GC} */ (cand))) {
+          return abortSoftCatchup()
+        }
+        return /** @type {Item | GC} */ (cand)
+      }
+      softFrames.pop()
+    }
+    if (stack.length > 0) {
+      const next = /** @type {Item | GC} */ (stack.pop())
+      if (inStack !== null) {
+        inStack.delete(next)
+      }
+      return next
+    }
+    return nextMainStruct()
+  }
+
+  /**
+   * Advance the owning client cursor if `struct` is at its current head `i`.
+   *
+   * @param {Item | GC} struct
+   * @param {number} client
+   * @return {boolean}
+   */
+  const advanceIfAtHead = (struct, client) => {
+    const t = stack.length === 0 && softFrames.length === 0
+      ? curStructsTarget
+      : (softFrames.length > 0 && softFrames[softFrames.length - 1].stackDepth === stack.length
+          ? softFrames[softFrames.length - 1].target
+          : clientsStructRefs.clients.get(client))
+    if (t !== null && t !== undefined && t.i < t.refs.length && t.refs[t.i] === struct) {
+      t.i++
+      return true
+    }
+    return false
   }
 
   /**
@@ -221,11 +317,10 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         dep === null ||
         dep === stackHead ||
         (missing.client === stackHead.id.client && missing.clock >= stackHead.id.clock) ||
-        (inStack !== null && inStack.has(dep)) ||
         (deferred !== null && deferred.has(dep))
       ) {
-        // Externally missing, covered by a Skip, cyclic, or blocked on an already-deferred dep.
-        // Record `missing.clock` even for deferred/cyclic deps so a later GC override wakes retry.
+        // Externally missing, covered by a Skip, same-client future/self, or blocked on an
+        // already-deferred dep — provably un-integrable under any topological order.
         if (missingSV === null) {
           missingSV = new Map()
         }
@@ -237,6 +332,27 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
           deferred = new Set()
         }
         deferred.add(stackHead)
+        advanceIfAtHead(stackHead, stackHead.id.client)
+      } else if (inStack !== null && inStack.has(dep)) {
+        if (softFrames.length > 0) {
+          // Cycle involves a soft sequential edge (non-Lamport update): unwind soft catch-up
+          // cleanly to the base hard dep and continue in pure hard-edge causal DFS mode.
+          stackHead = abortSoftCatchup()
+          continue
+        }
+        // True hard-edge causal cycle.
+        if (missingSV === null) {
+          missingSV = new Map()
+        }
+        const mclock = missingSV.get(missing.client)
+        if (mclock == null || mclock > missing.clock) {
+          missingSV.set(missing.client, missing.clock)
+        }
+        if (deferred === null) {
+          deferred = new Set()
+        }
+        deferred.add(stackHead)
+        advanceIfAtHead(stackHead, stackHead.id.client)
       } else {
         // Resolve intra-update dependency first, then re-evaluate `stackHead` (which may have
         // additional missing dependencies: origin, rightOrigin, parent).
@@ -245,7 +361,15 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
         }
         stack.push(stackHead)
         inStack.add(stackHead)
-        stackHead = dep
+        const dt = /** @type {{ i: number, refs: Array<GC | Item | Skip> } | null} */ (depTarget)
+        if (allowSoftCatchup && dt !== null && depIdx > dt.i) {
+          stack.push(dep)
+          inStack.add(dep)
+          softFrames.push({ stackDepth: stack.length, target: dt, targetIdx: depIdx })
+          stackHead = popNext()
+        } else {
+          stackHead = dep
+        }
         continue
       }
     } else {
@@ -262,22 +386,14 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
       if (integratedClients !== null) {
         integratedClients.add(client)
       }
-      if (stack.length > 0) {
+      if (!advanceIfAtHead(stackHead, client)) {
         if (integratedOutOfOrder === null) {
           integratedOutOfOrder = new Set()
         }
         integratedOutOfOrder.add(stackHead)
       }
     }
-    // iterate to next stackHead
-    if (stack.length > 0) {
-      stackHead = /** @type {Item | GC} */ (stack.pop())
-      if (inStack !== null) {
-        inStack.delete(stackHead)
-      }
-    } else {
-      stackHead = nextMainStruct()
-    }
+    stackHead = popNext()
   }
   if (deferred !== null && deferred.size > 0 && missingSV !== null) {
     /**

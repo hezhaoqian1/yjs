@@ -132,16 +132,26 @@ export class IdRanges {
       return
     }
     const last = this._ids[this._ids.length - 1]
-    if (last != null && last.clock + last.len === clock) {
+    if (last == null) {
+      this._ids.push(new IdRange(clock, length))
+      this.sorted = length > 0
+      this._lastIsUsed = false
+    } else if (last.clock + last.len === clock) {
       if (this._lastIsUsed) {
         this._ids[this._ids.length - 1] = new IdRange(last.clock, last.len + length)
         this._lastIsUsed = false
       } else {
         this._ids[this._ids.length - 1].len += length
       }
+      if (length <= 0) {
+        this.sorted = false
+      }
     } else {
-      this.sorted = false
+      if (!(this.sorted && last.clock + last.len < clock && length > 0)) {
+        this.sorted = false
+      }
       this._ids.push(new IdRange(clock, length))
+      this._lastIsUsed = false
     }
   }
 
@@ -425,7 +435,9 @@ export class IdSet {
     if (idRanges) {
       idRanges.add(clock, len)
     } else {
-      this.clients.set(client, new IdRanges([new IdRange(clock, len)]))
+      const ranges = new IdRanges([new IdRange(clock, len)])
+      ranges.sorted = len > 0
+      this.clients.set(client, ranges)
     }
   }
 

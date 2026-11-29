@@ -227,8 +227,7 @@ export const nextID = transaction => {
  * @param {string|null} parentSub
  */
 export const addChangedTypeToTransaction = (transaction, type, parentSub) => {
-  const item = type._item
-  if (item === null || !transaction.insertSet.hasId(item.id)) {
+  if (type._item === null || transaction._insertedTypes === null || !transaction._insertedTypes.has(type)) {
     map.setIfUndefined(transaction.changed, type, set.create).add(parentSub)
   }
 }

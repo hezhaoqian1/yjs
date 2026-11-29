@@ -1751,6 +1751,10 @@ export class ContentType {
    * @param {Item} item
    */
   integrate (transaction, item) {
+    if (transaction._insertedTypes === null) {
+      transaction._insertedTypes = new Set()
+    }
+    transaction._insertedTypes.add(this.type)
     this.type._integrate(transaction.doc, item)
   }
 

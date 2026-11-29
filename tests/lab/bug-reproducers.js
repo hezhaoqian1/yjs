@@ -11500,6 +11500,477 @@ export const REPRODUCERS = [
       runPartG()
       runPartH()
     }
+  },
+  {
+    id: 'BUG-AUDIT-08A-COLDLOAD-SKIP-SPLICE',
+    title: 'integrateStructs cold-load Skip-splice storm, soft catch-up edge cases, IdRanges.add sorted, and _insertedTypes',
+    targetPr: 'AUDIT-08a',
+    run: () => {
+      /**
+       * Helper: encode an array of `{ client, structs }` entries into a V2 update.
+       *
+       * @param {Array<{ client: number, structs: Array<Y.Item | Y.GC | Y.Skip> }>} entries
+       * @return {Uint8Array<ArrayBuffer>}
+       */
+      const encodeClientsV2 = entries => {
+        const enc = new Y.UpdateEncoderV2()
+        encoding.writeVarUint(enc.restEncoder, entries.length)
+        for (let e = 0; e < entries.length; e++) {
+          const { client, structs } = entries[e]
+          encoding.writeVarUint(enc.restEncoder, structs.length)
+          enc.writeClient(client)
+          encoding.writeVarUint(enc.restEncoder, structs[0].id.clock)
+          for (let i = 0; i < structs.length; i++) {
+            structs[i].write(enc, 0, 0)
+          }
+        }
+        encoding.writeVarUint(enc.restEncoder, 0) // empty deleteSet
+        return enc.toUint8Array()
+      }
+
+      // Part A: Pattern A (~50B V2 reverse cross-client deps, N=15,000) + realistic 2-client cold load
+      // must integrate with ZERO Skip allocations / ZERO Skip-splices and complete fast.
+      {
+        const N = 15000
+        const enc = new Y.UpdateEncoderV2()
+        encoding.writeVarUint(enc.restEncoder, 2) // 2 clients: 2 and 1
+        // Client 2: N ContentDeleted(1) items referencing 1:(N-1), 1:(N-2), ..., 1:0
+        encoding.writeVarUint(enc.restEncoder, N)
+        enc.writeClient(2)
+        encoding.writeVarUint(enc.restEncoder, 0)
+        for (let i = 0; i < N; i++) {
+          enc.writeInfo(1 | 0x80) // ContentDeleted with origin
+          enc.writeLeftID(Y.createID(1, N - 1 - i))
+          enc.writeLen(1)
+        }
+        // Client 1: N independent GC(1) structs at clocks 0..N-1 (~55B total V2 payload!)
+        encoding.writeVarUint(enc.restEncoder, N)
+        enc.writeClient(1)
+        encoding.writeVarUint(enc.restEncoder, 0)
+        for (let i = 0; i < N; i++) {
+          enc.writeInfo(0) // GC
+          enc.writeLen(1)
+        }
+        encoding.writeVarUint(enc.restEncoder, 0)
+        const u2 = enc.toUint8Array()
+
+        const doc = new Y.Doc({ gc: false })
+        try {
+          let skipAdds = 0
+          const origAdd = doc.store.add.bind(doc.store)
+          /** @param {any} s */
+          doc.store.add = s => {
+            if (s.ref === 10) skipAdds++
+            return origAdd(s)
+          }
+          const t0 = performance.now()
+          Y.applyUpdateV2(doc, u2)
+          const elapsed = performance.now() - t0
+          assertInvariant(
+            skipAdds === 0,
+            `BUG-AUDIT-08A(A1:patternA): expected 0 Skip allocations via soft catch-up, got ${skipAdds} (${elapsed.toFixed(1)}ms)`
+          )
+          assertInvariant(
+            elapsed < 500,
+            `BUG-AUDIT-08A(A1:patternA): expected <500ms for N=${N}, got ${elapsed.toFixed(1)}ms`
+          )
+          assertInvariant(
+            doc.store.skips.isEmpty() && doc.store.pendingStructs === null,
+            'BUG-AUDIT-08A(A1:patternA): expected empty skips & no pendingStructs'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-08A:A1' })
+        } finally {
+          doc.destroy()
+        }
+
+        // A2: Realistic 2-client cold load where high clientID references late clocks of low clientID
+        const srcA = new Y.Doc({ gc: false })
+        srcA.clientID = 10
+        const srcB = new Y.Doc({ gc: false })
+        srcB.clientID = 20
+        try {
+          const mapA = srcA.get('m')
+          for (let i = 0; i < 400; i++) {
+            mapA.setAttr(`k${i}`, i)
+          }
+          Y.applyUpdate(srcB, Y.encodeStateAsUpdate(srcA))
+          // High client 20 overwrites late keys in reverse order -> depends on 10:399, 10:398, ...
+          const mapB = srcB.get('m')
+          for (let i = 399; i >= 200; i--) {
+            mapB.setAttr(`k${i}`, i + 1000)
+          }
+          const fullUpdate = Y.encodeStateAsUpdateV2(srcB)
+          const cold = new Y.Doc({ gc: false })
+          try {
+            let skipAdds = 0
+            const origAdd = cold.store.add.bind(cold.store)
+            /** @param {any} s */
+            cold.store.add = s => {
+              if (s.ref === 10) skipAdds++
+              return origAdd(s)
+            }
+            Y.applyUpdateV2(cold, fullUpdate)
+            assertInvariant(
+              skipAdds === 0,
+              `BUG-AUDIT-08A(A2:realisticColdLoad): expected 0 Skip allocations, got ${skipAdds}`
+            )
+            assertInvariant(
+              equalBytes(Y.encodeStateAsUpdate(cold), Y.encodeStateAsUpdate(srcB)),
+              'BUG-AUDIT-08A(A2:realisticColdLoad): state diverged from source doc'
+            )
+            verifyDocInvariants(cold, { expectNoPending: true, label: 'BUG-AUDIT-08A:A2' })
+          } finally {
+            cold.destroy()
+          }
+        } finally {
+          srcA.destroy()
+          srcB.destroy()
+        }
+      }
+
+      // Part B: Soft catch-up correctness edge cases (partial update, hard cycle, soft cycles)
+      // B1: Partial update where L:10 depends on externally missing X:0, while H:0 depends on L:25
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i <= 25; i++) {
+          if (i === 10) {
+            lStructs.push(new Y.Item(Y.createID(1, 10), null, Y.createID(99, 0), null, null, null, null, new Y.ContentString('M')))
+          } else {
+            lStructs.push(new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a')))
+          }
+        }
+        const hStructs = [
+          new Y.Item(Y.createID(2, 0), null, Y.createID(1, 25), null, null, null, null, new Y.ContentString('H'))
+        ]
+        const uPartial = encodeClientsV2([
+          { client: 2, structs: hStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const uMissing = encodeClientsV2([
+          { client: 99, structs: [new Y.Item(Y.createID(99, 0), null, null, null, null, 't', null, new Y.ContentString('X'))] }
+        ])
+
+        const doc = new Y.Doc({ gc: false })
+        const ref = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, uPartial)
+          const skipIds = doc.store.skips.clients.get(1)?.getIds() || []
+          assertInvariant(
+            skipIds.length === 1 && skipIds[0].clock === 10 && skipIds[0].len === 1,
+            `BUG-AUDIT-08A(B1:partial): expected exact Skip [10,1), got ${JSON.stringify(skipIds)}`
+          )
+          assertInvariant(
+            doc.store.getClock(2) === 1 && doc.store.getClock(1) === 26 && doc.store.pendingStructs !== null && doc.store.pendingStructs.missing.get(99) === 0,
+            'BUG-AUDIT-08A(B1:partial): expected H:0 and L:0..9,11..25 integrated and only L:10 pending on 99:0'
+          )
+          // Now deliver X:0 -> must drain pendingStructs and match reference doc applied in causal order
+          Y.applyUpdateV2(doc, uMissing)
+          Y.applyUpdateV2(ref, uMissing)
+          Y.applyUpdateV2(ref, uPartial)
+          assertInvariant(
+            doc.store.pendingStructs === null && doc.store.skips.isEmpty(),
+            'BUG-AUDIT-08A(B1:resolved): expected pendingStructs=null & skips empty'
+          )
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(doc), Y.encodeStateAsUpdate(ref)),
+            'BUG-AUDIT-08A(B1:converge): doc diverged from causal reference'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-08A:B1' })
+        } finally {
+          doc.destroy()
+          ref.destroy()
+        }
+      }
+
+      // B2: Hard causal cycle H:0 -> L:5 -> H:0 with L:0..4 independent
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i < 5; i++) {
+          lStructs.push(new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a')))
+        }
+        lStructs.push(new Y.Item(Y.createID(1, 5), null, Y.createID(2, 0), null, null, null, null, new Y.ContentString('C')))
+        const hStructs = [
+          new Y.Item(Y.createID(2, 0), null, Y.createID(1, 5), null, null, null, null, new Y.ContentString('D'))
+        ]
+        const uHardCycle = encodeClientsV2([
+          { client: 2, structs: hStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const doc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, uHardCycle)
+          assertInvariant(
+            doc.store.getClock(1) === 5 && doc.store.getClock(2) === 0,
+            `BUG-AUDIT-08A(B2:hardCycle): expected L:0..4 integrated and L:5/H:0 deferred, got clocks L=${doc.store.getClock(1)}, H=${doc.store.getClock(2)}`
+          )
+          assertInvariant(
+            doc.store.pendingStructs !== null &&
+            doc.store.pendingStructs.missing.get(1) === 5 &&
+            doc.store.pendingStructs.missing.get(2) === 0,
+            `BUG-AUDIT-08A(B2:hardCycle): expected missingSV {1:5, 2:0}, got ${JSON.stringify(Array.from(doc.store.pendingStructs?.missing.entries() || []))}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: false, label: 'BUG-AUDIT-08A:B2' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // B3: Soft cycle L:2 -> H:0 while H:0 -> L:5 (acyclic in hard edges) -> ZERO deferrals!
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i <= 5; i++) {
+          if (i === 2) {
+            lStructs.push(new Y.Item(Y.createID(1, 2), null, Y.createID(2, 0), null, null, null, null, new Y.ContentString('S')))
+          } else {
+            lStructs.push(new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a')))
+          }
+        }
+        const hStructs = [
+          new Y.Item(Y.createID(2, 0), null, Y.createID(1, 5), null, null, null, null, new Y.ContentString('H'))
+        ]
+        const uSoftCycle = encodeClientsV2([
+          { client: 2, structs: hStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const doc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, uSoftCycle)
+          assertInvariant(
+            doc.store.pendingStructs === null && doc.store.skips.isEmpty(),
+            'BUG-AUDIT-08A(B3:softCycle): expected 0 deferrals & empty skips'
+          )
+          assertInvariant(
+            doc.store.getClock(1) === 6 && doc.store.getClock(2) === 1 && doc.get('t').toString().length === 7,
+            `BUG-AUDIT-08A(B3:softCycle): expected all 7 structs integrated, got len=${doc.get('t').toString().length}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-08A:B3' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // B4: Nested 3-client soft cycle (H:0 -> L:5, L:2 -> M:5, M:2 -> L:4; hits inStack.has(cand) in popNext) -> ZERO deferrals!
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i <= 5; i++) {
+          lStructs.push(
+            i === 2
+              ? new Y.Item(Y.createID(1, 2), null, Y.createID(2, 5), null, null, null, null, new Y.ContentString('L'))
+              : new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a'))
+          )
+        }
+        /** @type {Array<Y.Item>} */
+        const mStructs = []
+        for (let i = 0; i <= 5; i++) {
+          mStructs.push(
+            i === 2
+              ? new Y.Item(Y.createID(2, 2), null, Y.createID(1, 4), null, null, null, null, new Y.ContentString('M'))
+              : new Y.Item(Y.createID(2, i), null, null, null, null, 't', null, new Y.ContentString('b'))
+          )
+        }
+        const hStructs = [
+          new Y.Item(Y.createID(3, 0), null, Y.createID(1, 5), null, null, null, null, new Y.ContentString('H'))
+        ]
+        const u3 = encodeClientsV2([
+          { client: 3, structs: hStructs },
+          { client: 2, structs: mStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const doc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, u3)
+          assertInvariant(
+            doc.store.pendingStructs === null && doc.store.skips.isEmpty(),
+            'BUG-AUDIT-08A(B4:3clientSoftCycle): expected 0 deferrals & empty skips'
+          )
+          assertInvariant(
+            doc.store.getClock(1) === 6 && doc.store.getClock(2) === 6 && doc.store.getClock(3) === 1,
+            'BUG-AUDIT-08A(B4:3clientSoftCycle): expected all structs integrated'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-08A:B4' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // B5: Same-client soft cycle H:0 -> L:5 -> H:2 (H:1 independent) -> ZERO deferrals!
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i <= 5; i++) {
+          lStructs.push(
+            i === 5
+              ? new Y.Item(Y.createID(1, 5), null, Y.createID(2, 2), null, null, null, null, new Y.ContentString('L'))
+              : new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a'))
+          )
+        }
+        const hStructs = [
+          new Y.Item(Y.createID(2, 0), null, Y.createID(1, 5), null, null, null, null, new Y.ContentString('H')),
+          new Y.Item(Y.createID(2, 1), null, null, null, null, 't', null, new Y.ContentString('i')),
+          new Y.Item(Y.createID(2, 2), null, null, null, null, 't', null, new Y.ContentString('j'))
+        ]
+        const uSameClient = encodeClientsV2([
+          { client: 2, structs: hStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const doc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, uSameClient)
+          assertInvariant(
+            doc.store.pendingStructs === null && doc.store.skips.isEmpty(),
+            'BUG-AUDIT-08A(B5:sameClientSoftCycle): expected 0 deferrals & empty skips'
+          )
+          assertInvariant(
+            doc.store.getClock(1) === 6 && doc.store.getClock(2) === 3 && doc.get('t').toString().length === 9,
+            'BUG-AUDIT-08A(B5:sameClientSoftCycle): expected all 9 structs integrated'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-08A:B5' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // B6: Nested true hard cycle (L:2 <-> M:5) encountered inside soft catch-up frame (H:0 -> L:5)
+      // must unwind soft catch-up cleanly, integrate H:0 + L:0,1,3,4,5 + M:0..4, and defer ONLY L:2 & M:5.
+      {
+        /** @type {Array<Y.Item>} */
+        const lStructs = []
+        for (let i = 0; i <= 5; i++) {
+          lStructs.push(
+            i === 2
+              ? new Y.Item(Y.createID(1, 2), null, Y.createID(2, 5), null, null, null, null, new Y.ContentString('C'))
+              : new Y.Item(Y.createID(1, i), null, null, null, null, 't', null, new Y.ContentString('a'))
+          )
+        }
+        /** @type {Array<Y.Item>} */
+        const mStructs = []
+        for (let i = 0; i <= 5; i++) {
+          mStructs.push(
+            i === 5
+              ? new Y.Item(Y.createID(2, 5), null, Y.createID(1, 2), null, null, null, null, new Y.ContentString('D'))
+              : new Y.Item(Y.createID(2, i), null, null, null, null, 't', null, new Y.ContentString('b'))
+          )
+        }
+        const hStructs = [
+          new Y.Item(Y.createID(3, 0), null, Y.createID(1, 5), null, null, null, null, new Y.ContentString('H'))
+        ]
+        const uNestedHard = encodeClientsV2([
+          { client: 3, structs: hStructs },
+          { client: 2, structs: mStructs },
+          { client: 1, structs: lStructs }
+        ])
+        const doc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdateV2(doc, uNestedHard)
+          assertInvariant(
+            doc.store.getClock(3) === 1 && doc.store.getClock(1) === 6 && doc.store.getClock(2) === 5,
+            `BUG-AUDIT-08A(B6:nestedHardCycle): unexpected clocks H=${doc.store.getClock(3)}, L=${doc.store.getClock(1)}, M=${doc.store.getClock(2)}`
+          )
+          const skipIds = doc.store.skips.clients.get(1)?.getIds() || []
+          assertInvariant(
+            skipIds.length === 1 && skipIds[0].clock === 2 && skipIds[0].len === 1,
+            `BUG-AUDIT-08A(B6:nestedHardCycle): expected exact Skip [2,1) on L, got ${JSON.stringify(skipIds)}`
+          )
+          assertInvariant(
+            doc.store.pendingStructs !== null &&
+            doc.store.pendingStructs.missing.get(1) === 2 &&
+            doc.store.pendingStructs.missing.get(2) === 5,
+            `BUG-AUDIT-08A(B6:nestedHardCycle): expected missingSV {1:2, 2:5}, got ${JSON.stringify(Array.from(doc.store.pendingStructs?.missing.entries() || []))}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: false, label: 'BUG-AUDIT-08A:B6' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part C: Ascending disjoint IdSet.add / IdRanges.add preserves sorted === true
+      {
+        const s = Y.createIdSet()
+        for (let i = 0; i < 100; i++) {
+          s.add(1, i * 2, 1)
+        }
+        const ranges = s.clients.get(1)
+        assertInvariant(
+          ranges !== undefined && ranges.sorted === true,
+          `BUG-AUDIT-08A(C1:ascendingDisjoint): expected ranges.sorted === true before getIds(), got ${String(ranges?.sorted)}`
+        )
+        if (ranges === undefined) throw new Error('unreachable')
+        assertInvariant(
+          ranges.getIds().length === 100,
+          `BUG-AUDIT-08A(C1:ascendingDisjoint): expected 100 ranges, got ${ranges.getIds().length}`
+        )
+        // Out-of-order add must clear sorted and merge properly on getIds()
+        s.add(1, 1, 1)
+        assertInvariant(
+          ranges.sorted === false,
+          'BUG-AUDIT-08A(C2:outOfOrder): expected sorted=false after out-of-order add'
+        )
+        const merged = ranges.getIds()
+        assertInvariant(
+          merged.length === 99 && merged[0].clock === 0 && merged[0].len === 3,
+          `BUG-AUDIT-08A(C2:outOfOrder): expected merged [0,3), got ${JSON.stringify(merged.slice(0, 2))}`
+        )
+        // Zero-length add on IdRanges directly must not leak a 0-len entry in getIds()
+        ranges.add(1000, 0)
+        const afterZero = ranges.getIds()
+        assertInvariant(
+          afterZero.every(r => r.len > 0),
+          'BUG-AUDIT-08A(C3:zeroLen): 0-len range leaked into getIds()'
+        )
+      }
+
+      // Part D: Transaction._insertedTypes parity with local _prelim flush & remote nested YNode
+      {
+        const doc1 = new Y.Doc({ gc: false })
+        const doc2 = new Y.Doc({ gc: false })
+        try {
+          const root1 = doc1.get('root')
+          let root1Events = 0
+          let child1Events = 0
+          root1.observe(() => { root1Events++ })
+
+          const child = new Y.Node('box')
+          child.insert(0, 'prelim')
+          child.setAttr('k', 1)
+          child.observe(() => { child1Events++ })
+
+          // Local insert with _prelim flush: child must NOT fire observe in the insert tx
+          root1.insert(0, [child])
+          assertInvariant(
+            root1Events === 1 && child1Events === 0,
+            `BUG-AUDIT-08A(D1:localPrelim): expected rootEvents=1, childEvents=0, got root=${root1Events}, child=${child1Events}`
+          )
+          // Subsequent mutation on already-integrated child MUST fire observe
+          child.setAttr('k', 2)
+          assertInvariant(
+            child1Events === 1,
+            `BUG-AUDIT-08A(D2:postInsertMutate): expected childEvents=1, got ${child1Events}`
+          )
+
+          // Remote update inserting nested YNode + its children in same tx: only root in transaction.changed
+          const root2 = doc2.get('root')
+          /** @type {Array<Y.Node<any>>} */
+          const changedTypes = []
+          doc2.on('afterTransaction', tr => {
+            tr.changed.forEach((_, t) => changedTypes.push(t))
+          })
+          Y.applyUpdate(doc2, Y.encodeStateAsUpdate(doc1))
+          assertInvariant(
+            changedTypes.length === 1 && changedTypes[0] === root2,
+            `BUG-AUDIT-08A(D3:remoteNested): expected only root2 in transaction.changed, got count=${changedTypes.length}`
+          )
+          verifyDocInvariants(doc1, { expectNoPending: true, label: 'BUG-AUDIT-08A:D:doc1' })
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-AUDIT-08A:D:doc2' })
+        } finally {
+          doc1.destroy()
+          doc2.destroy()
+        }
+      }
+    }
   }
 ]
 
