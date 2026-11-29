@@ -1,43 +1,47 @@
-# Yjs Hardening Lab — Hourly Brief (43 Commits, 39 Pushed + #40–#43 Local Pending GitHub Auth | 43/44 Bugs Green | Cold-Load Peak `46/36.5 -> 20.7/28.6 MB`, V1/V2 Retained `17.2/18.0 -> 15.95/16.06 MB`)
+# Yjs Hardening Lab — Milestone Brief (90 Commits | 66/67 Reproducers Green | `ID` & `ContentDeleted` Eliminated | V1/V2 Retained `15.96/16.07 -> 12.20/12.30 MB`, Encode `-54%/-56%`, Cold-Load CPU `-44%/-46%`)
 
-- **Updated**: 2026-11-28 23:59 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`43` commits, HEAD `af6c38d`; `github` at `4b28c49` — #40–#43 push awaiting GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process, workers ≤ 2) | `D-015` (15-min silent heartbeat + ephemeral subagents) | `D-018`/`D-019` (hold `Item`/`ID`; atomic one-issue-per-commit fixes for red-team audit & `prevDoc` concurrent-insert boundaries)
+- **Updated**: 2026-11-29 21:20 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`90` commits, HEAD `e08cda1`; `github` at `4b28c49` — 51 local commits pending GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020` (V8 heap-snapshot memory wave `HEAP-01..06`, empirical rejection of `HEAP-04` `WeakMap` on `map-50k`, 3 rounds of read-only red-team audits closed)
 
-## 1. Commits Merged (`73a4709`..`af6c38d`, Total 43)
+## 1. Memory Wave (`HEAP-01..06`) & Red-Team Audit Rounds 1–3 Summary (`50ba3e1..e08cda1`)
 
-37. **`73a4709`** — `fix(item)`: **Bug #42 (`BUG-CONTENTTYPE-SEARCHMARKER-GC`)** — clear `_searchMarker` in `ContentType.delete`/`gc`.
-38. **`f51ba9a`** — `perf(format)`: **Bounded primitive `ContentFormat` flyweight** (`20,794 -> 2,861` objs `-86.2%`, V1 `(string)` `-410 KB`, `cleanupFormattingGap` `Map<string, Item>`, `createObfuscator` fresh copy, Suite 5).
-39. **`4b28c49`** — `fix(decoder)`: **V1/V2 `UpdateDecoder` `Uint8Array` non-pinning** (`buffer.copyUint8Array` in `UpdateDecoderV2.readBuf` & `_readSafeAny` case `116` + Suite 6: `~86 KB -> 16 B`, `-99.98%`).
-40. **`bdf5b65`** *(local pending push)* — `perf(store)`: **`StructStore` single-pass compaction (`mergeStructsFrom`) + bulk-GC & cold-load array shrink-to-fit** (`(array)` `-190~250 KB`, V1 retained `15.96 MB`, V2 retained `16.39 MB`, Suite 7).
-41. **`cbab239`** *(local pending push)* — `fix(renderer)`: **Bug #43 (`BUG-DIFFRENDERER-CONTENT-ALIAS`)** — always copy `prevItem.content` in `getItemContent`, guard rehydration on `splicedItem.content instanceof ContentDeleted`, integrate rehydrated `ContentType` (`_integrate`), leaving `DiffRenderer.readContent` untouched (`42/43` bug reproducers PASS, `DiffReviewer` `APPROVE`).
-42. **`cd780ed`** *(local pending push)* — `fix(decoder)`: **V2 `UpdateDecoderV2.readString()` `SlicedString` non-pinning (`AUDIT-05`)** — lazy `PACKED_SMI_ELEMENTS` `13..64` pool + fixed `1024`-slot chunk (`chunk.slice(0, len)`), Suite 8 (UTF-16 + `readContentJSON` + off-heap `External*String` & on-heap `SeqTwoByteString` non-pinning): V2 `(sliced string)` `7,977 -> 0`, V2 retained `16.39 -> 16.05 MB` (`-10.93%` vs baseline), V2 cold-load CPU `-39.85%`, Suite 8b leak `external +6.14 MB -> 0 B` / `heapUsed +3.36 MB -> +351 KB` (`DiffReviewer` `APPROVE`).
-43. **`af6c38d`** *(local pending push)* — `fix(renderer)`: **Bug #44 (`AUDIT-01` / `BUG-DIFFRENDERER-REJECT-SUBTREE`)** — iterative `cloneTypeSubtree` + `processDeletedItemForReject` + `collectDeletedSubtree` + monotonic `highWater` `collectGcInsertsForPrevDoc` + iterative `collectSubtree` (preserves deleted `ContentType` subtrees & concurrent `prevDoc` inserts under `gc:false/true`, prevents overwritten attr loss & post-insert+delete draft resurrection, eliminates `prevDoc.store.skips` gaps & attribution leaks in `rejectChanges`/`acceptChanges`; `43/44` reproducers PASS, 15/15 sub-cases, `DiffReviewer` `APPROVE`).
+| Commit | Scope | Impact / Verdict |
+| :--- | :--- | :--- |
+| **`889b0cf` / `bebc191`** | Audit R1 P1 map redone deletes + `iterateStructsWithoutSplits` slice length | Closed 100% of Audit Round 1 findings |
+| **`50ba3e1`** (`HEAP-01`) | `Item.redone` → `BIT5`-gated `WeakMap` + Suite 9a | `Item` `112 → 104 B`, retained `-3.25%` (`0` entries without undo) |
+| **`f982fe8` / `737bd63` / `4692138`** (`HEAP-02a/b/c`) | Inline `Item.origin`/`rightOrigin` (`BIT8`/`BIT7` + `Tagged` warmup) + raw codec helpers + Suite 9b | `-42,782` `ID`s, retained `-6.9%`, encode/load CPU halved |
+| **`9dccfac` / `c133f7e`** | Audit R2 P1 pre-tx live openers + P2 `0x3fffffff` 31-bit Smi client canon ceiling | Closed 100% of Audit Round 2 findings |
+| **`e27c1ea` / `8bd3a50` / `2c2d721` / `5b7b314`** (`HEAP-03a/b1/b2/c`) | Inline `_client`/`_clock` on `AbstractStruct`/`Item`/`GC`/`Skip` + all internal hot paths + Suite 9c + `heap-profile` zero-ID check | **`ID` count `111,615 → 0`**, retained `-20.1%` (`12.75 / 12.86 MB`) |
+| *`HEAP-04` (Rejected)* | Tested `Item.parentSub` → `BIT6`-gated `WeakMap` | **Empirically rejected**: saved `-0.52 MB` on rich-text, but regressed `map-50k` cold-load `+141%` (`38.2 → 91.9 ms`) and heap `+1.80 MB` (`13.25 → 15.05 MB`) |
+| **`4074fc4`** (`HEAP-05`) | Exact-sized arrays in `readContentAny`/`readContentJSON` (`[x]` / `[x,y]` / `new Array(<=256)` + `>256` OOM guard) + Suite 9d | Rich-text `-330 KB`; **`map-50k` cold-load `17.28 → 11.17 MB` (`-6.11 MB / -35.4%`) & `-22.4%` faster** |
+| **`0b42741`** (`HEAP-06`) | Small-length `ContentDeleted(1..64)` flyweight singletons + CoW replacement + runtime write-guard + dev-only freeze + Suite 9e | **`ContentDeleted` delta `7,169 → 0`**, retained `-220 KB`; caught & fixed V8 frozen-Map deopt (`406 → 313 ms`) |
+| **`e08cda1`** (Audit R3 P1) | `recordRemoteDeletedClosers` + `refreshRemoteDeletedClosers` (`sawLiveLocalOpener` guard) + `BUG-COLLAB-02` `J3`–`J8` | Closed 100% of Audit Round 3 findings (all 7 memory commits verified CLEAN) |
 
-## 2. Cold-Load Memory Progression — From `46 MB` Baseline to `cd780ed` (`112.8p` / `68,833` structs)
+## 2. Quiet `perf-gate.js` v2 Scorecard (`e08cda1` vs v2 Baseline `a7844be` & Original Baseline)
 
-| Metric | Original Baseline | After #38 (`f51ba9a`) | After #40 (`bdf5b65`) | After #42 (`cd780ed`) | Total Delta vs Baseline |
-|---|---:|---:|---:|---:|---:|
-| **`longdoc-bench` V1 `heapDelta` (un-GC'd)** | **`~46 MB`** | `21.83 MB` | **`20.69 MB`** | **`~20.7 MB`** | **`~-55%`** |
-| **V1 Cold-Load Peak Heap (`perf-gate` med-5)** | **`36.47 MB`** | `28.42 MB` | `28.50 MB` | **`29.05 MB`** | **`-20.35%` (`-7.42 MB`)** |
-| **V2 Cold-Load Peak Heap (`perf-gate` med-5)** | **`30.48 MB`** | `22.38 MB` | `23.03 MB` | **`23.11 MB`** | **`-24.21%` (`-7.37 MB`)** |
-| **V1 Post-GC Retained Heap (`perf-gate` med-5)** | **`17.22 MB`** | `16.14 MB` | `15.96 MB` | **`15.95 MB`** | **`-7.38%` (`-1.27 MB`)** |
-| **V2 Post-GC Retained Heap (`perf-gate` med-5)** | **`18.02 MB`** | `16.57 MB` | `16.39 MB` | **`16.05 MB`** | **`-10.93%` (`-1.97 MB`)** |
-| **V2 V8 `(sliced string)` count (`heap-profile`)** | `7,977` | `7,977` | `7,977` | **`0`** | **`-100%`** |
-| **V8 Snapshot `(array)` (V1 / V2)** | `1.23 / 1.29 MB` | `1.23 / 1.29 MB` | `1.04 / 1.04 MB` | **`1.04 / 1.04 MB`** | **`-190 / -250 KB`** |
-| **Binary payload in 86 KB update (Suite 6)** | `~86 KB` pinned | `~86 KB` pinned | `16 B` owned | **`16 B` owned** | **`-99.98%`** |
-| **2×2MB + 4×400KB V2 post-delete leak (Suite 8b)** | `+6.14 MB ext / +3.36 MB heap` | same | same | **`0 B ext / +351 KB heap`** | **`-100% ext / -90% heap`** |
-| **V1/V2 Wire Size & 13× SHA-256** | `1.38 / 1.09 MB` | `0%` exact | `0%` exact | **`0%` exact (13/13)** | **`0%` (bit-identical)** |
+| Metric | Original Baseline | v2 Baseline (`a7844be`) | Current (`e08cda1`) | Delta vs v2 Baseline | Status |
+|---|---:|---:|---:|---:|:---:|
+| **Wire V1 / V2 / Delta SHA-256** | exact | exact | **exact (`13/13`)** | **`0%`** | PASS |
+| **`v1.encodeCpuMs`** | — | `43.00 ms` | **`19.63 ms`** | **`-54.35%`** | PASS |
+| **`v2.encodeCpuMs`** | — | `52.88 ms` | **`23.38 ms`** | **`-55.79%`** | PASS |
+| **`v1.coldLoadCpuMs`** | — | `360.00 ms` | **`203.00 ms`** | **`-43.61%`** | PASS |
+| **`v2.coldLoadCpuMs`** | — | `375.00 ms` | **`203.00 ms`** | **`-45.87%`** | PASS |
+| **`v1.coldLoadAlloc`** | — | `57.52 MB` | **`47.81 MB`** | **`-16.89%`** | PASS |
+| **`v2.coldLoadAlloc`** | — | `51.94 MB` | **`42.40 MB`** | **`-18.37%`** | PASS |
+| **`v1.coldLoadRetainedHeap`** | `17.22 MB` | `15.96 MB` | **`12.20 MB`** | **`-23.60%`** (`-29.2%` vs orig) | PASS |
+| **`v2.coldLoadRetainedHeap`** | `18.02 MB` | `16.07 MB` | **`12.30 MB`** | **`-23.43%`** (`-31.7%` vs orig) | PASS |
 
-## 3. Remaining Retained Heap Breakdown (`16.44 MB` V1 / `16.40 MB` V2 Snapshot Diff)
+## 3. Remaining Retained Heap Breakdown (`12.19 MB` V1 Post-GC, `185.6 B/struct`, `8.85x` Wire)
 
-| Rank | Bucket | Count | Retained (V1 / V2) | % of Retained | Assessment |
+| Rank | Bucket | Count | Shallow Bytes | % Retained | Notes |
 |---:|---|---:|---:|---:|---|
-| **1** | **`Item`** | `68,833` × `112 B` | **`7.35 MB`** | **`44.8%`** | Biggest bucket (held per `D-017`/`D-018`) |
-| **2** | **`ID`** | `111,615` × `40 B` | **`4.26 MB`** | **`25.9%`** | **`Item + ID` = `11.61 MB` (`70.8%` of ALL retained memory!)** |
-| **3** | **`(string)`** | `49.5k` / `52.2k` | **`1.39 MB` / `1.45 MB`** | **`8.5%` / `8.9%`** | **V2 `(sliced string)` eliminated (`7,977 -> 0` in #42)**; now matches V1! |
-| **4** | **`ContentString`** | `38,095` × `32 B` | `1.16 MB` | `7.1%` | Public `instanceof ContentString` wrapper (API-fixed) |
-| **5** | **`(array)`** | `2,798` / `2,787` | `1.04 MB` | `6.3%` | Shrunk `-190~250 KB` in #40; near exact floor |
-| **6** | **`Object` + `ContentDeleted` + `ContentFormat` (link objs) + `ContentAny`** | — | `~1.24 MB` | `~7.5%` | User comment objects, live tombstones, mutable link objects |
+| 1 | `Item` | `68,833` × `128 B` | `8.40 MB` | `66.2%` | Monomorphic `Tagged`-warmed struct (0 `ID` boxes) |
+| 2 | `(string)` | `49,519` | `1.40 MB` | `11.0%` | Document text (`506 KB` UTF-16) + comment strings |
+| 3 | `ContentString` | `38,095` × `32 B` | `1.16 MB` | `9.2%` | Public `instanceof ContentString` API |
+| 4 | `(array)` | `2,798` | `716.6 KB` | `5.5%` | 14 `StructStore.clients` arrays + exact-sized `ContentAny` |
+| 5 | `Object` | `9,666` | `421.6 KB` | `3.2%` | User comment objects + `ContentFormat` link objects |
+| — | `ID` / `ContentDeleted` | **`0` / `0`** | **`0 B`** | **`0.0%`** | **Completely eliminated from retained V8 heap!** |
 
-## 4. Verification Scorecard (100% GREEN at `cd780ed`)
-- Native **353 / 353** ✅ | `wire-compat-oracle --expose-gc` **8 / 8** (`10/10` SHA-256) ✅ | `perf-gate` **13 / 13** ✅ | `bug-reproducers` **42 / 43** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅.
+## 4. Verification Scorecard (100% GREEN at `e08cda1`)
+- Native **353 / 353** ✅ | `wire-compat-oracle` **13 / 13** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **66 / 67** (only deferred `#830`) ✅ | `undo-gc-fuzzer` ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅.
+- **Next Queue**: `AUDIT-08b` (worst-case $O(N \log N)$ `applyDeleteSet` copy-on-split + `StructBTree` lazy batch promotion & deferred `store.skips`).
