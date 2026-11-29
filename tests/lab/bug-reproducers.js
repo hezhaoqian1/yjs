@@ -7842,6 +7842,220 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part H (StrictReadOnlyAuditor Finding 4 P1): offline set -> undo -> redo (or set -> undo -> set)
+      // on an existing map key must NOT bypass _conflictedMapHeads and revert conflicted head back to
+      // stale pre-conflict value under ignoreRemoteAttributeChanges: false, with zero false positives.
+      const runPartH = () => {
+        // H1: Core offline set('vA') -> undo(I0') -> redo(IA') vs remote IB('vB'), across gc:false/true & I0 author A/B
+        for (const gc of [false, true]) {
+          for (const author of ['B', 'A']) {
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 2
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 1
+            if (author === 'B') {
+              dB.get('m').setAttr('k', 'v0')
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            } else {
+              dA.get('m').setAttr('k', 'v0')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            }
+            const umA = new Y.UndoManager(dA.get('m'), { captureTimeout: 0 })
+            try {
+              dA.get('m').setAttr('other', 'keep')
+              dA.get('m').setAttr('k', 'vA')
+              umA.undo()
+              umA.redo()
+              dB.get('m').setAttr('k', 'vB')
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+              // undo() must abort rolling 'vA' back to stale pre-conflict 'v0' and fall through to 'other'
+              umA.undo()
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                dA.get('m').getAttr('k') === 'vA' && dB.get('m').getAttr('k') === 'vA' && !dA.get('m').hasAttr('other'),
+                `BUG-COLLAB-03(H1:gc=${gc},author=${author}): expected k==='vA' & other deleted, got A=${String(dA.get('m').getAttr('k'))}, B=${String(dB.get('m').getAttr('k'))}, other=${String(dA.get('m').getAttr('other'))}`
+              )
+              verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-03:H1:dA:gc=${gc}` })
+              verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-03:H1:dB:gc=${gc}` })
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+        }
+
+        // H2: Multi-hop offline set -> undo -> redo -> undo -> redo vs remote IB('vB')
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 1
+          dB.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const umA = new Y.UndoManager(dA.get('m'), { captureTimeout: 0 })
+          try {
+            dA.get('m').setAttr('k', 'vA')
+            umA.undo()
+            umA.redo()
+            umA.undo()
+            umA.redo()
+            dB.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            umA.undo()
+            assertInvariant(
+              dA.get('m').getAttr('k') === 'vA',
+              `BUG-COLLAB-03(H2:multiHop): expected 'vA', got ${String(dA.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // H3: Offline set('vA') -> undo(I0') -> set('vA2') (IA + I0' merge via Item.mergeWith) vs remote IB('vB')
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 1
+          dB.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const umA = new Y.UndoManager(dA.get('m'), { captureTimeout: 0 })
+          try {
+            dA.get('m').setAttr('k', 'vA')
+            umA.undo()
+            dA.get('m').setAttr('k', 'vA2') // merges IA + I0' into length=2 deleted Item!
+            dB.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            umA.undo()
+            assertInvariant(
+              dA.get('m').getAttr('k') === 'vA2',
+              `BUG-COLLAB-03(H3:mergedUndoSet): expected 'vA2', got ${String(dA.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // H4: Synced IA1 then offline undo(I0') -> redo(IA1') vs remote IB(origin=IA1)
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 1
+          dB.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const umA = new Y.UndoManager(dA.get('m'), { captureTimeout: 0 })
+          try {
+            dA.get('m').setAttr('k', 'vA1')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            umA.undo()
+            umA.redo()
+            dB.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            umA.undo()
+            assertInvariant(
+              dA.get('m').getAttr('k') === 'vA1',
+              `BUG-COLLAB-03(H4:syncedIA1): expected 'vA1', got ${String(dA.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // H5: Zero false positives on post-conflict & non-conflicting chains + ignoreRemoteAttributeChanges:true
+        {
+          // H5a: Offline I0 -> IA1 -> undo(I0') -> redo(IA1') -> set('vA2') vs IB: undo #1 reverts vA2->vA1, undo #2 keeps vA1
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 2
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 1
+          dB.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const umA = new Y.UndoManager(dA.get('m'), { captureTimeout: 0 })
+          try {
+            dA.get('m').setAttr('k', 'vA1')
+            umA.undo()
+            umA.redo()
+            dA.get('m').setAttr('k', 'vA2')
+            dB.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+            umA.undo()
+            assertInvariant(
+              dA.get('m').getAttr('k') === 'vA1',
+              `BUG-COLLAB-03(H5a:undo1): expected 'vA1', got ${String(dA.get('m').getAttr('k'))}`
+            )
+            umA.undo()
+            assertInvariant(
+              dA.get('m').getAttr('k') === 'vA1',
+              `BUG-COLLAB-03(H5a:undo2): expected preserved 'vA1', got ${String(dA.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+
+          // H5b: Offline I0 -> IA -> undo(I0') vs IB (I0' wins at sync), then online set('vA2') -> undo MUST revert vA2 -> 'v0'
+          const dA2 = new Y.Doc({ gc: false })
+          dA2.clientID = 2
+          const dB2 = new Y.Doc({ gc: false })
+          dB2.clientID = 1
+          dB2.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+          const umA2 = new Y.UndoManager(dA2.get('m'), { captureTimeout: 0 })
+          try {
+            dA2.get('m').setAttr('k', 'vA')
+            umA2.undo() // I0' is head ('v0')
+            dB2.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+            dA2.get('m').setAttr('k', 'vA2') // online post-sync edit
+            umA2.undo()
+            assertInvariant(
+              dA2.get('m').getAttr('k') === 'v0',
+              `BUG-COLLAB-03(H5b:onlineAfterHeadUndo): expected 'v0', got ${String(dA2.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA2.destroy()
+            dA2.destroy()
+            dB2.destroy()
+          }
+
+          // H5c: ignoreRemoteAttributeChanges: true still reverts to 'v0'
+          const dA3 = new Y.Doc({ gc: false })
+          dA3.clientID = 2
+          const dB3 = new Y.Doc({ gc: false })
+          dB3.clientID = 1
+          dB3.get('m').setAttr('k', 'v0')
+          Y.applyUpdate(dA3, Y.encodeStateAsUpdate(dB3), 'remote')
+          const umA3 = new Y.UndoManager(dA3.get('m'), { captureTimeout: 0, ignoreRemoteAttributeChanges: true })
+          try {
+            dA3.get('m').setAttr('k', 'vA')
+            umA3.undo()
+            umA3.redo()
+            dB3.get('m').setAttr('k', 'vB')
+            Y.applyUpdate(dA3, Y.encodeStateAsUpdate(dB3), 'remote')
+            umA3.undo()
+            assertInvariant(
+              dA3.get('m').getAttr('k') === 'v0',
+              `BUG-COLLAB-03(H5c:ignoreTrue): expected 'v0', got ${String(dA3.get('m').getAttr('k'))}`
+            )
+          } finally {
+            umA3.destroy()
+            dA3.destroy()
+            dB3.destroy()
+          }
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -7849,6 +8063,7 @@ export const REPRODUCERS = [
       runPartE()
       runPartF()
       runPartG()
+      runPartH()
     }
   },
   {

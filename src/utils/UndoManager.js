@@ -30,6 +30,14 @@ const docUndoManagers = new WeakMap()
  */
 const stackItemFormatMeta = new WeakMap()
 
+/**
+ * `YNode` parents onto which `redoItem` has integrated at least one redone map attribute.
+ * Enables an O(1) fast-path skip in `recordConcurrentMapConflicts` on parents with no map redos.
+ *
+ * @type {WeakSet<YNode>}
+ */
+const parentsWithRedoneMapItems = new WeakSet()
+
 export class StackItem {
   /**
    * @param {IdSet} insertions
@@ -394,11 +402,64 @@ const recordConcurrentMapConflicts = (um, transaction) => {
         if (insertSet.intersects(cur.id.client, cur.id.clock, cur.length)) {
           /** @type {Item | null} */
           let w = head
+          /** @type {IdSet | null} */
+          let overwrittenIds = null
+          const checkRedoneDeletes = head.left !== cur && parentsWithRedoneMapItems.has(parent)
           while (w !== null && w !== cur) {
             if (w.id.client === headClient) {
               um._conflictedMapHeads.add(w.id.client, w.id.clock, w.length)
             }
+            if (checkRedoneDeletes && w !== head) {
+              if (overwrittenIds === null) {
+                overwrittenIds = createIdSet()
+              }
+              overwrittenIds.add(w.id.client, w.id.clock, w.length)
+            }
             w = w.left
+          }
+          if (overwrittenIds !== null) {
+            const store = transaction.doc.store
+            /** @type {Set<Item> | null} */
+            let visitedRedone = null
+            /** @type {Item | null} */
+            let p = cur.left
+            while (p !== null) {
+              if (p.redone !== null) {
+                /** @type {ID | null} */
+                let nextID = p.redone
+                let diff = 0
+                while (nextID !== null) {
+                  if (diff > 0) {
+                    nextID = createID(nextID.client, nextID.clock + diff)
+                  }
+                  if (overwrittenIds.hasId(nextID)) {
+                    um._conflictedRedoneDeletes.add(nextID.client, nextID.clock, 1)
+                  }
+                  const structs = store.clients.get(nextID.client)
+                  if (structs === undefined || structs.length === 0) {
+                    break
+                  }
+                  const lastStruct = structs[structs.length - 1]
+                  if (nextID.clock < structs[0].id.clock || nextID.clock >= lastStruct.id.clock + lastStruct.length) {
+                    break
+                  }
+                  const hop = store.get(nextID)
+                  if (!hop.isItem) {
+                    break
+                  }
+                  const hopItem = /** @type {Item} */ (hop)
+                  if (visitedRedone === null) {
+                    visitedRedone = new Set()
+                  } else if (visitedRedone.has(hopItem)) {
+                    break
+                  }
+                  visitedRedone.add(hopItem)
+                  diff = nextID.clock - hopItem.id.clock
+                  nextID = hopItem.redone
+                }
+              }
+              p = p.left
+            }
           }
           return
         }
@@ -489,6 +550,7 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
       }
       if (um.undoStack.length === 0 && um.redoStack.length === 0 && (pendingEntries.length === 0 || (clearUndoStack && clearRedoStack))) {
         um._conflictedMapHeads = createIdSet()
+        um._conflictedRedoneDeletes = createIdSet()
       }
       rekeepDocUndoManagers(tr, um.doc)
     }, clearOrigin)
@@ -1130,6 +1192,15 @@ export class UndoManager extends ObservableV2 {
      * @type {IdSet}
      */
     this._conflictedMapHeads = createIdSet()
+    /**
+     * IDs of deleted redone map `Item` clocks cloned from a pre-conflict ancestor and
+     * overwritten offline before a concurrent untracked/remote LWW sibling arrived.
+     * Prevents `redoItem` from rolling a conflicted offline head back to a pre-conflict
+     * value across offline `set -> undo -> redo` (or `set -> undo -> set`) chains.
+     *
+     * @type {IdSet}
+     */
+    this._conflictedRedoneDeletes = createIdSet()
     this.lastChange = 0
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
@@ -1432,6 +1503,7 @@ export class UndoManager extends ObservableV2 {
       this.redoStack = []
     }
     this._conflictedMapHeads = createIdSet()
+    this._conflictedRedoneDeletes = createIdSet()
     super.destroy()
   }
 }
@@ -1808,6 +1880,9 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   } else {
     right = null
     if (!ignoreRemoteAttributeChanges) {
+      if (!um._conflictedRedoneDeletes.isEmpty() && um._conflictedRedoneDeletes.hasId(item.id)) {
+        return null
+      }
       left = item
       // Iterate right while every right sibling (following any redone chain) is authorized by
       // `itemsToDelete` or `um`'s stacks (never jumping blindly over a remote item solely
@@ -1885,6 +1960,9 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   )
   item.redone = nextId
   redoneItem.integrate(transaction, 0)
+  if (item.parentSub !== null) {
+    parentsWithRedoneMapItems.add(parentType)
+  }
   return redoneItem
 }
 
