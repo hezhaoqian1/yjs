@@ -9346,6 +9346,887 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-COLLAB-02-COLLAB-FORMAT-UNDO',
+    title: 'Collaborative rich-text undo deletes shared closing ContentFormat markers, leaking or stripping formatting to EOF (COLLAB-02)',
+    targetPr: 'COLLAB-02',
+    run: () => {
+      /**
+       * Helper to inspect the effective format of a tail substring in a YNode delta.
+       *
+       * @param {Y.Node} ytext
+       * @return {Array<{ insert: any, format?: Record<string, any> }>}
+       */
+      const getTextOps = ytext => {
+        const json = /** @type {any} */ (ytext.toDelta().toJSON())
+        return Array.isArray(json.children) ? json.children : []
+      }
+
+      // Part A: Bold undo leak to EOF (plain insert variant, subrange unbold variant, redo round-trip,
+      // and concurrent offline undo commutativity in both clientID orders).
+      const runPartA = () => {
+        // A1: Peer A formats 0..5 bold; Peer B inserts plain 'XX' at 2 -> umA.undo() must NOT leak bold onto ', rest of doc.'
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        const tA = dA.get('t')
+        const tB = dB.get('t')
+        tA.insert(0, 'Hello, rest of doc.')
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(tA, { captureTimeout: 0 })
+        try {
+          tA.format(0, 5, { bold: true })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          tB.insert(2, 'XX')
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const beforeUndo = tA.toDelta()
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const opsA = getTextOps(tA)
+          const lastOp = opsA[opsA.length - 1]
+          assertInvariant(
+            lastOp != null && lastOp.insert === ', rest of doc.' && lastOp.format === undefined,
+            `BUG-COLLAB-02(A1): umA.undo() leaked bold onto untouched tail! ops=${JSON.stringify(opsA)}`
+          )
+          assertInvariant(tA.toDelta().equals(tB.toDelta()), 'BUG-COLLAB-02(A1): peers diverged')
+          assertInvariant(umA.canRedo(), 'BUG-COLLAB-02(A1): expected redoStack to remain available')
+
+          // Redo round-trip must restore exact pre-undo state, and 2nd undo must repeat cleanly
+          umA.redo()
+          assertInvariant(tA.toDelta().equals(beforeUndo), `BUG-COLLAB-02(A1:redo): round-trip failed! got=${JSON.stringify(getTextOps(tA))}`)
+          umA.undo()
+          const opsA2 = getTextOps(tA)
+          assertInvariant(
+            opsA2[opsA2.length - 1].insert === ', rest of doc.' && opsA2[opsA2.length - 1].format === undefined,
+            `BUG-COLLAB-02(A1:undo2): 2nd undo leaked bold! ops=${JSON.stringify(opsA2)}`
+          )
+          verifyDocInvariants(dA, { expectNoPending: true, label: 'BUG-COLLAB-02:A1' })
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+
+        // A2: Peer B unbolds subrange 1..3 inside Peer A's bold 0..5 -> umA.undo() must NOT leak bold onto ', rest of doc.'
+        const dA2 = new Y.Doc({ gc: false })
+        dA2.clientID = 1
+        const dB2 = new Y.Doc({ gc: false })
+        dB2.clientID = 2
+        dA2.get('t').insert(0, 'Hello, rest of doc.')
+        Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+        const umA2 = new Y.UndoManager(dA2.get('t'), { captureTimeout: 0 })
+        try {
+          dA2.get('t').format(0, 5, { bold: true })
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          dB2.get('t').format(1, 2, { bold: null })
+          Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+          umA2.undo()
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          const ops = getTextOps(dA2.get('t'))
+          assertInvariant(
+            ops[ops.length - 1].insert === ', rest of doc.' && ops[ops.length - 1].format === undefined,
+            `BUG-COLLAB-02(A2): subrange unbold + undo leaked bold to EOF! ops=${JSON.stringify(ops)}`
+          )
+          assertInvariant(dA2.get('t').toDelta().equals(dB2.get('t').toDelta()), 'BUG-COLLAB-02(A2): peers diverged')
+        } finally {
+          umA2.destroy()
+          dA2.destroy()
+          dB2.destroy()
+        }
+
+        // A3: Concurrent offline undo of Peer A and Peer B (both clientID orders) must converge to plain base text
+        for (const [idA, idB] of [[1, 2], [2, 1]]) {
+          const pA = new Y.Doc({ gc: false })
+          pA.clientID = idA
+          const pB = new Y.Doc({ gc: false })
+          pB.clientID = idB
+          pA.get('t').insert(0, 'Hello, rest of doc.')
+          Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+          const uA = new Y.UndoManager(pA.get('t'), { captureTimeout: 0 })
+          const uB = new Y.UndoManager(pB.get('t'), { captureTimeout: 0 })
+          try {
+            pA.get('t').format(0, 5, { bold: true })
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            pB.get('t').insert(2, 'XX')
+            Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+
+            // Concurrent offline undos
+            uA.undo()
+            uB.undo()
+            Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            const expectedPlain = delta.create().insert('Hello, rest of doc.').done()
+            assertInvariant(
+              pA.get('t').toDelta().equals(expectedPlain) && pB.get('t').toDelta().equals(expectedPlain),
+              `BUG-COLLAB-02(A3,${idA}/${idB}): concurrent undo failed to converge to plain base! A=${JSON.stringify(getTextOps(pA.get('t')))}`
+            )
+          } finally {
+            uA.destroy()
+            uB.destroy()
+            pA.destroy()
+            pB.destroy()
+          }
+        }
+      }
+
+      // Part B: Mirror cases — stripping bold to EOF on unbold undo, and object-valued mark overwrite
+      const runPartB = () => {
+        // B1: All-bold doc, Peer A unbolds 0..5, Peer B inserts bold 'XX' at 2 -> umA.undo() must preserve bold on ', rest of doc.'
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        dA.get('t').insert(0, 'Hello, rest of doc.', { bold: true })
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+        try {
+          dA.get('t').format(0, 5, { bold: null })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          dB.get('t').insert(2, 'XX', { bold: true })
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+          const beforeUndo = dA.get('t').toDelta()
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const ops = getTextOps(dA.get('t'))
+          assertInvariant(
+            ops[ops.length - 1].insert === ', rest of doc.' && ops[ops.length - 1].format?.bold === true,
+            `BUG-COLLAB-02(B1): unbold undo stripped bold from tail! ops=${JSON.stringify(ops)}`
+          )
+          umA.redo()
+          assertInvariant(dA.get('t').toDelta().equals(beforeUndo), 'BUG-COLLAB-02(B1:redo): round-trip mismatch')
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+
+        // B2: Object-valued mark ({ link: { href } }) overwrite undo must preserve base link on tail
+        const mA = new Y.Doc({ gc: false })
+        mA.clientID = 1
+        const mB = new Y.Doc({ gc: false })
+        mB.clientID = 2
+        mA.get('t').insert(0, 'Hello, rest.', { link: { href: 'https://base' } })
+        Y.applyUpdate(mB, Y.encodeStateAsUpdate(mA), 'remote')
+        const umM = new Y.UndoManager(mA.get('t'), { captureTimeout: 0 })
+        try {
+          mA.get('t').format(0, 5, { link: { href: 'https://a' } })
+          Y.applyUpdate(mB, Y.encodeStateAsUpdate(mA), 'remote')
+          mB.get('t').insert(2, 'XX', { link: { href: 'https://b' } })
+          Y.applyUpdate(mA, Y.encodeStateAsUpdate(mB), 'remote')
+          umM.undo()
+          const ops = getTextOps(mA.get('t'))
+          assertInvariant(
+            ops[ops.length - 1].insert === ', rest.' && ops[ops.length - 1].format?.link?.href === 'https://base',
+            `BUG-COLLAB-02(B2): object-mark undo leaked link onto tail! ops=${JSON.stringify(ops)}`
+          )
+        } finally {
+          umM.destroy()
+          mA.destroy()
+          mB.destroy()
+        }
+      }
+
+      // Part C: Right-extension undo + deleted/GC'd opening marker (gc:false and gc:true)
+      const runPartC = () => {
+        // C1: Right extension (bold 0..5 extended to 0..8, Peer B inserts plain 'XX' at 6)
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        dA.get('t').insert(0, 'Hello world!')
+        dA.get('t').format(0, 5, { bold: true })
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+        try {
+          dA.get('t').format(3, 5, { bold: true }) // extends 0..5 -> 0..8 (deletes CF_0_end at 5, inserts CF_A2 at 8)
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          dB.get('t').insert(6, 'XX') // plain insert inside 5..8 -> inserts CF_B1(null), 'XX', CF_B2(true)
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          umA.undo()
+          const ops = getTextOps(dA.get('t'))
+          assertInvariant(
+            ops[ops.length - 1].insert === 'rld!' && ops[ops.length - 1].format === undefined,
+            `BUG-COLLAB-02(C1): right-extension undo leaked bold onto 'rld!'! ops=${JSON.stringify(ops)}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+
+        // C2: Peer B unbolds 0..2 (deleting CF_A1(true) and inserting CF_B2(true) at 2) under both gc:false and gc:true
+        for (const gc of [false, true]) {
+          const pA = new Y.Doc({ gc })
+          pA.clientID = 1
+          const pB = new Y.Doc({ gc })
+          pB.clientID = 2
+          pA.get('t').insert(0, 'Hello, rest of doc.')
+          Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+          const uA = new Y.UndoManager(pA.get('t'), { captureTimeout: 0 })
+          try {
+            pA.get('t').format(0, 5, { bold: true })
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            pB.get('t').format(0, 2, { bold: null }) // deletes CF_A1(true) (GC'd under gc:true!), inserts CF_B2(true) at 2
+            Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+
+            const popped = uA.undo()
+            const ops = getTextOps(pA.get('t'))
+            assertInvariant(
+              ops[ops.length - 1].insert === ', rest of doc.' && ops[ops.length - 1].format === undefined,
+              `BUG-COLLAB-02(C2,gc=${gc}): undo with deleted/GC'd opening marker leaked bold to EOF! ops=${JSON.stringify(ops)}`
+            )
+            assertInvariant(popped === null, `BUG-COLLAB-02(C2,gc=${gc}): expected null return when only closing marker remained`)
+          } finally {
+            uA.destroy()
+            pA.destroy()
+            pB.destroy()
+          }
+        }
+      }
+
+      // Part D: Multi-span same-captureTimeout, left extension + 2nd span, and mixed-range overwrite
+      // (ensuring ZERO false positives on real opening markers!)
+      const runPartD = () => {
+        // D1: Two disjoint bold spans in ONE captureTimeout, Peer B bolds middle + splits both spans
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        dA.get('t').insert(0, 'aaa bbb Hello ddd')
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+        try {
+          dA.get('t').format(0, 3, { bold: true }) // 'aaa'
+          dA.get('t').format(8, 5, { bold: true }) // 'Hello' (same StackItem!)
+          assertInvariant(umA.undoStack.length === 1, 'BUG-COLLAB-02(D1): expected 1 merged StackItem')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+          dB.get('t').format(4, 3, { bold: true }) // 'bbb'
+          dB.get('t').insert(1, 'XX') // split 'aaa' -> 'aXXaa'
+          dB.get('t').insert(12, 'YY') // split 'Hello' -> 'HeYYllo'
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          umA.undo()
+          const ops = getTextOps(dA.get('t'))
+          // 'aXX' must be plain (opening CF_1 deleted), 'bbb' bold, 'HeYY' plain (opening CF_3 deleted), ' ddd' plain (CF_4 kept!)
+          assertInvariant(
+            ops[0].insert === 'aXX' && ops[0].format === undefined,
+            `BUG-COLLAB-02(D1): opening CF_1 was falsely protected! ops=${JSON.stringify(ops)}`
+          )
+          assertInvariant(
+            ops[ops.length - 1].insert === ' ddd' && ops[ops.length - 1].format === undefined,
+            `BUG-COLLAB-02(D1): closing CF_4 leaked bold onto ' ddd'! ops=${JSON.stringify(ops)}`
+          )
+          // Verify 'HeYY' is plain (opening CF_3 was NOT falsely protected!)
+          const hasPlainHeYY = ops.some(op => typeof op.insert === 'string' && op.insert.includes('HeYY') && op.format === undefined)
+          assertInvariant(hasPlainHeYY, `BUG-COLLAB-02(D1): 2nd opening CF_3 was falsely protected! ops=${JSON.stringify(ops)}`)
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+
+        // D2: Left extension (0..3 prepending to bold 3..5) + disjoint 2nd span (8..10) in ONE captureTimeout
+        const d2 = new Y.Doc({ gc: false })
+        d2.clientID = 1
+        d2.get('t').insert(0, 'aaabb   cc end')
+        d2.get('t').format(3, 2, { bold: true }) // 'bb' bold
+        const um2 = new Y.UndoManager(d2.get('t'), { captureTimeout: 500 })
+        try {
+          const baseline = d2.get('t').toDelta()
+          d2.get('t').format(0, 3, { bold: true }) // left extension
+          d2.get('t').format(8, 2, { bold: true }) // 2nd span 'cc' (same StackItem!)
+          assertInvariant(um2.undoStack.length === 1, 'BUG-COLLAB-02(D2): expected 1 merged StackItem')
+          um2.undo()
+          assertInvariant(
+            d2.get('t').toDelta().equals(baseline),
+            `BUG-COLLAB-02(D2): left-extension + 2nd span undo failed! got=${JSON.stringify(getTextOps(d2.get('t')))}`
+          )
+        } finally {
+          um2.destroy()
+          d2.destroy()
+        }
+
+        // D3: Format over mixed range ('a' + bold('b') + 'c' + 'd'), both uncontested & with Peer B split in 'c'
+        for (const withPeerSplit of [false, true]) {
+          const pA = new Y.Doc({ gc: false })
+          pA.clientID = 1
+          const pB = new Y.Doc({ gc: false })
+          pB.clientID = 2
+          pA.get('t').insert(0, 'abccdd')
+          pA.get('t').format(1, 1, { bold: true }) // 'b' bold
+          Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+          const baseline = pA.get('t').toDelta()
+          const uA = new Y.UndoManager(pA.get('t'), { captureTimeout: 0 })
+          try {
+            pA.get('t').format(0, 4, { bold: true }) // 'abcc' bold
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            if (withPeerSplit) {
+              pB.get('t').insert(3, 'XX') // plain insert between 'c' and 'c'
+              Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+            }
+            uA.undo()
+            if (!withPeerSplit) {
+              assertInvariant(
+                pA.get('t').toDelta().equals(baseline),
+                `BUG-COLLAB-02(D3,uncontested): failed to restore baseline! got=${JSON.stringify(getTextOps(pA.get('t')))}`
+              )
+            } else {
+              const ops = getTextOps(pA.get('t'))
+              assertInvariant(
+                ops[ops.length - 1].insert === 'dd' && ops[ops.length - 1].format === undefined,
+                `BUG-COLLAB-02(D3,split): mixed-range undo leaked bold onto 'dd'! ops=${JSON.stringify(ops)}`
+              )
+            }
+          } finally {
+            uA.destroy()
+            pA.destroy()
+            pB.destroy()
+          }
+        }
+      }
+
+      // Part E: Formatted insert + Peer B plain insert inside it -> EOF closing marker preserved so
+      // subsequent typing at EOF does not inherit bold.
+      const runPartE = () => {
+        const dA = new Y.Doc({ gc: false })
+        dA.clientID = 1
+        const dB = new Y.Doc({ gc: false })
+        dB.clientID = 2
+        dA.get('t').insert(0, 'Hello')
+        Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+        const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+        try {
+          dA.get('t').insert(5, ' world', { bold: true })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          dB.get('t').insert(7, 'XX') // plain insert inside Peer A's bold ' world'
+          Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+          umA.undo()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          // Typing at EOF must remain plain!
+          dA.get('t').insert(dA.get('t').length, '!')
+          const ops = getTextOps(dA.get('t'))
+          assertInvariant(
+            ops.length === 1 && ops[0].insert === 'HelloXX!' && ops[0].format === undefined,
+            `BUG-COLLAB-02(E): formatted-insert undo deleted EOF close marker, leaking bold onto '!'! ops=${JSON.stringify(ops)}`
+          )
+        } finally {
+          umA.destroy()
+          dA.destroy()
+          dB.destroy()
+        }
+      }
+
+      // Part F (DiffReviewer P0/P1 regressions): Single-client overlapping-start & nested/overlapping-end
+      // 3-valued formats under default captureTimeout:500, plus gc:true multi-span, deleted-text,
+      // and remote color overwrite at index 0.
+      const runPartF = () => {
+        // F1: Single-client overlapping-start bold in one captureTimeout (self-deleted CF_1)
+        {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const t = doc.get('t')
+          t.insert(0, 'Hello world, rest.')
+          const baseline = t.toDelta()
+          const um = new Y.UndoManager(t, { captureTimeout: 500 })
+          try {
+            t.format(0, 11, { bold: true }) // CF_1(true)@0, CF_2(null)@11
+            t.format(0, 5, { bold: null }) // self-deletes CF_1(true)@0, inserts CF_3(true)@5
+            assertInvariant(um.undoStack.length === 1, 'BUG-COLLAB-02(F1): expected 1 merged StackItem')
+            um.undo()
+            assertInvariant(
+              t.toDelta().equals(baseline),
+              `BUG-COLLAB-02(F1): single-client self-deleted opening bold corrupted undo! ops=${JSON.stringify(getTextOps(t))}`
+            )
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // F2: Single-client nested & overlapping-end 3-valued color in one captureTimeout (plain & red base)
+        for (const baseColor of [null, 'red']) {
+          for (const mode of ['nested', 'overlappingEnd']) {
+            const doc = new Y.Doc({ gc: false })
+            doc.clientID = 1
+            const t = doc.get('t')
+            if (baseColor === null) {
+              t.insert(0, 'Hello world, rest.')
+            } else {
+              t.insert(0, 'Hello world, rest.', { color: baseColor })
+            }
+            const baseline = t.toDelta()
+            const um = new Y.UndoManager(t, { captureTimeout: 500 })
+            try {
+              t.format(0, 11, { color: 'blue' })
+              if (mode === 'nested') {
+                t.format(3, 5, { color: 'green' })
+              } else {
+                t.format(6, 5, { color: 'green' })
+              }
+              assertInvariant(um.undoStack.length === 1, `BUG-COLLAB-02(F2,${baseColor},${mode}): expected 1 StackItem`)
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(F2,${baseColor},${mode}): single-client 3-valued color undo corrupted! ops=${JSON.stringify(getTextOps(t))}`
+              )
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+        }
+
+        // F3: gc:true two-span captureTimeout where Peer B unbolds 0..2 (GCing CF_1 while Span 2 stays live)
+        for (const gc of [false, true]) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello, mid, World, end.')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+          try {
+            dA.get('t').format(0, 5, { bold: true }) // Span 1: 'Hello'
+            dA.get('t').format(12, 5, { bold: true }) // Span 2: 'World'
+            assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(F3,gc=${gc}): expected 1 StackItem`)
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            dB.get('t').format(0, 2, { bold: null }) // deletes (& GCs under gc:true) CF_1, inserts CF_B2(true)@2
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo()
+            const ops = getTextOps(dA.get('t'))
+            const expectedF3 = delta.create().insert('He').insert('llo', { bold: true }).insert(', mid, World, end.').done()
+            assertInvariant(
+              dA.get('t').toDelta().equals(expectedF3),
+              `BUG-COLLAB-02(F3,gc=${gc}): multi-span gc undo leaked bold across mid/World! ops=${JSON.stringify(ops)}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // F4: gc:true deleted text 'X' + Peer B rightward bold extension must match gc:false (no false protection of CF_A1)
+        {
+          /** @type {Array<any>} */
+          const deltas = []
+          for (const gc of [false, true]) {
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 1
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 2
+            dA.get('t').insert(0, 'P1', { bold: true })
+            dA.get('t').insert(2, '. Hello world')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+            try {
+              dA.get('t').insert(4, 'X') // '. XHello world'
+              dA.get('t').format(5, 5, { bold: true }) // 'Hello'
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+              dB.get('t').delete(4, 1) // deletes (& GCs) 'X'
+              dB.get('t').format(7, 8, { bold: true }) // extends bold rightward across 'Hello world' (deletes CF_A2)
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+              umA.undo()
+              deltas.push(dA.get('t').toDelta())
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+          assertInvariant(
+            deltas[0].equals(deltas[1]),
+            `BUG-COLLAB-02(F4): gc:true diverged from gc:false! gc=false:${JSON.stringify(deltas[0].toJSON())} gc=true:${JSON.stringify(deltas[1].toJSON())}`
+          )
+
+          // F4b: gc:true deleted text 'X' INSIDE bold 'P1' + uncontested bold 'Hello' in same captureTimeout
+          const dA2 = new Y.Doc({ gc: true })
+          dA2.clientID = 1
+          const dB2 = new Y.Doc({ gc: true })
+          dB2.clientID = 2
+          dA2.get('t').insert(0, 'P1', { bold: true })
+          dA2.get('t').insert(2, '. Hello world')
+          const baselineF4b = dA2.get('t').toDelta()
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          const umA2 = new Y.UndoManager(dA2.get('t'), { captureTimeout: 500 })
+          try {
+            dA2.get('t').insert(1, 'X', { bold: true }) // inside bold 'P1'
+            dA2.get('t').format(5, 5, { bold: true }) // uncontested bold 'Hello'
+            Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+            dB2.get('t').delete(1, 1) // deletes & GCs 'X' inside bold 'P1'
+            Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+
+            umA2.undo()
+            assertInvariant(
+              dA2.get('t').toDelta().equals(baselineF4b),
+              `BUG-COLLAB-02(F4b): GC'd 'X' inside bold P1 falsely protected CF_A1 on 'Hello'! ops=${JSON.stringify(getTextOps(dA2.get('t')))}`
+            )
+          } finally {
+            umA2.destroy()
+            dA2.destroy()
+            dB2.destroy()
+          }
+        }
+
+        // F5: remote color:'green' overwrite at 0..2 (inserting CF_B1('green') immediately left of deleted/GC'd CF_A1('blue'))
+        // tested under both gc:false and gc:true, both plain base and 'red' base, and both clientID orders!
+        for (const gc of [false, true]) {
+          for (const baseColor of [null, 'red']) {
+            for (const [idA, idB] of [[1, 2], [2, 1]]) {
+              const dA = new Y.Doc({ gc })
+              dA.clientID = idA
+              const dB = new Y.Doc({ gc })
+              dB.clientID = idB
+              if (baseColor === null) {
+                dA.get('t').insert(0, 'Hello, rest.')
+              } else {
+                dA.get('t').insert(0, 'Hello, rest.', { color: baseColor })
+              }
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+              try {
+                dA.get('t').format(0, 5, { color: 'blue' }) // CF_A1('blue')@0, CF_A2(baseColor)@5
+                Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+                dB.get('t').format(0, 2, { color: 'green' }) // inserts CF_B1('green')@0, deletes (& GCs) CF_A1, inserts CF_B2('blue')@2
+                Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+                umA.undo()
+                const ops = getTextOps(dA.get('t'))
+                const tail = ops[ops.length - 1]
+                const tailColor = tail.format?.color ?? null
+                assertInvariant(
+                  tail.insert === ', rest.' && tailColor === baseColor,
+                  `BUG-COLLAB-02(F5,gc=${gc},base=${String(baseColor)},${idA}/${idB}): color leaked onto tail! ops=${JSON.stringify(ops)}`
+                )
+              } finally {
+                umA.destroy()
+                dA.destroy()
+                dB.destroy()
+              }
+            }
+          }
+        }
+      }
+
+      // Part G (DiffReviewer Re-Review P0/P1 regressions): exact closing-marker provenance across
+      // single-client gc:true formatCleanupOrigin, collaborative gc:true GC'd Span 1 closer,
+      // adjacent-span bold & 3-valued color (gc:false & gc:true), gc:true odd-count right markers,
+      // uncontested undo->redo->Peer B edit->2nd undo, and multi-call doc.transact + overlapping UMs.
+      const runPartG = () => {
+        // G1: Single-client default new Y.Doc() (gc:true) + default UndoManager(t) with formatCleanupOrigin
+        for (const explicitCleanup of [false, true]) {
+          const doc = new Y.Doc() // default gc: true
+          const t = doc.get('t')
+          t.insert(0, 'Hello', { color: 'red' })
+          t.insert(5, ' World!', { color: 'green' })
+          const baseline = t.toDelta()
+          const um = new Y.UndoManager(t, explicitCleanup ? { trackedOrigins: new Set(['user']) } : undefined)
+          try {
+            /** @param {function():void} fn */
+            const doEdit = fn => explicitCleanup ? doc.transact(fn, 'user') : fn()
+            doEdit(() => t.insert(0, 'A', { color: 'blue' })) // CF_1('blue'), 'A', CF_2(null)
+            if (explicitCleanup) {
+              // Untracked cleanup deletes & GCs CF_2(null) right before CF_red('red')
+              Y.cleanupYTextFormatting(t)
+            }
+            doEdit(() => t.format(8, 3, { color: null })) // uncolors 'orl' inside green ' World!'
+            assertInvariant(um.undoStack.length === 1, `BUG-COLLAB-02(G1,cleanup=${explicitCleanup}): expected 1 StackItem`)
+            um.undo()
+            assertInvariant(
+              t.toDelta().equals(baseline),
+              `BUG-COLLAB-02(G1,cleanup=${explicitCleanup}): single-client default gc:true undo corrupted! ops=${JSON.stringify(getTextOps(t))}`
+            )
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // G2: Collaborative gc:true — Peer A bolds 'Hello' + unbolds 'orl' in one captureTimeout,
+        // Peer B right-extends 'Hello' (deleting & GCing CF_A2) -> umA.undo() must NOT strip bold from 'd!'
+        for (const gc of [false, true]) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello world ')
+          dA.get('t').insert(12, 'World!', { bold: true })
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+          try {
+            dA.get('t').format(0, 5, { bold: true }) // Span 1: 'Hello'
+            dA.get('t').format(13, 3, { bold: null }) // Span 2: unbold 'orl' inside bold 'World!'
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            dB.get('t').format(3, 5, { bold: true }) // extends 'Hello' -> 'Hello wo' (deletes & GCs CF_A2)
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo()
+            const ops = getTextOps(dA.get('t'))
+            const tail = ops[ops.length - 1]
+            assertInvariant(
+              tail.insert === 'World!' && tail.format?.bold === true,
+              `BUG-COLLAB-02(G2,gc=${gc}): Span 1 GC'd closer hijacked Span 2 opening marker! ops=${JSON.stringify(ops)}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // G3: Adjacent-span collaborative bold AND 3-valued color (gc:false & gc:true)
+        for (const gc of [false, true]) {
+          // G3a: Plain bold — Peer A bolds 'lo' (3..5), Peer B bolds adjacent 'Hel' (0..3) deleting CF_A1
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello, rest.')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+          try {
+            dA.get('t').format(3, 2, { bold: true })
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            dB.get('t').format(0, 3, { bold: true })
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo()
+            const ops = getTextOps(dA.get('t'))
+            assertInvariant(
+              ops[ops.length - 1].insert === ', rest.' && ops[ops.length - 1].format === undefined,
+              `BUG-COLLAB-02(G3a,gc=${gc}): adjacent bold undo leaked bold to EOF! ops=${JSON.stringify(ops)}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+
+          // G3b: 3-valued color (including CF_A1 STILL LIVE after cleanup deletes CF_B2!) — all 'red',
+          // Peer A formats 'lo' 'blue', Peer B formats 'Hel'/'Hell' 'green'
+          for (const [bLen, cleanupB] of [[3, false], [3, true], [4, false]]) {
+            const cA = new Y.Doc({ gc })
+            cA.clientID = 1
+            const cB = new Y.Doc({ gc })
+            cB.clientID = 2
+            cA.get('t').insert(0, 'Hello, rest.', { color: 'red' })
+            Y.applyUpdate(cB, Y.encodeStateAsUpdate(cA), 'remote')
+            const umC = new Y.UndoManager(cA.get('t'), { captureTimeout: 0 })
+            try {
+              cA.get('t').format(3, 2, { color: 'blue' })
+              Y.applyUpdate(cB, Y.encodeStateAsUpdate(cA), 'remote')
+              cB.get('t').format(0, /** @type {number} */ (bLen), { color: 'green' })
+              if (cleanupB) {
+                // Deletes redundant CF_B2('red') right before live CF_A1('blue')!
+                Y.cleanupYTextFormatting(cB.get('t'))
+              }
+              Y.applyUpdate(cA, Y.encodeStateAsUpdate(cB), 'remote')
+
+              umC.undo()
+              const ops = getTextOps(cA.get('t'))
+              const tail = ops[ops.length - 1]
+              assertInvariant(
+                tail.insert.endsWith(', rest.') && tail.format?.color === 'red',
+                `BUG-COLLAB-02(G3b,gc=${gc},bLen=${bLen},cleanup=${cleanupB}): adjacent/overlapping color undo leaked onto tail! ops=${JSON.stringify(ops)}`
+              )
+            } finally {
+              umC.destroy()
+              cA.destroy()
+              cB.destroy()
+            }
+          }
+        }
+
+        // G4: gc:true odd-cardinality trailing markers (no rightCount % 2 bug!)
+        {
+          // G4a: Single-span 3-marker overlapping-end color + only deleted text 'X' (zero remote format edits!)
+          const dA = new Y.Doc({ gc: true })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc: true })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'P1', { color: 'blue' })
+          dA.get('t').insert(2, '. Hello world, rest.')
+          const baseline = dA.get('t').toDelta()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+          try {
+            dA.get('t').insert(1, 'X', { color: 'blue' })
+            dA.get('t').format(5, 11, { color: 'blue' }) // 'Hello world'
+            dA.get('t').format(11, 5, { color: 'green' }) // 'world' (3 live markers: CF_1, CF_3, CF_2)
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            dB.get('t').delete(1, 1) // deletes & GCs 'X' only
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo()
+            assertInvariant(
+              dA.get('t').toDelta().equals(baseline),
+              `BUG-COLLAB-02(G4a): gc:true 3-marker overlapping-end color undo corrupted! ops=${JSON.stringify(getTextOps(dA.get('t')))}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+
+          // G4b: 2-span gc:true + deleted 'X' inside bold 'P1' + Peer B unbolds 'Wo' (GCing CF_A3)
+          const pA = new Y.Doc({ gc: true })
+          pA.clientID = 1
+          const pB = new Y.Doc({ gc: true })
+          pB.clientID = 2
+          pA.get('t').insert(0, 'P1', { bold: true })
+          pA.get('t').insert(2, '. Hello, World!')
+          Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+          const uA = new Y.UndoManager(pA.get('t'), { captureTimeout: 500 })
+          try {
+            pA.get('t').insert(1, 'X', { bold: true })
+            pA.get('t').format(5, 5, { bold: true }) // 'Hello'
+            pA.get('t').format(12, 5, { bold: true }) // 'World'
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+
+            pB.get('t').delete(1, 1) // deletes & GCs 'X'
+            pB.get('t').format(11, 2, { bold: null }) // unbolds 'Wo' (deletes & GCs CF_A3)
+            Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+
+            uA.undo()
+            const expectedG4b = delta.create().insert('P1', { bold: true }).insert('. Hello, Wo').insert('rld', { bold: true }).insert('!').done()
+            assertInvariant(
+              pA.get('t').toDelta().equals(expectedG4b),
+              `BUG-COLLAB-02(G4b): 2-span gc:true parity corruption! ops=${JSON.stringify(getTextOps(pA.get('t')))}`
+            )
+          } finally {
+            uA.destroy()
+            pA.destroy()
+            pB.destroy()
+          }
+        }
+
+        // G5: Uncontested undo -> redo -> Peer B plain insert -> 2nd undo (verifying deletedClosers -> closers propagation!)
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello, rest of doc.')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+          try {
+            dA.get('t').format(0, 5, { bold: true })
+            umA.undo() // uncontested: deletes CF_A1 & CF_A2 -> R1.deletedClosers tracks CF_A2
+            umA.redo() // redoes CF_A1' & CF_A2' -> S2.closers tracks CF_A2'
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            dB.get('t').insert(2, 'XX') // plain insert inside redone bold span
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo() // 2nd undo MUST still protect CF_A2'!
+            const ops = getTextOps(dA.get('t'))
+            assertInvariant(
+              ops[ops.length - 1].insert === ', rest of doc.' && ops[ops.length - 1].format === undefined,
+              `BUG-COLLAB-02(G5): undo->redo->PeerB->undo2 lost closer provenance! ops=${JSON.stringify(ops)}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // G6: Multi-call doc.transact + overlapping UndoManagers (both UMs get independent exact provenance!)
+        {
+          const dA = new Y.Doc({ gc: false })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc: false })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello world, rest.')
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const um1 = new Y.UndoManager(dA, { captureTimeout: 0 })
+          const um2 = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+          try {
+            dA.transact(() => {
+              dA.get('t').format(0, 11, { color: 'blue' })
+              dA.get('t').format(3, 5, { color: 'green' })
+            })
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            dB.get('t').insert(9, 'XX') // plain insert inside blue tail 'ld' -> CF_B2('blue') right before CF_2(null)
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            um2.undo()
+            const ops = getTextOps(dA.get('t'))
+            assertInvariant(
+              ops[ops.length - 1].insert === ', rest.' && ops[ops.length - 1].format === undefined,
+              `BUG-COLLAB-02(G6): multi-call transact + overlapping UM leaked color to EOF! ops=${JSON.stringify(ops)}`
+            )
+            // Nested inner 'green' marker CF_3/CF_4 must have been deleted cleanly (not stuck green!)
+            const hasGreen = ops.some(op => op.format?.color === 'green')
+            assertInvariant(!hasGreen, `BUG-COLLAB-02(G6): inner green marker was falsely protected! ops=${JSON.stringify(ops)}`)
+          } finally {
+            um1.destroy()
+            um2.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+
+        // G7: Rightward extension of existing bold (deletedSource provenance) — both uncontested
+        // undo->redo->PeerB->2nd undo and direct contested undo must protect CF_new(null)!
+        for (const gc of [false, true]) {
+          const dA = new Y.Doc({ gc })
+          dA.clientID = 1
+          const dB = new Y.Doc({ gc })
+          dB.clientID = 2
+          dA.get('t').insert(0, 'Hello', { bold: true })
+          dA.get('t').insert(5, ' world, rest.')
+          const baseline = dA.get('t').toDelta()
+          Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+          const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+          try {
+            dA.get('t').format(3, 5, { bold: true }) // deletes CF_old(null)@5, inserts CF_new(null)@8
+            umA.undo() // uncontested undo restores baseline cleanly
+            assertInvariant(
+              dA.get('t').toDelta().equals(baseline),
+              `BUG-COLLAB-02(G7:uncontested,gc=${gc}): rightward-extension undo did not restore baseline! ops=${JSON.stringify(getTextOps(dA.get('t')))}`
+            )
+            umA.redo() // redoes CF_new' (propagating deletedClosers -> closers)
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+
+            dB.get('t').insert(6, 'XX') // plain insert inside ' wo' -> inserts CF_B2(bold:true) before CF_new'(null)
+            Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+
+            umA.undo() // MUST protect CF_new'(null) so 'rld, rest.' does NOT become bold!
+            const ops = getTextOps(dA.get('t'))
+            const tail = ops[ops.length - 1]
+            assertInvariant(
+              tail.insert === 'rld, rest.' && tail.format === undefined,
+              `BUG-COLLAB-02(G7:contested,gc=${gc}): rightward-extension undo leaked bold onto tail! ops=${JSON.stringify(ops)}`
+            )
+          } finally {
+            umA.destroy()
+            dA.destroy()
+            dB.destroy()
+          }
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+      runPartF()
+      runPartG()
+    }
   }
 ]
 

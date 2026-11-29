@@ -1225,18 +1225,22 @@ export class ContentFormat {
   }
 
   /**
-   * @param {Transaction} _transaction
+   * @param {Transaction} transaction
    * @param {Item} item
    */
-  integrate (_transaction, item) {
+  integrate (transaction, item) {
     const p = /** @type {import('../ynode.js').YNode<any>} */ (item.parent)
     p._hasFormatting = true
+    transaction._hasFormatChange = true
   }
 
   /**
-   * @param {Transaction} _transaction
+   * @param {Transaction} transaction
    */
-  delete (_transaction) {}
+  delete (transaction) {
+    transaction._hasFormatChange = true
+  }
+
   /**
    * @param {Transaction} _tr
    */

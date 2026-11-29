@@ -124,6 +124,20 @@ export class Transaction {
      */
     this._needFormattingCleanup = false
     /**
+     * Whether any `ContentFormat` item was integrated or deleted during this transaction.
+     *
+     * @type {boolean}
+     */
+    this._hasFormatChange = false
+    /**
+     * Closing `ContentFormat` markers integrated by `insertNegatedFormats` during this transaction,
+     * paired with exact source provenance so `UndoManager` can classify external-state closers
+     * without heuristic linked-list scans.
+     *
+     * @type {Array<{ item: import('../structs/Item.js').Item, deletedSource: import('../structs/Item.js').Item | null, openItem: import('../structs/Item.js').Item | null, prevFormat: import('../structs/Item.js').Item | null | undefined }> | null}
+     */
+    this._closingFormats = null
+    /**
      * Whether an incoming remote update integrated or deferred a non-Skip struct with
      * `doc.clientID` during this transaction (accurately detecting real clientID collisions
      * even when `applyUpdate` is nested inside a local transaction with local edits).

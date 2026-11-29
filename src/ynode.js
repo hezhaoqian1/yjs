@@ -189,7 +189,7 @@ export class ItemTextListPosition {
                   // eslint-disable-next-line no-labels
                   break iterationLoop
                 }
-                negatedFormats.set(key, value)
+                negatedFormats.set(key, { val: value, openItem: null, deletedSource: this.right, prevFormat: undefined })
               }
               this.right.delete(transaction)
             } else {
@@ -248,7 +248,7 @@ export class ItemTextListPosition {
  * @param {Transaction} transaction
  * @param {YNode} parent
  * @param {ItemTextListPosition} currPos
- * @param {Map<string,any>} negatedFormats
+ * @param {Map<string,{ val: any, openItem: Item | null, deletedSource: Item | null, prevFormat: Item | null | undefined }>} negatedFormats
  *
  * @private
  * @function
@@ -259,7 +259,8 @@ const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
     currPos.right !== null && (
       (currPos.right.deleted && rendererContentLength(currPos.renderer, currPos.right) === 0) || (
         currPos.right.content.constructor === ContentFormat &&
-        equalFormats(negatedFormats.get(/** @type {ContentFormat} */ (currPos.right.content).key), /** @type {ContentFormat} */ (currPos.right.content).value)
+        negatedFormats.has(/** @type {ContentFormat} */ (currPos.right.content).key) &&
+        equalFormats(negatedFormats.get(/** @type {ContentFormat} */ (currPos.right.content).key)?.val, /** @type {ContentFormat} */ (currPos.right.content).value)
       )
     )
   ) {
@@ -270,11 +271,20 @@ const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
   }
   const doc = transaction.doc
   const ownClientId = doc.clientID
-  negatedFormats.forEach((val, key) => {
+  negatedFormats.forEach((entry, key) => {
     const left = currPos.left
     const right = currPos.right
-    const nextFormat = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, val))
+    const nextFormat = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, entry.val))
     nextFormat.integrate(transaction, 0)
+    if (transaction._closingFormats === null) {
+      transaction._closingFormats = []
+    }
+    transaction._closingFormats.push({
+      item: nextFormat,
+      deletedSource: entry.deletedSource,
+      openItem: entry.openItem,
+      prevFormat: entry.prevFormat
+    })
     currPos.right = nextFormat
     currPos.forward()
   })
@@ -318,11 +328,32 @@ const minimizeFormatChanges = (currPos, formats) => {
 }
 
 /**
+ * Find the nearest live `ContentFormat` item for `key` at or to the left of `left`.
+ *
+ * @param {Item | null} left
+ * @param {string} key
+ * @return {Item | null}
+ *
+ * @private
+ * @function
+ */
+const findPrevLiveFormat = (left, key) => {
+  let cur = left
+  while (cur !== null) {
+    if (!cur.deleted && cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
+      return cur
+    }
+    cur = cur.left
+  }
+  return null
+}
+
+/**
  * @param {Transaction} transaction
  * @param {YNode} parent
  * @param {ItemTextListPosition} currPos
  * @param {Object<string,any>} formats
- * @return {Map<string,any>}
+ * @return {Map<string,{ val: any, openItem: Item | null, deletedSource: Item | null, prevFormat: Item | null | undefined }>}
  *
  * @private
  * @function
@@ -330,17 +361,21 @@ const minimizeFormatChanges = (currPos, formats) => {
 const insertFormats = (transaction, parent, currPos, formats) => {
   const doc = transaction.doc
   const ownClientId = doc.clientID
+  const hadPriorFormatChange = transaction._hasFormatChange
+  /** @type {Map<string, { val: any, openItem: Item | null, deletedSource: Item | null, prevFormat: Item | null | undefined }>} */
   const negatedFormats = new Map()
   // insert format-start items
   for (const key in formats) {
     const val = formats[key]
     const currentVal = currPos.currentFormats.get(key) ?? null
     if (!equalFormats(currentVal, val)) {
-      // save negated format (set null if currentVal undefined)
-      negatedFormats.set(key, currentVal)
       const { left, right } = currPos
-      currPos.right = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, val))
-      currPos.right.integrate(transaction, 0)
+      const prevFormat = hadPriorFormatChange ? findPrevLiveFormat(left, key) : undefined
+      const openItem = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, val))
+      openItem.integrate(transaction, 0)
+      // save negated format (set null if currentVal undefined)
+      negatedFormats.set(key, { val: currentVal, openItem, deletedSource: null, prevFormat })
+      currPos.right = openItem
       currPos.forward()
     }
   }
