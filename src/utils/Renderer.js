@@ -1017,7 +1017,27 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         }
       }
       if (unstrippedPrevTypes.length > 0) {
-        collectDeletedSubtree(tr, renderer, unstrippedPrevTypes, createIdSet(), discoveredDeletes, rehydratedTypes, rejectedDeletedInserts)
+        const prevHopDraftInserts = createIdSet()
+        collectDeletedSubtree(tr, renderer, unstrippedPrevTypes, prevHopDraftInserts, discoveredDeletes, rehydratedTypes, rejectedDeletedInserts)
+        if (!prevHopDraftInserts.isEmpty()) {
+          prevHopDraftInserts.forEach((range, client) => {
+            let off = 0
+            while (off < range.len) {
+              const { hops, len: hopLen } = followRedoneRange(store, createID(client, range.clock + off), range.len - off)
+              const lastHop = hops.length > 0 ? hops[hops.length - 1] : null
+              if (lastHop !== null && lastHop.item instanceof Item && !lastHop.item.deleted && hopLen > 0) {
+                const rSlices = renderer.inserts.slice(lastHop.item.id.client, lastHop.clock, hopLen)
+                for (let ri = 0; ri < rSlices.length; ri++) {
+                  const rs = rSlices[ri]
+                  if (rs.attrs !== null) {
+                    inserts.add(client, range.clock + off + (rs.clock - lastHop.clock), rs.len)
+                  }
+                }
+              }
+              off += hopLen > 0 ? hopLen : 1
+            }
+          })
+        }
       }
     }
     if (!stripDeletes.isEmpty()) {

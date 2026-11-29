@@ -6626,6 +6626,93 @@ export const REPRODUCERS = [
             }
           }
         }
+
+        // Part I (Audit Finding 2 P1): Deleted renderer.inserts draft child inside a prevDoc-committed
+        // intermediate hop (unstrippedPrevTypes) must enter StackItem.inserts when its live redone clone
+        // is still an unaccepted draft (so um.undo deletes D2 instead of accepting it into prevDoc),
+        // while preserving D2 if D2 was already committed to prevDoc.
+        // I1: Unaccepted redone draft D2='DRAFT' inside terminal live child2 must be deleted, NOT accepted
+        for (const gc of [false, true]) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          const prevRoot = prevDoc.get('r')
+          const child0 = new Y.Node()
+          child0.insert(0, 'A')
+          prevRoot.insert(0, [child0]) // I0=(1,0), A0=(1,1)
+          const nextDoc = Y.cloneDoc(prevDoc, { gc })
+          nextDoc.clientID = 2
+          const nextRoot = nextDoc.get('r')
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          const um = new Y.UndoManager(nextRoot, { captureTimeout: 0 })
+          try {
+            renderer.suggestionMode = true
+            nextRoot.delete(0, 1) // delete I0, A0
+            renderer.suggestionMode = false
+            um.undo() // restores I0 -> I1 (child1) & A0 -> A1 synced to prevDoc!
+            prevRoot.insert(1, 'S') // committed separator between I1 and I0
+            renderer.suggestionMode = true
+            nextRoot.get(0).insert(1, 'DRAFT') // unaccepted draft D1 inside prevDoc-committed child1
+            nextRoot.delete(0, 1) // deletes I1, A1, D1
+            um.undo() // restores I1 -> I2 (child2), A1 -> A2 ('A'), D1 -> D2 ('DRAFT')
+
+            renderer.rejectChanges(Y.createID(1, 0))
+            assertInvariant(
+              prevRoot.get(0).toString() === 'A' && nextRoot.get(0).toString() === 'A',
+              `BUG-DIFFRENDERER-REDONE-REJECT(I1:prevHopDraft,gc=${gc}): silently accepted unaccepted draft 'DRAFT'! prev='${prevRoot.get(0).toString()}', next='${nextRoot.get(0).toString()}'`
+            )
+            assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(I1:prevHopDraft,gc=${gc})`, prevDoc, nextDoc, renderer, 'r')
+          } finally {
+            um.destroy()
+            renderer.destroy()
+            nextDoc.destroy()
+            prevDoc.destroy()
+          }
+        }
+
+        // I2: If D2 inside terminal child2 WAS already committed to prevDoc (e.g. acceptChanges(I2)),
+        // rejecting I0 must NOT delete already-committed D2!
+        for (const gc of [false, true]) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          const prevRoot = prevDoc.get('r')
+          const child0 = new Y.Node()
+          child0.insert(0, 'A')
+          prevRoot.insert(0, [child0])
+          const nextDoc = Y.cloneDoc(prevDoc, { gc })
+          nextDoc.clientID = 2
+          const nextRoot = nextDoc.get('r')
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          const um = new Y.UndoManager(nextRoot, { captureTimeout: 0 })
+          try {
+            renderer.suggestionMode = true
+            nextRoot.delete(0, 1)
+            renderer.suggestionMode = false
+            um.undo() // I1 synced to prevDoc
+            prevRoot.insert(1, 'S')
+            renderer.suggestionMode = true
+            nextRoot.get(0).insert(1, 'OK') // D1 inside child1
+            nextRoot.delete(0, 1)
+            um.undo() // I2 (child2) + A2 ('A') + D2 ('OK')
+            const i2Id = /** @type {Y.Item} */ (nextRoot.get(0)._item).id
+            renderer.acceptChanges(i2Id) // commits I2 + A2 + D2 ('AOK') to prevDoc!
+            assertInvariant(
+              prevRoot.get(0).toString() === 'AOK',
+              `BUG-DIFFRENDERER-REDONE-REJECT(I2:setup,gc=${gc}): expected prev child 'AOK', got '${prevRoot.get(0).toString()}'`
+            )
+
+            renderer.rejectChanges(Y.createID(1, 0))
+            assertInvariant(
+              prevRoot.get(0).toString() === 'AOK' && nextRoot.get(0).toString() === 'AOK',
+              `BUG-DIFFRENDERER-REDONE-REJECT(I2:committedD2,gc=${gc}): deleted already-committed 'OK'! prev='${prevRoot.get(0).toString()}', next='${nextRoot.get(0).toString()}'`
+            )
+            assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(I2:committedD2,gc=${gc})`, prevDoc, nextDoc, renderer, 'r')
+          } finally {
+            um.destroy()
+            renderer.destroy()
+            nextDoc.destroy()
+            prevDoc.destroy()
+          }
+        }
       }
     }
   },
