@@ -14,6 +14,8 @@ import { ObservableV2 } from 'lib0/observable'
 import {
   Item,
   createItemRaw,
+  splitStringLeft,
+  splitStringRight,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -53,7 +55,7 @@ import { $doc } from './utils/schemas.js'
  * @param {Item | null} right
  * @param {YNode<any>} parent
  * @param {string | null} parentSub
- * @param {import('./structs/Item.js').AbstractContent} content
+ * @param {import('./structs/Item.js').AbstractContent | string} content
  * @return {Item}
  */
 const createLocalItem = (client, clock, left, right, parent, parentSub, content) =>
@@ -165,15 +167,13 @@ export class ItemTextListPosition {
     if (this.right === null) {
       error.unexpectedCase()
     }
-    switch (this.right.content.constructor) {
-      case ContentFormat:
-        if (!this.right.deleted) {
-          updateCurrentFormats(this.currentFormats, /** @type {ContentFormat} */ (this.right.content))
-        }
-        break
-      default:
-        this.index += rendererContentLength(this.renderer, this.right)
-        break
+    const c = this.right._content
+    if (typeof c !== 'string' && c.constructor === ContentFormat) {
+      if (!this.right.deleted) {
+        updateCurrentFormats(this.currentFormats, /** @type {ContentFormat} */ (c))
+      }
+    } else {
+      this.index += rendererContentLength(this.renderer, this.right)
     }
     this.left = this.right
     this.right = this.right.right
@@ -202,63 +202,59 @@ export class ItemTextListPosition {
       (length > 0 ||
         (
           negatedFormats.size > 0 &&
-          ((this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) || this.right.content.constructor === ContentFormat)
+          ((this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) || (typeof this.right._content !== 'string' && this.right._content.constructor === ContentFormat))
         )
       )
     ) {
-      switch (this.right.content.constructor) {
-        case ContentFormat: {
-          if (!this.right.deleted) {
-            const { key, value } = /** @type {ContentFormat} */ (this.right.content)
-            const attr = formats[key]
-            if (attr !== undefined) {
-              if (equalFormats(attr, value)) {
-                negatedFormats.delete(key)
-              } else {
-                if (length === 0) {
-                  // no need to further extend negatedFormats
-                  // eslint-disable-next-line no-labels
-                  break iterationLoop
-                }
-                negatedFormats.set(key, value)
-              }
-              this.right.delete(transaction)
+      const rightContent = this.right._content
+      if (typeof rightContent !== 'string' && rightContent.constructor === ContentFormat) {
+        if (!this.right.deleted) {
+          const { key, value } = /** @type {ContentFormat} */ (rightContent)
+          const attr = formats[key]
+          if (attr !== undefined) {
+            if (equalFormats(attr, value)) {
+              negatedFormats.delete(key)
             } else {
-              this.currentFormats.set(key, value)
+              if (length === 0) {
+                // no need to further extend negatedFormats
+                // eslint-disable-next-line no-labels
+                break iterationLoop
+              }
+              negatedFormats.set(key, value)
             }
+            this.right.delete(transaction)
+          } else {
+            this.currentFormats.set(key, value)
           }
-          break
         }
-        default: {
-          const item = this.right
-          const rightLen = rendererContentLength(this.renderer, item)
-          if (length < rightLen) {
-            if (this.renderer !== null && rendererMode(this.renderer, item) === 1) {
-              /**
-               * @type {Array<AttributedContent<any>>}
-               */
-              const contents = []
-              this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
-              let i = 0
-              for (; i < contents.length && length > 0; i++) {
-                const c = contents[i]
-                if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
-                  length -= c.content.getLength()
-                }
+      } else {
+        const item = this.right
+        const rightLen = rendererContentLength(this.renderer, item)
+        if (length < rightLen) {
+          if (this.renderer !== null && rendererMode(this.renderer, item) === 1) {
+            /**
+             * @type {Array<AttributedContent<any>>}
+             */
+            const contents = []
+            this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
+            let i = 0
+            for (; i < contents.length && length > 0; i++) {
+              const c = contents[i]
+              if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+                length -= c.content.getLength()
               }
-              if (length < 0 || (length === 0 && i !== contents.length)) {
-                const c = contents[--i]
-                getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
-              }
-            } else {
-              // plain content: split directly at the offset
-              getItemCleanStartRaw(transaction, item._client, item._clock + length)
-              length = 0
+            }
+            if (length < 0 || (length === 0 && i !== contents.length)) {
+              const c = contents[--i]
+              getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
             }
           } else {
-            length -= rightLen
+            // plain content: split directly at the offset
+            getItemCleanStartRaw(transaction, item._client, item._clock + length)
+            length = 0
           }
-          break
+        } else {
+          length -= rightLen
         }
       }
       this.forward()
@@ -289,13 +285,14 @@ const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
   while (
     currPos.right !== null && (
       (currPos.right.deleted && rendererContentLength(currPos.renderer, currPos.right) === 0) || (
-        currPos.right.content.constructor === ContentFormat &&
-        equalFormats(negatedFormats.get(/** @type {ContentFormat} */ (currPos.right.content).key), /** @type {ContentFormat} */ (currPos.right.content).value)
+        typeof currPos.right._content !== 'string' &&
+        currPos.right._content.constructor === ContentFormat &&
+        equalFormats(negatedFormats.get(/** @type {ContentFormat} */ (currPos.right._content).key), /** @type {ContentFormat} */ (currPos.right._content).value)
       )
     )
   ) {
     if (!currPos.right.deleted) {
-      negatedFormats.delete(/** @type {ContentFormat} */ (currPos.right.content).key)
+      negatedFormats.delete(/** @type {ContentFormat} */ (currPos.right._content).key)
     }
     currPos.forward()
   }
@@ -343,7 +340,7 @@ const minimizeFormatChanges = (currPos, formats) => {
   while (true) {
     if (currPos.right === null) {
       break
-    } else if (currPos.right.deleted ? (rendererContentLength(currPos.renderer, currPos.right) === 0) : (!currPos.right.deleted && currPos.right.content.constructor === ContentFormat && equalFormats(formats[(/** @type {ContentFormat} */ (currPos.right.content)).key] ?? null, /** @type {ContentFormat} */ (currPos.right.content).value))) {
+    } else if (currPos.right.deleted ? (rendererContentLength(currPos.renderer, currPos.right) === 0) : (!currPos.right.deleted && typeof currPos.right._content !== 'string' && currPos.right._content.constructor === ContentFormat && equalFormats(formats[(/** @type {ContentFormat} */ (currPos.right._content)).key] ?? null, /** @type {ContentFormat} */ (currPos.right._content).value))) {
       //
     } else {
       break
@@ -389,7 +386,7 @@ const insertFormats = (transaction, parent, currPos, formats) => {
  * @param {Transaction} transaction
  * @param {YNode} parent
  * @param {ItemTextListPosition} currPos
- * @param {import('./structs/Item.js').AbstractContent} content
+ * @param {import('./structs/Item.js').AbstractContent | string} content
  * @param {Object<string,any>} formats
  *
  * @private
@@ -414,7 +411,7 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   const negatedFormats = insertFormats(transaction, parent, currPos, formats)
   let { left, right, index } = currPos
   if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
-    updateMarkerChanges(parent._searchMarker, currPos.index, content.getLength())
+    updateMarkerChanges(parent._searchMarker, currPos.index, typeof content === 'string' ? content.length : content.getLength())
   }
   right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, content)
   right.integrate(transaction, 0)
@@ -433,7 +430,7 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
  */
 export const insertContentHelper = (transaction, parent, currPos, insert, formats) => {
   if (s.$string.check(insert)) {
-    insertContent(transaction, parent, currPos, new ContentString(insert), formats)
+    insertContent(transaction, parent, currPos, insert, formats)
   } else {
     insert = insert.map(ins => delta.$deltaAny.check(ins) ? YNode.from(ins) : ins)
     for (let i = 0; i < insert.length;) {
@@ -729,12 +726,12 @@ export const findMarker = (yarray, index) => {
           break
         }
         pindex += p.length
-      } else if (hasFormatting && p.content.constructor === ContentFormat) {
+      } else if (hasFormatting && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
         if (!formatsCopied) {
           formats = formats !== null ? map.copy(formats) : new Map()
           formatsCopied = true
         }
-        updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p.content))
+        updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p._content))
       }
     }
     p = p.right
@@ -751,12 +748,12 @@ export const findMarker = (yarray, index) => {
     // In formatted mode, advance past deleted/format items updating `formats` so the marker
     // lands on an undeleted countable item.
     while (p.right !== null && (p.deleted || !p.countable)) {
-      if (!p.deleted && p.content.constructor === ContentFormat) {
+      if (!p.deleted && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
         if (!formatsCopied) {
           formats = formats !== null ? map.copy(formats) : new Map()
           formatsCopied = true
         }
-        updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p.content))
+        updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p._content))
       }
       p = p.right
     }
@@ -839,7 +836,7 @@ export const updateMarkerChanges = (searchMarker, index, len) => {
           if (p.countable) {
             // adjust position. the loop should break now
             m.index -= p.length
-          } else if (p.content.constructor === ContentFormat) {
+          } else if (typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
             // Do not cross a ContentFormat backwards when repairing a marker
             p = null
             break
@@ -1680,7 +1677,6 @@ export class YNode extends ObservableV2 {
         }
       }
       for (let item = this._start; item !== null; item = item.right) {
-        const content = item.content
         const mode = rendererMode(renderer, item)
         // ignored: not part of the rendered state in any render — no ops, no format state
         if (mode === 2) continue
@@ -1688,9 +1684,56 @@ export class YNode extends ObservableV2 {
           // generic fast path: content the renderer doesn't claim renders as-is — no attribution
           // lookups, no AttributedContent wrappers and, in the common full-coverage case, no
           // content slicing
-          if (content.constructor === ContentFormat) {
+          const rawContent = item._content
+          if (typeof rawContent === 'string') {
+            if (item.deleted) {
+              if (itemsToRender !== null && itemsToRender.intersects(item._client, item._clock, item.length)) {
+                const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+                for (let ir = 0; ir < rslice.length; ir++) {
+                  const idrange = rslice[ir]
+                  if (idrange.exists) {
+                    d.delete(idrange.len)
+                  }
+                }
+              }
+            } else if (itemsToRender == null) {
+              if (retainInserts) {
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+                d.retain(rawContent.length, undefined, clearedOwnAttribution())
+              } else {
+                d.useFormats(currentFormats)
+                usingCurrentFormats = true
+                d.insert(rawContent)
+              }
+            } else {
+              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+              let str = rawContent
+              for (let ir = 0; ir < rslice.length; ir++) {
+                const idrange = rslice[ir]
+                const isLast = ir === rslice.length - 1
+                if (!idrange.exists) {
+                  d.useFormats(changedFormats)
+                  usingChangedFormats = true
+                  d.retain(idrange.len)
+                  if (!isLast) str = splitStringRight(str, idrange.len)
+                } else if (retainInserts) {
+                  d.useFormats(changedFormats)
+                  usingChangedFormats = true
+                  d.retain(idrange.len, undefined, clearedOwnAttribution())
+                  if (!isLast) str = splitStringRight(str, idrange.len)
+                } else {
+                  d.useFormats(currentFormats)
+                  usingCurrentFormats = true
+                  const curStr = isLast ? str : splitStringLeft(str, idrange.len)
+                  if (!isLast) str = splitStringRight(str, idrange.len)
+                  d.insert(curStr)
+                }
+              }
+            }
+          } else if (rawContent.constructor === ContentFormat) {
             // format markers always flow through the shared state machine
-            processContent(new AttributedContent(content, item._clock, item.deleted, null,
+            processContent(new AttributedContent(rawContent, item._clock, item.deleted, null,
               itemsToRender == null ? 1 : (itemsToRender.has(item._client, item._clock) ? 2 : 0)))
           } else if (item.deleted) {
             // plain deleted content is invisible; in a change render, the ranges deleted by this
@@ -1710,17 +1753,15 @@ export class YNode extends ObservableV2 {
               // existing content is retained, clearing any formerly cached own-attribution
               d.useFormats(changedFormats)
               usingChangedFormats = true
-              d.retain(content.getLength(), undefined, clearedOwnAttribution())
+              d.retain(rawContent.getLength(), undefined, clearedOwnAttribution())
             } else {
               // full render: a plain insert of the whole item
               d.useFormats(currentFormats)
               usingCurrentFormats = true
-              if (deep && content.constructor === ContentType) {
-                d.insert([/** @type {any} */(content).type.toDelta({ renderer, deep: true })]) // full state, see above
-              } else if (content.constructor === ContentString) {
-                d.insert(/** @type {ContentString} */ (content).str)
+              if (deep && rawContent.constructor === ContentType) {
+                d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
               } else {
-                d.insert(content.getContent())
+                d.insert(rawContent.getContent())
               }
             }
           } else {
@@ -1728,7 +1769,7 @@ export class YNode extends ObservableV2 {
             // else retains (position-only). `retainInserts` (attribution-heal renders) retains
             // previously inserted content while clearing its former attribution.
             const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-            let itemContent = rslice.length > 1 ? content.copy() : content
+            let itemContent = rslice.length > 1 ? rawContent.copy() : rawContent
             for (let ir = 0; ir < rslice.length; ir++) {
               const idrange = rslice[ir]
               const c = itemContent
@@ -1738,31 +1779,29 @@ export class YNode extends ObservableV2 {
               if (!idrange.exists) {
                 d.useFormats(changedFormats)
                 usingChangedFormats = true
-                if (content.constructor === ContentType && modified?.has(/** @type {ContentType} */ (content).type)) {
+                if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
                   // @todo use current transaction instead
-                  d.modify(/** @type {ContentType} */ (content).type.toDelta(optsAll))
+                  d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll))
                 } else {
                   d.retain(idrange.len)
                 }
               } else if (retainInserts) {
                 d.useFormats(changedFormats)
                 usingChangedFormats = true
-                if (content.constructor === ContentType && modified?.has(/** @type {ContentType} */ (content).type)) {
+                if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
                   // a de/re-attributed node (e.g. its insert-suggestion was accepted): clear its
                   // own attribution and descend so the nested walk heals exactly the child ids
                   // present in `itemsToRender` — children outside the change set keep their
                   // attribution (id-scoped, never a blanket subtree clear)
-                  d.modify(/** @type {ContentType} */ (content).type.toDelta(optsAll), undefined, clearedOwnAttribution())
+                  d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll), undefined, clearedOwnAttribution())
                 } else {
                   d.retain(idrange.len, undefined, clearedOwnAttribution())
                 }
               } else {
                 d.useFormats(currentFormats)
                 usingCurrentFormats = true
-                if (deep && content.constructor === ContentType) {
-                  d.insert([/** @type {any} */(content).type.toDelta({ renderer, deep: true })]) // full state, see above
-                } else if (content.constructor === ContentString) {
-                  d.insert(/** @type {ContentString} */ (c).str)
+                if (deep && rawContent.constructor === ContentType) {
+                  d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
                 } else {
                   d.insert(c.getContent())
                 }
@@ -1770,6 +1809,7 @@ export class YNode extends ObservableV2 {
             }
           }
         } else {
+          const content = item.content
           const r = /** @type {AbstractRenderer} */ (renderer) // mode 1 implies a renderer
           cs.length = 0
           if (itemsToRender != null) {
@@ -1926,7 +1966,7 @@ export class YNode extends ObservableV2 {
           }
           const pos = /** @type {ItemTextListPosition} */ (currPos)
           if (delta.$textOp.check(op)) {
-            insertContent(transaction, /** @type {any} */ (this), pos, new ContentString(op.insert), op.format || emptyFormats)
+            insertContent(transaction, /** @type {any} */ (this), pos, op.insert, op.format || emptyFormats)
             expectedIndex += op.length
           } else if (delta.$insertOp.check(op)) {
             insertContentHelper(transaction, this, pos, op.insert, op.format || emptyFormats)
@@ -2515,7 +2555,8 @@ export const typeListSlice = (type, start, end) => {
   let n = type._start
   while (n !== null && len > 0) {
     if (n.countable && !n.deleted) {
-      const c = n.content.getContent()
+      const raw = n._content
+      const c = typeof raw === 'string' ? raw : raw.getContent()
       if (c.length <= start) {
         start -= c.length
       } else {
@@ -2552,7 +2593,8 @@ export const typeListGet = (type, index) => {
   for (; n !== null; n = n.right) {
     if (!n.deleted && n.countable) {
       if (index < n.length) {
-        return n.content.getContent()[index]
+        const raw = n._content
+        return typeof raw === 'string' ? raw[index] : raw.getContent()[index]
       }
       index -= n.length
     }
@@ -3200,6 +3242,29 @@ export const contentRefs = [
  */
 export const readItemContent = (decoder, info) => {
   const ref = info & binary.BITS5
+  if (ref >= contentRefs.length) {
+    throw error.unexpectedCase()
+  }
+  return contentRefs[ref](decoder)
+}
+
+/**
+ * Decode Item content, returning raw `string` directly for `ref === 4` (`ContentString`) to
+ * avoid allocating 32B `ContentString` wrapper objects on the heap.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @param {number} info
+ * @return {import('./structs/Item.js').AbstractContent | string}
+ */
+export const readItemContentRaw = (decoder, info) => {
+  const ref = info & binary.BITS5
+  if (ref === 4) {
+    const str = decoder.readString()
+    if (str.length === 0) {
+      throw error.unexpectedCase()
+    }
+    return str
+  }
   if (ref >= contentRefs.length) {
     throw error.unexpectedCase()
   }

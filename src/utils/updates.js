@@ -17,6 +17,8 @@ import { GC, createGCRaw } from '../structs/GC.js'
 import {
   Item,
   createItemRaw,
+  splitStringLeft,
+  splitStringRight,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -25,11 +27,10 @@ import {
   ContentEmbed,
   ContentFormat,
   ContentJSON,
-  ContentString,
   ContentType
 } from '../structs/Item.js'
 import {
-  readItemContent
+  readItemContentRaw
 } from '../ynode.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 
@@ -327,7 +328,7 @@ export class LazyStructReader {
             hasRightOrigin,
             cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
             cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
-            readItemContent(decoder, info) // item content
+            readItemContentRaw(decoder, info) // item content
           )
           if (struct.length <= 0 || struct.length > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
@@ -527,13 +528,17 @@ export const sliceStruct = (left, diff) => {
     const leftItem = /** @type {Item} */ (left)
     const client = leftItem._client
     const clock = leftItem._clock
-    /** @type {import('../structs/Item.js').AbstractContent} */
+    /** @type {import('../structs/Item.js').AbstractContent | string} */
     let rightContent
-    if (leftItem.content.constructor === ContentDeleted) {
+    const lc = leftItem._content
+    if (typeof lc === 'string') {
+      rightContent = splitStringRight(lc, diff)
+      leftItem._content = splitStringLeft(lc, diff)
+    } else if (lc.constructor === ContentDeleted) {
       rightContent = createContentDeleted(leftItem.length - diff)
-      leftItem.content = createContentDeleted(diff)
+      leftItem._content = createContentDeleted(diff)
     } else {
-      rightContent = leftItem.content.splice(diff)
+      rightContent = lc.splice(diff)
     }
     return createItemRaw(
       client,
@@ -666,65 +671,64 @@ const createObfuscator = ({ formatting = true, subdocs = true, name = true } = {
         return block
       case Item: {
         const item = /** @type {Item} */ (block)
-        const content = item.content
-        switch (content.constructor) {
-          case ContentDeleted:
-            break
-          case ContentType: {
-            if (name) {
-              const type = /** @type {ContentType} */ (content).type
-              if (type.name != null) {
-                type.name = map.setIfUndefined(nodeNameCache, type.name, () => 'typename-' + i)
+        const content = item._content
+        if (typeof content === 'string') {
+          item._content = string.repeat((i % 10) + '', content.length)
+        } else {
+          switch (content.constructor) {
+            case ContentDeleted:
+              break
+            case ContentType: {
+              if (name) {
+                const type = /** @type {ContentType} */ (content).type
+                if (type.name != null) {
+                  type.name = map.setIfUndefined(nodeNameCache, type.name, () => 'typename-' + i)
+                }
               }
+              break
             }
-            break
-          }
-          case ContentAny: {
-            const c = /** @type {ContentAny} */ (content)
-            c.arr = c.arr.map(() => i)
-            break
-          }
-          case ContentBinary: {
-            const c = /** @type {ContentBinary} */ (content)
-            c.content = new Uint8Array([i])
-            break
-          }
-          case ContentDoc: {
-            const c = /** @type {ContentDoc} */ (content)
-            if (subdocs) {
-              c.opts = {}
-              c.guid = i + ''
+            case ContentAny: {
+              const c = /** @type {ContentAny} */ (content)
+              c.arr = c.arr.map(() => i)
+              break
             }
-            break
-          }
-          case ContentEmbed: {
-            const c = /** @type {ContentEmbed} */ (content)
-            c.embed = {}
-            break
-          }
-          case ContentFormat: {
-            const c = /** @type {ContentFormat} */ (content)
-            if (formatting) {
-              item.content = new ContentFormat(
-                map.setIfUndefined(formattingKeyCache, c.key, () => i + ''),
-                map.setIfUndefined(formattingValueCache, c.value, () => ({ i }))
-              )
+            case ContentBinary: {
+              const c = /** @type {ContentBinary} */ (content)
+              c.content = new Uint8Array([i])
+              break
             }
-            break
+            case ContentDoc: {
+              const c = /** @type {ContentDoc} */ (content)
+              if (subdocs) {
+                c.opts = {}
+                c.guid = i + ''
+              }
+              break
+            }
+            case ContentEmbed: {
+              const c = /** @type {ContentEmbed} */ (content)
+              c.embed = {}
+              break
+            }
+            case ContentFormat: {
+              const c = /** @type {ContentFormat} */ (content)
+              if (formatting) {
+                item._content = new ContentFormat(
+                  map.setIfUndefined(formattingKeyCache, c.key, () => i + ''),
+                  map.setIfUndefined(formattingValueCache, c.value, () => ({ i }))
+                )
+              }
+              break
+            }
+            case ContentJSON: {
+              const c = /** @type {ContentJSON} */ (content)
+              c.arr = c.arr.map(() => i)
+              break
+            }
+            default:
+              // unknown content type
+              error.unexpectedCase()
           }
-          case ContentJSON: {
-            const c = /** @type {ContentJSON} */ (content)
-            c.arr = c.arr.map(() => i)
-            break
-          }
-          case ContentString: {
-            const c = /** @type {ContentString} */ (content)
-            c.str = string.repeat((i % 10) + '', c.str.length)
-            break
-          }
-          default:
-            // unknown content type
-            error.unexpectedCase()
         }
         if (item.parentSub) {
           item.parentSub = map.setIfUndefined(mapKeyCache, item.parentSub, () => i + '')

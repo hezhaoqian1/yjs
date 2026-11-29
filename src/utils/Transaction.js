@@ -236,8 +236,8 @@ export const cleanupYTextFormatting = type => {
     let formatDirty = false
     while (end) {
       if (end.deleted === false) {
-        if (end.content.constructor === ContentFormat) {
-          updateCurrentFormats(currentFormats, /** @type {ContentFormat} */ (end.content))
+        if (typeof end._content !== 'string' && end._content.constructor === ContentFormat) {
+          updateCurrentFormats(currentFormats, /** @type {ContentFormat} */ (end._content))
           formatDirty = true
         } else {
           if (formatDirty || !end.countable) {
@@ -530,7 +530,9 @@ export const cleanupYTextAfterTransaction = transaction => {
   const doc = transaction.doc
   iterateStructsByIdSet(transaction, transaction.insertSet, (item) => {
     if (
-      !item.deleted && /** @type {Item} */ (item).content.constructor === ContentFormat && item.constructor !== GC
+      !item.deleted && item.constructor !== GC &&
+      typeof /** @type {Item} */ (item)._content !== 'string' &&
+      /** @type {Item} */ (item)._content.constructor === ContentFormat
     ) {
       needFullCleanup.add(/** @type {any} */ (item).parent)
     }
@@ -542,7 +544,7 @@ export const cleanupYTextAfterTransaction = transaction => {
         return
       }
       const parent = /** @type {YNode} */ (item.parent)
-      if (item.content.constructor === ContentFormat) {
+      if (typeof item._content !== 'string' && item._content.constructor === ContentFormat) {
         needFullCleanup.add(parent)
       } else {
         // If no format was inserted or deleted, we can make due with contextless

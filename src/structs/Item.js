@@ -81,6 +81,30 @@ export const followRedone = (store, id) => {
 }
 
 /**
+ * Surrogate-safe left half of splitting a string at UTF-16 `offset` (mirrors `ContentString#splice`).
+ *
+ * @param {string} str
+ * @param {number} offset
+ * @return {string}
+ */
+export const splitStringLeft = (str, offset) => {
+  const c = str.charCodeAt(offset - 1)
+  return (c >= 0xD800 && c <= 0xDBFF) ? str.slice(0, offset - 1) + '\uFFFD' : str.slice(0, offset)
+}
+
+/**
+ * Surrogate-safe right half of splitting a string at UTF-16 `offset` (mirrors `ContentString#splice`).
+ *
+ * @param {string} str
+ * @param {number} offset
+ * @return {string}
+ */
+export const splitStringRight = (str, offset) => {
+  const c = str.charCodeAt(offset - 1)
+  return (c >= 0xD800 && c <= 0xDBFF) ? '\uFFFD' + str.slice(offset + 1) : str.slice(offset)
+}
+
+/**
  * Abstract class that represents any content.
  */
 export class Item extends AbstractStruct {
@@ -92,10 +116,14 @@ export class Item extends AbstractStruct {
    * @param {ID | null} rightOrigin
    * @param {YNode|ID|string|null} parent Is a type if integrated, is null if it is possible to copy parent from left or right, is ID before integration to search for it, is string if child of top-level-parent
    * @param {string | null} parentSub
-   * @param {AbstractContent} content
+   * @param {AbstractContent | string} content
    */
   constructor (id, left, origin, right, rightOrigin, parent, parentSub, content) {
-    super(id, content.getLength())
+    const rawContent = typeof content === 'string'
+      ? content
+      : (content.constructor === ContentString ? /** @type {ContentString} */ (content).str : content)
+    const isStr = typeof rawContent === 'string'
+    super(id, isStr ? rawContent.length : rawContent.getLength())
     /**
      * Inline client component of `origin` (valid when `(this.info & binary.BIT8) !== 0`).
      * @type {number}
@@ -139,9 +167,12 @@ export class Item extends AbstractStruct {
      */
     this.parentSub = parentSub
     /**
-     * @type {AbstractContent}
+     * Raw content payload: JS `string` directly for `ContentString` items (eliminating 32B
+     * `ContentString` wrapper objects from the retained heap), or `AbstractContent` for all
+     * other content types.
+     * @type {AbstractContent | string}
      */
-    this.content = content
+    this._content = rawContent
     /**
      * bit1: keep
      * bit2: countable
@@ -152,9 +183,27 @@ export class Item extends AbstractStruct {
      * bit8: hasOrigin - `_originClient`/`_originClock` are valid
      * @type {number} byte
      */
-    this.info = (this.content.isCountable() ? binary.BIT2 : 0) |
+    this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
       (origin !== null ? binary.BIT8 : 0) |
       (rightOrigin !== null ? binary.BIT7 : 0)
+  }
+
+  /**
+   * Public content accessor. Materializes a `ContentString` view on demand for inlined string items.
+   *
+   * @type {AbstractContent}
+   */
+  get content () {
+    return typeof this._content === 'string' ? new ContentString(this._content) : this._content
+  }
+
+  /**
+   * @param {AbstractContent | string} c
+   */
+  set content (c) {
+    this._content = typeof c === 'string'
+      ? c
+      : (c.constructor === ContentString ? /** @type {ContentString} */ (c).str : c)
   }
 
   /**
@@ -291,9 +340,12 @@ export class Item extends AbstractStruct {
       this._originClient = this._client
       this._originClock = this._clock - 1
       this.info |= binary.BIT8
-      this.content = this.content.constructor === ContentDeleted
-        ? createContentDeleted(this.length - offset)
-        : this.content.splice(offset)
+      const c = this._content
+      this._content = typeof c === 'string'
+        ? splitStringRight(c, offset)
+        : (c.constructor === ContentDeleted
+            ? createContentDeleted(this.length - offset)
+            : c.splice(offset))
       this.length -= offset
     }
 
@@ -426,7 +478,9 @@ export class Item extends AbstractStruct {
       }
       addStructToIdSet(transaction.insertSet, this)
       transaction.doc.store.add(this)
-      this.content.integrate(transaction, this)
+      if (typeof this._content !== 'string') {
+        this._content.integrate(transaction, this)
+      }
       // add parent to transaction.changed
       addChangedTypeToTransaction(transaction, parent, this.parentSub)
       if ((parent._item !== null && parent._item.deleted) || (this.parentSub !== null && this.right !== null)) {
@@ -475,7 +529,10 @@ export class Item extends AbstractStruct {
    * @return {boolean}
    */
   mergeWith (right) {
-    const isDeletedContent = this.content.constructor === ContentDeleted
+    const lc = this._content
+    const rc = right._content
+    const isStringContent = typeof lc === 'string'
+    const isDeletedContent = !isStringContent && lc.constructor === ContentDeleted
     if (
       this.constructor === right.constructor &&
       this.right === right &&
@@ -487,9 +544,13 @@ export class Item extends AbstractStruct {
       ((this.info ^ right.info) & (binary.BIT3 | binary.BIT7)) === 0 &&
       ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
-      this.content.constructor === right.content.constructor &&
-      (isDeletedContent || this.content.mergeWith(right.content))
+      (isStringContent
+        ? typeof rc === 'string'
+        : (typeof rc !== 'string' && lc.constructor === rc.constructor && (isDeletedContent || lc.mergeWith(rc))))
     ) {
+      if (isStringContent) {
+        this._content = lc + /** @type {string} */ (rc)
+      }
       const searchMarker = /** @type {YNode} */ (this.parent)._searchMarker
       if (searchMarker && right.marker) {
         for (let i = searchMarker.length - 1; i >= 0; i--) {
@@ -520,7 +581,7 @@ export class Item extends AbstractStruct {
       }
       this.length += right.length
       if (isDeletedContent) {
-        this.content = createContentDeleted(this.length)
+        this._content = createContentDeleted(this.length)
       }
       return true
     }
@@ -547,7 +608,9 @@ export class Item extends AbstractStruct {
       this.markDeleted()
       transaction.deleteSet.add(this._client, this._clock, this.length)
       addChangedTypeToTransaction(transaction, parent, this.parentSub)
-      this.content.delete(transaction)
+      if (typeof this._content !== 'string') {
+        this._content.delete(transaction)
+      }
     }
   }
 
@@ -561,20 +624,24 @@ export class Item extends AbstractStruct {
     if (!this.deleted) {
       throw error.unexpectedCase()
     }
-    if ((!parentGCd || (this.info & binary.BIT5) !== 0) && this.content.constructor === ContentDeleted) {
+    const c = this._content
+    const isStr = typeof c === 'string'
+    if ((!parentGCd || (this.info & binary.BIT5) !== 0) && !isStr && c.constructor === ContentDeleted) {
       return
     }
-    if (this.keep || (this.content.constructor !== ContentDeleted && !gcFilter(this)) || (this.content.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (this.content).type, gcFilter, protectedTypes))) {
+    if (this.keep || ((isStr || c.constructor !== ContentDeleted) && !gcFilter(this)) || (!isStr && c.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (c).type, gcFilter, protectedTypes))) {
       return
     }
-    this.content.gc(tr)
+    if (!isStr) {
+      c.gc(tr)
+    }
     if (this.marker && this.parent !== null) {
       clearParentSearchMarkers(/** @type {YNode} */ (this.parent))
     }
     if (parentGCd && (this.info & binary.BIT5) === 0) {
       replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
-      this.content = createContentDeleted(this.length)
+      this._content = createContentDeleted(this.length)
     }
   }
 
@@ -588,13 +655,17 @@ export class Item extends AbstractStruct {
     // create rightItem
     const client = this._client
     const clock = this._clock
-    /** @type {AbstractContent} */
+    /** @type {AbstractContent | string} */
     let rightContent
-    if (this.content.constructor === ContentDeleted) {
+    const c = this._content
+    if (typeof c === 'string') {
+      rightContent = splitStringRight(c, diff)
+      this._content = splitStringLeft(c, diff)
+    } else if (c.constructor === ContentDeleted) {
       rightContent = createContentDeleted(this.length - diff)
-      this.content = createContentDeleted(diff)
+      this._content = createContentDeleted(diff)
     } else {
-      rightContent = this.content.splice(diff)
+      rightContent = c.splice(diff)
     }
     const rightItem = createItemRaw(
       client,
@@ -658,7 +729,9 @@ export class Item extends AbstractStruct {
     const hasOrigin = offset > 0 || (this.info & binary.BIT8) !== 0
     const hasRightOrigin = (this.info & binary.BIT7) !== 0
     const parentSub = this.parentSub
-    const info = (this.content.getRef() & binary.BITS5) |
+    const c = this._content
+    const isStr = typeof c === 'string'
+    const info = ((isStr ? 4 : c.getRef()) & binary.BITS5) |
       (hasOrigin ? binary.BIT8 : 0) | // origin is defined
       (hasRightOrigin ? binary.BIT7 : 0) | // right origin is defined
       (parentSub === null ? 0 : binary.BIT6) // parentSub is non-null
@@ -700,11 +773,15 @@ export class Item extends AbstractStruct {
         encoder.writeString(parentSub)
       }
     }
-    this.content.write(encoder, offset, offsetEnd)
+    if (isStr) {
+      encoder.writeString((offset === 0 && offsetEnd === 0) ? c : c.slice(offset, c.length - offsetEnd))
+    } else {
+      c.write(encoder, offset, offsetEnd)
+    }
   }
 
   get ref () {
-    return this.content.getRef()
+    return typeof this._content === 'string' ? 4 : this._content.getRef()
   }
 }
 
@@ -729,7 +806,7 @@ Item.prototype.isItem = true
  * @param {boolean} hasRightOrigin
  * @param {YNode | ID | string | null} parent
  * @param {string | null} parentSub
- * @param {AbstractContent} content
+ * @param {AbstractContent | string} content
  * @return {Item}
  *
  * @private
@@ -1869,9 +1946,11 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
    * @param {import('../ynode.js').YNode} type
    */
   const inspectItem = (item, type) => {
-    const isContentType = item.content.constructor === ContentType
+    const c = item._content
+    const isStr = typeof c === 'string'
+    const isContentType = !isStr && c.constructor === ContentType
     if (isContentType) {
-      const childType = /** @type {ContentType} */ (item.content).type
+      const childType = /** @type {ContentType} */ (c).type
       if (protectedTypes !== null && protectedTypes.has(childType)) {
         hasProtected = true
         markProtectedAncestors(type)
@@ -1883,19 +1962,19 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
     if (item.keep) {
       itemProtected = true
     } else if ((item.info & binary.BIT5) !== 0) {
-      if (item.deleted && item.content.constructor !== ContentDeleted && gcFilter(item)) {
+      if (item.deleted && (isStr || c.constructor !== ContentDeleted) && gcFilter(item)) {
         if (isContentType) {
           descendRedoneType = true
         } else {
-          item.content.gc(tr)
+          if (!isStr) c.gc(tr)
           if (item.marker) {
             clearParentSearchMarkers(type)
           }
-          item.content = createContentDeleted(item.length)
+          item._content = createContentDeleted(item.length)
         }
       }
       itemProtected = true
-    } else if (item.content.constructor !== ContentDeleted && !gcFilter(item)) {
+    } else if ((isStr || c.constructor !== ContentDeleted) && !gcFilter(item)) {
       itemProtected = true
     }
     if (itemProtected) {
@@ -1903,7 +1982,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
       markProtectedAncestors(type)
     }
     if (isContentType && (!itemProtected || descendRedoneType)) {
-      stack.push(/** @type {ContentType} */ (item.content).type)
+      stack.push(/** @type {ContentType} */ (c).type)
     }
   }
   while (stack.length > 0) {
@@ -2010,7 +2089,8 @@ export class ContentType {
      */
     const visitChild = item => {
       if (!item.deleted) {
-        if (item.content.constructor === ContentType) {
+        const c = item._content
+        if (typeof c !== 'string' && c.constructor === ContentType) {
           const parent = /** @type {import('../ynode.js').YNode} */ (item.parent)
           if (item.countable && item.parentSub === null) {
             parent._length -= item.length
@@ -2018,7 +2098,7 @@ export class ContentType {
           item.markDeleted()
           transaction.deleteSet.add(item._client, item._clock, item.length)
           addChangedTypeToTransaction(transaction, parent, item.parentSub)
-          stack.push(/** @type {ContentType} */ (item.content).type)
+          stack.push(/** @type {ContentType} */ (c).type)
         } else {
           item.delete(transaction)
         }
@@ -2066,10 +2146,13 @@ export class ContentType {
       if (!item.deleted) {
         throw error.unexpectedCase()
       }
-      if (item.content.constructor === ContentType) {
-        stack.push(/** @type {ContentType} */ (item.content).type)
-      } else {
-        item.content.gc(tr)
+      const c = item._content
+      if (typeof c !== 'string') {
+        if (c.constructor === ContentType) {
+          stack.push(/** @type {ContentType} */ (c).type)
+        } else {
+          c.gc(tr)
+        }
       }
       replaceStruct(tr, item, createGCRaw(item._client, item._clock, item.length))
     }
@@ -2112,7 +2195,8 @@ export class ContentType {
 /**
  * Warm V8's initial hidden class for `Item` so inline id/origin/rightOrigin slots
  * settle on `Tagged` representation (zero extra bytes for Smi, zero per-Item
- * mutable `HeapNumber` allocations when `uint53` client IDs or high clocks occur).
+ * mutable `HeapNumber` allocations when `uint53` client IDs or high clocks occur)
+ * and `_content` accepts both `AbstractContent` and inlined `string` without map transitions.
  */
 const _warmItemMap = () => {
   const dummyContent = createContentDeleted(1)
@@ -2129,6 +2213,7 @@ const _warmItemMap = () => {
       w._originClock = tag
       w._rightOriginClient = tag
       w._rightOriginClock = tag
+      w._content = ''
     }
   }
   return w

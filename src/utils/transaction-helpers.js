@@ -390,7 +390,8 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
         struct = structs[++si]
       ) {
         if (struct.isItem && struct.deleted && !(struct).keep) {
-          if (protectedTypes === null && /** @type {Item} */ (struct).content.getRef() === 7) {
+          const c = /** @type {Item} */ (struct)._content
+          if (protectedTypes === null && typeof c !== 'string' && c.getRef() === 7) {
             protectedTypes = new Set()
           }
           /** @type {Item} */ (struct).gc(tr, false, gcFilter, protectedTypes)
@@ -459,13 +460,16 @@ export const cleanupContextlessFormattingGap = (transaction, item) => {
   const attrs = new Set()
   // iterate back until a content item is found
   while (item && (item.deleted || !item.countable)) {
-    if (!item.deleted && item.content.getRef() === 6) { // is a ContentFormat
-      const key = /** @type {ContentFormat} */ (item.content).key
-      if (attrs.has(key)) {
-        item.delete(transaction)
-        transaction.cleanUps.add(item._client, item._clock, item.length)
-      } else {
-        attrs.add(key)
+    if (!item.deleted) {
+      const c = item._content
+      if (typeof c !== 'string' && c.getRef() === 6) { // is a ContentFormat
+        const key = /** @type {ContentFormat} */ (c).key
+        if (attrs.has(key)) {
+          item.delete(transaction)
+          transaction.cleanUps.add(item._client, item._clock, item.length)
+        } else {
+          attrs.add(key)
+        }
       }
     }
     item = item.left
@@ -521,12 +525,15 @@ export const cleanupFormattingGap = (transaction, start, curr, startFormats, cur
    */
   let endFormats = null
   while (end && (!end.countable || end.deleted)) {
-    if (!end.deleted && end.content.getRef() === 6) {
-      const cf = /** @type {ContentFormat} */ (end.content)
-      if (endFormats === null) {
-        endFormats = map.create()
+    if (!end.deleted) {
+      const c = end._content
+      if (typeof c !== 'string' && c.getRef() === 6) {
+        const cf = /** @type {ContentFormat} */ (c)
+        if (endFormats === null) {
+          endFormats = map.create()
+        }
+        endFormats.set(cf.key, end)
       }
-      endFormats.set(cf.key, end)
     }
     end = end.right
   }
@@ -540,8 +547,8 @@ export const cleanupFormattingGap = (transaction, start, curr, startFormats, cur
       reachedCurr = true
     }
     if (!start.deleted) {
-      const content = start.content
-      if (content.getRef() === 6) { // is ContentFormat
+      const content = start._content
+      if (typeof content !== 'string' && content.getRef() === 6) { // is ContentFormat
         const { key, value } = /** @type {ContentFormat} */ (content)
         const startFormatValue = startFormats.get(key) ?? null
         if (endFormats.get(key) !== start || equalFormats(startFormatValue, value)) {

@@ -8,7 +8,7 @@ import * as number from 'lib0/number'
 import * as math from 'lib0/math'
 
 import { createItemRaw } from '../structs/Item.js'
-import { readItemContent } from '../ynode.js'
+import { readItemContentRaw } from '../ynode.js'
 import { splitStruct } from './transaction-helpers.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { createIdSet, IdRange } from './ids.js'
@@ -210,7 +210,7 @@ export const readBlockSet = (decoder) => {
             hasRightOrigin,
             cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
             cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
-            readItemContent(decoder, info) // item content
+            readItemContentRaw(decoder, info) // item content
           )
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()

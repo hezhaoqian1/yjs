@@ -358,7 +358,9 @@ const inspectYjsDomain = doc => {
           uniqueIdInstances.add(s.parent)
         }
 
-        const cName = s.content.constructor.name
+        const rawContent = s._content
+        const isStr = typeof rawContent === 'string'
+        const cName = isStr ? 'ContentString' : rawContent.constructor.name
         let entry = byContentType.get(cName)
         if (entry === undefined) {
           entry = { alive: 0, deleted: 0, total: 0 }
@@ -368,16 +370,16 @@ const inspectYjsDomain = doc => {
         if (s.deleted) entry.deleted++
         else entry.alive++
 
-        if (s.content instanceof Y.ContentString) {
-          if (!s.deleted) rawStringChars += s.content.str.length
-        } else if (s.content instanceof Y.ContentFormat) {
+        if (isStr) {
+          if (!s.deleted) rawStringChars += rawContent.length
+        } else if (rawContent instanceof Y.ContentFormat) {
           totalContentFormatItems++
           if (!s.deleted) aliveContentFormatItems++
-          distinctFormats.add(`${s.content.key}\0${JSON.stringify(s.content.value)}`)
-        } else if (s.content instanceof Y.ContentAny) {
+          distinctFormats.add(`${rawContent.key}\0${JSON.stringify(rawContent.value)}`)
+        } else if (rawContent instanceof Y.ContentAny) {
           contentAnyItems++
-          contentAnyElements += s.content.arr.length
-        } else if (s.content instanceof Y.ContentType) {
+          contentAnyElements += rawContent.arr.length
+        } else if (rawContent instanceof Y.ContentType) {
           yNodeCount++
         }
       }

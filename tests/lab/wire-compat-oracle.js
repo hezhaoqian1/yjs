@@ -3,7 +3,7 @@ import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
-import { LazyStructReader } from '../../src/utils/updates.js'
+import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2 } from '../../src/utils/UpdateDecoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
@@ -3861,6 +3861,197 @@ export const runLazyStructReaderStateMachineOracle = () => {
 }
 
 /**
+ * Suite 9k (`HEAP-10`): Inlined `string` storage in `Item._content` invariants.
+ *
+ * Verifies:
+ *  - Text items created locally, via V1/V2 decode, or via `new Y.Item(..., new Y.ContentString(...))`
+ *    store raw JS strings directly in `item._content` (zero retained `ContentString` wrappers).
+ *  - Public `item.content` getter materializes a `ContentString` view and setter unwraps both
+ *    `ContentString` and raw `string`.
+ *  - Surrogate-pair splitting (`'A😀B'`) produces identical U+FFFD replacement across `Item.split`,
+ *    `Item.integrate(offset > 0)`, `sliceStruct`, and `toDelta` partial `itemsToRender`.
+ *  - `mergeWith`, `delete`, `gc` (`gc: true` and `gc: false`), `obfuscateUpdate(V1/V2)`,
+ *    `typeListGet`/`typeListSlice`, and `UndoManager` preserve exact V1/V2 wire parity.
+ */
+export const runItemInlineContentStringOracle = () => {
+  // 9k.1 Raw string storage + public get/set content compat across local, V1, V2, and direct new Item
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    const d3 = new Y.Doc({ gc: false })
+    d1.clientID = 901
+    try {
+      const t1 = d1.get('t')
+      t1.insert(0, 'hello ')
+      t1.insert(6, 'world', { bold: true })
+      const u1 = Y.encodeStateAsUpdate(d1)
+      const u2 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdate(d2, u1)
+      Y.applyUpdateV2(d3, u2)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d2), u1), '9k.1: V1 roundtrip diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d3), u2), '9k.1: V2 roundtrip diverged')
+      for (const [label, doc] of /** @type {const} */ ([['local', d1], ['v1', d2], ['v2', d3]])) {
+        let strItems = 0
+        for (let cur = doc.get('t')._start; cur !== null; cur = cur.right) {
+          if (typeof cur._content === 'string') {
+            strItems++
+            const view = cur.content
+            assertInvariant(view instanceof Y.ContentString && view.str === cur._content, `9k.1(${label}): content getter mismatch`)
+          } else {
+            assertInvariant(!(cur._content instanceof Y.ContentString), `9k.1(${label}): retained ContentString wrapper leaked in _content`)
+          }
+        }
+        assertInvariant(strItems === 2, `9k.1(${label}): expected 2 inlined string items, got ${strItems}`)
+        verifyDocInvariants(doc, { expectNoPending: true, label: `9k.1:${label}` })
+      }
+      // Direct `new Y.Item(..., new Y.ContentString(...))` and `item.content = ...` setter
+      const standalone = new Y.Item(Y.createID(1, 0), null, null, null, null, null, null, new Y.ContentString('abc'))
+      assertInvariant(typeof standalone._content === 'string' && standalone._content === 'abc' && standalone.length === 3 && standalone.ref === 4, '9k.1: new Item(ContentString) must unwrap')
+      standalone.content = new Y.ContentString('xyz!')
+      assertInvariant(typeof standalone._content === 'string' && standalone._content === 'xyz!', '9k.1: content setter(ContentString) must unwrap')
+      standalone.content = 'raw'
+      assertInvariant(typeof standalone._content === 'string' && standalone._content === 'raw', '9k.1: content setter(string) must store raw string')
+    } finally {
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+    }
+  }
+
+  // 9k.2 Surrogate-pair splitting across Item.split, sliceStruct, Item.integrate(offset > 0), and toDelta
+  {
+    const emoji = 'A\uD83D\uDE00B' // 'A😀B' (UTF-16 length 4; surrogate pair at indices 1..2)
+    // A: Item.split (via getItemCleanStart at offset 2 — verify split halves before tx-end mergeWith re-merges them!)
+    const dSplit = new Y.Doc({ gc: false })
+    dSplit.clientID = 902
+    try {
+      const t = dSplit.get('t')
+      t.insert(0, emoji)
+      dSplit.transact(tr => {
+        Y.getItemCleanStart(tr, Y.createID(902, 2))
+        const left = t._start
+        const right = left?.right ?? null
+        assertInvariant(
+          left !== null && right !== null &&
+          typeof left._content === 'string' && left._content === 'A\uFFFD' &&
+          typeof right._content === 'string' && right._content === '\uFFFDB',
+          `9k.2(split): surrogate split mismatch (left=${JSON.stringify(left?._content)}, right=${JSON.stringify(right?._content)})`
+        )
+      })
+      assertInvariant(
+        t._start !== null && typeof t._start._content === 'string' && t._start._content === 'A\uFFFD\uFFFDB',
+        `9k.2(split:post-merge): expected merged 'A\\uFFFD\\uFFFDB', got ${JSON.stringify(t._start?._content)}`
+      )
+      verifyDocInvariants(dSplit, { expectNoPending: true, label: '9k.2:split' })
+    } finally {
+      dSplit.destroy()
+    }
+
+    // B: sliceStruct at offset 2
+    const leftSlice = new Y.Item(Y.createID(903, 0), null, null, null, null, 't', null, new Y.ContentString(emoji))
+    const rightSlice = /** @type {Y.Item} */ (sliceStruct(leftSlice, 2))
+    assertInvariant(
+      typeof leftSlice._content === 'string' && leftSlice._content === 'A\uFFFD' &&
+      typeof rightSlice._content === 'string' && rightSlice._content === '\uFFFDB',
+      `9k.2(sliceStruct): surrogate mismatch (${JSON.stringify(leftSlice._content)}, ${JSON.stringify(rightSlice._content)})`
+    )
+
+    // C: Item.integrate(transaction, offset = 2) via partial overlapping update
+    const dSrc = new Y.Doc({ gc: false })
+    const dDst = new Y.Doc({ gc: false })
+    dSrc.clientID = 904
+    try {
+      dSrc.get('t').insert(0, emoji)
+      const full = Y.encodeStateAsUpdate(dSrc)
+      // Pre-populate dDst with clocks [0..2) so applying `full` integrates [0..4) with offset=2
+      const prefix = Y.intersectUpdateWithContentIds(full, {
+        inserts: (() => { const s = Y.createIdSet(); s.add(904, 0, 2); return s })(),
+        deletes: Y.createIdSet()
+      })
+      Y.applyUpdate(dDst, prefix)
+      Y.applyUpdate(dDst, full)
+      const merged = dDst.get('t')._start
+      assertInvariant(
+        merged !== null && typeof merged._content === 'string' && dDst.get('t').toString() === 'A\uFFFD\uFFFDB',
+        `9k.2(integrate-offset): expected 'A\\uFFFD\\uFFFDB', got ${JSON.stringify(dDst.get('t').toString())}`
+      )
+      verifyDocInvariants(dDst, { expectNoPending: true, label: '9k.2:integrate-offset' })
+    } finally {
+      dSrc.destroy()
+      dDst.destroy()
+    }
+
+    // D: toDelta partial itemsToRender splitting surrogate pair
+    const dDelta = new Y.Doc({ gc: false })
+    dDelta.clientID = 905
+    try {
+      const t = dDelta.get('t')
+      t.insert(0, emoji)
+      const partialIds = Y.createIdSet()
+      partialIds.add(905, 0, 2)
+      const partDelta = t.toDelta({ itemsToRender: partialIds }).toJSON().children
+      const partCmp = deepEqualValues(partDelta, [
+        { type: 'insert', insert: 'A\uFFFD' }
+      ], '9k.2.partDelta')
+      assertInvariant(
+        partCmp.equal,
+        `9k.2(toDelta-partial:prefix): unexpected delta ${JSON.stringify(partDelta)} (${partCmp.reason})`
+      )
+      const suffixIds = Y.createIdSet()
+      suffixIds.add(905, 2, 2)
+      const suffixDelta = t.toDelta({ itemsToRender: suffixIds }).toJSON().children
+      const suffixCmp = deepEqualValues(suffixDelta, [
+        { type: 'retain', retain: 2 },
+        { type: 'insert', insert: '\uFFFDB' }
+      ], '9k.2.suffixDelta')
+      assertInvariant(
+        suffixCmp.equal,
+        `9k.2(toDelta-partial:suffix): unexpected delta ${JSON.stringify(suffixDelta)} (${suffixCmp.reason})`
+      )
+    } finally {
+      dDelta.destroy()
+    }
+  }
+
+  // 9k.3 obfuscateUpdate(V1/V2), typeListGet/Slice, GC (gc:true/false), and UndoManager parity
+  for (const gc of [true, false]) {
+    const d = new Y.Doc({ gc })
+    d.clientID = 906
+    const t = d.get('t')
+    const um = new Y.UndoManager(t, { captureTimeout: 0 })
+    try {
+      t.insert(0, 'hello')
+      t.insert(5, ' world', { italic: true })
+      assertInvariant(t.get(1) === 'e' && t.slice(4, 7).join('') === 'o w', `9k.3(gc=${gc}): get/slice mismatch`)
+      const u1 = Y.encodeStateAsUpdate(d)
+      const u2 = Y.encodeStateAsUpdateV2(d)
+      const obf1 = Y.obfuscateUpdate(u1)
+      const obf2 = Y.obfuscateUpdateV2(u2)
+      const dObf1 = new Y.Doc({ gc })
+      const dObf2 = new Y.Doc({ gc })
+      Y.applyUpdate(dObf1, obf1)
+      Y.applyUpdateV2(dObf2, obf2)
+      assertInvariant(
+        dObf1.get('t').toString().length === 11 &&
+        dObf1.get('t').toString() === dObf2.get('t').toString() &&
+        dObf1.get('t').toString() !== 'hello world',
+        `9k.3(gc=${gc}): obfuscateUpdate failed on inlined string`
+      )
+      dObf1.destroy()
+      dObf2.destroy()
+
+      t.delete(2, 4)
+      um.undo()
+      assertInvariant(t.toString() === 'hello world', `9k.3(gc=${gc}): undo failed on inlined string`)
+      verifyDocInvariants(d, { expectNoPending: true, label: `9k.3:gc=${gc}` })
+    } finally {
+      um.destroy()
+      d.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3909,7 +4100,8 @@ if (isMain) {
     { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() },
     { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() },
     { name: 'kway-mergeUpdates-bit-exact-oracle', fn: () => runKWayMergeUpdatesBitExactOracle(args.seed) },
-    { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() }
+    { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() },
+    { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
