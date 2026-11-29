@@ -8661,6 +8661,323 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-COLLAB-07-OVERLAPPING-UM-REDONE',
+    title: 'Overlapping UndoManager treats already-redone redoItem as performedChange=true, emitting empty changedParentTypes and skipping real undo/redo steps (COLLAB-07)',
+    targetPr: 'COLLAB-07',
+    run: () => {
+      // Part A: Overlapping UndoManagers — um2.undo() must skip an already-redone deletion
+      // StackItem and immediately undo the previous real StackItem without emitting an empty event.
+      const runPartA = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const text = doc.get('t')
+        text.insert(0, 'hello')
+        const um1 = new Y.UndoManager(doc, { captureTimeout: 0 })
+        const um2 = new Y.UndoManager(text, { captureTimeout: 0 })
+        try {
+          text.insert(5, ' world') // S1
+          text.delete(0, 5) // S2 (deletes 'hello')
+          assertInvariant(text.toString() === ' world', 'BUG-COLLAB-07(A): setup')
+          assertInvariant(um1.undoStack.length === 2 && um2.undoStack.length === 2, 'BUG-COLLAB-07(A): expected 2 items on both stacks')
+
+          // um1 undoes S2 -> sets 'hello'.redone
+          const r1 = um1.undo()
+          assertInvariant(r1 !== null && text.toString() === 'hello world', 'BUG-COLLAB-07(A): um1.undo failed')
+
+          /** @type {Array<{ changedParentTypes: Map<any, any>, type: string }>} */
+          const poppedEvents = []
+          um2.on('stack-item-popped', e => {
+            poppedEvents.push({ changedParentTypes: e.changedParentTypes, type: e.type })
+          })
+
+          // um2.undo() must skip no-op S2 and undo S1 (' world') in one call
+          const r2 = um2.undo()
+          assertInvariant(
+            text.toString() === 'hello',
+            `BUG-COLLAB-07(A): um2.undo() stalled on already-redone S2 instead of undoing S1! text=${JSON.stringify(text.toString())}`
+          )
+          assertInvariant(r2 !== null, 'BUG-COLLAB-07(A): expected non-null StackItem for S1')
+          assertInvariant(
+            poppedEvents.length === 1 && poppedEvents[0].changedParentTypes.size > 0,
+            `BUG-COLLAB-07(A): expected 1 non-empty stack-item-popped event, got count=${poppedEvents.length} size=${poppedEvents[0]?.changedParentTypes.size}`
+          )
+          assertInvariant(um2.canRedo(), 'BUG-COLLAB-07(A): um2.redoStack was dropped!')
+          um2.redo()
+          assertInvariant(text.toString() === 'hello world', `BUG-COLLAB-07(A): um2.redo() failed, text=${JSON.stringify(text.toString())}`)
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-07:A' })
+        } finally {
+          um1.destroy()
+          um2.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B: When the ONLY StackItem on undoStack has already-redone deletes (whether redone
+      // target is live OR subsequently re-deleted), um2.undo() must return null and emit 0 events.
+      const runPartB = () => {
+        for (const reDeleteRedone of [false, true]) {
+          const doc = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          const text = doc.get('t')
+          text.insert(0, 'hello')
+          const um1 = new Y.UndoManager(text, { captureTimeout: 0 })
+          const um2 = new Y.UndoManager(text, { captureTimeout: 0 })
+          try {
+            text.delete(0, 5) // S1
+            um1.undo() // restores 'hello' -> 'hello'.redone !== null
+            if (reDeleteRedone) {
+              um1.redo() // deletes 'hello'' -> 'hello'.redone points to a deleted Item
+            }
+            let poppedCount = 0
+            um2.on('stack-item-popped', () => { poppedCount++ })
+            const res = um2.undo()
+            assertInvariant(
+              res === null,
+              `BUG-COLLAB-07(B,reDel=${reDeleteRedone}): um2.undo() returned non-null StackItem on no-op already-redone item!`
+            )
+            assertInvariant(
+              poppedCount === 0,
+              `BUG-COLLAB-07(B,reDel=${reDeleteRedone}): um2 emitted ${poppedCount} fake stack-item-popped event(s)!`
+            )
+            assertInvariant(
+              um2.undoStack.length === 0 && um2.redoStack.length === 0,
+              `BUG-COLLAB-07(B,reDel=${reDeleteRedone}): stacks should both be empty`
+            )
+            assertInvariant(
+              text.toString() === (reDeleteRedone ? '' : 'hello'),
+              `BUG-COLLAB-07(B,reDel=${reDeleteRedone}): unexpected text=${JSON.stringify(text.toString())}`
+            )
+          } finally {
+            um1.destroy()
+            um2.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      // Part C: DiffRenderer.rejectChanges + nextDoc UndoManager — user undo skips already-rejected deletion
+      const runPartC = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        nextDoc.clientID = 2
+        prevDoc.get('t').insert(0, 'hello!') // (1, 0..5), '!' separates the two suggestions
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        const nextText = nextDoc.get('t')
+        const umNext = new Y.UndoManager(nextText, { captureTimeout: 0 })
+        try {
+          nextText.insert(6, ' world') // S1 (after untouched '!')
+          nextText.delete(0, 5) // S2 (deletes 'hello', (1, 0..4))
+          renderer.rejectChanges(Y.createID(1, 0), Y.createID(1, 4)) // redoes 'hello' on nextDoc
+          assertInvariant(nextText.toString() === 'hello! world', `BUG-COLLAB-07(C): setup rejectChanges got ${JSON.stringify(nextText.toString())}`)
+
+          /** @type {Array<number>} */
+          const changedSizes = []
+          umNext.on('stack-item-popped', e => { changedSizes.push(e.changedParentTypes.size) })
+
+          const res = umNext.undo()
+          assertInvariant(
+            nextText.toString() === 'hello!',
+            `BUG-COLLAB-07(C): umNext.undo() stalled on already-rejected deletion! text=${JSON.stringify(nextText.toString())}`
+          )
+          assertInvariant(res !== null && changedSizes.length === 1 && changedSizes[0] > 0, 'BUG-COLLAB-07(C): expected 1 non-empty undo event')
+          assertInvariant(umNext.canRedo(), 'BUG-COLLAB-07(C): umNext.canRedo() should be true')
+        } finally {
+          umNext.destroy()
+          renderer.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part D: Symmetric redo() skip + mixed StackItem (already-redone deletes + still-live inserts)
+      const runPartD = () => {
+        // D1: um.redo() skips already-redone StackItem to redo the earlier real redo item
+        const doc1 = new Y.Doc({ gc: false })
+        doc1.clientID = 1
+        const text1 = doc1.get('t')
+        const um = new Y.UndoManager(text1, { captureTimeout: 0 })
+        try {
+          text1.insert(0, 'X') // (1,0) -> S1
+          text1.insert(1, 'Y') // (1,1) -> S2
+          um.undo() // deletes 'Y', redoStack = [R(Y)]
+          um.undo() // deletes 'X', redoStack = [R(Y), R(X)]
+          // External undoContentIds redoes 'X' ((1,0).redone !== null) while 'Y' is still deleted
+          const xIds = Y.createIdSet()
+          xIds.add(1, 0, 1)
+          Y.undoContentIds(doc1, { inserts: Y.createIdSet(), deletes: xIds })
+          assertInvariant(text1.toString() === 'X', `BUG-COLLAB-07(D1): setup expected 'X', got ${JSON.stringify(text1.toString())}`)
+
+          /** @type {Array<number>} */
+          const poppedSizes = []
+          um.on('stack-item-popped', e => { poppedSizes.push(e.changedParentTypes.size) })
+          const res = um.redo()
+          assertInvariant(
+            text1.toString() === 'XY',
+            `BUG-COLLAB-07(D1): um.redo() stalled on already-redone R(X) instead of redoing R(Y)! text=${JSON.stringify(text1.toString())}`
+          )
+          assertInvariant(res !== null && poppedSizes.length === 1 && poppedSizes[0] > 0, 'BUG-COLLAB-07(D1): expected 1 non-empty redo event')
+          assertInvariant(um.canUndo(), 'BUG-COLLAB-07(D1): um.undoStack should capture R(Y) inverse')
+        } finally {
+          um.destroy()
+          doc1.destroy()
+        }
+
+        // D2: Mixed StackItem — deletes already redone externally, but inserts still live -> must NOT skip!
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 1
+        const text2 = doc2.get('t')
+        text2.insert(0, 'hello') // (1,0..4)
+        const um2 = new Y.UndoManager(text2, { captureTimeout: 0 })
+        try {
+          text2.insert(5, '!') // S1
+          doc2.transact(() => {
+            text2.delete(0, 5) // deletes 'hello'
+            text2.insert(0, 'XYZ') // inserts 'XYZ'
+          }) // S2 (both deletes 'hello' AND inserts 'XYZ')
+          // External undoContentIds redoes 'hello' only, leaving 'XYZ' live
+          const helloIds = Y.createIdSet()
+          helloIds.add(1, 0, 5)
+          Y.undoContentIds(doc2, { inserts: Y.createIdSet(), deletes: helloIds })
+          assertInvariant(text2.toString() === 'helloXYZ!' || text2.toString() === 'XYZhello!', 'BUG-COLLAB-07(D2): setup')
+
+          const r = um2.undo()
+          assertInvariant(r !== null && text2.toString() === 'hello!', `BUG-COLLAB-07(D2): mixed S2 should delete XYZ and keep S1 '!'. text=${JSON.stringify(text2.toString())}`)
+          assertInvariant(um2.undoStack.length === 1 && um2.canRedo(), 'BUG-COLLAB-07(D2): S1 must remain on undoStack and S2 inverse on redoStack')
+        } finally {
+          um2.destroy()
+          doc2.destroy()
+        }
+      }
+
+      // Part E: No false negatives on (E1) recursive parent redo where child returns null,
+      // (E2) partially redone multi-char Item, and (E3) exception thrown during redoItem after an
+      // earlier item was already redone in the same StackItem.
+      const runPartE = () => {
+        // E1: client 2 creates <p>; client 1 creates k='v1'; um tracks S1 (insert 'keep')
+        // and S2 (deletes k='v1' and <p>); then untracked remote writes k='remote' inside deleted <p>.
+        // During um.undo(): itemsToRedo visits k='v1' (client 1) FIRST -> recursively redoes <p> -> <p>'
+        // (advancing store clock!), then sees remote k='remote' and returns null! Next itemsToRedo visits
+        // <p> (client 2) -> sees <p>.redone !== null and returns <p>'! Every top-level redoItem either
+        // returned null or hit item.redone !== null, yet <p>' WAS integrated!
+        const d2 = new Y.Doc({ gc: false })
+        d2.clientID = 2
+        const d1 = new Y.Doc({ gc: false })
+        d1.clientID = 1
+        try {
+          d2.get('root').push([new Y.Node('p')]) // (2, 0)
+          Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+          const p1 = /** @type {Y.Node} */ (d1.get('root').get(0))
+          p1.setAttr('k', 'v1') // (1, 0)
+          Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+
+          const um2 = new Y.UndoManager(d2.get('root'), { captureTimeout: 0, ignoreRemoteAttributeChanges: false })
+          try {
+            d2.get('root').push([new Y.Node('keep')]) // S1
+            d2.transact(() => {
+              const pNode = /** @type {Y.Node} */ (d2.get('root').get(0))
+              pNode.deleteAttr('k') // deletes (1, 0)
+              d2.get('root').delete(0, 1) // deletes (2, 0)
+            }) // S2: deletes = {(1, 0), (2, 0)}
+
+            // Remote client 1 concurrently overwrites k='remote' inside <p> and syncs to d2
+            p1.setAttr('k', 'remote') // (1, 1)
+            Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1), 'remote')
+
+            assertInvariant(d2.get('root').length === 1, 'BUG-COLLAB-07(E1): setup expected only <keep>')
+            const popped = um2.undo()
+            assertInvariant(
+              popped !== null && d2.get('root').length === 2,
+              `BUG-COLLAB-07(E1): recursive parent redo must set performedChange=true (do not skip into S1)! rootLen=${d2.get('root').length}`
+            )
+            assertInvariant(
+              /** @type {Y.Node} */ (d2.get('root').get(0)).name === 'p' &&
+              /** @type {Y.Node} */ (d2.get('root').get(1)).name === 'keep',
+              'BUG-COLLAB-07(E1): S1 <keep> must still be live alongside restored <p>'
+            )
+            assertInvariant(um2.undoStack.length === 1 && um2.canRedo(), 'BUG-COLLAB-07(E1): S1 must stay on undoStack and S2 inverse on redoStack')
+          } finally {
+            um2.destroy()
+          }
+        } finally {
+          d2.destroy()
+          d1.destroy()
+        }
+
+        // E2: Partially redone multi-char Item — 'he' already redone externally, 'llo' not redone
+        const d3 = new Y.Doc({ gc: false })
+        d3.clientID = 1
+        const t3 = d3.get('t')
+        t3.insert(0, 'hello') // (1, 0..4)
+        const um3 = new Y.UndoManager(t3, { captureTimeout: 0 })
+        try {
+          t3.insert(5, '!') // S1
+          t3.delete(0, 5) // S2: deletes 'hello' (1, 0..4)
+          const heIds = Y.createIdSet()
+          heIds.add(1, 0, 2)
+          Y.undoContentIds(d3, { inserts: Y.createIdSet(), deletes: heIds }) // redoes 'he' only
+          assertInvariant(t3.toString() === 'he!', `BUG-COLLAB-07(E2): setup expected 'he!', got ${JSON.stringify(t3.toString())}`)
+
+          const popped = um3.undo()
+          assertInvariant(
+            popped !== null && t3.toString() === 'hello!',
+            `BUG-COLLAB-07(E2): expected 'hello!' without skipping into S1, got ${JSON.stringify(t3.toString())}`
+          )
+          assertInvariant(um3.undoStack.length === 1 && um3.canRedo(), 'BUG-COLLAB-07(E2): S1 must remain on undoStack')
+        } finally {
+          um3.destroy()
+          d3.destroy()
+        }
+
+        // E3: deleteFilter throws inside redoItem AFTER an earlier item in the same StackItem was
+        // already redone -> finally must detect clock advance and record the partial undo on redoStack!
+        const d4 = new Y.Doc({ gc: false })
+        d4.clientID = 1
+        const m4 = d4.get('m')
+        const t4 = d4.get('t')
+        t4.insert(0, 'ok') // (1, 0..1)
+        m4.setAttr('k', 'v1') // (1, 2)
+        let shouldThrow = false
+        const um4 = new Y.UndoManager([t4, m4], {
+          captureTimeout: 0,
+          deleteFilter: () => {
+            if (shouldThrow) throw new Error('boom-e3')
+            return true
+          }
+        })
+        try {
+          d4.transact(() => {
+            t4.delete(0, 2) // deletes (1, 0..1) — redone FIRST in itemsToRedo
+            m4.setAttr('k', 'v2') // deletes (1, 2) — redoing (1, 2) overwrites live 'v2' -> calls deleteFilter!
+          })
+          shouldThrow = true
+          let caught = false
+          try {
+            um4.undo()
+          } catch (err) {
+            caught = err instanceof Error && err.message === 'boom-e3'
+          }
+          shouldThrow = false
+          assertInvariant(caught, 'BUG-COLLAB-07(E3): expected deleteFilter error to propagate')
+          assertInvariant(t4.toString() === 'ok', `BUG-COLLAB-07(E3): earlier redoItem should have restored 'ok', got ${JSON.stringify(t4.toString())}`)
+          assertInvariant(um4.canRedo(), 'BUG-COLLAB-07(E3): partial undo must still be pushed to redoStack when deleteFilter throws mid-redoItem!')
+          um4.redo()
+          assertInvariant(t4.toString() === '', `BUG-COLLAB-07(E3): um4.redo() must reverse partial undo! got ${JSON.stringify(t4.toString())}`)
+        } finally {
+          um4.destroy()
+          d4.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 

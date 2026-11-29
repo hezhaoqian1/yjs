@@ -391,11 +391,14 @@ const popStackItem = (undoManager, stack, eventType) => {
        */
       let activeStackItem = null
       let performedChange = false
+      let clockBeforeRedo = doc.store.getClock(doc.clientID)
       try {
         while (stack.length > 0 && popState.stackItem === null) {
           const store = doc.store
           const stackItem = /** @type {StackItem} */ (stack.pop())
           activeStackItem = stackItem
+          performedChange = false
+          clockBeforeRedo = store.getClock(doc.clientID)
           /**
            * @type {Set<Item>}
            */
@@ -433,7 +436,6 @@ const popStackItem = (undoManager, stack, eventType) => {
             }
             conflictedItems.set.add(item)
           }
-          performedChange = false
           iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
             if (struct instanceof Item) {
               if (struct.redone !== null) {
@@ -532,9 +534,14 @@ const popStackItem = (undoManager, stack, eventType) => {
            * @type {{ set: Set<Item>|null }}
            */
           const filteredDeleteItems = { set: null }
+          // Track actual `doc.clientID` clock advancement rather than `redoItem(...) !== null`:
+          // `redoItem` returns an existing target when `item.redone !== null` without mutating the
+          // doc (e.g. overlapping UndoManagers or DiffRenderer.rejectChanges), while a recursive
+          // parent redo may still integrate a restored parent even if a child later returns `null`
+          // or throws inside `deleteFilter`.
           let mergeLenBefore = transaction._mergeStructs.length
           itemsToRedo.forEach(struct => {
-            performedChange = redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems) !== null || performedChange
+            redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems)
           })
           // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
           // right-halves too so no deleted range in `redoIds` is silently dropped.
@@ -554,8 +561,11 @@ const popStackItem = (undoManager, stack, eventType) => {
               break
             }
             for (let i = 0; i < splitRedos.length; i++) {
-              performedChange = redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems) !== null || performedChange
+              redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems)
             }
+          }
+          if (store.getClock(doc.clientID) !== clockBeforeRedo) {
+            performedChange = true
           }
           /**
            * @type {Array<Item>}
@@ -592,6 +602,9 @@ const popStackItem = (undoManager, stack, eventType) => {
         }
       } finally {
         if (activeStackItem !== null) {
+          if (!performedChange && doc.store.getClock(doc.clientID) !== clockBeforeRedo) {
+            performedChange = true
+          }
           clearUndoManagerStackItem(transaction, undoManager, activeStackItem)
           rekeepDocUndoManagers(transaction, doc)
           if (popState.stackItem === null && performedChange) {
