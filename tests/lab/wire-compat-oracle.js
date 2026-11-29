@@ -4,8 +4,8 @@ import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
-import { UpdateDecoderV1, UpdateDecoderV2 } from '../../src/utils/UpdateDecoder.js'
-import { IdSetEncoderV1, IdSetEncoderV2 } from '../../src/utils/UpdateEncoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard } from '../../src/utils/UpdateDecoder.js'
+import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -4376,6 +4376,159 @@ export const runUpdateDecoderV1JsonAndKeyOracle = () => {
 }
 
 /**
+ * Suite 9n (`HEAP-12`): Inlined V2 RLE decoders (`readUintOptRle`, `readIntDiffOptRle`,
+ * `readRleUint8`) exact parity vs `lib0`, plus `UpdateDecoderV2.readKey()` 64-slot cache and
+ * `enableV2KeyDiscard` invariants (including back-references and `diff === 0`).
+ */
+export const runUpdateDecoderV2RleAndKeyOracle = () => {
+  // 9n.1 readUintOptRle exact parity vs lib0 UintOptRleDecoder.read()
+  {
+    const vals = [
+      0, 0, 0, 0, 0,
+      1, 63, 64, 127, 128, 16383, 16384,
+      2147483647, 2147483648, 4294967295, Number.MAX_SAFE_INTEGER
+    ]
+    for (let i = 0; i < 140; i++) vals.push(42) // multi-byte run count (>128)
+    for (let i = 0; i < 135; i++) vals.push(0) // multi-byte -0 run count
+    vals.push(999999999999)
+    const enc = new encoding.UintOptRleEncoder()
+    for (let i = 0; i < vals.length; i++) enc.write(vals[i])
+    const bytes = enc.toUint8Array()
+    const dFast = new decoding.UintOptRleDecoder(bytes)
+    const dRef = new decoding.UintOptRleDecoder(bytes)
+    for (let i = 0; i < vals.length; i++) {
+      const got = readUintOptRle(dFast)
+      const exp = dRef.read()
+      assertInvariant(got === exp && !Object.is(got, -0), `9n.1[${i}]: got=${got} exp=${exp}`)
+      assertInvariant(dFast.pos === dRef.pos && dFast.count === dRef.count, `9n.1[${i}]: cursor/count drift`)
+    }
+    // Truncated / empty / out-of-range
+    for (const bad of [new Uint8Array(0), new Uint8Array([0x80]), new Uint8Array([0x40]), new Uint8Array([0x41, 0x80])]) {
+      let threw = false
+      try { readUintOptRle(new decoding.UintOptRleDecoder(bad)) } catch (_e) { threw = true }
+      assertInvariant(threw, '9n.1(bad): expected throw on truncated UintOptRle')
+    }
+    // > MAX_SAFE_INTEGER final byte rejected
+    const overBytes = new Uint8Array([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x04])
+    let threwOver = false
+    try { readUintOptRle(new decoding.UintOptRleDecoder(overBytes)) } catch (_e) { threwOver = true }
+    assertInvariant(threwOver, '9n.1(over): expected throw on > MAX_SAFE_INTEGER')
+  }
+
+  // 9n.2 readIntDiffOptRle exact parity vs lib0 IntDiffOptRleDecoder.read() (incl. >32-bit diffs)
+  {
+    const vals = [
+      0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+      7, 6, 5, 4, 4, 4,
+      100, 35, 36, 37,
+      2147483647, 4294967298, 2147483646, 0,
+      Number.MAX_SAFE_INTEGER - 2, Number.MAX_SAFE_INTEGER, 10
+    ]
+    for (let i = 0; i < 140; i++) vals.push(10 + i + 1) // multi-byte count run
+    const enc = new encoding.IntDiffOptRleEncoder()
+    for (let i = 0; i < vals.length; i++) enc.write(vals[i])
+    const bytes = enc.toUint8Array()
+    const dFast = new decoding.IntDiffOptRleDecoder(bytes)
+    const dRef = new decoding.IntDiffOptRleDecoder(bytes)
+    for (let i = 0; i < vals.length; i++) {
+      const got = readIntDiffOptRle(dFast)
+      const exp = dRef.read()
+      assertInvariant(got === exp, `9n.2[${i}]: got=${got} exp=${exp}`)
+      assertInvariant(dFast.pos === dRef.pos && dFast.count === dRef.count && dFast.diff === dRef.diff, `9n.2[${i}]: state drift`)
+    }
+    // Negative result rejected
+    const negEnc = new encoding.IntDiffOptRleEncoder()
+    negEnc.write(-1)
+    let threwNeg = false
+    try { readIntDiffOptRle(new decoding.IntDiffOptRleDecoder(negEnc.toUint8Array())) } catch (_e) { threwNeg = true }
+    assertInvariant(threwNeg, '9n.2(neg): expected throw on negative IntDiffOptRle result')
+    // Truncated EOF rejected
+    for (const bad of [new Uint8Array(0), new Uint8Array([0x80]), new Uint8Array([0x01]), new Uint8Array([0x41])]) {
+      let threw = false
+      try { readIntDiffOptRle(new decoding.IntDiffOptRleDecoder(bad)) } catch (_e) { threw = true }
+      assertInvariant(threw, '9n.2(eof): expected throw on truncated IntDiffOptRle')
+    }
+  }
+
+  // 9n.3 readRleUint8 exact parity vs lib0 RleDecoder.read()
+  {
+    const seq = [4, 4, 4, 4, 6, 8, 8]
+    for (let i = 0; i < 135; i++) seq.push(7)
+    seq.push(1, 2, 2, 2)
+    const enc = new encoding.RleEncoder(encoding.writeUint8)
+    for (let i = 0; i < seq.length; i++) enc.write(seq[i])
+    const bytes = encoding.toUint8Array(enc)
+    const dFast = new decoding.RleDecoder(bytes, decoding.readUint8)
+    const dRef = new decoding.RleDecoder(bytes, decoding.readUint8)
+    for (let i = 0; i < seq.length + 10; i++) { // +10 exercises trailing infinite repeat
+      const got = readRleUint8(dFast)
+      const exp = dRef.read()
+      assertInvariant(got === exp, `9n.3[${i}]: got=${got} exp=${exp}`)
+      assertInvariant(dFast.pos === dRef.pos && dFast.count === dRef.count, `9n.3[${i}]: state drift`)
+    }
+    // Empty & truncated multi-byte count throw cleanly
+    for (const bad of [new Uint8Array(0), new Uint8Array([0x04, 0x80])]) {
+      let threw = false
+      try { readRleUint8(new decoding.RleDecoder(bad, decoding.readUint8)) } catch (_e) { threw = true }
+      assertInvariant(threw, '9n.3(bad): expected throw on truncated RleUint8')
+    }
+  }
+
+  // 9n.4 UpdateDecoderV2.readKey() cache + enableV2KeyDiscard + back-references + diff=0 + override
+  {
+    /** @type {Array<string>} */
+    const keys = ['', 'bold', 'italic', 'a'.repeat(12), 'a'.repeat(13), 'a'.repeat(64), 'a'.repeat(65), '键-中文-😀', 'bold', 'italic']
+    for (let i = 0; i < 120; i++) keys.push(`v2_fmt_${i}`)
+    for (let i = 0; i < 120; i++) keys.push(`v2_fmt_${i}`)
+    const enc = new UpdateEncoderV2()
+    for (let i = 0; i < keys.length; i++) enc.writeKey(keys[i])
+    const buf = enc.toUint8Array()
+    // Public UpdateDecoderV2 preserves decoder.keys in full
+    const decPub = new UpdateDecoderV2(decoding.createDecoder(buf))
+    for (let i = 0; i < keys.length; i++) {
+      assertInvariant(decPub.readKey() === keys[i], `9n.4(pub)[${i}]: mismatch`)
+    }
+    assertInvariant(decPub.keys.length === keys.length, `9n.4(pub): expected keys.length=${keys.length}, got ${decPub.keys.length}`)
+    // Internal enableV2KeyDiscard skips monotonic keys.push growth while returning identical keys
+    const decInt = new UpdateDecoderV2(decoding.createDecoder(buf))
+    enableV2KeyDiscard(decInt)
+    for (let i = 0; i < keys.length; i++) {
+      assertInvariant(decInt.readKey() === keys[i], `9n.4(discard)[${i}]: mismatch`)
+    }
+    assertInvariant(decInt.keys.length <= 2, `9n.4(discard): expected bounded keys.length <= 2, got ${decInt.keys.length}`)
+    // Back-referenced keyClock stream (0, 1, 2, 0, 1, 2, 3, 0) & diff=0 stream (0, 0, 0) must work even with discard enabled
+    for (const clockSeq of [[0, 1, 2, 0, 1, 2, 3, 0], [0, 0, 0, 0]]) {
+      const encBack = new UpdateEncoderV2()
+      const defined = ['k0', 'k1', 'k2', 'k3']
+      let nextDef = 0
+      for (const c of clockSeq) {
+        encBack.keyClockEncoder.write(c)
+        if (c === nextDef) {
+          encBack.stringEncoder.write(defined[nextDef++])
+        }
+      }
+      const bBuf = encBack.toUint8Array()
+      for (const discard of [false, true]) {
+        const dBack = new UpdateDecoderV2(decoding.createDecoder(bBuf))
+        if (discard) enableV2KeyDiscard(dBack)
+        for (let i = 0; i < clockSeq.length; i++) {
+          assertInvariant(dBack.readKey() === defined[clockSeq[i]], `9n.4(back,discard=${discard})[${i}]: mismatch`)
+        }
+      }
+    }
+    // Custom readString override honored
+    class CustomV2Dec extends UpdateDecoderV2 {
+      readString () {
+        return `custom:${super.readString()}`
+      }
+    }
+    const decSub = new CustomV2Dec(decoding.createDecoder(buf))
+    assertInvariant(decSub.readKey() === 'custom:', '9n.4(sub)[0]: expected override')
+    assertInvariant(decSub.readKey() === 'custom:bold', '9n.4(sub)[1]: expected override')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4427,7 +4580,8 @@ if (isMain) {
     { name: 'lazyStructReader-stateMachine-invariants', fn: () => runLazyStructReaderStateMachineOracle() },
     { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() },
     { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() },
-    { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() }
+    { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() },
+    { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

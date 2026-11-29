@@ -1,6 +1,7 @@
 import * as buffer from 'lib0/buffer'
 import * as decoding from 'lib0/decoding'
 import * as error from 'lib0/error'
+import * as math from 'lib0/math'
 import * as number from 'lib0/number'
 
 import { ID, createID } from './ID.js'
@@ -20,33 +21,125 @@ export const readSafeVarUint = decoder => {
 }
 
 /**
+ * Inlined `UintOptRleDecoder.read()` with single-byte fast paths and zero `-0` Double deopt.
+ * Validates `0 <= val <= MAX_SAFE_INTEGER` once per run on refill (value is constant across hits).
+ *
  * @param {decoding.UintOptRleDecoder} dec
  * @return {number}
  *
  * @private
  */
 export const readUintOptRle = dec => {
-  if (dec.count === 0 && dec.pos >= dec.arr.length) {
+  if (dec.count > 0) {
+    dec.count--
+    return dec.s
+  }
+  const arr = dec.arr
+  const arrLen = arr.length
+  let pos = dec.pos
+  if (pos >= arrLen) {
     throw error.create('Unexpected end of array')
   }
-  const val = dec.read()
+  let r = arr[pos++]
+  const isNeg = (r & 64) !== 0
+  let val = r & 63
+  if ((r & 128) !== 0) {
+    let mult = 64
+    let done = false
+    while (pos < arrLen) {
+      r = arr[pos++]
+      val += (r & 127) * mult
+      mult *= 128
+      if (r < 128) {
+        done = true
+        break
+      }
+      if (val > number.MAX_SAFE_INTEGER) {
+        dec.pos = pos
+        throw error.create('Integer out of Range')
+      }
+    }
+    if (!done) {
+      dec.pos = pos
+      throw error.create('Unexpected end of array')
+    }
+  }
+  dec.pos = pos
   if (!(val >= 0 && val <= number.MAX_SAFE_INTEGER)) {
     throw error.unexpectedCase()
+  }
+  dec.s = val
+  if (isNeg) {
+    if (pos < arrLen) {
+      const b0 = arr[pos]
+      if (b0 < 128) {
+        dec.pos = pos + 1
+        dec.count = b0 + 1
+      } else {
+        dec.count = decoding.readVarUint(dec) + 1
+      }
+    } else {
+      throw error.create('Unexpected end of array')
+    }
+  } else {
+    dec.count = 0
   }
   return val
 }
 
 /**
+ * Inlined `IntDiffOptRleDecoder.read()` with single-byte varInt/varUint fast paths and
+ * safe `>> 1` / `Math.floor(diff / 2)` parity for all signed integers.
+ *
  * @param {decoding.IntDiffOptRleDecoder} dec
  * @return {number}
  *
  * @private
  */
 export const readIntDiffOptRle = dec => {
-  if (dec.count === 0 && dec.pos >= dec.arr.length) {
+  if (dec.count > 0) {
+    const val = dec.s + dec.diff
+    dec.s = val
+    dec.count--
+    if (!(val >= 0 && val <= number.MAX_SAFE_INTEGER)) {
+      throw error.unexpectedCase()
+    }
+    return val
+  }
+  const arr = dec.arr
+  const arrLen = arr.length
+  const pos = dec.pos
+  if (pos >= arrLen) {
     throw error.create('Unexpected end of array')
   }
-  const val = dec.read()
+  const b0 = arr[pos]
+  let diff
+  if (b0 < 128) {
+    dec.pos = pos + 1
+    diff = (b0 & 64) !== 0 ? -(b0 & 63) : (b0 & 63)
+    dec.diff = diff >> 1
+  } else {
+    diff = decoding.readVarInt(dec)
+    dec.diff = (diff >= -2147483648 && diff <= 2147483647) ? (diff >> 1) : math.floor(diff / 2)
+  }
+  if ((diff & 1) !== 0) {
+    const p2 = dec.pos
+    if (p2 < arrLen) {
+      const c0 = arr[p2]
+      if (c0 < 128) {
+        dec.pos = p2 + 1
+        dec.count = c0 + 1
+      } else {
+        dec.count = decoding.readVarUint(dec) + 1
+      }
+    } else {
+      throw error.create('Unexpected end of array')
+    }
+  } else {
+    dec.count = 0
+  }
+  const val = dec.s + dec.diff
+  dec.s = val
   if (!(val >= 0 && val <= number.MAX_SAFE_INTEGER)) {
     throw error.unexpectedCase()
   }
@@ -54,16 +147,43 @@ export const readIntDiffOptRle = dec => {
 }
 
 /**
+ * Inlined `RleDecoder<number>.read()` for `decoding.readUint8` streams (eliminates indirect
+ * callback dispatch and redundant `count === 0` checks on run hits).
+ *
  * @param {decoding.RleDecoder<number>} dec
  * @return {number}
  *
  * @private
  */
 export const readRleUint8 = dec => {
-  if (dec.count === 0 && dec.pos >= dec.arr.length) {
+  if (dec.count !== 0) {
+    dec.count--
+    return /** @type {number} */ (dec.s)
+  }
+  const arr = dec.arr
+  const pos = dec.pos
+  if (pos >= arr.length) {
     throw error.create('Unexpected end of array')
   }
-  return dec.read()
+  if (dec.reader !== decoding.readUint8) {
+    return dec.read()
+  }
+  const s = arr[pos]
+  const nextPos = pos + 1
+  dec.pos = nextPos
+  dec.s = s
+  if (nextPos < arr.length) {
+    const b0 = arr[nextPos]
+    if (b0 < 128) {
+      dec.pos = nextPos + 1
+      dec.count = b0
+    } else {
+      dec.count = decoding.readVarUint(dec)
+    }
+  } else {
+    dec.count = -2
+  }
+  return s
 }
 
 /**
@@ -948,6 +1068,24 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
      * @type {Array<string>}
      */
     this.keys = []
+    /**
+     * Direct-mapped 64-slot packed key interning cache (lazily allocated on first non-empty
+     * `<= 64` code-unit key) avoiding duplicate `str.slice()` allocations on monotonic V2 keys.
+     * @type {Array<string> | null}
+     */
+    this._keyCache = null
+    /**
+     * Logical key count read so far (`>= this.keys.length` when `_discardKeys` is enabled on
+     * internally owned decoders whose `keyClockDecoder` is provably strictly monotonic).
+     * @type {number}
+     */
+    this._keyCount = 0
+    /**
+     * True only on internally-owned `UpdateDecoderV2` instances (`applyUpdateV2` / `readUpdateV2`
+     * default decoder) that are never returned to callers.
+     * @type {boolean}
+     */
+    this._discardKeys = false
     decoding.readVarUint(decoder) // read feature flag - currently unused
     this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(decoding.readVarUint8Array(decoder))
     this.clientDecoder = new decoding.UintOptRleDecoder(decoding.readVarUint8Array(decoder))
@@ -1064,14 +1202,77 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    */
   readKey () {
     const keyClock = readIntDiffOptRle(this.keyClockDecoder)
-    if (keyClock < this.keys.length) {
+    if (keyClock < this._keyCount) {
       return this.keys[keyClock]
-    } else if (keyClock === this.keys.length) {
-      const key = this.readString()
-      this.keys.push(key)
+    } else if (keyClock === this._keyCount) {
+      /** @type {string | undefined} */
+      let key
+      if (this.readString === UpdateDecoderV2.prototype.readString) {
+        const strDec = this.stringDecoder
+        const len = readUintOptRle(strDec.decoder)
+        const str = strDec.str
+        const spos = strDec.spos
+        const end = spos + len
+        if (end > str.length) {
+          throw error.create('Unexpected end of array')
+        }
+        strDec.spos = end
+        if (len === 0) {
+          key = ''
+        } else if (len <= 64) {
+          let h = 0
+          for (let i = 0; i < len; i++) {
+            h = ((h << 5) - h + str.charCodeAt(spos + i)) | 0
+          }
+          const slot = h & 63
+          let cache = this._keyCache
+          if (cache !== null) {
+            const cached = cache[slot]
+            if (cached.length === len) {
+              let match = true
+              for (let i = 0; i < len; i++) {
+                if (cached.charCodeAt(i) !== str.charCodeAt(spos + i)) {
+                  match = false
+                  break
+                }
+              }
+              if (match) {
+                key = cached
+              }
+            }
+          } else {
+            cache = []
+            for (let i = 0; i < 64; i++) cache.push('')
+            this._keyCache = cache
+          }
+          if (key === undefined) {
+            key = (len < 13 || (spos === 0 && end === str.length)) ? str.slice(spos, end) : copyFlatStringSlice(str, spos, len)
+            cache[slot] = key
+          }
+        } else {
+          key = (spos === 0 && end === str.length) ? str.slice(spos, end) : copyFlatStringSlice(str, spos, len)
+        }
+      } else {
+        key = this.readString()
+      }
+      if (!this._discardKeys || this.keyClockDecoder.pos < this.keyClockDecoder.arr.length || this.keyClockDecoder.diff <= 0) {
+        this.keys.push(key)
+      }
+      this._keyCount++
       return key
     } else {
       throw error.unexpectedCase()
     }
   }
+}
+
+/**
+ * Enable sequential-key array discard on an internally-owned `UpdateDecoderV2` instance that is
+ * never exposed to external callers.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @private
+ */
+export const enableV2KeyDiscard = decoder => {
+  decoder._discardKeys = true
 }

@@ -27,7 +27,7 @@ import { getStateVector, StructStore } from './StructStore.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
-import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1 } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { createBlockSetFromRuns, readBlockSet, writeBlockSet } from './BlockSet.js'
@@ -49,6 +49,7 @@ class TrustedUpdateDecoderV2 extends UpdateDecoderV2 {
   constructor (decoder) {
     super(decoder)
     markTrustedV2Decoder(this)
+    enableV2KeyDiscard(this)
   }
 }
 
@@ -476,11 +477,20 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
  *
  * @function
  */
-export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = new UpdateDecoderV2(decoder)) => {
+export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder) => {
+  if (structDecoder === undefined) {
+    const v2 = new UpdateDecoderV2(decoder)
+    enableV2KeyDiscard(v2)
+    structDecoder = v2
+  }
   // Decode the full update (both structs and delete set) before starting a transaction or
   // mutating `doc.store`, so malformed/truncated updates fail atomically without partial state.
   const ss = readBlockSet(structDecoder)
   const ds = readIdSet(structDecoder)
+  // Release decoder references (including V2's upfront stringDecoder.str & sub-stream views)
+  // before ydoc.transact / integrateStructs so young-gen GC can reclaim them immediately.
+  structDecoder = /** @type {any} */ (null)
+  decoder = /** @type {any} */ (null)
   // Lamport clock monotonicity: an Item can never depend on itself or a future clock of its own client.
   ss.clients.forEach((blockRange, client) => {
     const refs = blockRange.refs
@@ -629,7 +639,7 @@ export const readUpdate = (decoder, ydoc, transactionOrigin) => readUpdateV2(dec
  */
 export const applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = UpdateDecoderV2) => {
   const decoder = decoding.createDecoder(update)
-  readUpdateV2(decoder, ydoc, transactionOrigin, new YDecoder(decoder))
+  readUpdateV2(decoder, ydoc, transactionOrigin, YDecoder === UpdateDecoderV2 ? undefined : new YDecoder(decoder))
 }
 
 /**
