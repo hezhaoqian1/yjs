@@ -672,42 +672,92 @@ const collectGcInsertsForPrevDoc = (renderer, inserts, deletes) => {
 }
 
 /**
+ * Check whether `(client, clock)` is already integrated (non-`Skip`) in `store`.
+ *
+ * @param {StructStore} store
+ * @param {number} client
+ * @param {number} clock
+ * @return {boolean}
+ */
+const isClockInStore = (store, client, clock) =>
+  clock < store.getClock(client) && !store.skips.has(client, clock)
+
+/**
+ * Record the `renderer.inserts`-covered sub-ranges of `[client, clock, len)` into `target`.
+ *
+ * @param {DiffRenderer} renderer
+ * @param {IdSet} target
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ */
+const addAttributedInserts = (renderer, target, client, clock, len) => {
+  if (renderer.inserts.clients.has(client)) {
+    const rSlice = renderer.inserts.slice(client, clock, len)
+    for (let ri = 0; ri < rSlice.length; ri++) {
+      const rs = rSlice[ri]
+      if (rs.attrs != null) {
+        target.add(client, rs.clock, rs.len)
+      }
+    }
+  }
+}
+
+/**
  * Follow a chain of `.redone` pointers starting at `id` while clamping the covered span
- * against every hop's remaining length.
+ * against every hop's remaining length, returning every redone hop visited after `id`
+ * together with the final clamped length (valid uniformly across all returned hops).
  *
  * @param {StructStore} store
  * @param {ID} id
  * @param {number} maxLen
- * @return {{ item: Item | GC | Skip, diff: number, len: number }}
+ * @return {{ hops: Array<{ item: Item | GC | Skip, clock: number }>, len: number }}
  */
 const followRedoneRange = (store, id, maxLen) => {
-  /** @type {ID | null} */
-  let nextID = id
-  let diff = 0
-  let len = maxLen
+  /** @type {Array<{ item: Item | GC | Skip, clock: number }>} */
+  const hops = []
   /** @type {Item | GC | Skip} */
-  let item
-  do {
+  let item = store.get(id)
+  let diff = id.clock - item.id.clock
+  let len = math.min(maxLen, item.length - diff)
+  /** @type {ID | null} */
+  let nextID = item.isItem ? /** @type {Item} */ (item).redone : null
+  while (nextID !== null) {
     if (diff > 0) {
       nextID = createID(nextID.client, nextID.clock + diff)
+    }
+    const structs = store.clients.get(nextID.client)
+    if (structs == null || structs.length === 0) {
+      break
+    }
+    const lastStruct = structs[structs.length - 1]
+    if (nextID.clock < structs[0].id.clock || nextID.clock >= lastStruct.id.clock + lastStruct.length) {
+      break
     }
     item = store.get(nextID)
     diff = nextID.clock - item.id.clock
     len = math.min(len, item.length - diff)
+    hops.push({ item, clock: nextID.clock })
     nextID = item.isItem ? /** @type {Item} */ (item).redone : null
-  } while (nextID !== null)
-  return { item, diff, len }
+  }
+  return { hops, len }
 }
 
 /**
  * Reconcile deleted items in `deletes` that already carry a `.redone` chain before `UndoManager.undo()`
  * runs during `DiffRenderer.rejectChanges()`:
- * - If the terminal `.redone` target is LIVE and present in `inserts` (e.g. `delete -> um.undo()`
- *   while `suggestionMode === true`), exclude it from `inserts` (so `um.undo()` does not delete the
- *   restored item) and record it in `keptRedoneInserts` (so it is synced to `prevDoc`).
- * - If the terminal `.redone` target is DELETED (`target.redone === null`, e.g. `delete -> um.undo()
- *   -> delete again`), remove it from `inserts`, add it to `deletes`, and rehydrate any GC'd
- *   `ContentDeleted` slice from `prevDocStore` so `um.undo()` restores the content cleanly.
+ * - Removes EVERY visited hop along the `.redone` chain from `inserts` (so `UndoManager.undo()`
+ *   never follows an intermediate hop's `.redone` pointer to delete a live terminal target).
+ * - Records every deleted hop (intermediate or terminal, including `GC` hops and deleted
+ *   `ContentType` subtrees) into `rejectedDeletedInserts` (for `renderer.inserts`-covered ranges)
+ *   and `rejectedRedoneDeletes` (for `deletes`), so even when an unattributed live separator blocks
+ *   `collectSuggestedChanges` from reaching them, `prevDoc` receives every dependency and deletion
+ *   cleanly without wedging `pendingStructs` or leaking attributions.
+ * - If the terminal `.redone` target is LIVE, records its `renderer.inserts`-covered range in
+ *   `keptRedoneInserts`.
+ * - If the terminal `.redone` target is DELETED (`target.redone === null`), adds it to `deletes`
+ *   and rehydrates any GC'd `ContentDeleted` slice from `prevDocStore` so `um.undo()` restores the
+ *   content cleanly without double-cloning.
  *
  * @param {Transaction} tr
  * @param {DiffRenderer} renderer
@@ -715,111 +765,433 @@ const followRedoneRange = (store, id, maxLen) => {
  * @param {IdSet} deletes
  * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} rehydratedTypes
  * @param {IdSet} keptRedoneInserts
+ * @param {IdSet} rejectedDeletedInserts
+ * @param {IdSet} rejectedRedoneDeletes
  */
-const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydratedTypes, keptRedoneInserts) => {
+const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes) => {
   const store = tr.doc.store
-  const extraDeletes = createIdSet()
-  /** @type {Array<{ tClient: number, tClock: number, len: number, origClient: number, origClock: number }>} */
-  const targetsToRehydrate = []
-  iterateStructsByIdSet(tr, deletes, struct => {
-    if (!(struct instanceof Item) || struct.redone === null) {
-      return
+  const prevStore = renderer._prevDocStore
+  /** @type {Set<import('../ynode.js').YNode>} */
+  const collectedDeletedTypes = new Set()
+
+  /**
+   * @param {Item | GC | Skip} hopItem
+   * @param {number} hClient
+   * @param {number} hClock
+   * @param {number} len
+   */
+  const recordDeletedHop = (hopItem, hClient, hClock, len) => {
+    inserts.delete(hClient, hClock, len)
+    rejectedRedoneDeletes.add(hClient, hClock, len)
+    addAttributedInserts(renderer, rejectedDeletedInserts, hClient, hClock, len)
+    if (hopItem instanceof Item && hopItem.content instanceof ContentType) {
+      const subType = hopItem.content.type
+      if (!collectedDeletedTypes.has(subType)) {
+        collectedDeletedTypes.add(subType)
+        const subIns = createIdSet()
+        const subDel = createIdSet()
+        collectSubtree(subType, subIns, subDel)
+        insertIntoIdSet(rejectedRedoneDeletes, subDel)
+        subIns.forEach((r, c) => {
+          addAttributedInserts(renderer, rejectedDeletedInserts, c, r.clock, r.len)
+        })
+      }
     }
-    const origClient = struct.id.client
-    const origClock = struct.id.clock
-    const origLen = struct.length
-    let offset = 0
-    while (offset < origLen) {
-      const { item: target, diff, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
-      if (target instanceof Item) {
-        const tClient = target.id.client
-        const tClock = target.id.clock + diff
-        if (!target.deleted) {
-          if (inserts.intersects(tClient, tClock, len)) {
-            inserts.delete(tClient, tClock, len)
+  }
+
+  /** @type {IdSet} */
+  let toInspect = deletes
+  while (!toInspect.isEmpty()) {
+    const extraDeletes = createIdSet()
+    /**
+     * @type {Array<{
+     *   tClient: number,
+     *   tClock: number,
+     *   len: number,
+     *   origClient: number,
+     *   origClock: number,
+     *   intermediateTypes: Array<import('../ynode.js').YNode>,
+     *   prevDocHopIds: Array<{ client: number, clock: number }>,
+     *   hasContentDeletedHop: boolean
+     * }>}
+     */
+    const targetsToRehydrate = []
+    /** @type {Array<import('../ynode.js').YNode>} */
+    const prevDocHopTypes = []
+    iterateStructsByIdSet(tr, toInspect, struct => {
+      if (!(struct instanceof Item) || struct.redone === null) {
+        return
+      }
+      const origClient = struct.id.client
+      const origClock = struct.id.clock
+      const origLen = struct.length
+      let offset = 0
+      while (offset < origLen) {
+        const { hops, len } = followRedoneRange(store, createID(origClient, origClock + offset), origLen - offset)
+        if (hops.length === 0) {
+          offset += len
+          continue
+        }
+        /** @type {Array<import('../ynode.js').YNode>} */
+        const intermediateTypes = []
+        /** @type {Array<{ client: number, clock: number }>} */
+        const prevDocHopIds = []
+        let hasContentDeletedHop = false
+        for (let hi = 0; hi < hops.length - 1; hi++) {
+          const hop = hops[hi]
+          const hItem = hop.item
+          recordDeletedHop(hItem, hItem.id.client, hop.clock, len)
+          if (!renderer.inserts.has(hItem.id.client, hop.clock) && isClockInStore(prevStore, hItem.id.client, hop.clock)) {
+            prevDocHopIds.push({ client: hItem.id.client, clock: hop.clock })
           }
-          if (renderer.inserts.clients.has(tClient)) {
-            const rSlice = renderer.inserts.slice(tClient, tClock, len)
-            for (let ri = 0; ri < rSlice.length; ri++) {
-              const rs = rSlice[ri]
-              if (rs.attrs != null) {
-                keptRedoneInserts.add(tClient, rs.clock, rs.len)
+          if (hItem instanceof Item) {
+            if (hItem.content instanceof ContentDeleted) {
+              hasContentDeletedHop = true
+            } else if (hItem.content instanceof ContentType) {
+              intermediateTypes.push(hItem.content.type)
+              if (!renderer.inserts.hasId(hItem.id)) {
+                prevDocHopTypes.push(hItem.content.type)
               }
             }
           }
-        } else if (!deletes.covers(tClient, tClock, len)) {
-          inserts.delete(tClient, tClock, len)
-          extraDeletes.add(tClient, tClock, len)
-          targetsToRehydrate.push({ tClient, tClock, len, origClient, origClock: origClock + offset })
+        }
+        const lastHop = hops[hops.length - 1]
+        const target = lastHop.item
+        const tClient = target.id.client
+        const tClock = lastHop.clock
+        if (target instanceof Item) {
+          if (!target.deleted) {
+            if (inserts.intersects(tClient, tClock, len)) {
+              inserts.delete(tClient, tClock, len)
+            }
+            addAttributedInserts(renderer, keptRedoneInserts, tClient, tClock, len)
+          } else {
+            recordDeletedHop(target, tClient, tClock, len)
+            if (!deletes.covers(tClient, tClock, len)) {
+              extraDeletes.add(tClient, tClock, len)
+              targetsToRehydrate.push({
+                tClient,
+                tClock,
+                len,
+                origClient,
+                origClock: origClock + offset,
+                intermediateTypes,
+                prevDocHopIds,
+                hasContentDeletedHop
+              })
+            }
+          }
+        } else if (target instanceof GC) {
+          recordDeletedHop(target, tClient, tClock, len)
+        }
+        offset += len
+      }
+    })
+    const stripDeletes = createIdSet()
+    const stripInserts = createIdSet()
+    /** @type {Set<import('../ynode.js').YNode>} */
+    const strippedTypes = new Set()
+    for (let i = 0; i < targetsToRehydrate.length; i++) {
+      const { tClient, tClock, len, origClient, origClock, intermediateTypes, prevDocHopIds, hasContentDeletedHop } = targetsToRehydrate[i]
+      let off = 0
+      while (off < len) {
+        const splicedTarget = getItemCleanStart(tr, createID(tClient, tClock + off))
+        const segLen = math.min(len - off, splicedTarget.length)
+        const origStruct = store.get(createID(origClient, origClock + off))
+        if (!(splicedTarget.content instanceof ContentDeleted)) {
+          if (
+            splicedTarget.content instanceof ContentType &&
+            ((origStruct instanceof Item && origStruct.content instanceof ContentDeleted) || (hasContentDeletedHop && renderer.inserts.hasId(splicedTarget.id)))
+          ) {
+            /** @type {Item | null} */
+            let prevItem = null
+            for (let hi = prevDocHopIds.length - 1; hi >= 0; hi--) {
+              const hid = prevDocHopIds[hi]
+              if (isClockInStore(prevStore, hid.client, hid.clock + off)) {
+                const cand = prevStore.get(createID(hid.client, hid.clock + off))
+                if (cand instanceof Item && cand.content instanceof ContentType) {
+                  prevItem = cand
+                  break
+                }
+              }
+            }
+            if (prevItem === null && isClockInStore(prevStore, origClient, origClock + off)) {
+              const cand = prevStore.get(createID(origClient, origClock + off))
+              if (cand instanceof Item && cand.content instanceof ContentType) {
+                prevItem = cand
+              }
+            }
+            if (prevItem !== null && prevItem.content instanceof ContentType) {
+              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
+              collectSubtree(splicedTarget.content.type, stripInserts, stripDeletes)
+              strippedTypes.add(splicedTarget.content.type)
+              if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
+                collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
+              }
+              for (let ti = 0; ti < intermediateTypes.length; ti++) {
+                collectSubtree(intermediateTypes[ti], stripInserts, stripDeletes)
+                strippedTypes.add(intermediateTypes[ti])
+              }
+            }
+          } else if (splicedTarget.content instanceof ContentType && !renderer.inserts.hasId(splicedTarget.id)) {
+            prevDocHopTypes.push(splicedTarget.content.type)
+          }
+          off += segLen
+          continue
+        }
+        const hasTargetInPrev = !renderer.inserts.has(tClient, tClock + off)
+        let srcClient = origClient
+        let srcClock = origClock + off
+        /** @type {import('../structs/Item.js').AbstractContent | null} */
+        let content = null
+        let usedTargetSrc = false
+        if (hasTargetInPrev) {
+          content = getItemContent(prevStore, tClient, tClock + off, segLen)
+          if (content !== null) {
+            srcClient = tClient
+            srcClock = tClock + off
+            usedTargetSrc = true
+          }
+        }
+        if (content === null) {
+          for (let hi = prevDocHopIds.length - 1; hi >= 0; hi--) {
+            const hid = prevDocHopIds[hi]
+            const cand = getItemContent(prevStore, hid.client, hid.clock + off, segLen)
+            if (cand !== null) {
+              srcClient = hid.client
+              srcClock = hid.clock + off
+              content = cand
+              break
+            }
+          }
+        }
+        if (content === null) {
+          srcClient = origClient
+          srcClock = origClock + off
+          content = getItemContent(prevStore, srcClient, srcClock, segLen)
+        }
+        if (content === null) {
+          break
+        }
+        const clen = content.getLength()
+        if (clen <= 0) {
+          break
+        }
+        if (clen < splicedTarget.length) {
+          getItemCleanStart(tr, createID(tClient, tClock + off + clen))
+        }
+        splicedTarget.content = content
+        if (content instanceof ContentType) {
+          content.type._integrate(tr.doc, splicedTarget)
+          if (isClockInStore(prevStore, srcClient, srcClock)) {
+            const prevItem = prevStore.get(createID(srcClient, srcClock))
+            if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
+              if (!usedTargetSrc) {
+                if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
+                  collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
+                }
+                for (let ti = 0; ti < intermediateTypes.length; ti++) {
+                  collectSubtree(intermediateTypes[ti], stripInserts, stripDeletes)
+                  strippedTypes.add(intermediateTypes[ti])
+                }
+              }
+            }
+          }
+        }
+        if (content.isCountable()) {
+          splicedTarget.info |= binary.BIT2
+        } else {
+          splicedTarget.info &= ~binary.BIT2
+        }
+        off += clen
+      }
+    }
+    const discoveredDeletes = createIdSet()
+    if (prevDocHopTypes.length > 0) {
+      /** @type {Array<import('../ynode.js').YNode>} */
+      const unstrippedPrevTypes = []
+      for (let i = 0; i < prevDocHopTypes.length; i++) {
+        if (!strippedTypes.has(prevDocHopTypes[i])) {
+          unstrippedPrevTypes.push(prevDocHopTypes[i])
         }
       }
-      offset += len
+      if (unstrippedPrevTypes.length > 0) {
+        collectDeletedSubtree(tr, renderer, unstrippedPrevTypes, createIdSet(), discoveredDeletes, rehydratedTypes, rejectedDeletedInserts)
+      }
     }
+    if (!stripDeletes.isEmpty()) {
+      stripDeletes.forEach((range, client) => {
+        deletes.delete(client, range.clock, range.len)
+        extraDeletes.delete(client, range.clock, range.len)
+        discoveredDeletes.delete(client, range.clock, range.len)
+      })
+    }
+    if (!stripInserts.isEmpty()) {
+      stripInserts.forEach((range, client) => {
+        deletes.delete(client, range.clock, range.len)
+        extraDeletes.delete(client, range.clock, range.len)
+        discoveredDeletes.delete(client, range.clock, range.len)
+      })
+    }
+    if (!extraDeletes.isEmpty()) {
+      insertIntoIdSet(deletes, extraDeletes)
+    }
+    toInspect = diffIdSet(discoveredDeletes, deletes)
+    if (!toInspect.isEmpty()) {
+      insertIntoIdSet(deletes, toInspect)
+    }
+  }
+}
+
+/**
+ * Transitively close `inserts` (and `deletes` for deleted dependencies) over every wire causal
+ * dependency (`origin`, `rightOrigin`, `parent._item`, and the implicit `clock - 1` wire origin
+ * when `writeStructs` encodes a partial `Item` slice with `offset > 0`) that is missing from
+ * `prevDoc.store`, guaranteeing `applyUpdate(prevDoc, ...)` integrates every shipped struct
+ * immediately with `prevDoc.store.pendingStructs === null`.
+ *
+ * @param {DiffRenderer} renderer
+ * @param {IdSet} inserts
+ * @param {IdSet} deletes
+ */
+const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
+  const prevStore = renderer._prevDocStore
+  const nextStore = renderer._nextDoc.store
+  /** @type {Array<{ client: number, clock: number, len: number }>} */
+  const queue = []
+  /** @type {Set<import('../ynode.js').YNode>} */
+  const collectedSubtrees = new Set()
+
+  /**
+   * @param {number} client
+   * @param {number} startClock
+   * @param {number} endClock
+   * @param {boolean} isDeleted
+   */
+  const addRange = (client, startClock, endClock, isDeleted) => {
+    const len = endClock - startClock
+    if (len <= 0) return
+    const slices = inserts.slice(client, startClock, len)
+    for (let i = 0; i < slices.length; i++) {
+      const seg = slices[i]
+      if (!seg.exists) {
+        inserts.add(client, seg.clock, seg.len)
+        if (isDeleted) {
+          deletes.add(client, seg.clock, seg.len)
+        }
+        queue.push({ client, clock: seg.clock, len: seg.len })
+      }
+    }
+  }
+
+  /**
+   * @param {ID | null} depId
+   */
+  const ensureDep = depId => {
+    if (depId === null) return
+    const dClient = depId.client
+    const dClock = depId.clock
+    if (isClockInStore(prevStore, dClient, dClock) || inserts.has(dClient, dClock)) {
+      return
+    }
+    const structs = nextStore.clients.get(dClient)
+    if (structs == null || structs.length === 0) return
+    const last = structs[structs.length - 1]
+    if (dClock < structs[0].id.clock || dClock >= last.id.clock + last.length) return
+    const dep = /** @type {Item | GC | Skip} */ (nextStore.get(depId))
+    if (!(dep instanceof Item || dep instanceof GC)) return
+    const depStart = dep.id.clock
+    const depEnd = depStart + dep.length
+    const prevClock = prevStore.getClock(dClient)
+    if (depStart >= prevClock) {
+      addRange(dClient, depStart, depEnd, dep.deleted)
+    } else if (dClock >= prevClock) {
+      addRange(dClient, prevClock, depEnd, dep.deleted)
+    } else {
+      const skipSlices = prevStore.skips.slice(dClient, depStart, dep.length)
+      for (let i = 0; i < skipSlices.length; i++) {
+        const ss = skipSlices[i]
+        if (ss.exists && ss.clock <= dClock && dClock < ss.clock + ss.len) {
+          addRange(dClient, ss.clock, ss.clock + ss.len, dep.deleted)
+          break
+        }
+      }
+    }
+    if (dep instanceof Item && dep.content instanceof ContentType) {
+      const subType = dep.content.type
+      if (!collectedSubtrees.has(subType)) {
+        collectedSubtrees.add(subType)
+        const subIns = createIdSet()
+        const subDel = createIdSet()
+        collectSubtree(subType, subIns, subDel)
+        subIns.forEach((r, c) => {
+          addRange(c, r.clock, r.clock + r.len, false)
+        })
+        if (!subDel.isEmpty()) {
+          insertIntoIdSet(deletes, subDel)
+        }
+      }
+    }
+  }
+
+  inserts.forEach((range, client) => {
+    queue.push({ client, clock: range.clock, len: range.len })
   })
-  const stripDeletes = createIdSet()
-  const stripInserts = createIdSet()
-  for (let i = 0; i < targetsToRehydrate.length; i++) {
-    const { tClient, tClock, len, origClient, origClock } = targetsToRehydrate[i]
-    let off = 0
-    while (off < len) {
-      const splicedTarget = getItemCleanStart(tr, createID(tClient, tClock + off))
-      const segLen = math.min(len - off, splicedTarget.length)
-      const origStruct = store.get(createID(origClient, origClock + off))
-      if (!(splicedTarget.content instanceof ContentDeleted)) {
-        if (splicedTarget.content instanceof ContentType && origStruct instanceof Item && origStruct.content instanceof ContentDeleted) {
-          const prevItem = renderer._prevDocStore.get(createID(origClient, origClock + off))
-          if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-            rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
-            collectSubtree(splicedTarget.content.type, stripInserts, stripDeletes)
+
+  while (queue.length > 0) {
+    const entry = /** @type {{ client: number, clock: number, len: number }} */ (queue.pop())
+    const client = entry.client
+    const structs = nextStore.clients.get(client)
+    if (structs == null || structs.length === 0) continue
+    const firstClock = structs[0].id.clock
+    const last = structs[structs.length - 1]
+    const storeEnd = last.id.clock + last.length
+    const rStart = entry.clock < firstClock ? firstClock : entry.clock
+    const rEnd = entry.clock + entry.len > storeEnd ? storeEnd : entry.clock + entry.len
+    if (rStart >= rEnd) continue
+    const prevClock = prevStore.getClock(client)
+    const hasPrevSkips = prevStore.skips.clients.has(client)
+    if (rEnd <= prevClock && !hasPrevSkips) continue
+    for (let si = findIndexSS(structs, rStart); si < structs.length; si++) {
+      const s = structs[si]
+      const sStart = s.id.clock
+      if (sStart >= rEnd) break
+      if (!(s instanceof Item)) continue
+      const segStart = sStart < rStart ? rStart : sStart
+      const sEnd = sStart + s.length
+      const segEnd = sEnd > rEnd ? rEnd : sEnd
+      if (segStart >= segEnd) continue
+      let firstMissing = segStart
+      if (firstMissing < prevClock) {
+        if (!hasPrevSkips) {
+          firstMissing = prevClock
+        } else {
+          const checkEnd = segEnd < prevClock ? segEnd : prevClock
+          const skipSlices = prevStore.skips.slice(client, firstMissing, checkEnd - firstMissing)
+          firstMissing = checkEnd
+          for (let i = 0; i < skipSlices.length; i++) {
+            if (skipSlices[i].exists) {
+              firstMissing = skipSlices[i].clock
+              break
+            }
           }
         }
-        off += segLen
-        continue
       }
-      const content = getItemContent(renderer._prevDocStore, origClient, origClock + off, segLen)
-      if (content === null) {
-        break
+      if (firstMissing >= segEnd) continue
+      const offset = firstMissing - sStart
+      if (offset > 0) {
+        ensureDep(createID(client, firstMissing - 1))
+      } else if (s.origin !== null) {
+        ensureDep(s.origin)
       }
-      const clen = content.getLength()
-      if (clen <= 0) {
-        break
+      if (s.rightOrigin !== null) {
+        ensureDep(s.rightOrigin)
       }
-      if (clen < splicedTarget.length) {
-        getItemCleanStart(tr, createID(tClient, tClock + off + clen))
+      if (s.parent !== null && /** @type {any} */ (s.parent)._item != null) {
+        ensureDep(/** @type {any} */ (s.parent)._item.id)
       }
-      splicedTarget.content = content
-      if (content instanceof ContentType) {
-        content.type._integrate(tr.doc, splicedTarget)
-        const prevItem = renderer._prevDocStore.get(createID(origClient, origClock + off))
-        if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-          rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
-          if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
-            collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
-          }
-        }
-      }
-      if (content.isCountable()) {
-        splicedTarget.info |= binary.BIT2
-      } else {
-        splicedTarget.info &= ~binary.BIT2
-      }
-      off += clen
     }
-  }
-  if (!stripDeletes.isEmpty()) {
-    stripDeletes.forEach((range, client) => {
-      deletes.delete(client, range.clock, range.len)
-      extraDeletes.delete(client, range.clock, range.len)
-    })
-  }
-  if (!stripInserts.isEmpty()) {
-    stripInserts.forEach((range, client) => {
-      deletes.delete(client, range.clock, range.len)
-      extraDeletes.delete(client, range.clock, range.len)
-    })
-  }
-  if (!extraDeletes.isEmpty()) {
-    insertIntoIdSet(deletes, extraDeletes)
   }
 }
 
@@ -1017,6 +1389,7 @@ export class DiffRenderer extends ObservableV2 {
     /** @type {Array<{ item: Item, inserts: IdSet, deletes: IdSet }>} */
     const rejectedInsertSubtrees = []
     const rejectedDeletedInserts = createIdSet()
+    const rejectedRedoneDeletes = createIdSet()
     const keptRedoneInserts = createIdSet()
     /** @type {IdSet | null} */
     let rejectTrInserts = null
@@ -1026,7 +1399,7 @@ export class DiffRenderer extends ObservableV2 {
       /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
       const rehydratedTypes = []
       const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
-      resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts)
+      resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes)
       const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(inserts, deletes))
@@ -1087,6 +1460,9 @@ export class DiffRenderer extends ObservableV2 {
       insertIntoIdSet(inserts, rejectedDeletedInserts)
       insertIntoIdSet(deletes, rejectedDeletedInserts)
     }
+    if (!rejectedRedoneDeletes.isEmpty()) {
+      insertIntoIdSet(deletes, rejectedRedoneDeletes)
+    }
     for (let i = 0; i < rejectedInsertSubtrees.length; i++) {
       const entry = rejectedInsertSubtrees[i]
       if (entry.item.deleted) {
@@ -1095,6 +1471,7 @@ export class DiffRenderer extends ObservableV2 {
         insertIntoIdSet(deletes, entry.deletes)
       }
     }
+    closeCausalDependenciesForPrevDoc(this, inserts, deletes)
     collectGcInsertsForPrevDoc(this, inserts, deletes)
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)

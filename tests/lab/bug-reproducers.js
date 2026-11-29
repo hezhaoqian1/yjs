@@ -6243,6 +6243,389 @@ export const REPRODUCERS = [
           next.destroy()
         }
       }
+
+      // Part H (StrictReadOnlyAuditor Finding 3 P0): DiffRenderer.rejectChanges across unattributed
+      // separators, multi-hop live/re-deleted .redone chains, partial slices, and non-.redone wire
+      // causal dependencies (origin, offset > 0, parent._item) must converge prevDoc === nextDoc with
+      // prevDoc.store.pendingStructs === null and empty attributions under both gc:false and gc:true.
+      {
+        /**
+         * @param {string} label
+         * @param {Y.Doc} prev
+         * @param {Y.Doc} next
+         * @param {Y.DiffRenderer} dr
+         * @param {string} rootKey
+         */
+        const assertConvergedClean = (label, prev, next, dr, rootKey) => {
+          assertInvariant(
+            prev.get(rootKey).toDeltaDeep().equals(next.get(rootKey).toDeltaDeep()) &&
+            JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()) &&
+            dr.inserts.isEmpty() && dr.deletes.isEmpty() && dr.attributed.isEmpty() &&
+            prev.store.pendingStructs === null && prev.store.pendingDs === null,
+            `${label}: diverged or wedged! prev=${JSON.stringify(prev.toJSON())}, next=${JSON.stringify(next.toJSON())}, insEmpty=${dr.inserts.isEmpty()}, delEmpty=${dr.deletes.isEmpty()}, attrEmpty=${dr.attributed.isEmpty()}, pending=${prev.store.pendingStructs !== null}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: `${label}:prev` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `${label}:next` })
+        }
+
+        // H1: Unattributed separator before 1-hop re-deleted redone target (text + nested ContentType, gc:false/true)
+        for (const gc of [false, true]) {
+          // H1a: Y.Text exact Finding 3 reproducer
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 10
+            prev.get('text').insert(0, 'AB')
+            const next = Y.cloneDoc(prev)
+            next.clientID = 5
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next, { captureTimeout: 0 })
+            try {
+              next.get('text').delete(0, 1)
+              um.undo()
+              prev.get('text').insert(0, 'X') // unattributed sep between I1(5,0) and I0(10,0)
+              next.get('text').delete(0, 1) // re-delete I1
+              dr.rejectChanges(Y.createID(10, 0))
+              assertInvariant(
+                prev.get('text').toString() === 'AXB' && next.get('text').toString() === 'AXB',
+                `BUG-DIFFRENDERER-REDONE-REJECT(H1a:text,gc=${gc}): expected 'AXB', got prev='${prev.get('text').toString()}', next='${next.get('text').toString()}'`
+              )
+              assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H1a:text,gc=${gc})`, prev, next, dr, 'text')
+            } finally {
+              um.destroy()
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // H1b: Nested ContentType with sep + um destroyed before re-delete (auto-GC under gc:true) + prevDoc edit inside P0
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 10
+            const p0 = new Y.Node('p')
+            p0.insert(0, 'hello')
+            prev.get('r').insert(0, [p0])
+            const origId = /** @type {Y.Item} */ (p0._item).id
+            const next = Y.cloneDoc(prev)
+            next.clientID = 5
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+            try {
+              next.get('r').delete(0, 1)
+              um.undo()
+              um.destroy()
+              prev.get('r').insert(0, ['SEP'])
+              next.get('r').delete(0, 1)
+              p0.insert(5, '!')
+              dr.rejectChanges(origId)
+              assertInvariant(
+                prev.get('r').length === 2 && prev.get('r').get(0).toString() === '<p>hello!</p>' && prev.get('r').get(1) === 'SEP',
+                `BUG-DIFFRENDERER-REDONE-REJECT(H1b:type,gc=${gc}): expected [<p>hello!</p>, 'SEP'], got ${JSON.stringify(prev.toJSON())}`
+              )
+              assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H1b:type,gc=${gc})`, prev, next, dr, 'r')
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+        }
+
+        // H2: 2-hop live redone target (I0 -> I1(del) -> I2(live)) WITH and WITHOUT unattributed sep (text + ContentType + map)
+        for (const gc of [false, true]) {
+          for (const withSep of [false, true]) {
+            // H2a: Y.Text
+            {
+              const prev = new Y.Doc({ gc })
+              prev.clientID = 10
+              prev.get('text').insert(0, 'AB')
+              const next = Y.cloneDoc(prev)
+              next.clientID = 5
+              const dr = new Y.DiffRenderer(prev, next)
+              const um = new Y.UndoManager(next, { captureTimeout: 0 })
+              try {
+                next.get('text').delete(0, 1)
+                um.undo() // I1
+                if (withSep) {
+                  prev.get('text').insert(0, 'X')
+                }
+                next.get('text').delete(0, 1) // delete I1
+                um.undo() // I2 live
+                dr.rejectChanges(Y.createID(10, 0))
+                const expected = withSep ? 'AXB' : 'AB'
+                assertInvariant(
+                  prev.get('text').toString() === expected && next.get('text').toString() === expected,
+                  `BUG-DIFFRENDERER-REDONE-REJECT(H2a:text,gc=${gc},sep=${withSep}): expected '${expected}', got prev='${prev.get('text').toString()}', next='${next.get('text').toString()}'`
+                )
+                assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H2a:text,gc=${gc},sep=${withSep})`, prev, next, dr, 'text')
+              } finally {
+                um.destroy()
+                dr.destroy()
+                prev.destroy()
+                next.destroy()
+              }
+            }
+
+            // H2b: Nested ContentType (2-hop live)
+            {
+              const prev = new Y.Doc({ gc })
+              prev.clientID = 10
+              const p0 = new Y.Node('p')
+              p0.insert(0, 'hello')
+              prev.get('r').insert(0, [p0])
+              const origId = /** @type {Y.Item} */ (p0._item).id
+              const next = Y.cloneDoc(prev)
+              next.clientID = 5
+              const dr = new Y.DiffRenderer(prev, next)
+              const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+              try {
+                next.get('r').delete(0, 1)
+                um.undo()
+                if (withSep) {
+                  prev.get('r').insert(0, ['SEP'])
+                }
+                next.get('r').delete(0, 1)
+                um.undo()
+                dr.rejectChanges(origId)
+                assertInvariant(
+                  prev.get('r').get(0).toString() === '<p>hello</p>' && prev.get('r').length === (withSep ? 2 : 1),
+                  `BUG-DIFFRENDERER-REDONE-REJECT(H2b:type,gc=${gc},sep=${withSep}): expected <p>hello</p>, got ${JSON.stringify(prev.toJSON())}`
+                )
+                assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H2b:type,gc=${gc},sep=${withSep})`, prev, next, dr, 'r')
+              } finally {
+                um.destroy()
+                dr.destroy()
+                prev.destroy()
+                next.destroy()
+              }
+            }
+          }
+        }
+
+        // H3: Sep + 2-hop and 3-hop re-deleted chains (Y.Text + ContentType gc:true intermediate ContentDeleted)
+        for (const gc of [false, true]) {
+          // H3a: 2-hop and 3-hop re-deleted Y.Text across sep
+          for (const hops of [2, 3]) {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 10
+            prev.get('text').insert(0, 'AB')
+            const next = Y.cloneDoc(prev)
+            next.clientID = 5
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next, { captureTimeout: 0 })
+            try {
+              next.get('text').delete(0, 1)
+              um.undo()
+              prev.get('text').insert(0, 'X')
+              for (let h = 1; h < hops; h++) {
+                next.get('text').delete(0, 1)
+                um.undo()
+              }
+              next.get('text').delete(0, 1)
+              dr.rejectChanges(Y.createID(10, 0))
+              assertInvariant(
+                prev.get('text').toString() === 'AXB',
+                `BUG-DIFFRENDERER-REDONE-REJECT(H3a:hops=${hops},gc=${gc}): expected 'AXB', got '${prev.get('text').toString()}'`
+              )
+              assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H3a:hops=${hops},gc=${gc})`, prev, next, dr, 'text')
+            } finally {
+              um.destroy()
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+
+          // H3b: 2-hop ContentType where P1 has draft child & gets deleted, P2 gets GC'd under gc:true -> no double-clone or content loss
+          {
+            const prev = new Y.Doc({ gc })
+            prev.clientID = 10
+            const p0 = new Y.Node('p')
+            p0.insert(0, 'hello')
+            prev.get('r').insert(0, [p0])
+            const origId = /** @type {Y.Item} */ (p0._item).id
+            const next = Y.cloneDoc(prev)
+            next.clientID = 5
+            const dr = new Y.DiffRenderer(prev, next)
+            const um = new Y.UndoManager(next.get('r'), { captureTimeout: 0 })
+            try {
+              next.get('r').delete(0, 1)
+              um.undo() // P1
+              prev.get('r').insert(0, ['SEP'])
+              next.get('r').get(0).insert(5, 'DRAFT')
+              next.get('r').delete(0, 1) // delete P1 (and 'DRAFT')
+              um.undo() // P2
+              um.destroy()
+              next.get('r').delete(0, 1) // re-delete P2 (auto-GC under gc:true)
+              dr.rejectChanges(origId)
+              assertInvariant(
+                prev.get('r').length === 2 && prev.get('r').get(0).toString() === '<p>hello</p>' && prev.get('r').get(1) === 'SEP',
+                `BUG-DIFFRENDERER-REDONE-REJECT(H3b:2hopType,gc=${gc}): expected [<p>hello</p>, 'SEP'], got ${JSON.stringify(prev.toJSON())}`
+              )
+              assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H3b:2hopType,gc=${gc})`, prev, next, dr, 'r')
+            } finally {
+              dr.destroy()
+              prev.destroy()
+              next.destroy()
+            }
+          }
+        }
+
+        // H4: Partial multi-char slice across 2-hop redone chain + sep
+        for (const gc of [false, true]) {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 10
+          prev.get('t').insert(0, 'hello')
+          const next = Y.cloneDoc(prev)
+          next.clientID = 5
+          const dr = new Y.DiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+          try {
+            next.get('t').delete(0, 5) // delete 'hello'
+            um.undo() // I1 'hello'
+            next.get('t').delete(1, 3) // delete 'ell'
+            um.undo() // I2 'ell'
+            prev.get('t').insert(0, 'SEP') // unattributed sep before I0
+            um.destroy()
+            next.get('t').delete(2, 1) // re-delete middle 'l' (auto-GC to ContentDeleted(1) under gc:true)
+            dr.rejectChanges(Y.createID(10, 0))
+            assertInvariant(
+              prev.get('t').toString() === 'helloSEP' && next.get('t').toString() === 'helloSEP',
+              `BUG-DIFFRENDERER-REDONE-REJECT(H4:partial2hop,gc=${gc}): expected 'helloSEP', got prev='${prev.get('t').toString()}', next='${next.get('t').toString()}'`
+            )
+            assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H4:partial2hop,gc=${gc})`, prev, next, dr, 't')
+          } finally {
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+        }
+
+        // H5: Non-.redone wire causal dependencies (H5a deleted draft origin, H5b offset>0 split, H5c mixed suggestionMode)
+        {
+          // H5a: Deleted draft X before I1 (I1.origin = X) + sep before I0
+          const prev = new Y.Doc({ gc: false })
+          prev.clientID = 10
+          prev.get('t').insert(0, 'AB')
+          const next = Y.cloneDoc(prev)
+          next.clientID = 5
+          const dr = new Y.DiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+          try {
+            next.get('t').insert(0, 'D') // draft X=(5,0)
+            next.get('t').delete(1, 1) // delete 'A' (10,0)
+            um.undo() // I1=(5,1) 'A' with origin=(5,0)
+            next.get('t').delete(0, 1) // delete draft X=(5,0)
+            prev.get('t').insert(0, 'S') // sep between I1 and I0
+            dr.rejectChanges(Y.createID(10, 0))
+            assertInvariant(
+              prev.get('t').toString() === 'ASB',
+              `BUG-DIFFRENDERER-REDONE-REJECT(H5a:draftOrigin): expected 'ASB', got prev='${prev.get('t').toString()}'`
+            )
+            assertConvergedClean('BUG-DIFFRENDERER-REDONE-REJECT(H5a:draftOrigin)', prev, next, dr, 't')
+          } finally {
+            um.destroy()
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+
+          // H5b: prevDoc splits I0='abc' with 'S' at index 1 while I1=(5,0..3,'abc') is live (offset>0 wire origin (5,0))
+          const prev2 = new Y.Doc({ gc: false })
+          prev2.clientID = 10
+          prev2.get('t').insert(0, 'abc')
+          const next2 = Y.cloneDoc(prev2)
+          next2.clientID = 5
+          const dr2 = new Y.DiffRenderer(prev2, next2)
+          const um2 = new Y.UndoManager(next2.get('t'), { captureTimeout: 0 })
+          try {
+            next2.get('t').delete(0, 3) // delete 'abc' (10,0..3)
+            um2.undo() // live I1=(5,0..3,'abc')
+            prev2.get('t').insert(1, 'S') // splits I0 into (10,0,'a') + 'S'(10,3) + (10,1..3,'bc')
+            dr2.rejectChanges(Y.createID(10, 1)) // rejects only 'bc' -> keptRedoneInserts=(5,1..3) has wire offset=1 -> origin=(5,0)!
+            assertInvariant(
+              prev2.store.pendingStructs === null && prev2.store.pendingDs === null,
+              'BUG-DIFFRENDERER-REDONE-REJECT(H5b:offsetOrigin): prevDoc.store.pendingStructs wedged on offset>0!'
+            )
+            dr2.rejectChanges(Y.createID(10, 0))
+            assertConvergedClean('BUG-DIFFRENDERER-REDONE-REJECT(H5b:offsetOrigin)', prev2, next2, dr2, 't')
+          } finally {
+            um2.destroy()
+            dr2.destroy()
+            prev2.destroy()
+            next2.destroy()
+          }
+
+          // H5c: Mixed suggestionMode = false (syncs P1 + prevDoc edits 'EXIST' inside P1) -> suggestionMode = true (deletes P1 + sep)
+          const prev3 = new Y.Doc({ gc: false })
+          prev3.clientID = 10
+          const p3 = new Y.Node('p')
+          p3.insert(0, 'hi')
+          prev3.get('r').insert(0, [p3])
+          const origId3 = /** @type {Y.Item} */ (p3._item).id
+          const next3 = Y.cloneDoc(prev3)
+          next3.clientID = 5
+          const dr3 = new Y.DiffRenderer(prev3, next3)
+          const um3 = new Y.UndoManager(next3.get('r'), { captureTimeout: 0 })
+          try {
+            next3.get('r').delete(0, 1) // delete P0 in suggestionMode=true
+            dr3.suggestionMode = false
+            um3.undo() // creates P1 synced to prevDoc!
+            prev3.get('r').get(0).insert(2, 'EXIST')
+            dr3.suggestionMode = true
+            prev3.get('r').insert(1, ['SEP']) // unattributed sep between P1 and P0
+            next3.get('r').delete(0, 1) // delete P1 in suggestionMode=true
+            dr3.rejectChanges(origId3)
+            assertInvariant(
+              prev3.get('r').length === 2 && prev3.get('r').get(0).toString() === '<p>hiEXIST</p>' && prev3.get('r').get(1) === 'SEP',
+              `BUG-DIFFRENDERER-REDONE-REJECT(H5c:mixedMode): expected [<p>hiEXIST</p>, 'SEP'], got ${JSON.stringify(prev3.toJSON())}`
+            )
+            assertConvergedClean('BUG-DIFFRENDERER-REDONE-REJECT(H5c:mixedMode)', prev3, next3, dr3, 'r')
+          } finally {
+            um3.destroy()
+            dr3.destroy()
+            prev3.destroy()
+            next3.destroy()
+          }
+
+          // H5d (DiffReviewer P1): 2-hop mixed suggestionMode=false->true ContentType chain under gc:false & gc:true
+          // (P0 -> P1 synced & edited 'EXIST' in prevDoc -> P2 nextDoc-only deleted & GC'd) MUST preserve 'EXIST'!
+          for (const gc of [false, true]) {
+            const prev4 = new Y.Doc({ gc })
+            prev4.clientID = 10
+            const p4 = new Y.Node('p')
+            p4.insert(0, 'hi')
+            prev4.get('r').insert(0, [p4])
+            const origId4 = /** @type {Y.Item} */ (p4._item).id
+            const next4 = Y.cloneDoc(prev4)
+            next4.clientID = 5
+            const dr4 = new Y.DiffRenderer(prev4, next4)
+            const um4 = new Y.UndoManager(next4.get('r'), { captureTimeout: 0 })
+            try {
+              next4.get('r').delete(0, 1) // delete P0 in suggestionMode=true
+              dr4.suggestionMode = false
+              um4.undo() // creates P1 synced to prevDoc!
+              prev4.get('r').get(0).insert(2, 'EXIST') // prevDoc commits 'EXIST' inside P1
+              dr4.suggestionMode = true
+              prev4.get('r').insert(1, ['SEP']) // unattributed sep between P1 and P0
+              next4.get('r').delete(0, 1) // delete P1 in suggestionMode=true
+              um4.undo() // creates P2 (nextDoc-only, in renderer.inserts)
+              um4.destroy()
+              next4.get('r').delete(0, 1) // re-delete P2 -> auto-GCs P2 to ContentDeleted under gc:true
+              dr4.rejectChanges(origId4)
+              assertInvariant(
+                prev4.get('r').length === 2 && prev4.get('r').get(0).toString() === '<p>hiEXIST</p>' && prev4.get('r').get(1) === 'SEP',
+                `BUG-DIFFRENDERER-REDONE-REJECT(H5d:2hopMixedMode,gc=${gc}): committed 'EXIST' lost! got ${JSON.stringify(prev4.toJSON())}`
+              )
+              assertConvergedClean(`BUG-DIFFRENDERER-REDONE-REJECT(H5d:2hopMixedMode,gc=${gc})`, prev4, next4, dr4, 'r')
+            } finally {
+              dr4.destroy()
+              prev4.destroy()
+              next4.destroy()
+            }
+          }
+        }
+      }
     }
   },
   {
