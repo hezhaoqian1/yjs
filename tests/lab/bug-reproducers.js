@@ -1,5 +1,7 @@
 import * as Y from '../../src/index.js'
 import { writeStructsFromIdSet } from '../../src/utils/encoding-helpers.js'
+import { iterateStructsByIdSetWithoutSplits } from '../../src/utils/ids.js'
+import { iterateStructsWithoutSplits } from '../../src/utils/transaction-helpers.js'
 import { BlockSet } from '../../src/utils/BlockSet.js'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
@@ -12796,6 +12798,104 @@ export const REPRODUCERS = [
           doc4.destroy()
           prevDoc.destroy()
         }
+      }
+    }
+  },
+  {
+    id: 'BUG-ITERATE-WITHOUT-SPLITS-LEN',
+    title: 'iterateStructsWithoutSplits over-reports slice len by offset when clockStart lands mid-struct',
+    targetPr: 'Audit Helper',
+    run: () => {
+      const doc = new Y.Doc({ gc: false })
+      doc.clientID = 1
+      try {
+        const t = doc.get('t')
+        t.insert(0, '0123456789') // single merged Item: clock=0, length=10
+        doc.transact(() => {
+          t.insert(10, 'abcde') // clock=10, length=5 (merged into clock=0..15 or separate; force separate via format/map)
+        })
+        // Force a second distinct struct at clock 15..20 on a second root
+        doc.get('t2').insert(0, 'VWXYZ') // clock=15, length=5
+
+        const structs = /** @type {Array<Y.Item | Y.GC>} */ (doc.store.clients.get(1))
+        assertInvariant(structs !== undefined && structs.length >= 2 && structs[0].length >= 10, 'setup: expected multi-clock first struct and second struct')
+
+        // Part A: Strict middle sub-slice [3, 7) inside first struct [0, 15)
+        {
+          /** @type {Array<{ clock: number, offset: number, len: number }>} */
+          const visits = []
+          iterateStructsWithoutSplits(structs, 3, 4, (s, offset, len) => {
+            visits.push({ clock: s.id.clock, offset, len })
+          })
+          assertInvariant(
+            visits.length === 1 && visits[0].clock === 0 && visits[0].offset === 3 && visits[0].len === 4,
+            `BUG-ITERATE-WITHOUT-SPLITS-LEN(A:mid): expected [{clock:0,offset:3,len:4}], got ${JSON.stringify(visits)}`
+          )
+        }
+
+        // Part B: Trailing sub-slice [12, 15) inside first struct [0, 15)
+        {
+          /** @type {Array<{ clock: number, offset: number, len: number }>} */
+          const visits = []
+          iterateStructsWithoutSplits(structs, 12, 3, (s, offset, len) => {
+            visits.push({ clock: s.id.clock, offset, len })
+          })
+          assertInvariant(
+            visits.length === 1 && visits[0].clock === 0 && visits[0].offset === 12 && visits[0].len === 3,
+            `BUG-ITERATE-WITHOUT-SPLITS-LEN(B:tail): expected [{clock:0,offset:12,len:3}], got ${JSON.stringify(visits)}`
+          )
+        }
+
+        // Part C: Cross-struct slice [12, 18) spanning end of first struct [0, 15) and start of second [15, 20)
+        {
+          /** @type {Array<{ clock: number, offset: number, len: number }>} */
+          const visits = []
+          iterateStructsWithoutSplits(structs, 12, 6, (s, offset, len) => {
+            visits.push({ clock: s.id.clock, offset, len })
+          })
+          assertInvariant(
+            visits.length === 2 &&
+              visits[0].clock === 0 && visits[0].offset === 12 && visits[0].len === 3 &&
+              visits[1].clock === 15 && visits[1].offset === 0 && visits[1].len === 3,
+            `BUG-ITERATE-WITHOUT-SPLITS-LEN(C:cross): expected [{0,12,3},{15,0,3}], got ${JSON.stringify(visits)}`
+          )
+        }
+
+        // Part D: Full IdSet wrapper iterateStructsByIdSetWithoutSplits with mid-struct range [4, 6) + [17, 19)
+        {
+          const ids = Y.createIdSet()
+          ids.add(1, 4, 2)
+          ids.add(1, 17, 2)
+          /** @type {Array<{ start: number, len: number, offset: number }>} */
+          const visits = []
+          iterateStructsByIdSetWithoutSplits(doc.store, ids, (s, offset, len) => {
+            visits.push({ start: s.id.clock + offset, len, offset })
+          })
+          assertInvariant(
+            visits.length === 2 &&
+              visits[0].start === 4 && visits[0].offset === 4 && visits[0].len === 2 &&
+              visits[1].start === 17 && visits[1].offset === 2 && visits[1].len === 2,
+            `BUG-ITERATE-WITHOUT-SPLITS-LEN(D:idSet): expected [{4,2,4},{17,2,2}], got ${JSON.stringify(visits)}`
+          )
+        }
+
+        // Part E: Zero-length no-op and exact struct-aligned prefix [0, 5)
+        {
+          let zeroCount = 0
+          iterateStructsWithoutSplits(structs, 3, 0, () => { zeroCount++ })
+          assertInvariant(zeroCount === 0, `BUG-ITERATE-WITHOUT-SPLITS-LEN(E:zero): called ${zeroCount} times`)
+          /** @type {Array<{ offset: number, len: number }>} */
+          const visits = []
+          iterateStructsWithoutSplits(structs, 0, 5, (_s, offset, len) => {
+            visits.push({ offset, len })
+          })
+          assertInvariant(
+            visits.length === 1 && visits[0].offset === 0 && visits[0].len === 5,
+            `BUG-ITERATE-WITHOUT-SPLITS-LEN(E:prefix): got ${JSON.stringify(visits)}`
+          )
+        }
+      } finally {
+        doc.destroy()
       }
     }
   }

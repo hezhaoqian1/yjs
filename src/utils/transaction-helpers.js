@@ -182,7 +182,7 @@ export const iterateStructsWithoutSplits = (structs, clockStart, len, f) => {
     struct = structs[++index], clock = struct.id.clock
   ) {
     const offset = clock < clockStart ? clockStart - clock : 0
-    f(struct, offset, math.min(clock + struct.length, clockEnd) - clock)
+    f(struct, offset, math.min(clock + struct.length, clockEnd) - clock - offset)
     if (index + 1 === structs.length) break
   }
 }
