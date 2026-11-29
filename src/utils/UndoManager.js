@@ -179,10 +179,14 @@ const isScopeChanged = (doc, scope, changedParentTypes) => {
  * @param {UndoManager} um
  * @param {StackItem} stackItem
  * @param {boolean} keep
+ * @param {IdSet | null} [recordMapDeletes]
  */
-const setStackItemKeep = (tr, um, stackItem, keep) => {
+const setStackItemKeep = (tr, um, stackItem, keep, recordMapDeletes = null) => {
   iterateStructsByIdSet(tr, stackItem.deletes, item => {
     if (item instanceof Item && isItemInScope(tr.doc, um.scope, item)) {
+      if (recordMapDeletes !== null && item.parentSub !== null) {
+        recordMapDeletes.add(item.id.client, item.id.clock, item.length)
+      }
       keepItem(item, keep)
     }
   })
@@ -542,10 +546,16 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
         }
       }
       if (clearRedoStack) {
-        um.redoStack.forEach(item => clearUndoManagerStackItem(tr, um, item))
+        const recordEvicted = !clearUndoStack && (um.undoStack.length > 0 || hasPendingUndo) ? um._evictedRedoDeletes : null
+        um.redoStack.forEach(item => setStackItemKeep(tr, um, item, false, recordEvicted))
         um.redoStack = []
         for (let i = 0; i < pendingEntries.length; i++) {
           pendingEntries[i].clearRedo = true
+        }
+      }
+      if (clearUndoStack || (!hasPendingUndo && um.undoStack.length === 0)) {
+        if (!um._evictedRedoDeletes.isEmpty()) {
+          um._evictedRedoDeletes = createIdSet()
         }
       }
       if (um.undoStack.length === 0 && um.redoStack.length === 0 && (pendingEntries.length === 0 || (clearUndoStack && clearRedoStack))) {
@@ -555,6 +565,8 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
       rekeepDocUndoManagers(tr, um.doc)
     }, clearOrigin)
     um.emit('stack-cleared', [{ undoStackCleared: clearUndoStack, redoStackCleared: clearRedoStack }])
+  } else if (clearUndoStack && !um._evictedRedoDeletes.isEmpty()) {
+    um._evictedRedoDeletes = createIdSet()
   }
 }
 
@@ -1078,6 +1090,9 @@ const popStackItem = (undoManager, stack, eventType) => {
             entry.clearUndo = false
           }
         }
+        if (eventType === 'undo' && undoManager.undoStack.length === 0 && !undoManager._evictedRedoDeletes.isEmpty()) {
+          undoManager._evictedRedoDeletes = createIdSet()
+        }
       }
       transaction.changed.forEach((subProps, type) => {
         // destroy search marker if necessary
@@ -1201,6 +1216,16 @@ export class UndoManager extends ObservableV2 {
      * @type {IdSet}
      */
     this._conflictedRedoneDeletes = createIdSet()
+    /**
+     * IDs of in-scope map attribute items deleted by `this.redoStack` entries evicted via
+     * branching edits or `clear(false, true)` while `this.undoStack` is non-empty. Preserves
+     * single-user branching undo on root maps and restored parent `YNode`s without ever
+     * authorizing remote/untracked writes or deletions. Cleared whenever `undoStack` empties,
+     * `clear(true, ...)`, or `destroy()` is called.
+     *
+     * @type {IdSet}
+     */
+    this._evictedRedoDeletes = createIdSet()
     this.lastChange = 0
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
@@ -1318,6 +1343,12 @@ export class UndoManager extends ObservableV2 {
               firstErr = err
             }
           }
+        } else if (shouldCapture && undoing && clearedTarget && this.undoStack.length > 0 && !transaction.deleteSet.isEmpty()) {
+          iterateStructsByIdSetWithoutSplits(transaction.doc.store, transaction.deleteSet, (struct, offset, len) => {
+            if (struct.isItem && /** @type {Item} */ (struct).parentSub !== null && isItemInScope(transaction.doc, this.scope, /** @type {Item} */ (struct))) {
+              this._evictedRedoDeletes.add(struct.id.client, struct.id.clock + offset, len)
+            }
+          })
         }
         if (txOps !== undefined) {
           for (let i = 0; i < txOps.length; i++) {
@@ -1504,6 +1535,7 @@ export class UndoManager extends ObservableV2 {
     }
     this._conflictedMapHeads = createIdSet()
     this._conflictedRedoneDeletes = createIdSet()
+    this._evictedRedoDeletes = createIdSet()
     super.destroy()
   }
 }
@@ -1588,7 +1620,8 @@ const isMapItemCoveredByIdSet = (idSet, item) => item.length === 1
 const isClockAuthorized = (client, clock, itemsToDelete, um) =>
   itemsToDelete.has(client, clock) ||
   isClockDeletedByUndoStack(um.undoStack, client, clock) ||
-  isClockDeletedByUndoStack(um.redoStack, client, clock)
+  isClockDeletedByUndoStack(um.redoStack, client, clock) ||
+  um._evictedRedoDeletes.has(client, clock)
 
 /**
  * Check whether every clock of `item` (`[clock, clock + length)`) is authorized to be stepped
@@ -1632,7 +1665,8 @@ const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
   const lastClock = item.id.clock + item.length - 1
   return (stackItemDeletes !== null && stackItemDeletes.has(client, lastClock)) ||
     isClockDeletedByUndoStack(um.undoStack, client, lastClock) ||
-    isClockDeletedByUndoStack(um.redoStack, client, lastClock)
+    isClockDeletedByUndoStack(um.redoStack, client, lastClock) ||
+    um._evictedRedoDeletes.has(client, lastClock)
 }
 
 /**

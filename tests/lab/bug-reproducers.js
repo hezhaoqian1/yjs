@@ -8056,6 +8056,202 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part I (StrictReadOnlyAuditor Finding 5 P1): single-user branching undo (unrelated edit or
+      // clear(false,true) evicting redoStack) must NOT misclassify evicted local map tombstones as
+      // remote conflicts on root maps or restored parent YNodes, while keeping _evictedRedoDeletes
+      // strictly memory-bounded and preserving all COLLAB-03 remote-conflict protections.
+      const runPartI = () => {
+        // I1: Root map branching undo across gc:false & gc:true
+        for (const gc of [false, true]) {
+          const doc = new Y.Doc({ gc })
+          const m = doc.get('m')
+          const um = new Y.UndoManager(m, { captureTimeout: 0 })
+          try {
+            m.setAttr('color', 'red')
+            m.deleteAttr('color')
+            m.setAttr('color', 'green')
+            um.undo() // deletes 'green', pushes R to redoStack
+            m.setAttr('other', 1) // evicts redoStack!
+            um.undo() // undoes 'other'
+            um.undo() // MUST restore 'red'
+            assertInvariant(
+              m.getAttr('color') === 'red',
+              `BUG-COLLAB-03(I1:rootBranch,gc=${gc}): expected 'red', got ${String(m.getAttr('color'))}`
+            )
+            um.undo() // reverts 'red' -> undefined and drains undoStack
+            assertInvariant(
+              !m.hasAttr('color') && um._evictedRedoDeletes.isEmpty(),
+              `BUG-COLLAB-03(I1:drain,gc=${gc}): expected attr cleared & _evictedRedoDeletes empty, has=${m.hasAttr('color')}, empty=${um._evictedRedoDeletes.isEmpty()}`
+            )
+            // Redo round-trip after _evictedRedoDeletes cleared
+            um.redo()
+            assertInvariant(m.getAttr('color') === 'red', `BUG-COLLAB-03(I1:redo1,gc=${gc}): expected 'red', got ${String(m.getAttr('color'))}`)
+            um.redo()
+            assertInvariant(!m.hasAttr('color'), `BUG-COLLAB-03(I1:redo2,gc=${gc}): expected deleted attr, got ${String(m.getAttr('color'))}`)
+            verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-COLLAB-03:I1:gc=${gc}` })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // I2: Restored parent YNode branching undo (exact Finding 5 reproducer) across gc:false & gc:true
+        for (const gc of [false, true]) {
+          const doc = new Y.Doc({ gc })
+          const root = doc.get('root')
+          const um = new Y.UndoManager(root, { captureTimeout: 0 })
+          try {
+            const child = new Y.Node('box')
+            root.insert(0, [child]) // S0
+            child.setAttr('color', 'red') // S1
+            child.deleteAttr('color') // S2
+            root.delete(0, 1) // S3
+            um.undo() // restores box -> P1
+            const box = root.get(0)
+            box.setAttr('color', 'green') // S4
+            um.undo() // R4 = { del: green }
+            box.setAttr('other', 1) // S5 -> evicts R4!
+            um.undo() // pops S5
+            um.undo() // pops S2 -> MUST restore 'red', NOT delete box!
+            assertInvariant(
+              root.length === 1 && root.get(0).getAttr('color') === 'red' && um.undoStack.length === 2,
+              `BUG-COLLAB-03(I2:restoredParent,gc=${gc}): expected box with color='red' & undoStack=2, got rootLen=${root.length}, color=${String(root.get(0)?.getAttr('color'))}, undoLen=${um.undoStack.length}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-COLLAB-03:I2:gc=${gc}` })
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+
+        // I3: Multi-step evicted redoStack chain + explicit um.clear(false, true) + reentrant observe clear(false, true)
+        {
+          const doc = new Y.Doc({ gc: false })
+          const m = doc.get('m')
+          const um = new Y.UndoManager(m, { captureTimeout: 0 })
+          try {
+            m.setAttr('color', 'red')
+            m.deleteAttr('color')
+            m.setAttr('color', 'green')
+            m.setAttr('color', 'blue')
+            um.undo()
+            um.undo()
+            um.clear(false, true) // explicit redoStack clear
+            um.undo()
+            assertInvariant(
+              m.getAttr('color') === 'red',
+              `BUG-COLLAB-03(I3:explicitClear): expected 'red', got ${String(m.getAttr('color'))}`
+            )
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+
+          // Reentrant observe() -> um.clear(false, true) during um.undo()
+          const doc2 = new Y.Doc({ gc: false })
+          const m2 = doc2.get('m')
+          const um2 = new Y.UndoManager(m2, { captureTimeout: 0 })
+          try {
+            m2.setAttr('color', 'red')
+            m2.deleteAttr('color')
+            m2.setAttr('color', 'green')
+            let clearOnce = true
+            m2.observe(() => {
+              if (clearOnce && um2.undoing) {
+                clearOnce = false
+                um2.clear(false, true)
+              }
+            })
+            um2.undo() // deletes 'green', observe clears redoStack -> captured in _evictedRedoDeletes
+            um2.undo() // MUST restore 'red'
+            assertInvariant(
+              m2.getAttr('color') === 'red',
+              `BUG-COLLAB-03(I3:reentrantClear): expected 'red', got ${String(m2.getAttr('color'))}`
+            )
+            // Memory boundedness on clear(true, false) and destroy()
+            um2.clear(true, false)
+            assertInvariant(um2._evictedRedoDeletes.isEmpty(), 'BUG-COLLAB-03(I3:clearUndo): _evictedRedoDeletes not cleared')
+          } finally {
+            um2.destroy()
+            assertInvariant(um2._evictedRedoDeletes.isEmpty(), 'BUG-COLLAB-03(I3:destroy): _evictedRedoDeletes not cleared on destroy')
+            doc2.destroy()
+          }
+        }
+
+        // I4: Zero COLLAB-03 remote bypass — remote write or remote deleteAttr after branching must still abort!
+        {
+          // I4a: Remote write arriving between I_red and evicted I_green (idB=1 < idA=2 -> LWW loser)
+          // OR winning after evicted I_green (idB=3 > idA=2 -> LWW winner) MUST still abort undo!
+          for (const idB of [1, 3]) {
+            const dA = new Y.Doc({ gc: false })
+            dA.clientID = 2
+            const dB = new Y.Doc({ gc: false })
+            dB.clientID = idB
+            const mA = dA.get('m')
+            const mB = dB.get('m')
+            const umA = new Y.UndoManager(mA, { captureTimeout: 0 })
+            try {
+              mA.setAttr('color', 'red')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              mA.deleteAttr('color')
+              mA.setAttr('color', 'green')
+              umA.undo()
+              mA.setAttr('other', 1) // evicts green
+              umA.undo()
+              mB.setAttr('color', 'remoteBlue') // remote write!
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              const expectedAfterSync = idB > 2 ? 'remoteBlue' : undefined
+              assertInvariant(
+                mA.getAttr('color') === expectedAfterSync,
+                `BUG-COLLAB-03(I4a:setup,idB=${idB}): expected ${String(expectedAfterSync)}, got ${String(mA.getAttr('color'))}`
+              )
+              umA.undo() // MUST NOT resurrect 'red' over remote write in either clientID order!
+              assertInvariant(
+                mA.getAttr('color') === expectedAfterSync,
+                `BUG-COLLAB-03(I4a:remoteWrite,idB=${idB}): evicted redo deletes bypassed remote write! got ${String(mA.getAttr('color'))}`
+              )
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+
+          // I4b: Remote deleteAttr on restored parent after branching still cannot be resurrected
+          const dA2 = new Y.Doc({ gc: false })
+          dA2.clientID = 1
+          const dB2 = new Y.Doc({ gc: false })
+          dB2.clientID = 2
+          const rA = dA2.get('r')
+          const umA2 = new Y.UndoManager(rA, { captureTimeout: 0 })
+          try {
+            const box = new Y.Node('box')
+            rA.insert(0, [box])
+            box.setAttr('color', 'red')
+            box.deleteAttr('color')
+            rA.delete(0, 1)
+            umA2.undo() // restores box -> P1
+            rA.get(0).setAttr('color', 'green')
+            umA2.undo() // deletes green
+            rA.get(0).setAttr('other', 1) // evicts green
+            umA2.undo()
+            Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+            dB2.get('r').get(0).setAttr('color', 'remoteTmp')
+            dB2.get('r').get(0).deleteAttr('color') // remote deleteAttr on P1!
+            Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+            umA2.undo() // MUST NOT resurrect 'red' over Peer B's remote deleteAttr!
+            assertInvariant(
+              !rA.get(0)?.hasAttr('color'),
+              `BUG-COLLAB-03(I4b:remoteDelete): evicted redo deletes bypassed remote deleteAttr! got ${String(rA.get(0)?.getAttr('color'))}`
+            )
+          } finally {
+            umA2.destroy()
+            dA2.destroy()
+            dB2.destroy()
+          }
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -8064,6 +8260,7 @@ export const REPRODUCERS = [
       runPartF()
       runPartG()
       runPartH()
+      runPartI()
     }
   },
   {
