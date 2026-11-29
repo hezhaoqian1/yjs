@@ -5,7 +5,7 @@ import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard } from '../../src/utils/UpdateDecoder.js'
-import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
+import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -4529,6 +4529,184 @@ export const runUpdateDecoderV2RleAndKeyOracle = () => {
 }
 
 /**
+ * Suite 9o (`ENC-01`): Byte-for-byte parity of `UpdateEncoderV1`/`UpdateEncoderV2` fast ASCII
+ * `writeString`/`writeKey`, `writeJSON`, and `writeAny` against `lib0/encoding`.
+ */
+export const runUpdateEncoderFastParityOracle = () => {
+  // 9o.1 writeString / writeKey byte-for-byte parity across 0..16384B, ASCII, Unicode, lone surrogates
+  const strings = [
+    '',
+    'a',
+    'bold',
+    'a'.repeat(125),
+    'a'.repeat(126),
+    'a'.repeat(127),
+    'a'.repeat(128),
+    'a'.repeat(500),
+    'a'.repeat(16383),
+    'a'.repeat(16384),
+    'hello-中文-😀',
+    'a'.repeat(120) + 'é',
+    'a'.repeat(200) + '😀',
+    '\uD83D',
+    '\uDE00',
+    'x\x00\x1f\x7fy'
+  ]
+  for (let i = 0; i < strings.length; i++) {
+    const s = strings[i]
+    const e1 = new UpdateEncoderV1()
+    e1.writeString(s)
+    e1.writeKey(s)
+    const ref = encoding.createEncoder()
+    encoding.writeVarString(ref, s)
+    encoding.writeVarString(ref, s)
+    assertInvariant(
+      equalBytes(e1.toUint8Array(), encoding.toUint8Array(ref)),
+      `9o.1[${i}]: writeString/writeKey byte mismatch for len=${s.length}`
+    )
+  }
+
+  // 9o.2 UpdateEncoderV1.writeJSON byte-for-byte parity vs encoding.writeVarString(JSON.stringify(v))
+  const jsonVals = [
+    null,
+    true,
+    false,
+    -0,
+    0,
+    1,
+    9,
+    10,
+    42,
+    99,
+    100,
+    -1,
+    3.14,
+    NaN,
+    Infinity,
+    '',
+    'a',
+    'left',
+    '#c00',
+    '\x7f',
+    '\x00',
+    '\x1f',
+    'quote"here',
+    'back\\slash',
+    'line\nbreak',
+    'a'.repeat(125),
+    'a'.repeat(126),
+    'a'.repeat(200),
+    '中文-😀',
+    '\uD83D',
+    { href: 'https://yjs.dev', target: '_blank' },
+    [1, null, true, false, 'x']
+  ]
+  for (let i = 0; i < jsonVals.length; i++) {
+    const v = jsonVals[i]
+    const e1 = new UpdateEncoderV1()
+    e1.writeJSON(v)
+    const ref = encoding.createEncoder()
+    encoding.writeVarString(ref, JSON.stringify(v))
+    assertInvariant(
+      equalBytes(e1.toUint8Array(), encoding.toUint8Array(ref)),
+      `9o.2[${i}]: writeJSON byte mismatch for ${typeof v}`
+    )
+  }
+
+  // 9o.3 UpdateEncoderV1/V2.writeAny & V2.writeJSON byte-for-byte parity vs lib0 encoding.writeAny
+  const nullProto = Object.create(null)
+  nullProto.alpha = 1
+  nullProto.beta = 'two'
+  /** @type {Record<string, number>} */
+  const wideObj = {}
+  for (let i = 0; i < 300; i++) wideObj[`k${i}`] = i
+  const anyVals = [
+    undefined,
+    null,
+    true,
+    false,
+    -0,
+    0,
+    1,
+    -1,
+    2147483647,
+    -2147483647,
+    -2147483648,
+    2147483648,
+    Number.MAX_SAFE_INTEGER,
+    Math.fround(1.5),
+    3.141592653589793,
+    NaN,
+    Infinity,
+    -Infinity,
+    1234567890123456789n,
+    '',
+    'short',
+    'a'.repeat(128),
+    'unicode-中文-😀',
+    new Uint8Array([0, 1, 255]),
+    [1, 'two', { nested: [true, null, { deep: 'ok' }] }],
+    nullProto,
+    wideObj,
+    Symbol('ignored'),
+    () => 1
+  ]
+  for (let i = 0; i < anyVals.length; i++) {
+    const v = anyVals[i]
+    const e1 = new UpdateEncoderV1()
+    e1.writeAny(v)
+    const e2 = new UpdateEncoderV2()
+    e2.writeAny(v)
+    const e2j = new UpdateEncoderV2()
+    e2j.writeJSON(v)
+    const ref = encoding.createEncoder()
+    encoding.writeAny(ref, /** @type {any} */ (v))
+    const refBytes = encoding.toUint8Array(ref)
+    assertInvariant(equalBytes(e1.toUint8Array(), refBytes), `9o.3(V1)[${i}]: writeAny byte mismatch`)
+    assertInvariant(equalBytes(encoding.toUint8Array(e2.restEncoder), refBytes), `9o.3(V2)[${i}]: writeAny byte mismatch`)
+    assertInvariant(equalBytes(encoding.toUint8Array(e2j.restEncoder), refBytes), `9o.3(V2.writeJSON)[${i}]: byte mismatch`)
+  }
+
+  // 9o.4 Mutating getter during writeAny must match Object.keys snapshot framing (no wire corruption)
+  {
+    const makeMutating = () => {
+      /** @type {Record<string, any>} */
+      const obj = { a: 1 }
+      Object.defineProperty(obj, 'b', {
+        enumerable: true,
+        get () {
+          obj.addedLater = 99
+          return 2
+        }
+      })
+      obj.c = 3
+      return obj
+    }
+    const e1 = new UpdateEncoderV1()
+    e1.writeAny(makeMutating())
+    const ref = encoding.createEncoder()
+    encoding.writeAny(ref, makeMutating())
+    assertInvariant(equalBytes(e1.toUint8Array(), encoding.toUint8Array(ref)), '9o.4(getter): byte mismatch')
+  }
+
+  // 9o.5 UpdateEncoderV2.writeKey respects populated keyMap
+  {
+    const e2 = new UpdateEncoderV2()
+    e2.keyMap.set('bold', 0)
+    e2.keyClock = 1
+    e2.stringEncoder.write('bold')
+    e2.keyClockEncoder.write(0)
+    e2.writeKey('bold')
+    e2.writeKey('italic')
+    const d2 = new UpdateDecoderV2(decoding.createDecoder(e2.toUint8Array()))
+    assertInvariant(
+      d2.readKey() === 'bold' && d2.readKey() === 'bold' && d2.readKey() === 'italic',
+      '9o.5(keyMap): UpdateEncoderV2.writeKey ignored populated keyMap'
+    )
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4581,7 +4759,8 @@ if (isMain) {
     { name: 'item-inline-contentString-invariants', fn: () => runItemInlineContentStringOracle() },
     { name: 'updates-fast-metadata-scan-oracle', fn: () => runUpdatesFastMetadataScanOracle() },
     { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() },
-    { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() }
+    { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() },
+    { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
