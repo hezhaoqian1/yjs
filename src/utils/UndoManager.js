@@ -648,6 +648,8 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
       }
       let sawRemoteDeleteForKey = false
       let sawExternalOrOpenerDelete = false
+      /** @type {Item | null} */
+      let firstRestoredExternal = null
       let updated = false
       let cur = /** @type {Item} */ (closerStruct).left
       while (cur !== null) {
@@ -656,7 +658,11 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
           if (!cur.deleted) {
             const isLocalNonCloser = topStackItem.inserts.has(cur._client, cur._clock) && !metaClosers.has(cur._client, cur._clock)
             if (!isLocalNonCloser) {
-              if (insertSet.has(cur._client, cur._clock) || sawRemoteDeleteForKey) {
+              if (firstRestoredExternal !== null) {
+                rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+                rec.openerClient = firstRestoredExternal._client
+                rec.openerClock = firstRestoredExternal._clock
+              } else if (insertSet.has(cur._client, cur._clock) || sawRemoteDeleteForKey) {
                 rec.val = (/** @type {ContentFormat} */ (cur.content)).value
                 rec.openerClient = cur._client
                 rec.openerClock = cur._clock
@@ -675,6 +681,22 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
           } else if (isOldOpener && deleteSet.has(rec.openerClient, rec.openerClock)) {
             sawRemoteDeleteForKey = true
             sawExternalOrOpenerDelete = true
+          } else if (
+            sawRemoteDeleteForKey &&
+            cur.redone === null &&
+            topStackItem.deletes.has(cur._client, cur._clock) &&
+            (!topStackItem.inserts.has(cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock))
+          ) {
+            if (sawExternalOrOpenerDelete) {
+              rec.val = (/** @type {ContentFormat} */ (cur.content)).value
+              rec.openerClient = cur._client
+              rec.openerClock = cur._clock
+              updated = true
+              break
+            }
+            if (firstRestoredExternal === null) {
+              firstRestoredExternal = cur
+            }
           }
         } else if (isOldOpener) {
           if (!cur.deleted) {
@@ -689,9 +711,15 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
         cur = cur.left
       }
       if (!updated && sawRemoteDeleteForKey) {
-        rec.val = null
-        rec.openerClient = -1
-        rec.openerClock = -1
+        if (firstRestoredExternal !== null) {
+          rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+          rec.openerClient = firstRestoredExternal._client
+          rec.openerClock = firstRestoredExternal._clock
+        } else {
+          rec.val = null
+          rec.openerClient = -1
+          rec.openerClock = -1
+        }
       }
     })
     if (byClock.size === 0) {
@@ -767,12 +795,10 @@ const recordRemoteDeletedClosers = (um, transaction) => {
     // (deleting `closer` + a same-StackItem opener with value `adoptedVal` across zero live
     // countable items and zero live same-key format barriers) from genuine remote format adoption.
     let foundCoalescedOpener = false
-    let foundLiveFormatInGap = false
     let r = closer.right
     while (r !== null && (r.deleted || !r.countable)) {
       if (r.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (r.content)).key === key) {
         if (!r.deleted) {
-          foundLiveFormatInGap = true
           break
         } else if (
           topStackItem.inserts.has(r._client, r._clock) &&
@@ -781,11 +807,12 @@ const recordRemoteDeletedClosers = (um, transaction) => {
           equalFormats((/** @type {ContentFormat} */ (r.content)).value, adoptedVal)
         ) {
           foundCoalescedOpener = true
+          break
         }
       }
       r = r.right
     }
-    if (foundCoalescedOpener && !foundLiveFormatInGap) {
+    if (foundCoalescedOpener) {
       metaClosers.delete(client, clock, 1)
       topMeta.closersByKey?.get(key)?.delete(client, clock, 1)
       return
