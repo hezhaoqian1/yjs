@@ -5,7 +5,7 @@ import * as logging from 'lib0/logging'
 import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
-import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet } from './ids.js'
+import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet, intersectSets } from './ids.js'
 import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
@@ -24,10 +24,14 @@ import { YNode, clearSearchMarkers } from '../ynode.js'
 const docUndoManagers = new WeakMap()
 
 /**
+ * @typedef {{ key: string, parent: YNode, val: any, openerClient: number, openerClock: number }} RemoteDeletedCloserRec
+ */
+
+/**
  * Private per-`StackItem` closing `ContentFormat` provenance recorded at capture/undo/redo time
  * (zero `StackItem` shape changes, zero leaks when a `StackItem` is collected).
  *
- * @type {WeakMap<StackItem, { closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }>}
+ * @type {WeakMap<StackItem, { closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, remoteDeletedCloserVals: Map<number, Map<number, RemoteDeletedCloserRec>> | null, hasFormats: boolean, hasFormatDeletes: boolean }>}
  */
 const stackItemFormatMeta = new WeakMap()
 
@@ -612,6 +616,157 @@ const forEachResolvedFormatItem = (store, idSet, cb) => {
 }
 
 /**
+ * Refresh already-recorded remotely deleted closer snapshots on `topStackItem` when a subsequent
+ * untracked/remote transaction modifies `ContentFormat` items on the same parent `YNode`, keeping
+ * each snapshot current against remote overwrites/unformats left of the deleted closer without
+ * letting post-deletion local `topStackItem` openers poison it.
+ *
+ * @param {Transaction} transaction
+ * @param {StackItem} topStackItem
+ * @param {Map<number, Map<number, RemoteDeletedCloserRec>>} recMap
+ */
+const refreshRemoteDeletedClosers = (transaction, topStackItem, recMap) => {
+  const store = transaction.doc.store
+  const changed = transaction.changed
+  const insertSet = transaction.insertSet
+  const deleteSet = transaction.deleteSet
+  recMap.forEach((byClock, cClient) => {
+    byClock.forEach((rec, cClock) => {
+      if (!changed.has(rec.parent)) {
+        return
+      }
+      const closerStruct = store.getRaw(cClient, cClock)
+      if (!closerStruct.isItem) {
+        byClock.delete(cClock)
+        return
+      }
+      const openerDeletedNow = rec.openerClient !== -1 && deleteSet.has(rec.openerClient, rec.openerClock)
+      let sawRemoteDeleteForKey = openerDeletedNow
+      let sawLiveLocalOpener = false
+      let passedOldOpener = rec.openerClient === -1
+      let updated = false
+      let cur = /** @type {Item} */ (closerStruct).left
+      while (cur !== null) {
+        if (rec.openerClient !== -1 && cur._client === rec.openerClient && cur._clock <= rec.openerClock && rec.openerClock < cur._clock + cur.length) {
+          if (!cur.deleted) {
+            updated = true
+            break
+          }
+          passedOldOpener = true
+        } else if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === rec.key) {
+          if (!cur.deleted) {
+            if (insertSet.has(cur._client, cur._clock)) {
+              rec.val = (/** @type {ContentFormat} */ (cur.content)).value
+              rec.openerClient = cur._client
+              rec.openerClock = cur._clock
+              updated = true
+              break
+            } else if (sawRemoteDeleteForKey) {
+              if (passedOldOpener || !topStackItem.inserts.has(cur._client, cur._clock)) {
+                rec.val = (/** @type {ContentFormat} */ (cur.content)).value
+                rec.openerClient = cur._client
+                rec.openerClock = cur._clock
+                updated = true
+                break
+              }
+            } else if (!topStackItem.inserts.has(cur._client, cur._clock)) {
+              updated = true
+              break
+            } else {
+              sawLiveLocalOpener = true
+            }
+          } else if (!sawLiveLocalOpener && deleteSet.has(cur._client, cur._clock)) {
+            sawRemoteDeleteForKey = true
+          }
+        }
+        cur = cur.left
+      }
+      if (!updated && sawRemoteDeleteForKey) {
+        rec.val = null
+        rec.openerClient = -1
+        rec.openerClock = -1
+      }
+    })
+    if (byClock.size === 0) {
+      recMap.delete(cClient)
+    }
+  })
+}
+
+/**
+ * When an untracked/remote transaction modifies formats while the top `undoStack` item is still
+ * open to `captureTimeout` merges:
+ * 1. Refresh any already-recorded remotely deleted closer snapshots on affected parents.
+ * 2. For any closer of `topStackItem` deleted by `transaction`, record the exact format value
+ *    and opener live immediately to its left at the moment of the remote deletion (before GC
+ *    converts the closer to `ContentDeleted` and before any later local transaction merged into
+ *    the same `StackItem` can overwrite earlier openers).
+ *
+ * @param {UndoManager} um
+ * @param {Transaction} transaction
+ */
+const recordRemoteDeletedClosers = (um, transaction) => {
+  if (!transaction._hasFormatChange || um.lastChange === 0 || um.undoStack.length === 0) {
+    return
+  }
+  const topStackItem = um.undoStack[um.undoStack.length - 1]
+  const topMeta = stackItemFormatMeta.get(topStackItem)
+  if (topMeta === undefined || topMeta.closers === null) {
+    return
+  }
+  if (topMeta.remoteDeletedCloserVals !== null) {
+    refreshRemoteDeletedClosers(transaction, topStackItem, topMeta.remoteDeletedCloserVals)
+  }
+  if (transaction.deleteSet.isEmpty()) {
+    return
+  }
+  const deletedClosers = intersectSets(transaction.deleteSet, topMeta.closers)
+  if (deletedClosers.isEmpty()) {
+    return
+  }
+  const store = transaction.doc.store
+  iterateStructsByIdSetWithoutSplits(store, deletedClosers, (struct, offset, len) => {
+    if (!struct.isItem || len !== 1) {
+      return
+    }
+    const closer = /** @type {Item} */ (struct)
+    if (closer.content.constructor !== ContentFormat) {
+      return
+    }
+    const client = closer._client
+    const clock = closer._clock + offset
+    if (topMeta.remoteDeletedCloserVals === null) {
+      topMeta.remoteDeletedCloserVals = new Map()
+    }
+    let byClock = topMeta.remoteDeletedCloserVals.get(client)
+    if (byClock === undefined) {
+      byClock = new Map()
+      topMeta.remoteDeletedCloserVals.set(client, byClock)
+    }
+    if (byClock.has(clock)) {
+      return
+    }
+    const key = (/** @type {ContentFormat} */ (closer.content)).key
+    const parent = /** @type {YNode} */ (closer.parent)
+    /** @type {any} */
+    let adoptedVal = null
+    let openerClient = -1
+    let openerClock = -1
+    let cur = closer.left
+    while (cur !== null) {
+      if (!cur.deleted && cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
+        adoptedVal = (/** @type {ContentFormat} */ (cur.content)).value
+        openerClient = cur._client
+        openerClock = cur._clock
+        break
+      }
+      cur = cur.left
+    }
+    byClock.set(clock, { key, parent, val: adoptedVal, openerClient, openerClock })
+  })
+}
+
+/**
  * Record exact external closing-marker provenance on `targetStackItem` from either:
  * - `txOps` (propagating `closers -> deletedClosers` and `deletedClosers -> closers` across undo/redo), and/or
  * - `transaction._closingFormats` / `transaction._hasFormatChange` (normal format/insert transactions).
@@ -634,13 +789,13 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
   const hadFormatsBeforeTx = !didAdd && meta !== undefined && meta.hasFormats
   const ensureMeta = () => {
     if (meta === undefined) {
-      meta = { closers: null, closersByKey: null, deletedClosers: null, hasFormats: false, hasFormatDeletes: false }
+      meta = { closers: null, closersByKey: null, deletedClosers: null, remoteDeletedCloserVals: null, hasFormats: false, hasFormatDeletes: false }
       stackItemFormatMeta.set(targetStackItem, meta)
     }
     return meta
   }
   /**
-   * @param {{ closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }} targetMeta
+   * @param {{ closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, remoteDeletedCloserVals: Map<number, Map<number, RemoteDeletedCloserRec>> | null, hasFormats: boolean, hasFormatDeletes: boolean }} targetMeta
    * @param {string} key
    * @param {number} client
    * @param {number} clock
@@ -661,31 +816,31 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
     keySet.add(client, clock, 1)
   }
   /**
-   * Return true iff deleted `item` contains at least one closer clock in `closersForKey` that
-   * was NOT deleted by `targetStackItem` (i.e. deleted remotely, including after GC merged it
-   * into a `ContentDeleted` tombstone).
+   * Return the rightmost clock in deleted `item` belonging to `closersForKey` that was NOT
+   * deleted by `targetStackItem` (i.e. deleted remotely, including after GC merged it into a
+   * `ContentDeleted` tombstone), or `-1` if none exists.
    *
    * @param {IdSet | null} closersForKey
    * @param {Item} item
-   * @return {boolean}
+   * @return {number}
    */
-  const hasRemoteDeletedCloser = (closersForKey, item) => {
+  const findRightmostRemoteDeletedCloserClock = (closersForKey, item) => {
     if (!item.deleted || closersForKey === null || !closersForKey.intersects(item._client, item._clock, item.length)) {
-      return false
+      return -1
     }
     const cSlices = closersForKey.slice(item._client, item._clock, item.length)
-    for (let i = 0; i < cSlices.length; i++) {
+    for (let i = cSlices.length - 1; i >= 0; i--) {
       const cs = cSlices[i]
       if (cs.exists) {
         const dSlices = targetStackItem.deletes.slice(item._client, cs.clock, cs.len)
-        for (let j = 0; j < dSlices.length; j++) {
+        for (let j = dSlices.length - 1; j >= 0; j--) {
           if (!dSlices[j].exists) {
-            return true
+            return dSlices[j].clock + dSlices[j].len - 1
           }
         }
       }
     }
-    return false
+    return -1
   }
   if (hasTxOps) {
     const store = doc.store
@@ -759,9 +914,14 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                     extVal = (/** @type {ContentFormat} */ (cur.content)).value
                     break
                   } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
-                    // A remote peer deleted this StackItem's earlier closer, reverting the
-                    // external state here to the format value that was live immediately before
-                    // this transaction (including this StackItem's own pre-tx openers).
+                    // A remote peer deleted this StackItem's earlier closer, adopting the exact
+                    // format value that was live immediately before that closer at the moment of
+                    // the remote deletion (falling back to pre-tx live value if unrecorded).
+                    const rec = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(cur._client)?.get(cur._clock) : undefined
+                    if (rec !== undefined) {
+                      extVal = rec.val
+                      break
+                    }
                     hitRemoteDeletedCloser = true
                   } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
                     extVal = (/** @type {ContentFormat} */ (cur.content)).value
@@ -769,9 +929,17 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                   }
                 }
               }
-            } else if (!hitRemoteDeletedCloser && hasRemoteDeletedCloser(closersForKey, cur)) {
+            } else if (!hitRemoteDeletedCloser) {
               // Under gc:true a remotely deleted closer becomes ContentDeleted (and may merge).
-              hitRemoteDeletedCloser = true
+              const remClock = findRightmostRemoteDeletedCloserClock(closersForKey, cur)
+              if (remClock !== -1) {
+                const rec = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(cur._client)?.get(remClock) : undefined
+                if (rec !== undefined) {
+                  extVal = rec.val
+                  break
+                }
+                hitRemoteDeletedCloser = true
+              }
             }
             cur = cur.left
           }
@@ -828,7 +996,8 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                   if (!cur.deleted) {
                     st.extVal = cf.value
                   } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
-                    st.extVal = st.preTxLiveVal
+                    const rec = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(cur._client)?.get(cur._clock) : undefined
+                    st.extVal = rec !== undefined ? rec.val : st.preTxLiveVal
                   } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
                     st.extVal = cf.value
                   }
@@ -837,9 +1006,12 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
             } else if (cur.deleted && m.closers !== null && m.closersByKey !== null && m.closers.intersects(cur._client, cur._clock, cur.length)) {
               const byKey = m.closersByKey
               const curItem = cur
+              const recByClock = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(curItem._client) : undefined
               keyState.forEach((st, k) => {
-                if (hasRemoteDeletedCloser(byKey.get(k) || null, curItem)) {
-                  st.extVal = st.preTxLiveVal
+                const remClock = findRightmostRemoteDeletedCloserClock(byKey.get(k) || null, curItem)
+                if (remClock !== -1) {
+                  const rec = recByClock !== undefined ? recByClock.get(remClock) : undefined
+                  st.extVal = rec !== undefined ? rec.val : st.preTxLiveVal
                 }
               })
             }
@@ -1430,6 +1602,7 @@ export class UndoManager extends ObservableV2 {
           (txOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor)))
         if (!shouldCapture && txOps === undefined) {
           recordConcurrentMapConflicts(this, transaction)
+          recordRemoteDeletedClosers(this, transaction)
           return
         }
         const lastTxOp = txOps !== undefined && txOps.length > 0 ? txOps[txOps.length - 1] : undefined
