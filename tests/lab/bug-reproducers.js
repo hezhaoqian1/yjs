@@ -6542,12 +6542,13 @@ export const REPRODUCERS = [
             next2.get('t').delete(0, 3) // delete 'abc' (10,0..3)
             um2.undo() // live I1=(5,0..3,'abc')
             prev2.get('t').insert(1, 'S') // splits I0 into (10,0,'a') + 'S'(10,3) + (10,1..3,'bc')
-            dr2.rejectChanges(Y.createID(10, 1)) // rejects only 'bc' -> keptRedoneInserts=(5,1..3) has wire offset=1 -> origin=(5,0)!
+            dr2.rejectChanges(Y.createID(10, 1)) // (5,1..3) needs unaccepted prefix (5,0) -> cleanly withheld without duplicating 'a' or wedging pendingStructs
             assertInvariant(
-              prev2.store.pendingStructs === null && prev2.store.pendingDs === null,
-              'BUG-DIFFRENDERER-REDONE-REJECT(H5b:offsetOrigin): prevDoc.store.pendingStructs wedged on offset>0!'
+              prev2.store.pendingStructs === null && prev2.store.pendingDs === null && prev2.get('t').toString() === 'aSbc',
+              `BUG-DIFFRENDERER-REDONE-REJECT(H5b:offsetOrigin): expected prev='aSbc' & no pendingStructs, got prev='${prev2.get('t').toString()}', pending=${prev2.store.pendingStructs !== null}`
             )
-            dr2.rejectChanges(Y.createID(10, 0))
+            dr2.rejectChanges(Y.createID(10, 0)) // ships (5,0) + deletes (10,0), unblocking (5,1..3)
+            dr2.rejectChanges(Y.createID(10, 1)) // now integrates (5,1..3) cleanly
             assertConvergedClean('BUG-DIFFRENDERER-REDONE-REJECT(H5b:offsetOrigin)', prev2, next2, dr2, 't')
           } finally {
             um2.destroy()
@@ -11968,6 +11969,444 @@ export const REPRODUCERS = [
         } finally {
           doc1.destroy()
           doc2.destroy()
+        }
+      }
+    }
+  },
+  {
+    id: 'BUG-DIFFRENDERER-REJECT-NO-ACCEPT-LIVE',
+    title: 'DiffRenderer.rejectChanges must never silently accept unrelated live pending suggestions into prevDoc (Audit Finding 1 P0)',
+    targetPr: 'Audit-F1',
+    run: () => {
+      // Part A (Reproducer 1A): Rejecting a suggested attr inside a live suggested YNode must NOT
+      // accept the parent YNode or its live sibling children into prevDoc (gc: false & true).
+      for (const gc of [false, true]) {
+        const prevDoc = new Y.Doc({ gc })
+        prevDoc.clientID = 1
+        prevDoc.get('root').insert(0, 'A')
+        const nextDoc = Y.cloneDoc(prevDoc, { gc })
+        nextDoc.clientID = 2
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          const nextRoot = nextDoc.get('root')
+          const child = new Y.Node()
+          nextRoot.insert(1, [child]) // (2, 0) live pending suggestion
+          child.insert(0, 'keep') // (2, 1..4) live pending suggestion
+          child.setAttr('tag', 'bad') // (2, 5) live pending suggestion
+
+          // Reject ONLY tag (2, 5)
+          renderer.rejectChanges(Y.createID(2, 5))
+
+          const prevRoot = prevDoc.get('root')
+          assertInvariant(
+            prevRoot.length === 1 && prevRoot.toString() === 'A',
+            `Audit-F1(1A:gc=${gc}): rejectChanges(tag) silently accepted live parent YNode into prevDoc! prevLen=${prevRoot.length}`
+          )
+          assertInvariant(
+            prevDoc.store.pendingStructs === null,
+            `Audit-F1(1A:gc=${gc}): prevDoc has pendingStructs after rejecting tag inside live YNode`
+          )
+          assertInvariant(
+            !renderer.inserts.isEmpty() && renderer.inserts.has(2, 0) && renderer.inserts.has(2, 1),
+            `Audit-F1(1A:gc=${gc}): live parent YNode & 'keep' lost renderer.inserts attribution`
+          )
+          assertInvariant(
+            nextRoot.length === 2 && nextRoot.get(1).toString() === 'keep' && !nextRoot.get(1).hasAttr('tag'),
+            `Audit-F1(1A:gc=${gc}): nextDoc state wrong after rejecting tag`
+          )
+          // Follow-up: accepting child later must converge cleanly with 'tag' remaining absent
+          renderer.acceptChanges(Y.createID(2, 0))
+          assertInvariant(
+            prevRoot.length === 2 && prevRoot.get(1).toString() === 'keep' && !prevRoot.get(1).hasAttr('tag'),
+            `Audit-F1(1A:acceptAfter,gc=${gc}): prevDoc diverged after accepting child`
+          )
+          assertInvariant(
+            renderer.inserts.isEmpty(),
+            `Audit-F1(1A:acceptAfter,gc=${gc}): expected empty renderer.inserts after accepting child`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `Audit-F1:1A:prev:gc=${gc}` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `Audit-F1:1A:next:gc=${gc}` })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part B (Reproducer 1B): Plain Y.Text, 3 clients — rejecting Y whose rightOrigin is live
+      // pending suggestion X (separated by committed B) must NOT silently accept X into prevDoc.
+      for (const gc of [false, true]) {
+        const doc1 = new Y.Doc({ gc })
+        doc1.clientID = 1
+        const prevDoc = new Y.Doc({ gc })
+        prevDoc.clientID = 2
+        const doc3 = new Y.Doc({ gc })
+        doc3.clientID = 3
+        doc1.get('t').insert(0, 'A') // (1, 0)
+        const initUpd = Y.encodeStateAsUpdate(doc1)
+        Y.applyUpdate(prevDoc, initUpd)
+        Y.applyUpdate(doc3, initUpd)
+
+        const nextDoc = Y.cloneDoc(prevDoc, { gc })
+        nextDoc.clientID = 4
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          // doc3 inserts live suggestion X=(3,0) at 1 (origin=(1,0), rightOrigin=null)
+          doc3.get('t').insert(1, 'X')
+          const uX = Y.encodeStateAsUpdate(doc3)
+          Y.applyUpdate(doc1, uX)
+          Y.applyUpdate(nextDoc, uX)
+          // doc1 inserts live suggestion Y=(1,1) at 1 (origin=(1,0), rightOrigin=(3,0))
+          doc1.get('t').insert(1, 'Y')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc1))
+          // Concurrently prevDoc inserts committed B=(2,0) at 1 (origin=(1,0), rightOrigin=null)
+          prevDoc.get('t').insert(1, 'B') // auto-synced to nextDoc
+          // YATA order on nextDoc: A(1,0) [committed], Y(1,1) [suggested], B(2,0) [committed], X(3,0) [suggested]
+          assertInvariant(
+            nextDoc.get('t').toString() === 'AYBX' && prevDoc.get('t').toString() === 'AB',
+            `Audit-F1(1B:setup,gc=${gc}): unexpected setup strings next='${nextDoc.get('t').toString()}', prev='${prevDoc.get('t').toString()}'`
+          )
+
+          // Reject ONLY Y=(1,1)
+          renderer.rejectChanges(Y.createID(1, 1))
+
+          assertInvariant(
+            prevDoc.get('t').toString() === 'AB',
+            `Audit-F1(1B:gc=${gc}): rejectChanges(Y) silently accepted X into prevDoc! prev='${prevDoc.get('t').toString()}'`
+          )
+          assertInvariant(
+            prevDoc.store.pendingStructs === null,
+            `Audit-F1(1B:gc=${gc}): prevDoc has pendingStructs after rejecting Y`
+          )
+          assertInvariant(
+            nextDoc.get('t').toString() === 'ABX' && renderer.inserts.has(3, 0),
+            `Audit-F1(1B:gc=${gc}): expected next='ABX' with X still pending in renderer.inserts`
+          )
+          // Follow-up: rejecting X later leaves both docs at 'AB' cleanly
+          renderer.rejectChanges(Y.createID(3, 0))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'AB' && nextDoc.get('t').toString() === 'AB',
+            `Audit-F1(1B:rejectX,gc=${gc}): expected both 'AB', got prev='${prevDoc.get('t').toString()}', next='${nextDoc.get('t').toString()}'`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `Audit-F1:1B:prev:gc=${gc}` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `Audit-F1:1B:next:gc=${gc}` })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          doc1.destroy()
+          doc3.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part C: Multi-hop chain of deleted drafts (Z -> deleted D -> live X) must withhold BOTH Z and D
+      // so neither live X is accepted nor orphaned D/Z creates pendingStructs on prevDoc.
+      {
+        const doc1 = new Y.Doc({ gc: false })
+        doc1.clientID = 1
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 2
+        const doc3 = new Y.Doc({ gc: false })
+        doc3.clientID = 3
+        doc1.get('t').insert(0, 'A') // (1, 0)
+        const initUpd = Y.encodeStateAsUpdate(doc1)
+        Y.applyUpdate(prevDoc, initUpd)
+        Y.applyUpdate(doc3, initUpd)
+
+        const nextDoc = Y.cloneDoc(prevDoc, { gc: false })
+        nextDoc.clientID = 4
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          // doc3 inserts live X=(3,0) at 1, then D=(3,1) at 1 (origin=A, rightOrigin=X), then deletes D
+          doc3.get('t').insert(1, 'X')
+          doc3.get('t').insert(1, 'D')
+          Y.applyUpdate(doc1, Y.encodeStateAsUpdate(doc3))
+          doc3.get('t').delete(1, 1) // D=(3,1) is now a deleted draft whose rightOrigin is live X=(3,0)
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc3))
+          // doc1 inserts Z=(1,1) at 1 (origin=A, rightOrigin=D=(3,1) — 2 hops away from live X!)
+          doc1.get('t').insert(1, 'Z')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc1))
+          // prevDoc concurrently inserts committed B=(2,0) at 1 separating Z from D/X
+          prevDoc.get('t').insert(1, 'B')
+          assertInvariant(
+            nextDoc.get('t').toString() === 'AZBX' && prevDoc.get('t').toString() === 'AB',
+            `Audit-F1(1C:setup): unexpected strings next='${nextDoc.get('t').toString()}', prev='${prevDoc.get('t').toString()}'`
+          )
+          // Verify Z's direct rightOrigin is deleted D=(3,1) and NOT X=(3,0)
+          const zItem = nextDoc.store.getItem(Y.createID(1, 1))
+          assertInvariant(
+            zItem.rightOrigin !== null && zItem.rightOrigin.client === 3 && zItem.rightOrigin.clock === 1,
+            'Audit-F1(1C:setup): expected Z.rightOrigin to be deleted D=(3,1)'
+          )
+
+          // Reject ONLY Z=(1,1)
+          renderer.rejectChanges(Y.createID(1, 1))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'AB' && prevDoc.store.pendingStructs === null,
+            `Audit-F1(1C:multiHop): expected prev='AB' & no pendingStructs, got prev='${prevDoc.get('t').toString()}', pending=${prevDoc.store.pendingStructs !== null}`
+          )
+          // Neither D=(3,1) nor X=(3,0) nor Z=(1,1) may have been shipped into prevDoc
+          assertInvariant(
+            prevDoc.store.getClock(3) === 0 && prevDoc.store.getClock(1) === 1,
+            `Audit-F1(1C:multiHop): leaked blocked draft D or X into prevDoc! clocks c3=${prevDoc.store.getClock(3)}, c1=${prevDoc.store.getClock(1)}`
+          )
+          assertInvariant(
+            nextDoc.get('t').toString() === 'ABX' && renderer.inserts.has(3, 0),
+            'Audit-F1(1C:multiHop): expected next=\'ABX\' with X still pending'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'Audit-F1:1C:prev' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'Audit-F1:1C:next' })
+        } finally {
+          renderer.destroy()
+          nextDoc.destroy()
+          doc1.destroy()
+          doc3.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part D (DiffReviewer P0 #1): Blocked LIVE restored item (rejectTrInserts B' -> deleted D -> live X)
+      // must withhold BOTH live B' and source delete B so prevDoc neither loses committed 'B' nor wedges pendingStructs.
+      for (const gc of [false, true]) {
+        const doc1 = new Y.Doc({ gc })
+        doc1.clientID = 1
+        const doc2 = new Y.Doc({ gc })
+        doc2.clientID = 2
+        const prevDoc = new Y.Doc({ gc })
+        prevDoc.clientID = 3
+        const doc4 = new Y.Doc({ gc })
+        doc4.clientID = 4
+        doc1.get('t').insert(0, 'ABC') // A=(1,0), B=(1,1), C=(1,2)
+        const init = Y.encodeStateAsUpdate(doc1)
+        Y.applyUpdate(doc2, init)
+        Y.applyUpdate(prevDoc, init)
+        Y.applyUpdate(doc4, init)
+
+        const nextDoc = Y.cloneDoc(prevDoc, { gc })
+        nextDoc.clientID = 5
+        const dr = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          // doc4 inserts live suggestion X=(4,0) between B and C
+          doc4.get('t').insert(2, 'X')
+          const uX = Y.encodeStateAsUpdate(doc4)
+          Y.applyUpdate(doc2, uX)
+          Y.applyUpdate(nextDoc, uX)
+
+          // doc2 inserts draft D=(2,0) between B and X, deletes D and deletes committed B=(1,1)
+          doc2.get('t').insert(2, 'D')
+          doc2.get('t').delete(2, 1) // D=(2,0) deleted draft with rightOrigin=X=(4,0)
+          doc2.get('t').delete(1, 1) // B=(1,1) pending delete suggestion
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc2))
+
+          // prevDoc concurrently inserts committed separator S=(3,0) between B and C
+          prevDoc.get('t').insert(2, 'S')
+          assertInvariant(
+            prevDoc.get('t').toString() === 'ABSC' && nextDoc.get('t').toString() === 'ASXC',
+            `Audit-F1(1D:setup,gc=${gc}): unexpected prev='${prevDoc.get('t').toString()}', next='${nextDoc.get('t').toString()}'`
+          )
+
+          dr.rejectChanges(Y.createID(1, 1))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'ABSC' && prevDoc.store.pendingStructs === null,
+            `Audit-F1(1D:blockedLive,gc=${gc}): committed 'B' lost or pendingStructs wedged! prev='${prevDoc.get('t').toString()}', pending=${prevDoc.store.pendingStructs !== null}`
+          )
+          assertInvariant(
+            dr.inserts.has(4, 0) && nextDoc.get('t').toString() === 'ABSXC',
+            `Audit-F1(1D:blockedLive,gc=${gc}): expected X still pending & next='ABSXC', got next='${nextDoc.get('t').toString()}', hasX=${dr.inserts.has(4, 0)}`
+          )
+          // Follow-up: rejecting X then B converges cleanly
+          dr.rejectChanges(Y.createID(4, 0))
+          dr.rejectChanges(Y.createID(1, 1))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'ABSC' && nextDoc.get('t').toString() === 'ABSC' && prevDoc.store.pendingStructs === null,
+            `Audit-F1(1D:afterRejectX,gc=${gc}): expected both 'ABSC', got prev='${prevDoc.get('t').toString()}', next='${nextDoc.get('t').toString()}'`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `Audit-F1:1D:prev:gc=${gc}` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `Audit-F1:1D:next:gc=${gc}` })
+        } finally {
+          dr.destroy()
+          nextDoc.destroy()
+          doc1.destroy()
+          doc2.destroy()
+          doc4.destroy()
+          prevDoc.destroy()
+        }
+      }
+
+      // Part E (DiffReviewer P0 #2): Unaccepted prefix (5,0) and live suggestion 'X'=(5,3) inserted
+      // inside redone Item I1=(5,0..3,'abc') must NEVER be silently accepted or duplicate 'a' on prevDoc.
+      for (const gc of [false, true]) {
+        // 1E1: H5b prefix (5,0) withheld without duplicating 'a' on prevDoc
+        {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 10
+          prev.get('t').insert(0, 'abc') // I0=(10,0..3)
+          const next = Y.cloneDoc(prev, { gc })
+          next.clientID = 5
+          const dr = Y.createDiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+          try {
+            next.get('t').delete(0, 3)
+            um.undo() // live I1=(5,0..3,'abc')
+            prev.get('t').insert(1, 'S') // splits I0 into 'a'(10,0) + 'S'(10,3) + 'bc'(10,1..3)
+
+            dr.rejectChanges(Y.createID(10, 1))
+            assertInvariant(
+              prev.get('t').toString() === 'aSbc' && prev.store.pendingStructs === null && dr.inserts.has(5, 0),
+              `Audit-F1(1E1:prefixWithheld,gc=${gc}): duplicated 'a' or wedged pendingStructs! prev='${prev.get('t').toString()}', pending=${prev.store.pendingStructs !== null}, has5_0=${dr.inserts.has(5, 0)}`
+            )
+            dr.rejectChanges(Y.createID(10, 0))
+            assertInvariant(
+              prev.get('t').toString() === 'aSbc' && prev.store.pendingStructs === null,
+              `Audit-F1(1E1:afterA,gc=${gc}): unexpected prev='${prev.get('t').toString()}'`
+            )
+            dr.rejectChanges(Y.createID(10, 1))
+            assertInvariant(
+              prev.get('t').toString() === 'abcS' && next.get('t').toString() === 'abcS' && dr.inserts.isEmpty(),
+              `Audit-F1(1E1:afterBC,gc=${gc}): expected clean convergence to 'abcS', prev='${prev.get('t').toString()}', next='${next.get('t').toString()}', insEmpty=${dr.inserts.isEmpty()}`
+            )
+            verifyDocInvariants(prev, { expectNoPending: true, label: `Audit-F1:1E1:prev:gc=${gc}` })
+            verifyDocInvariants(next, { expectNoPending: true, label: `Audit-F1:1E1:next:gc=${gc}` })
+          } finally {
+            um.destroy()
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+        }
+
+        // 1E2: Live pending suggestion 'X'=(5,3) inserted inside I1 ('abXc'), separated from I0a
+        // by committed 'P' and from I0bc by committed 'S', so redone 'c'=(5,2) depends on live
+        // unaccepted 'X'=(5,3). Rejecting 'bc'(10,1..3) then 'a'(10,0) then 'bc'(10,1..3) must
+        // NEVER accept 'X', NEVER leak trailing 'b' when shipping 'a', NEVER lose 'c', and NEVER
+        // wedge prevDoc.store.pendingStructs.
+        {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 10
+          prev.get('t').insert(0, 'abc') // I0=(10,0..3)
+          const next = Y.cloneDoc(prev, { gc })
+          next.clientID = 5
+          const dr = Y.createDiffRenderer(prev, next)
+          const um = new Y.UndoManager(next.get('t'), { captureTimeout: 0 })
+          try {
+            next.get('t').delete(0, 3)
+            um.undo() // live I1=(5,0..3,'abc')
+            next.get('t').insert(2, 'X') // splits I1 into 'ab'(5,0..2) + 'X'(5,3) + 'c'(5,2); c.origin=X!
+            prev.get('t').insert(0, 'P') // committed separator between I1('abXc') and I0a
+            prev.get('t').insert(2, 'S') // splits I0 into 'a'(10,0) + 'S'(10,4) + 'bc'(10,1..3)
+            assertInvariant(
+              prev.get('t').toString() === 'PaSbc',
+              `Audit-F1(1E2:setup,gc=${gc}): expected prev='PaSbc', got '${prev.get('t').toString()}'`
+            )
+
+            dr.rejectChanges(Y.createID(10, 1))
+            assertInvariant(
+              prev.get('t').toString() === 'PaSbc' && prev.store.pendingStructs === null,
+              `Audit-F1(1E2:splitWithLiveX,gc=${gc}): accepted 'X', lost 'bc', or wedged! prev='${prev.get('t').toString()}', pending=${prev.store.pendingStructs !== null}`
+            )
+            assertInvariant(
+              dr.inserts.has(5, 3) && dr.inserts.has(5, 0),
+              `Audit-F1(1E2:splitWithLiveX,gc=${gc}): expected X=(5,3) and (5,0) still in dr.inserts`
+            )
+            // Rejecting 'a'(10,0) ships ONLY (5,0) — never trailing 'b'(5,1) or 'X'(5,3)!
+            dr.rejectChanges(Y.createID(10, 0))
+            assertInvariant(
+              prev.get('t').toString() === 'aPSbc' && dr.inserts.has(5, 3) && dr.inserts.has(5, 1) && prev.store.pendingStructs === null,
+              `Audit-F1(1E2:afterA,gc=${gc}): rejecting 'a' leaked 'b' or 'X'! prev='${prev.get('t').toString()}', hasX=${dr.inserts.has(5, 3)}, hasB=${dr.inserts.has(5, 1)}`
+            )
+            // Rejecting 'bc'(10,1..3) now ships (5,1..3) (since c.origin=(5,1), not X!) while keeping 'X'(5,3) unaccepted!
+            dr.rejectChanges(Y.createID(10, 1))
+            assertInvariant(
+              prev.get('t').toString() === 'abcPS' && dr.inserts.has(5, 3) && prev.store.pendingStructs === null,
+              `Audit-F1(1E2:partialBC,gc=${gc}): expected prev='abcPS' with 'X' still pending! prev='${prev.get('t').toString()}', hasX=${dr.inserts.has(5, 3)}`
+            )
+            // Rejecting 'X'(5,3) converges cleanly to 'abcPS' with empty dr.inserts
+            dr.rejectChanges(Y.createID(5, 3))
+            assertInvariant(
+              prev.get('t').toString() === 'abcPS' && next.get('t').toString() === 'abcPS' && prev.store.pendingStructs === null && dr.inserts.isEmpty(),
+              `Audit-F1(1E2:afterRejectX,gc=${gc}): expected clean convergence to 'abcPS', prev='${prev.get('t').toString()}', next='${next.get('t').toString()}', insEmpty=${dr.inserts.isEmpty()}`
+            )
+            verifyDocInvariants(prev, { expectNoPending: true, label: `Audit-F1:1E2:prev:gc=${gc}` })
+            verifyDocInvariants(next, { expectNoPending: true, label: `Audit-F1:1E2:next:gc=${gc}` })
+          } finally {
+            um.destroy()
+            dr.destroy()
+            prev.destroy()
+            next.destroy()
+          }
+        }
+      }
+
+      // Part F (DiffReviewer P1): Unblocked rejected draft U=(2,0) depending on deleted intermediate
+      // redone hop B1=(0,0) whose terminal live redone B2=(5,0) is withheld on D->X must NOT have
+      // B1 stripped from `inserts` (which would wedge prevDoc.store.pendingStructs on (0,0)).
+      {
+        const doc0 = new Y.Doc({ gc: false })
+        doc0.clientID = 0
+        const doc1 = new Y.Doc({ gc: false })
+        doc1.clientID = 1
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 2
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 3
+        const doc4 = new Y.Doc({ gc: false })
+        doc4.clientID = 4
+        doc1.get('t').insert(0, 'ABC') // A=(1,0), B=(1,1), C=(1,2)
+        const init = Y.encodeStateAsUpdate(doc1)
+        for (const d of [doc0, doc2, prevDoc, doc4]) {
+          Y.applyUpdate(d, init)
+        }
+        const nextDoc = Y.cloneDoc(prevDoc, { gc: false })
+        nextDoc.clientID = 5
+        const dr = Y.createDiffRenderer(prevDoc, nextDoc)
+        const um0 = new Y.UndoManager(doc0.get('t'), { captureTimeout: 0 })
+        try {
+          // doc0 deletes B(1,1) & undoes -> B1=(0,0) (origin=B, rightOrigin=C; UNBLOCKED)
+          doc0.get('t').delete(1, 1)
+          um0.undo()
+          const uB1 = Y.encodeStateAsUpdate(doc0)
+          Y.applyUpdate(doc2, uB1)
+          Y.applyUpdate(nextDoc, uB1)
+
+          // doc2 inserts U=(2,0) right after B1 (U.origin=B1(0,0), rightOrigin=C; UNBLOCKED)
+          doc2.get('t').insert(2, 'U')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc2))
+
+          // doc4 inserts live pending suggestion X=(4,0) between B and C
+          doc4.get('t').insert(2, 'X')
+          const uX = Y.encodeStateAsUpdate(doc4)
+          Y.applyUpdate(doc0, uX)
+          Y.applyUpdate(nextDoc, uX)
+
+          // doc0 (doesn't see U) inserts draft D=(0,1) between B1 and X, deletes D & B1
+          doc0.get('t').insert(2, 'D')
+          doc0.get('t').delete(2, 1) // D=(0,1) del -> X
+          doc0.get('t').delete(1, 1) // B1=(0,0) del
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(doc0))
+
+          // prevDoc inserts committed separator S=(3,0) between B and C
+          prevDoc.get('t').insert(2, 'S')
+
+          dr.rejectChanges(Y.createID(1, 1))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'ABSC' && prevDoc.store.pendingStructs === null,
+            `Audit-F1(1F:unblockedDepOnHop): expected prev='ABSC' & no pendingStructs, got prev='${prevDoc.get('t').toString()}', pending=${prevDoc.store.pendingStructs !== null}`
+          )
+          assertInvariant(
+            dr.inserts.has(4, 0),
+            'Audit-F1(1F:unblockedDepOnHop): live suggestion X=(4,0) was silently accepted!'
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'Audit-F1:1F:prev' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'Audit-F1:1F:next' })
+        } finally {
+          um0.destroy()
+          dr.destroy()
+          nextDoc.destroy()
+          doc0.destroy()
+          doc1.destroy()
+          doc2.destroy()
+          doc4.destroy()
+          prevDoc.destroy()
         }
       }
     }

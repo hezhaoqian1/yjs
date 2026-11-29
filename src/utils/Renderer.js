@@ -1045,11 +1045,80 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
 }
 
 /**
+ * Find the contiguous missing segment `[start, end)` of `struct` in `prevStore` that covers
+ * `clock`, or `null` if `(client, clock)` is already present in `prevStore`.
+ *
+ * @param {StructStore} prevStore
+ * @param {number} client
+ * @param {Item | GC} struct
+ * @param {number} clock
+ * @return {{ start: number, end: number } | null}
+ */
+const getMissingSegmentForClock = (prevStore, client, struct, clock) => {
+  const sStart = struct.id.clock
+  const sEnd = sStart + struct.length
+  const prevClock = prevStore.getClock(client)
+  if (sStart >= prevClock) {
+    return { start: sStart, end: sEnd }
+  }
+  if (clock >= prevClock) {
+    return { start: prevClock, end: sEnd }
+  }
+  const skipSlices = prevStore.skips.slice(client, sStart, struct.length)
+  for (let i = 0; i < skipSlices.length; i++) {
+    const ss = skipSlices[i]
+    if (ss.exists && ss.clock <= clock && clock < ss.clock + ss.len) {
+      return { start: ss.clock, end: ss.clock + ss.len }
+    }
+  }
+  return null
+}
+
+/**
+ * Collect the direct wire dependency coordinates (`[client, clock]`) needed by a missing segment
+ * starting at `segStart` of `struct`.
+ *
+ * @param {number} client
+ * @param {Item | GC} struct
+ * @param {number} segStart
+ * @return {Array<[number, number]>}
+ */
+const getWireDepsForSegment = (client, struct, segStart) => {
+  /** @type {Array<[number, number]>} */
+  const deps = []
+  if (struct instanceof Item) {
+    const offset = segStart - struct.id.clock
+    if (offset > 0) {
+      deps.push([client, segStart - 1])
+    } else if (struct.origin !== null) {
+      deps.push([struct.origin.client, struct.origin.clock])
+    }
+    if (struct.rightOrigin !== null) {
+      deps.push([struct.rightOrigin.client, struct.rightOrigin.clock])
+    }
+    if (struct.parent !== null && /** @type {any} */ (struct.parent)._item != null) {
+      const pid = /** @type {ID} */ (/** @type {any} */ (struct.parent)._item.id)
+      deps.push([pid.client, pid.clock])
+    }
+  }
+  return deps
+}
+
+/**
  * Transitively close `inserts` (and `deletes` for deleted dependencies) over every wire causal
  * dependency (`origin`, `rightOrigin`, `parent._item`, and the implicit `clock - 1` wire origin
  * when `writeStructs` encodes a partial `Item` slice with `offset > 0`) that is missing from
- * `prevDoc.store`, guaranteeing `applyUpdate(prevDoc, ...)` integrates every shipped struct
- * immediately with `prevDoc.store.pendingStructs === null`.
+ * `prevDoc.store`, without ever shipping an unrelated live unaccepted pending suggestion from
+ * `renderer.inserts` into `prevDoc`.
+ *
+ * Uses a two-phase iterative DFS over the `nextDoc` wire dependency DAG:
+ * - Phase 1 (classify, read-only): a missing segment is `BLOCKED` (`2`) if it contains any live
+ *   `renderer.inserts`-covered clock outside `seedInserts` or transitively depends on a `BLOCKED`
+ *   segment; otherwise it is `SHIPPABLE` (`1`).
+ * - Phase 2 (apply): any `BLOCKED` deleted draft in `seedInserts` is withheld from `inserts` and
+ *   `deletes` (it remains tombstoned/invisible in `nextDoc` and ships cleanly when its live
+ *   dependency is later decided); every unblocked struct gets its full `SHIPPABLE` deleted/GC
+ *   causal closure added so `prevDoc` integrates immediately with `pendingStructs === null`.
  *
  * @param {DiffRenderer} renderer
  * @param {IdSet} inserts
@@ -1058,101 +1127,234 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
 const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
   const prevStore = renderer._prevDocStore
   const nextStore = renderer._nextDoc.store
-  /** @type {Array<{ client: number, clock: number, len: number }>} */
-  const queue = []
-  /** @type {Set<import('../ynode.js').YNode>} */
-  const collectedSubtrees = new Set()
+  const seedInserts = createIdSet()
+  insertIntoIdSet(seedInserts, inserts)
+
+  /**
+   * Memoized verdict per missing segment `(client, segStart)`:
+   * `0` = visiting, `1` = shippable, `2` = blocked.
+   * @type {Map<number, Map<number, number>>}
+   */
+  const depState = new Map()
 
   /**
    * @param {number} client
-   * @param {number} startClock
-   * @param {number} endClock
-   * @param {boolean} isDeleted
+   * @param {number} segStart
+   * @return {number | undefined}
    */
-  const addRange = (client, startClock, endClock, isDeleted) => {
-    const len = endClock - startClock
-    if (len <= 0) return
-    const slices = inserts.slice(client, startClock, len)
-    for (let i = 0; i < slices.length; i++) {
-      const seg = slices[i]
-      if (!seg.exists) {
-        inserts.add(client, seg.clock, seg.len)
-        if (isDeleted) {
-          deletes.add(client, seg.clock, seg.len)
+  const getState = (client, segStart) => depState.get(client)?.get(segStart)
+
+  /**
+   * @param {number} client
+   * @param {number} segStart
+   * @param {number} val
+   */
+  const setState = (client, segStart, val) => {
+    let m = depState.get(client)
+    if (m === undefined) {
+      m = new Map()
+      depState.set(client, m)
+    }
+    m.set(segStart, val)
+  }
+
+  /**
+   * Look up the `Item | GC` covering `(client, clock)` in `nextStore`, or `null`.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @return {Item | GC | null}
+   */
+  const getNextStruct = (client, clock) => {
+    const structs = nextStore.clients.get(client)
+    if (structs == null || structs.length === 0) return null
+    const last = structs[structs.length - 1]
+    if (clock < structs[0].id.clock || clock >= last.id.clock + last.length) return null
+    const dep = /** @type {Item | GC | Skip} */ (nextStore.get(createID(client, clock)))
+    return dep instanceof Item || dep instanceof GC ? dep : null
+  }
+
+  /**
+   * Check whether a missing prefix `[segStart, neededEnd)` of `dep` contains any live unaccepted
+   * pending suggestion (`!dep.deleted`, covered by `renderer.inserts`, and not covered by
+   * `seedInserts`).
+   *
+   * @param {number} client
+   * @param {Item | GC} dep
+   * @param {number} segStart
+   * @param {number} neededEnd
+   * @return {boolean}
+   */
+  const hasLiveUnaccepted = (client, dep, segStart, neededEnd) => {
+    if (!(dep instanceof Item) || dep.deleted || neededEnd <= segStart) return false
+    const rSlices = renderer.inserts.slice(client, segStart, neededEnd - segStart)
+    for (let j = 0; j < rSlices.length; j++) {
+      const rs = rSlices[j]
+      if (rs.attrs !== null) {
+        const seedSlices = seedInserts.slice(client, rs.clock, rs.len)
+        for (let k = 0; k < seedSlices.length; k++) {
+          if (!seedSlices[k].exists) {
+            return true
+          }
         }
-        queue.push({ client, clock: seg.clock, len: seg.len })
+      }
+    }
+    return false
+  }
+
+  /**
+   * Phase 1: Iterative post-order DFS classification of `(rootClient, rootClock)`.
+   * Pure read-only with respect to `inserts` and `deletes`.
+   *
+   * `depState` caches strictly the upstream-dependency shippability of `(client, segStart)`.
+   * Prefix live-unaccepted checks (`hasLiveUnaccepted(..., seg.start, clock + 1)`) are always
+   * evaluated against the caller's exact `clock + 1` before consulting `depState`, so a longer
+   * unaccepted prefix never poisons a shorter covered prefix of the same segment.
+   *
+   * @param {number} rootClient
+   * @param {number} rootClock
+   * @return {boolean}
+   */
+  const canShipDep = (rootClient, rootClock) => {
+    if (isClockInStore(prevStore, rootClient, rootClock)) return true
+    const rootDep = getNextStruct(rootClient, rootClock)
+    if (rootDep === null) return false
+    const rootSeg = getMissingSegmentForClock(prevStore, rootClient, rootDep, rootClock)
+    if (rootSeg === null) return true
+    const rootNeededEnd = rootClock + 1 < rootSeg.end ? rootClock + 1 : rootSeg.end
+    if (hasLiveUnaccepted(rootClient, rootDep, rootSeg.start, rootNeededEnd)) {
+      return false
+    }
+    const rootCached = getState(rootClient, rootSeg.start)
+    if (rootCached !== undefined) return rootCached !== 2
+    setState(rootClient, rootSeg.start, 0)
+    /** @type {Array<{ client: number, segStart: number, deps: Array<[number, number]>, idx: number }>} */
+    const stack = [{
+      client: rootClient,
+      segStart: rootSeg.start,
+      deps: getWireDepsForSegment(rootClient, rootDep, rootSeg.start),
+      idx: 0
+    }]
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1]
+      if (frame.idx >= frame.deps.length) {
+        setState(frame.client, frame.segStart, 1)
+        stack.pop()
+        continue
+      }
+      const [dc, dclk] = frame.deps[frame.idx]
+      if (isClockInStore(prevStore, dc, dclk)) {
+        frame.idx++
+        continue
+      }
+      const childDep = getNextStruct(dc, dclk)
+      if (childDep === null) {
+        setState(frame.client, frame.segStart, 2)
+        stack.pop()
+        continue
+      }
+      const childSeg = getMissingSegmentForClock(prevStore, dc, childDep, dclk)
+      if (childSeg === null) {
+        frame.idx++
+        continue
+      }
+      const childNeededEnd = dclk + 1 < childSeg.end ? dclk + 1 : childSeg.end
+      if (hasLiveUnaccepted(dc, childDep, childSeg.start, childNeededEnd)) {
+        setState(frame.client, frame.segStart, 2)
+        stack.pop()
+        continue
+      }
+      const childState = getState(dc, childSeg.start)
+      if (childState === 1 || childState === 0) {
+        frame.idx++
+        continue
+      }
+      if (childState === 2) {
+        setState(frame.client, frame.segStart, 2)
+        stack.pop()
+        continue
+      }
+      setState(dc, childSeg.start, 0)
+      stack.push({
+        client: dc,
+        segStart: childSeg.start,
+        deps: getWireDepsForSegment(dc, childDep, childSeg.start),
+        idx: 0
+      })
+    }
+    return getState(rootClient, rootSeg.start) !== 2
+  }
+
+  /** @type {Map<number, Map<number, number>>} */
+  const committedEnd = new Map()
+
+  /**
+   * Phase 2: Iteratively add only the needed verified-shippable prefix `[seg.start, clock + 1)`
+   * of a missing dependency (and its shippable upstream wire dependencies) to `inserts` (and
+   * `deletes` when deleted/GC).
+   *
+   * @param {number} startClient
+   * @param {number} startClock
+   */
+  const commitShippableDep = (startClient, startClock) => {
+    /** @type {Array<[number, number]>} */
+    const work = [[startClient, startClock]]
+    while (work.length > 0) {
+      const [client, clock] = /** @type {[number, number]} */ (work.pop())
+      if (isClockInStore(prevStore, client, clock)) continue
+      const dep = getNextStruct(client, clock)
+      if (dep === null) continue
+      const seg = getMissingSegmentForClock(prevStore, client, dep, clock)
+      if (seg === null) continue
+      if (!canShipDep(client, clock)) continue
+      const neededEnd = clock + 1 < seg.end ? clock + 1 : seg.end
+      let endMap = committedEnd.get(client)
+      if (endMap === undefined) {
+        endMap = new Map()
+        committedEnd.set(client, endMap)
+      }
+      const prevCommittedEnd = endMap.get(seg.start)
+      const addStart = prevCommittedEnd !== undefined ? prevCommittedEnd : seg.start
+      if (neededEnd > addStart) {
+        endMap.set(seg.start, neededEnd)
+        const slices = inserts.slice(client, addStart, neededEnd - addStart)
+        for (let i = 0; i < slices.length; i++) {
+          const s = slices[i]
+          if (!s.exists) {
+            inserts.add(client, s.clock, s.len)
+            if (dep.deleted) {
+              deletes.add(client, s.clock, s.len)
+            }
+          }
+        }
+      }
+      if (prevCommittedEnd === undefined) {
+        const nextDeps = getWireDepsForSegment(client, dep, seg.start)
+        for (let i = 0; i < nextDeps.length; i++) {
+          work.push(nextDeps[i])
+        }
       }
     }
   }
 
   /**
-   * @param {ID | null} depId
+   * Withhold missing clocks `[firstMissing, segEnd)` of a blocked `seedInserts` item from
+   * `inserts` (and from `deletes` if deleted, or record in `withheldLive` if live).
    */
-  const ensureDep = depId => {
-    if (depId === null) return
-    const dClient = depId.client
-    const dClock = depId.clock
-    if (isClockInStore(prevStore, dClient, dClock) || inserts.has(dClient, dClock)) {
-      return
-    }
-    const structs = nextStore.clients.get(dClient)
-    if (structs == null || structs.length === 0) return
-    const last = structs[structs.length - 1]
-    if (dClock < structs[0].id.clock || dClock >= last.id.clock + last.length) return
-    const dep = /** @type {Item | GC | Skip} */ (nextStore.get(depId))
-    if (!(dep instanceof Item || dep instanceof GC)) return
-    const depStart = dep.id.clock
-    const depEnd = depStart + dep.length
-    const prevClock = prevStore.getClock(dClient)
-    if (depStart >= prevClock) {
-      addRange(dClient, depStart, depEnd, dep.deleted)
-    } else if (dClock >= prevClock) {
-      addRange(dClient, prevClock, depEnd, dep.deleted)
-    } else {
-      const skipSlices = prevStore.skips.slice(dClient, depStart, dep.length)
-      for (let i = 0; i < skipSlices.length; i++) {
-        const ss = skipSlices[i]
-        if (ss.exists && ss.clock <= dClock && dClock < ss.clock + ss.len) {
-          addRange(dClient, ss.clock, ss.clock + ss.len, dep.deleted)
-          break
-        }
-      }
-    }
-    if (dep instanceof Item && dep.content instanceof ContentType) {
-      const subType = dep.content.type
-      if (!collectedSubtrees.has(subType)) {
-        collectedSubtrees.add(subType)
-        const subIns = createIdSet()
-        const subDel = createIdSet()
-        collectSubtree(subType, subIns, subDel)
-        subIns.forEach((r, c) => {
-          addRange(c, r.clock, r.clock + r.len, false)
-        })
-        if (!subDel.isEmpty()) {
-          insertIntoIdSet(deletes, subDel)
-        }
-      }
-    }
-  }
+  const withheldLive = createIdSet()
 
-  inserts.forEach((range, client) => {
-    queue.push({ client, clock: range.clock, len: range.len })
-  })
-
-  while (queue.length > 0) {
-    const entry = /** @type {{ client: number, clock: number, len: number }} */ (queue.pop())
-    const client = entry.client
+  seedInserts.forEach((range, client) => {
     const structs = nextStore.clients.get(client)
-    if (structs == null || structs.length === 0) continue
+    if (structs == null || structs.length === 0) return
     const firstClock = structs[0].id.clock
     const last = structs[structs.length - 1]
     const storeEnd = last.id.clock + last.length
-    const rStart = entry.clock < firstClock ? firstClock : entry.clock
-    const rEnd = entry.clock + entry.len > storeEnd ? storeEnd : entry.clock + entry.len
-    if (rStart >= rEnd) continue
+    const rStart = range.clock < firstClock ? firstClock : range.clock
+    const rEnd = range.clock + range.len > storeEnd ? storeEnd : range.clock + range.len
+    if (rStart >= rEnd) return
     const prevClock = prevStore.getClock(client)
     const hasPrevSkips = prevStore.skips.clients.has(client)
-    if (rEnd <= prevClock && !hasPrevSkips) continue
+    if (rEnd <= prevClock && !hasPrevSkips) return
     for (let si = findIndexSS(structs, rStart); si < structs.length; si++) {
       const s = structs[si]
       const sStart = s.id.clock
@@ -1179,18 +1381,125 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
         }
       }
       if (firstMissing >= segEnd) continue
-      const offset = firstMissing - sStart
-      if (offset > 0) {
-        ensureDep(createID(client, firstMissing - 1))
-      } else if (s.origin !== null) {
-        ensureDep(s.origin)
+      const wireDeps = getWireDepsForSegment(client, s, firstMissing)
+      let ok = true
+      for (let i = 0; i < wireDeps.length; i++) {
+        if (!canShipDep(wireDeps[i][0], wireDeps[i][1])) {
+          ok = false
+          break
+        }
       }
-      if (s.rightOrigin !== null) {
-        ensureDep(s.rightOrigin)
+      if (!ok) {
+        if (segEnd > prevClock) {
+          const delStart = firstMissing > prevClock ? firstMissing : prevClock
+          const delLen = segEnd - delStart
+          inserts.delete(client, delStart, delLen)
+          if (s.deleted) {
+            deletes.delete(client, delStart, delLen)
+          } else {
+            withheldLive.add(client, delStart, delLen)
+          }
+        }
+        if (hasPrevSkips && firstMissing < prevClock) {
+          const checkEnd = segEnd < prevClock ? segEnd : prevClock
+          const skipSlices = prevStore.skips.slice(client, firstMissing, checkEnd - firstMissing)
+          for (let i = 0; i < skipSlices.length; i++) {
+            const ss = skipSlices[i]
+            if (ss.exists) {
+              inserts.delete(client, ss.clock, ss.len)
+              if (s.deleted) {
+                deletes.delete(client, ss.clock, ss.len)
+              } else {
+                withheldLive.add(client, ss.clock, ss.len)
+              }
+            }
+          }
+        }
+        continue
       }
-      if (s.parent !== null && /** @type {any} */ (s.parent)._item != null) {
-        ensureDep(/** @type {any} */ (s.parent)._item.id)
+      for (let i = 0; i < wireDeps.length; i++) {
+        commitShippableDep(wireDeps[i][0], wireDeps[i][1])
       }
+    }
+  })
+
+  // If any live restored item in `seedInserts` was withheld because its wire dependency reached
+  // an unrelated live unaccepted suggestion, also strip the corresponding `.redone` source deletes
+  // (and any `prevDoc` ContentType subtree deletes) for clocks ALREADY present in `prevStore`, so
+  // `prevDoc` never deletes live committed items whose replacement was withheld while preserving
+  // any unblocked `nextDoc`-only deleted intermediate hops that other shipped items still depend on.
+  if (!withheldLive.isEmpty()) {
+    const origDeletes = createIdSet()
+    insertIntoIdSet(origDeletes, deletes)
+    /** @type {Array<import('../ynode.js').YNode>} */
+    const withheldSubtrees = []
+    origDeletes.forEach((range, client) => {
+      const prevClock = prevStore.getClock(client)
+      if (prevClock === 0) return
+      const hasPrevSkips = prevStore.skips.clients.has(client)
+      const structs = nextStore.clients.get(client)
+      if (structs == null || structs.length === 0) return
+      const firstClock = structs[0].id.clock
+      const last = structs[structs.length - 1]
+      const storeEnd = last.id.clock + last.length
+      const rStart = range.clock < firstClock ? firstClock : range.clock
+      const maxEnd = storeEnd < prevClock ? storeEnd : prevClock
+      const rEnd = range.clock + range.len > maxEnd ? maxEnd : range.clock + range.len
+      if (rStart >= rEnd) return
+      for (let si = findIndexSS(structs, rStart); si < structs.length; si++) {
+        const s = structs[si]
+        const sStart = s.id.clock
+        if (sStart >= rEnd) break
+        if (!(s instanceof Item) || !s.deleted || s.redone === null) continue
+        const segStart = sStart < rStart ? rStart : sStart
+        const sEnd = sStart + s.length
+        const segEnd = sEnd > rEnd ? rEnd : sEnd
+        const segLen = segEnd - segStart
+        let off = 0
+        while (off < segLen) {
+          const { hops, len: hopLen } = followRedoneRange(nextStore, createID(client, segStart + off), segLen - off)
+          const lastHop = hops.length > 0 ? hops[hops.length - 1] : null
+          if (lastHop !== null && lastHop.item instanceof Item && !lastHop.item.deleted && hopLen > 0) {
+            const wSlices = withheldLive.slice(lastHop.item.id.client, lastHop.clock, hopLen)
+            for (let wi = 0; wi < wSlices.length; wi++) {
+              const ws = wSlices[wi]
+              if (!ws.exists) continue
+              const origStart = segStart + off + (ws.clock - lastHop.clock)
+              const origLen = ws.len
+              if (!hasPrevSkips) {
+                deletes.delete(client, origStart, origLen)
+                const prevItem = prevStore.get(createID(client, origStart))
+                if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+                  withheldSubtrees.push(prevItem.content.type)
+                }
+              } else {
+                const skipSlices = prevStore.skips.slice(client, origStart, origLen)
+                for (let pi = 0; pi < skipSlices.length; pi++) {
+                  const ps = skipSlices[pi]
+                  if (!ps.exists) {
+                    deletes.delete(client, ps.clock, ps.len)
+                    const prevItem = prevStore.get(createID(client, ps.clock))
+                    if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
+                      withheldSubtrees.push(prevItem.content.type)
+                    }
+                  }
+                }
+              }
+            }
+          }
+          off += hopLen > 0 ? hopLen : 1
+        }
+      }
+    })
+    if (withheldSubtrees.length > 0) {
+      const subIns = createIdSet()
+      const subDel = createIdSet()
+      for (let i = 0; i < withheldSubtrees.length; i++) {
+        collectSubtree(withheldSubtrees[i], subIns, subDel)
+      }
+      subIns.forEach((r, c) => {
+        deletes.delete(c, r.clock, r.len)
+      })
     }
   }
 }
