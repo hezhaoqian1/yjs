@@ -8978,6 +8978,374 @@ export const REPRODUCERS = [
       runPartD()
       runPartE()
     }
+  },
+  {
+    id: 'BUG-COLLAB-12-NESTED-SCOPE-REDONE',
+    title: 'Nested-scope UndoManager(child) loses tracking and drops redoStack after child or ancestor delete+restore (child -> child\') (COLLAB-12)',
+    targetPr: 'COLLAB-12',
+    run: () => {
+      // Part A: Deletion captured on `child` before `child -> child'` restore — `umChild.undo()`
+      // mutates `child'` and must NOT silently drop `redoStack`.
+      const runPartA = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const root = doc.get('root')
+        const child = new Y.Node('p')
+        root.push([child])
+        child.insert(0, 'hello')
+
+        const umRoot = new Y.UndoManager(root, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        const umChild = new Y.UndoManager(child, { captureTimeout: 0 })
+        try {
+          child.delete(0, 5) // S1: deletes 'hello' under child
+          assertInvariant(umChild.undoStack.length === 1, 'BUG-COLLAB-12(A): setup S1')
+
+          // Delete and restore child via outer root UndoManager -> child -> child'
+          doc.transact(() => { root.delete(0, 1) }, 'root')
+          umRoot.undo()
+          const childPrime = /** @type {Y.Node} */ (root.get(0))
+          assertInvariant(childPrime !== child && childPrime.toString() === '<p />', `BUG-COLLAB-12(A): setup restore, got ${JSON.stringify(childPrime.toString())}`)
+
+          // umChild.undo() restores 'hello' into child'
+          const popped = umChild.undo()
+          assertInvariant(popped !== null && childPrime.toString() === '<p>hello</p>', `BUG-COLLAB-12(A): undo failed, childPrime=${JSON.stringify(childPrime.toString())}`)
+          assertInvariant(
+            umChild.canRedo() && umChild.redoStack.length === 1,
+            `BUG-COLLAB-12(A): umChild silently dropped redoStack after mutating restored child'! redoLen=${umChild.redoStack.length}`
+          )
+          // umChild.redo() must delete restored 'hello' from child'
+          const redone = umChild.redo()
+          assertInvariant(redone !== null && childPrime.toString() === '<p />', `BUG-COLLAB-12(A): redo failed, childPrime=${JSON.stringify(childPrime.toString())}`)
+          assertInvariant(umChild.canUndo(), 'BUG-COLLAB-12(A): redo inverse missing from undoStack')
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-12:A' })
+        } finally {
+          umChild.destroy()
+          umRoot.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B: Ancestor delete+restore (`section -> section'`, `child -> child'`, `sibling -> sibling'`) —
+      // pre-restore insert undo, post-restore capture on `child'`, and isolation from `sibling'`.
+      const runPartB = () => {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const root = doc.get('root')
+        const section = new Y.Node('section')
+        root.push([section])
+        const child = new Y.Node('p')
+        const sibling = new Y.Node('p')
+        section.push([child, sibling])
+        child.insert(0, 'hello')
+        sibling.insert(0, 'sib')
+
+        const umRoot = new Y.UndoManager(root, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        const umChild = new Y.UndoManager(child, { captureTimeout: 0 })
+        try {
+          child.insert(5, '!') // S1: inserts '!' under child
+          assertInvariant(umChild.undoStack.length === 1, 'BUG-COLLAB-12(B): setup S1')
+
+          // Delete and restore ancestor section -> section', child -> child', sibling -> sibling'
+          doc.transact(() => { root.delete(0, 1) }, 'root')
+          umRoot.undo()
+          const sectionPrime = /** @type {Y.Node} */ (root.get(0))
+          const childPrime = /** @type {Y.Node} */ (sectionPrime.get(0))
+          const siblingPrime = /** @type {Y.Node} */ (sectionPrime.get(1))
+          assertInvariant(childPrime !== child && childPrime.toString() === '<p>hello!</p>', 'BUG-COLLAB-12(B): setup restore')
+
+          // Undo pre-restore insert S1 ('!' -> '!'' inside child')
+          const popped = umChild.undo()
+          assertInvariant(
+            popped !== null && childPrime.toString() === '<p>hello</p>',
+            `BUG-COLLAB-12(B): umChild.undo() failed to delete redone insert in child'! text=${JSON.stringify(childPrime.toString())}`
+          )
+          assertInvariant(umChild.canRedo(), 'BUG-COLLAB-12(B): redoStack dropped after S1 undo')
+          umChild.redo()
+          assertInvariant(childPrime.toString() === '<p>hello!</p>', `BUG-COLLAB-12(B): S1 redo failed, text=${JSON.stringify(childPrime.toString())}`)
+
+          // New edits on restored child' must be captured
+          childPrime.insert(6, '?')
+          assertInvariant(umChild.undoStack.length === 2, `BUG-COLLAB-12(B): umChild failed to capture new edit on child'! undoLen=${umChild.undoStack.length}`)
+
+          // Edits on sibling' must NOT leak into umChild
+          siblingPrime.insert(3, 'X')
+          assertInvariant(umChild.undoStack.length === 2, `BUG-COLLAB-12(B): sibling edit leaked into umChild! undoLen=${umChild.undoStack.length}`)
+
+          umChild.undo()
+          assertInvariant(childPrime.toString() === '<p>hello!</p>' && siblingPrime.toString() === '<p>sibX</p>', 'BUG-COLLAB-12(B): undo of childPrime edit affected wrong node')
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-12:B' })
+        } finally {
+          umChild.destroy()
+          umRoot.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part C: Multi-hop `child -> child' -> child''` with (C1) intermediate `child'` GC'd to
+      // ContentDeleted (preserving `.redone`) plus `keep = true` / `clear()` lifecycle under `gc: true`,
+      // and (C2) pre-restore edit undone across 2 restore hops.
+      const runPartC = () => {
+        // C1: Intermediate ContentDeleted hop + gc:true keep protection & clear() release
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 1
+        const root = doc.get('root')
+        const child = new Y.Node('p')
+        root.push([child])
+
+        const umRoot = new Y.UndoManager(root, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        const umChild = new Y.UndoManager(child, { captureTimeout: 0 })
+        try {
+          // Hop 1: child -> child'
+          doc.transact(() => { root.delete(0, 1) }, 'root')
+          umRoot.undo()
+          const child1 = /** @type {Y.Node} */ (root.get(0))
+          const child1Item = /** @type {Y.Item} */ (child1._item)
+          const child1Id = child1Item.id
+
+          // Hop 2: child' -> child''
+          doc.transact(() => { root.delete(0, 1) }, 'root')
+          umRoot.undo()
+          const child2 = /** @type {Y.Node} */ (root.get(0))
+          assertInvariant(child2 !== child1 && child2 !== child, 'BUG-COLLAB-12(C1): setup hop2')
+
+          // Downgrade intermediate child'._item to ContentDeleted while preserving its `.redone` pointer
+          umRoot.clear()
+          const gcIds = Y.createIdSet()
+          gcIds.add(child1Id.client, child1Id.clock, 1)
+          Y.gcIdSet(doc, gcIds)
+          const midStruct = doc.store.get(child1Id)
+          assertInvariant(
+            midStruct instanceof Y.Item && midStruct.content instanceof Y.ContentDeleted && midStruct.redone !== null,
+            'BUG-COLLAB-12(C1): expected intermediate ContentDeleted item preserving redone'
+          )
+
+          // Edit and delete inside child'' under gc:true — must traverse ContentDeleted hop
+          child2.insert(0, 'abc1') // S1
+          child2.insert(4, '2') // S2
+          child2.delete(0, 5) // S3: deletes 'abc12' -> must be kept (keep=true) against gc:true!
+          assertInvariant(child2.toString() === '<p />' && umChild.undoStack.length === 3, `BUG-COLLAB-12(C1): expected 3 stack items, got ${umChild.undoStack.length}`)
+
+          // Undo S3, S2, S1 cleanly across ContentDeleted hop
+          umChild.undo()
+          assertInvariant(child2.toString() === '<p>abc12</p>', `BUG-COLLAB-12(C1): undo S3 failed, got ${JSON.stringify(child2.toString())}`)
+          umChild.undo()
+          assertInvariant(child2.toString() === '<p>abc1</p>', `BUG-COLLAB-12(C1): undo S2 failed, got ${JSON.stringify(child2.toString())}`)
+          umChild.undo()
+          assertInvariant(child2.toString() === '<p />', `BUG-COLLAB-12(C1): undo S1 failed, got ${JSON.stringify(child2.toString())}`)
+
+          // Redo S1, S2, S3
+          umChild.redo()
+          assertInvariant(child2.toString() === '<p>abc1</p>', `BUG-COLLAB-12(C1): redo S1 failed, got ${JSON.stringify(child2.toString())}`)
+          umChild.redo()
+          assertInvariant(child2.toString() === '<p>abc12</p>', `BUG-COLLAB-12(C1): redo S2 failed, got ${JSON.stringify(child2.toString())}`)
+          umChild.redo()
+          assertInvariant(child2.toString() === '<p />', `BUG-COLLAB-12(C1): redo S3 failed, got ${JSON.stringify(child2.toString())}`)
+
+          // Clear must release keep=true on all deleted items inside child''
+          umChild.clear()
+          let leakedKeep = 0
+          let cur = child2._start
+          while (cur !== null) {
+            if (cur.deleted && cur.keep) leakedKeep++
+            cur = cur.right
+          }
+          assertInvariant(leakedKeep === 0, `BUG-COLLAB-12(C1): umChild.clear() leaked keep=true on ${leakedKeep} deleted item(s) in child''!`)
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-COLLAB-12:C1' })
+        } finally {
+          umChild.destroy()
+          umRoot.destroy()
+          doc.destroy()
+        }
+
+        // C2: Pre-restore edit on `child` (hop 0) + mid-hop edit on `child'` (hop 1) both undoable on `child''` (hop 2)
+        const doc2 = new Y.Doc({ gc: false })
+        doc2.clientID = 1
+        const root2 = doc2.get('root')
+        const c0 = new Y.Node('p')
+        root2.push([c0])
+        c0.insert(0, 'abc')
+        const umRoot2 = new Y.UndoManager(root2, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        const umC = new Y.UndoManager(c0, { captureTimeout: 0 })
+        try {
+          c0.insert(3, '1') // S1 on c0
+          doc2.transact(() => { root2.delete(0, 1) }, 'root')
+          umRoot2.undo()
+          const c1 = /** @type {Y.Node} */ (root2.get(0))
+          c1.insert(4, '2') // S2 on c1
+          doc2.transact(() => { root2.delete(0, 1) }, 'root')
+          umRoot2.undo()
+          const c2 = /** @type {Y.Node} */ (root2.get(0))
+          assertInvariant(c2.toString() === '<p>abc12</p>' && umC.undoStack.length === 2, 'BUG-COLLAB-12(C2): setup')
+
+          umC.undo()
+          assertInvariant(c2.toString() === '<p>abc1</p>', `BUG-COLLAB-12(C2): undo S2 failed, got ${JSON.stringify(c2.toString())}`)
+          umC.undo()
+          assertInvariant(c2.toString() === '<p>abc</p>', `BUG-COLLAB-12(C2): undo S1 failed, got ${JSON.stringify(c2.toString())}`)
+          umC.redo()
+          umC.redo()
+          assertInvariant(c2.toString() === '<p>abc12</p>', `BUG-COLLAB-12(C2): redo S1+S2 failed, got ${JSON.stringify(c2.toString())}`)
+          verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-COLLAB-12:C2' })
+        } finally {
+          umC.destroy()
+          umRoot2.destroy()
+          doc2.destroy()
+        }
+
+        // C3 (DiffReviewer P1): Same-captureTimeout map attribute deletions across
+        // `child -> child'[ContentDeleted] -> child''` must deduplicate via `resolveParentRedone`
+        // to the newer `child''` value regardless of `IdSet` client iteration order.
+        for (const reverseOrder of [false, true]) {
+          const doc3 = new Y.Doc({ gc: true })
+          const clientOld = reverseOrder ? 10 : 1
+          const clientNew = reverseOrder ? 1 : 10
+          doc3.clientID = clientOld
+          const root3 = doc3.get('root')
+          const b0 = new Y.Node('box')
+          root3.push([b0])
+          b0.setAttr('k', 'old') // clientOld on b0
+          // Seed an unrelated attr under clientNew so when reverseOrder=true, clientNew appears
+          // BEFORE clientOld in `undoStack[0].deletes.clients` Map order!
+          doc3.clientID = clientNew
+          b0.setAttr('other', 'x')
+
+          const umRoot3 = new Y.UndoManager(root3, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+          const umBox = new Y.UndoManager(b0, { captureTimeout: 500, ignoreRemoteAttributeChanges: true })
+          try {
+            if (reverseOrder) {
+              b0.deleteAttr('other') // inserts clientNew first into umBox.undoStack[0].deletes
+              b0.deleteAttr('k') // inserts clientOld second into umBox.undoStack[0].deletes
+            } else {
+              b0.deleteAttr('k')
+              b0.deleteAttr('other')
+            }
+            assertInvariant(umBox.undoStack.length === 1, 'BUG-COLLAB-12(C3): setup S0')
+
+            // Hop 1: b0 -> b1, Hop 2: b1 -> b2, then GC b1._item -> ContentDeleted preserving redone
+            doc3.clientID = clientOld
+            doc3.transact(() => { root3.delete(0, 1) }, 'root')
+            umRoot3.undo()
+            const b1 = /** @type {Y.Node} */ (root3.get(0))
+            const b1Id = /** @type {Y.Item} */ (b1._item).id
+            doc3.transact(() => { root3.delete(0, 1) }, 'root')
+            umRoot3.undo()
+            const b2 = /** @type {Y.Node} */ (root3.get(0))
+            umRoot3.clear()
+            const b1Gc = Y.createIdSet()
+            b1Gc.add(b1Id.client, b1Id.clock, 1)
+            Y.gcIdSet(doc3, b1Gc)
+            const b1Struct = doc3.store.get(b1Id)
+            assertInvariant(
+              b1Struct instanceof Y.Item && b1Struct.content instanceof Y.ContentDeleted && b1Struct.redone !== null,
+              'BUG-COLLAB-12(C3): expected b1 ContentDeleted preserving redone'
+            )
+
+            // Seed untracked 'new' on b2 under clientNew, then delete it within the same captureTimeout
+            doc3.clientID = clientNew
+            doc3.transact(() => { b2.setAttr('k', 'new') }, 'seed')
+            b2.deleteAttr('k') // merges delete of 'new' (clientNew) into umBox.undoStack[0]!
+            assertInvariant(
+              umBox.undoStack.length === 1 && b2.getAttr('k') === undefined,
+              `BUG-COLLAB-12(C3,rev=${reverseOrder}): expected merged StackItem, len=${umBox.undoStack.length}`
+            )
+
+            const clockBefore = doc3.store.getClock(doc3.clientID)
+            umBox.undo()
+            assertInvariant(
+              b2.getAttr('k') === 'new',
+              `BUG-COLLAB-12(C3,rev=${reverseOrder}): resolveParentRedone stopped at ContentDeleted hop and clobbered 'new' with ${JSON.stringify(b2.getAttr('k'))}!`
+            )
+            // Must redo only 2 attrs ('other' + 'new'), NEVER a duplicate ghost 'old'
+            assertInvariant(
+              doc3.store.getClock(doc3.clientID) - clockBefore === 2,
+              `BUG-COLLAB-12(C3,rev=${reverseOrder}): expected 2 redone structs ('other' + 'new'), got ${doc3.store.getClock(doc3.clientID) - clockBefore}`
+            )
+            verifyDocInvariants(doc3, { expectNoPending: true, label: `BUG-COLLAB-12:C3:rev=${reverseOrder}` })
+          } finally {
+            umBox.destroy()
+            umRoot3.destroy()
+            doc3.destroy()
+          }
+        }
+      }
+
+      // Part D: `recordConcurrentMapConflicts` must still track conflicts on restored `child'`
+      // when `umChild` has `ignoreRemoteAttributeChanges: false`.
+      const runPartD = () => {
+        const d1 = new Y.Doc({ gc: false })
+        d1.clientID = 1
+        const d2 = new Y.Doc({ gc: false })
+        d2.clientID = 2
+        const child = new Y.Node('box')
+        d2.get('root').push([child])
+        Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+
+        const umRoot = new Y.UndoManager(d2.get('root'), { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        const umChild = new Y.UndoManager(child, { captureTimeout: 0, ignoreRemoteAttributeChanges: false })
+        try {
+          // Delete + restore child -> child' on d2 and sync to d1
+          d2.transact(() => { d2.get('root').delete(0, 1) }, 'root')
+          umRoot.undo()
+          Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2), 'sync')
+
+          const child2 = /** @type {Y.Node} */ (d2.get('root').get(0))
+          const child1 = /** @type {Y.Node} */ (d1.get('root').get(0))
+          assertInvariant(child2 !== child && child2.getAttr('k') === undefined, 'BUG-COLLAB-12(D): setup restore')
+
+          // Local d2 builds a deleted local origin chain on child': v1 -> delete -> v2
+          // (S3 has inserts: {v2}, deletes: empty; v2.origin = deleted v1)
+          child2.setAttr('k', 'v1')
+          child2.deleteAttr('k')
+          child2.setAttr('k', 'v2')
+          assertInvariant(umChild.undoStack.length === 3, `BUG-COLLAB-12(D): expected 3 stack items on child', got ${umChild.undoStack.length}`)
+
+          // Remote d1 (lower clientID=1) concurrently writes 'remote' on child' -> loses LWW to v2 (clientID=2)
+          // sitting left of deleted origin v1
+          child1.setAttr('k', 'remote')
+          Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1), 'remote')
+          assertInvariant(child2.getAttr('k') === 'v2', 'BUG-COLLAB-12(D): expected LWW winner v2')
+
+          // Because 'remote' conflicted under deleted origin v1 on child', recordConcurrentMapConflicts
+          // must have recorded v2 in umChild._conflictedMapHeads so bare deletion of v2 is blocked!
+          umChild.undo()
+          assertInvariant(
+            child2.getAttr('k') === 'v2',
+            `BUG-COLLAB-12(D): umChild missed concurrent map conflict on restored child'! k=${JSON.stringify(child2.getAttr('k'))}`
+          )
+        } finally {
+          umChild.destroy()
+          umRoot.destroy()
+          d1.destroy()
+          d2.destroy()
+        }
+      }
+
+      // Part E: Defensive check — foreign Doc in `um.scope` must not throw on `_item === undefined`.
+      const runPartE = () => {
+        const doc = new Y.Doc({ gc: false })
+        const otherDoc = new Y.Doc({ gc: false })
+        const text = doc.get('t')
+        const um = new Y.UndoManager(text, { captureTimeout: 0 })
+        try {
+          um.scope.unshift(otherDoc) // foreign Doc ahead of `text` in scope
+          text.insert(0, 'ok')
+          assertInvariant(um.undoStack.length === 1, 'BUG-COLLAB-12(E): capture failed with foreign Doc in scope')
+          um.undo()
+          assertInvariant(text.toString() === '' && um.canRedo(), 'BUG-COLLAB-12(E): undo failed with foreign Doc in scope')
+          um.redo()
+          assertInvariant(text.toString() === 'ok', 'BUG-COLLAB-12(E): redo failed with foreign Doc in scope')
+        } finally {
+          um.destroy()
+          doc.destroy()
+          otherDoc.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 

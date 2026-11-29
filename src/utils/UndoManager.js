@@ -38,6 +38,127 @@ export class StackItem {
 }
 
 /**
+ * Safely resolve `item.redone` to the next `Item` in `store`, or `null` if none / GC'd / out of bounds.
+ *
+ * @param {StructStore} store
+ * @param {Item} item
+ * @return {Item|null}
+ */
+const getNextRedoneItem = (store, item) => {
+  const nextId = item.redone
+  if (nextId === null) {
+    return null
+  }
+  const structs = store.clients.get(nextId.client)
+  if (structs === undefined || structs.length === 0) {
+    return null
+  }
+  const lastStruct = structs[structs.length - 1]
+  if (nextId.clock < structs[0].id.clock || nextId.clock >= lastStruct.id.clock + lastStruct.length) {
+    return null
+  }
+  const next = store.get(nextId)
+  return next.isItem ? /** @type {Item} */ (next) : null
+}
+
+/**
+ * Check whether `type` or any restored `YNode` along its `_item.redone` chain is present in
+ * `changedParentTypes` (traversing intermediate GC'd `ContentDeleted` hops that preserve `.redone`).
+ *
+ * @param {StructStore} store
+ * @param {YNode} type
+ * @param {Map<YNode, Array<YEvent<any>>>} changedParentTypes
+ * @return {boolean}
+ */
+const typeOrRedoneInMap = (store, type, changedParentTypes) => {
+  if (changedParentTypes.has(type)) {
+    return true
+  }
+  /** @type {Item|null} */
+  let parentItem = type._item
+  while (parentItem !== null && parentItem.redone !== null) {
+    parentItem = getNextRedoneItem(store, parentItem)
+    if (parentItem === null) {
+      break
+    }
+    if (parentItem.content instanceof ContentType && changedParentTypes.has(parentItem.content.type)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Check whether `type` or any restored `YNode` along its `_item.redone` chain is an ancestor of
+ * `item` (traversing intermediate GC'd `ContentDeleted` hops that preserve `.redone`).
+ *
+ * @param {StructStore} store
+ * @param {YNode} type
+ * @param {Item} item
+ * @return {boolean}
+ */
+const isParentOrRedoneOf = (store, type, item) => {
+  if (isParentOf(type, item)) {
+    return true
+  }
+  /** @type {Item|null} */
+  let parentItem = type._item
+  while (parentItem !== null && parentItem.redone !== null) {
+    parentItem = getNextRedoneItem(store, parentItem)
+    if (parentItem === null) {
+      break
+    }
+    if (parentItem.content instanceof ContentType && isParentOf(parentItem.content.type, item)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Check whether `item` falls inside `scope` (matching `doc`, any `YNode` in `scope`, or any
+ * restored successor along a scoped `YNode`'s `_item.redone` chain).
+ *
+ * @param {Doc} doc
+ * @param {Array<YNode | Doc>} scope
+ * @param {Item} item
+ * @return {boolean}
+ */
+const isItemInScope = (doc, scope, item) => {
+  const store = doc.store
+  for (let i = 0; i < scope.length; i++) {
+    const type = scope[i]
+    if (type === doc || (type instanceof YNode && isParentOrRedoneOf(store, type, item))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Check whether any type in `scope` (or a restored successor along its `_item.redone` chain)
+ * appears in `changedParentTypes`.
+ *
+ * @param {Doc} doc
+ * @param {Array<YNode | Doc>} scope
+ * @param {Map<YNode, Array<YEvent<any>>>} changedParentTypes
+ * @return {boolean}
+ */
+const isScopeChanged = (doc, scope, changedParentTypes) => {
+  if (changedParentTypes.size === 0) {
+    return false
+  }
+  const store = doc.store
+  for (let i = 0; i < scope.length; i++) {
+    const type = scope[i]
+    if (type === doc || (type instanceof YNode && typeOrRedoneInMap(store, type, changedParentTypes))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * @param {Transaction} tr
  * @param {UndoManager} um
  * @param {StackItem} stackItem
@@ -45,7 +166,7 @@ export class StackItem {
  */
 const setStackItemKeep = (tr, um, stackItem, keep) => {
   iterateStructsByIdSet(tr, stackItem.deletes, item => {
-    if (item instanceof Item && um.scope.some(type => type === tr.doc || isParentOf(/** @type {YNode} */ (type), item))) {
+    if (item instanceof Item && isItemInScope(tr.doc, um.scope, item)) {
       keepItem(item, keep)
     }
   })
@@ -239,7 +360,7 @@ const recordConcurrentMapConflicts = (um, transaction) => {
   if (transaction.insertSet.isEmpty() || transaction.changed.size === 0 || (um.undoStack.length === 0 && um.redoStack.length === 0)) {
     return
   }
-  if (!um.scope.some(type => type === transaction.doc || transaction.changedParentTypes.has(/** @type {YNode} */ (type)))) {
+  if (!isScopeChanged(transaction.doc, um.scope, transaction.changedParentTypes)) {
     return
   }
   const insertSet = transaction.insertSet
@@ -255,7 +376,7 @@ const recordConcurrentMapConflicts = (um, transaction) => {
       if (head === undefined || insertSet.hasId(head.id)) {
         return
       }
-      if (!um.scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), head))) {
+      if (!isItemInScope(transaction.doc, um.scope, head)) {
         return
       }
       const headClient = head.id.client
@@ -446,7 +567,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                 while (offset < origLen) {
                   const hopStartId = createID(origClient, origClock + offset)
                   const { item, diff, len } = followRedoneRange(store, hopStartId, origLen - offset)
-                  if (item.isItem && !item.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), /** @type {Item} */ (item)))) {
+                  if (item.isItem && !item.deleted && isItemInScope(doc, scope, /** @type {Item} */ (item))) {
                     const liveItem = /** @type {Item} */ (item)
                     if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, hopStartId, stackItem, undoManager._conflictedMapHeads)) {
                       markConflictedItem(liveItem)
@@ -456,7 +577,7 @@ const popStackItem = (undoManager, stack, eventType) => {
                   }
                   offset += len
                 }
-              } else if (!struct.deleted && scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))) {
+              } else if (!struct.deleted && isItemInScope(doc, scope, struct)) {
                 if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem, undoManager._conflictedMapHeads)) {
                   markConflictedItem(struct)
                 } else {
@@ -477,7 +598,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           iterateStructsByIdSet(transaction, deletesToRedo, struct => {
             if (
               struct instanceof Item &&
-              scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), struct))
+              isItemInScope(doc, scope, struct)
             ) {
               const isGcdUnredone = struct.redone === null && struct.content instanceof ContentDeleted
               // Merged deleted map items represent multiple sequential overwrites; only the
@@ -793,7 +914,7 @@ export class UndoManager extends ObservableV2 {
         // Only track certain transactions
         const shouldCapture =
           this.captureTransaction(transaction) &&
-          this.scope.some(type => transaction.changedParentTypes.has(/** @type {YNode} */ (type)) || (type === this.doc && transaction.changedParentTypes.size > 0)) &&
+          isScopeChanged(this.doc, this.scope, transaction.changedParentTypes) &&
           (txOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor)))
         if (!shouldCapture && txOps === undefined) {
           recordConcurrentMapConflicts(this, transaction)
@@ -835,7 +956,7 @@ export class UndoManager extends ObservableV2 {
           }
           // make sure that deleted structs are not gc'd
           iterateStructsByIdSet(transaction, transaction.deleteSet, /** @param {Item|GC} item */ item => {
-            if (item instanceof Item && this.scope.some(type => type === transaction.doc || isParentOf(/** @type {YNode} */ (type), item))) {
+            if (item instanceof Item && isItemInScope(transaction.doc, this.scope, item)) {
               keepItem(item, true)
             }
           })
@@ -1065,8 +1186,9 @@ export const undoContentIds = (ydoc, contentIds, opts = {}) => {
 }
 
 /**
- * Follow any existing `parent._item.redone` chain without mutating the store to identify
- * the canonical target `YNode` and hop depth for comparing two map items in `itemsToRedo`.
+ * Follow any existing `parent._item.redone` chain without mutating the store (traversing
+ * intermediate GC'd `ContentDeleted` hops that preserve `.redone`) to identify the canonical
+ * target `YNode` and hop depth for comparing two map items in `itemsToRedo`.
  *
  * @param {StructStore} store
  * @param {YNode} parent
@@ -1075,15 +1197,19 @@ export const undoContentIds = (ydoc, contentIds, opts = {}) => {
 const resolveParentRedone = (store, parent) => {
   let type = parent
   let hops = 0
+  let step = 0
   let parentItem = type._item
   while (parentItem !== null && parentItem.redone !== null) {
-    const next = store.get(parentItem.redone)
-    if (!next.isItem || !(/** @type {Item} */ (next).content instanceof ContentType)) {
+    const next = getNextRedoneItem(store, parentItem)
+    if (next === null) {
       break
     }
-    parentItem = /** @type {Item} */ (next)
-    type = /** @type {ContentType} */ (parentItem.content).type
-    hops++
+    parentItem = next
+    step++
+    if (parentItem.content instanceof ContentType) {
+      type = parentItem.content.type
+      hops = step
+    }
   }
   return { type, hops }
 }
