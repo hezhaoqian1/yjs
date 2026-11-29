@@ -98,6 +98,22 @@ export const getItemCleanStart = (transaction, id) => {
 }
 
 /**
+ * Allocation-free variant of `getItemCleanStart` taking primitive `(client, clock)`.
+ *
+ * @param {Transaction} transaction
+ * @param {number} client
+ * @param {number} clock
+ * @return {Item}
+ *
+ * @private
+ * @function
+ */
+export const getItemCleanStartRaw = (transaction, client, clock) => {
+  const structs = /** @type {Array<Item>} */ (transaction.doc.store.clients.get(client))
+  return structs[findIndexCleanStart(transaction, structs, clock)]
+}
+
+/**
  * Expects that id is actually in store. This function throws or is an infinite loop otherwise.
  *
  * @param {Transaction} transaction
@@ -114,6 +130,28 @@ export const getItemCleanEnd = (transaction, store, id) => {
   const struct = structs[index]
   if (id.clock !== struct.id.clock + struct.length - 1 && struct.isItem) {
     structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, id.clock - struct.id.clock + 1))
+  }
+  return /** @type {Item} */ (struct)
+}
+
+/**
+ * Allocation-free variant of `getItemCleanEnd` taking primitive `(client, clock)`.
+ *
+ * @param {Transaction} transaction
+ * @param {StructStore} store
+ * @param {number} client
+ * @param {number} clock
+ * @return {Item}
+ *
+ * @private
+ * @function
+ */
+export const getItemCleanEndRaw = (transaction, store, client, clock) => {
+  const structs = store.clients.get(client) || []
+  const index = findIndexSS(structs, clock)
+  const struct = structs[index]
+  if (clock !== struct.id.clock + struct.length - 1 && struct.isItem) {
+    structs.splice(index + 1, 0, /** @type {Item} */ (struct).split(transaction, clock - struct.id.clock + 1))
   }
   return /** @type {Item} */ (struct)
 }

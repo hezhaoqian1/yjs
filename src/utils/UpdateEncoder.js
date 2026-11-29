@@ -1,5 +1,6 @@
 import * as error from 'lib0/error'
 import * as encoding from 'lib0/encoding'
+import { createID } from './ID.js'
 
 export class IdSetEncoderV1 {
   constructor () {
@@ -312,6 +313,60 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
     } else {
       this.keyClockEncoder.write(clock)
     }
+  }
+}
+
+/**
+ * Write a left-origin ID from primitive `(client, clock)` without allocating an `ID`
+ * wrapper on standard `UpdateEncoderV1`/`UpdateEncoderV2` instances, while honoring
+ * custom subclasses that override `writeLeftID`.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {number} client
+ * @param {number} clock
+ *
+ * @private
+ * @function
+ */
+export const writeLeftIDRaw = (encoder, client, clock) => {
+  const fn = encoder.writeLeftID
+  if (fn === UpdateEncoderV1.prototype.writeLeftID) {
+    const rest = /** @type {UpdateEncoderV1} */ (encoder).restEncoder
+    encoding.writeVarUint(rest, client)
+    encoding.writeVarUint(rest, clock)
+  } else if (fn === UpdateEncoderV2.prototype.writeLeftID) {
+    const enc = /** @type {UpdateEncoderV2} */ (encoder)
+    enc.clientEncoder.write(client)
+    enc.leftClockEncoder.write(clock)
+  } else {
+    encoder.writeLeftID(createID(client, clock))
+  }
+}
+
+/**
+ * Write a right-origin ID from primitive `(client, clock)` without allocating an `ID`
+ * wrapper on standard `UpdateEncoderV1`/`UpdateEncoderV2` instances, while honoring
+ * custom subclasses that override `writeRightID`.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {number} client
+ * @param {number} clock
+ *
+ * @private
+ * @function
+ */
+export const writeRightIDRaw = (encoder, client, clock) => {
+  const fn = encoder.writeRightID
+  if (fn === UpdateEncoderV1.prototype.writeRightID) {
+    const rest = /** @type {UpdateEncoderV1} */ (encoder).restEncoder
+    encoding.writeVarUint(rest, client)
+    encoding.writeVarUint(rest, clock)
+  } else if (fn === UpdateEncoderV2.prototype.writeRightID) {
+    const enc = /** @type {UpdateEncoderV2} */ (encoder)
+    enc.clientEncoder.write(client)
+    enc.rightClockEncoder.write(clock)
+  } else {
+    encoder.writeRightID(createID(client, clock))
   }
 }
 

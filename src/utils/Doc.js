@@ -56,6 +56,8 @@ export class Doc extends ObservableV2 {
     super()
     this.gc = gc
     this.gcFilter = gcFilter
+    /** @type {number} */
+    this.clientID = /** @type {any} */ (null)
     this.clientID = generateNewClientId()
     this.guid = guid
     this.collectionid = collectionid

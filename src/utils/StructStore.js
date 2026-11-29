@@ -35,6 +35,9 @@ export class StructStore {
       structs = []
       this.clients.set(struct.id.client, structs)
     } else {
+      if (struct.id.client > 0x7fffffff && structs.length > 0) {
+        struct.id.client = structs[0].id.client
+      }
       const lastStruct = structs[structs.length - 1]
       if (lastStruct.id.clock + lastStruct.length !== struct.id.clock) {
         // this replaces an integrated skip
@@ -76,6 +79,30 @@ export class StructStore {
   getItem (id) {
     const structs = /** @type {Array<GC|Item>} */ (this.clients.get(id.client))
     return /** @type {Item} */ (structs[findIndexSS(structs, id.clock)])
+  }
+
+  /**
+   * Expects that `(client, clock)` is actually in store.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @return {GC|Item}
+   */
+  getRaw (client, clock) {
+    const structs = /** @type {Array<GC|Item>} */ (this.clients.get(client))
+    return structs[findIndexSS(structs, clock)]
+  }
+
+  /**
+   * Expects that `(client, clock)` is actually in store.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @return {Item}
+   */
+  getItemRaw (client, clock) {
+    const structs = /** @type {Array<GC|Item>} */ (this.clients.get(client))
+    return /** @type {Item} */ (structs[findIndexSS(structs, clock)])
   }
 
   /**

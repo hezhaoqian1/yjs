@@ -8,8 +8,10 @@ import { ID, createID } from './ID.js'
 /**
  * @param {decoding.Decoder} decoder
  * @return {number}
+ *
+ * @private
  */
-const readSafeVarUint = decoder => {
+export const readSafeVarUint = decoder => {
   const num = decoding.readVarUint(decoder)
   if (!(num >= 0 && num <= number.MAX_SAFE_INTEGER)) {
     throw error.unexpectedCase()
@@ -20,8 +22,10 @@ const readSafeVarUint = decoder => {
 /**
  * @param {decoding.UintOptRleDecoder} dec
  * @return {number}
+ *
+ * @private
  */
-const readUintOptRle = dec => {
+export const readUintOptRle = dec => {
   if (dec.count === 0 && dec.pos >= dec.arr.length) {
     throw error.create('Unexpected end of array')
   }
@@ -35,8 +39,10 @@ const readUintOptRle = dec => {
 /**
  * @param {decoding.IntDiffOptRleDecoder} dec
  * @return {number}
+ *
+ * @private
  */
-const readIntDiffOptRle = dec => {
+export const readIntDiffOptRle = dec => {
   if (dec.count === 0 && dec.pos >= dec.arr.length) {
     throw error.create('Unexpected end of array')
   }
