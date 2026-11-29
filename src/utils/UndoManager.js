@@ -1,11 +1,12 @@
 import * as time from 'lib0/time'
 import * as array from 'lib0/array'
+import * as binary from 'lib0/binary'
 import * as logging from 'lib0/logging'
 import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet } from './ids.js'
-import { Item, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
+import { Item, createItemRawOrigin, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
@@ -306,18 +307,22 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
   if (conflictedMapHeads !== null && !conflictedMapHeads.isEmpty() && conflictedMapHeads.intersects(item.id.client, item.id.clock, item.length)) {
     return true
   }
-  let origin = item.origin
+  let hasOrigin = (item.info & binary.BIT8) !== 0
+  let originClient = item._originClient
+  let originClock = item._originClock
   let cur = item.left
   while (cur !== null) {
-    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
-      if (origin.clock < cur.id.clock + cur.length - 1 && !stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
+    if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
+      if (originClock < cur.id.clock + cur.length - 1 && !stackItem.inserts.hasId(cur.lastId) && !stackItem.deletes.hasId(cur.lastId)) {
         return true
       }
-      if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur.id.client, cur.id.clock, origin.clock)) {
+      if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur.id.client, cur.id.clock, originClock)) {
         return true
       }
       if (stackItem.inserts.covers(cur.id.client, cur.id.clock, cur.length) && stackItem.deletes.covers(cur.id.client, cur.id.clock, cur.length)) {
-        origin = cur.origin
+        hasOrigin = (cur.info & binary.BIT8) !== 0
+        originClient = cur._originClient
+        originClock = cur._originClock
         cur = cur.left
         continue
       }
@@ -400,7 +405,9 @@ const recordConcurrentMapConflicts = (um, transaction) => {
         return
       }
       const headClient = head.id.client
-      let origin = head.origin
+      let hasOrigin = (head.info & binary.BIT8) !== 0
+      let originClient = head._originClient
+      let originClock = head._originClock
       let cur = head.left
       while (cur !== null) {
         if (insertSet.intersects(cur.id.client, cur.id.clock, cur.length)) {
@@ -467,9 +474,11 @@ const recordConcurrentMapConflicts = (um, transaction) => {
           }
           return
         }
-        if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
+        if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
           if (cur.deleted && cur.id.client === headClient) {
-            origin = cur.origin
+            hasOrigin = (cur.info & binary.BIT8) !== 0
+            originClient = cur._originClient
+            originClock = cur._originClock
             cur = cur.left
             continue
           }
@@ -1812,11 +1821,13 @@ const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
   if (!um._conflictedMapHeads.isEmpty() && um._conflictedMapHeads.has(item.id.client, item.id.clock)) {
     return true
   }
-  const origin = item.origin
+  const hasOrigin = (item.info & binary.BIT8) !== 0
+  const originClient = item._originClient
+  const originClock = item._originClock
   let cur = item.left
   while (cur !== null) {
-    if (origin !== null && cur.id.client === origin.client && cur.id.clock <= origin.clock && origin.clock < cur.id.clock + cur.length) {
-      for (let c = origin.clock + 1, end = cur.id.clock + cur.length; c < end; c++) {
+    if (hasOrigin && cur.id.client === originClient && cur.id.clock <= originClock && originClock < cur.id.clock + cur.length) {
+      for (let c = originClock + 1, end = cur.id.clock + cur.length; c < end; c++) {
         if (!isClockAuthorized(cur.id.client, c, itemsToDelete, um)) {
           return true
         }
@@ -2113,10 +2124,16 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   }
   const nextClock = store.getClock(ownClientID)
   const nextId = createID(ownClientID, nextClock)
-  const redoneItem = new Item(
+  const redoneItem = createItemRawOrigin(
     nextId,
-    left, left && left.lastId,
-    right, right && right.id,
+    left,
+    left !== null ? left.id.client : 0,
+    left !== null ? left.id.clock + left.length - 1 : 0,
+    left !== null,
+    right,
+    right !== null ? right.id.client : 0,
+    right !== null ? right.id.clock : 0,
+    right !== null,
     parentType,
     item.parentSub,
     item.content.copy()

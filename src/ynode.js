@@ -13,6 +13,7 @@ import * as traits from 'lib0/traits'
 import { ObservableV2 } from 'lib0/observable'
 import {
   Item,
+  createItemRawOrigin,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -41,6 +42,34 @@ import { $doc } from './utils/schemas.js'
 /**
  * @typedef {Object<string,any>|Array<any>|number|null|string|Uint8Array|BigInt|YNode<any>} YValue
  */
+
+/**
+ * Construct a local `Item` anchored between `left` and `right` without allocating
+ * temporary `origin`/`rightOrigin` `ID` wrappers.
+ *
+ * @param {ID} id
+ * @param {Item | null} left
+ * @param {Item | null} right
+ * @param {YNode<any>} parent
+ * @param {string | null} parentSub
+ * @param {import('./structs/Item.js').AbstractContent} content
+ * @return {Item}
+ */
+const createLocalItem = (id, left, right, parent, parentSub, content) =>
+  createItemRawOrigin(
+    id,
+    left,
+    left !== null ? left.id.client : 0,
+    left !== null ? left.id.clock + left.length - 1 : 0,
+    left !== null,
+    right,
+    right !== null ? right.id.client : 0,
+    right !== null ? right.id.clock : 0,
+    right !== null,
+    parent,
+    parentSub,
+    content
+  )
 
 /**
  * https://docs.yjs.dev/getting-started/working-with-shared-types#caveats
@@ -273,7 +302,7 @@ const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
   negatedFormats.forEach((val, key) => {
     const left = currPos.left
     const right = currPos.right
-    const nextFormat = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, val))
+    const nextFormat = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, createContentFormat(key, val))
     nextFormat.integrate(transaction, 0)
     if (transaction._closingFormats === null) {
       transaction._closingFormats = []
@@ -346,7 +375,7 @@ const insertFormats = (transaction, parent, currPos, formats) => {
       // save negated format (set null if currentVal undefined)
       negatedFormats.set(key, currentVal)
       const { left, right } = currPos
-      currPos.right = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentFormat(key, val))
+      currPos.right = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, createContentFormat(key, val))
       currPos.right.integrate(transaction, 0)
       currPos.forward()
     }
@@ -385,7 +414,7 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
     updateMarkerChanges(parent._searchMarker, currPos.index, content.getLength())
   }
-  right = new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, content)
+  right = createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, right, parent, null, content)
   right.integrate(transaction, 0)
   currPos.right = right
   currPos.index = index
@@ -2559,7 +2588,7 @@ export const typeListInsertGenericsAfter = (transaction, parent, referenceItem, 
   let jsonContent = []
   const packJsonContent = () => {
     if (jsonContent.length > 0) {
-      left = new Item(createID(ownClientId, store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentAny(jsonContent))
+      left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentAny(jsonContent))
       left.integrate(transaction, 0)
       jsonContent = []
     }
@@ -2584,15 +2613,15 @@ export const typeListInsertGenericsAfter = (transaction, parent, referenceItem, 
           switch (c.constructor) {
             case Uint8Array:
             case ArrayBuffer:
-              left = new Item(createID(ownClientId, store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentBinary(new Uint8Array(/** @type {Uint8Array} */ (c))))
+              left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentBinary(new Uint8Array(/** @type {Uint8Array} */ (c))))
               left.integrate(transaction, 0)
               break
             default:
               if ($doc.check(c)) {
-                left = new Item(createID(ownClientId, store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, createContentDocFromDoc(/** @type {Doc} */ (c)))
+                left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, createContentDocFromDoc(/** @type {Doc} */ (c)))
                 left.integrate(transaction, 0)
               } else if (c instanceof YNode) {
-                left = new Item(createID(ownClientId, store.getClock(ownClientId)), left, left && left.lastId, right, right && right.id, parent, null, new ContentType(/** @type {any} */ (c)))
+                left = createLocalItem(createID(ownClientId, store.getClock(ownClientId)), left, right, parent, null, new ContentType(/** @type {any} */ (c)))
                 left.integrate(transaction, 0)
               } else {
                 throw new Error('Unexpected content type in insert operation')
@@ -2788,7 +2817,7 @@ export const nodeMapSet = (transaction, parent, key, value) => {
         }
     }
   }
-  new Item(createID(ownClientId, doc.store.getClock(ownClientId)), left, left && left.lastId, null, null, parent, key, content).integrate(transaction, 0)
+  createLocalItem(createID(ownClientId, doc.store.getClock(ownClientId)), left, null, parent, key, content).integrate(transaction, 0)
 }
 
 /**

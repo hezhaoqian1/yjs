@@ -13,10 +13,11 @@ import { readIdSet, writeIdSet, createIdSet, intersectSets } from './ids.js'
 
 import { createID } from './ID.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
-import { UpdateDecoderV1, UpdateDecoderV2 } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
 import { GC } from '../structs/GC.js'
 import {
   Item,
+  createItemRawOrigin,
   ContentAny,
   ContentBinary,
   ContentDeleted,
@@ -128,6 +129,21 @@ function * lazyStructReaderGenerator (decoder) {
     throw error.create('Unexpected end of array')
   }
   const isV1 = decoder instanceof UpdateDecoderV1
+  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
+  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  /** @type {Map<number, number> | null} */
+  let clientCache = null
+  /** @param {number} c */
+  const canonClient = c => {
+    if (c <= 0x7fffffff) return c
+    if (clientCache === null) clientCache = new Map()
+    const cached = clientCache.get(c)
+    if (cached !== undefined) return cached
+    clientCache.set(c, c)
+    return c
+  }
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxStructs = enforceV2Limit
@@ -144,7 +160,7 @@ function * lazyStructReaderGenerator (decoder) {
   const seenClients = new Set()
   for (let i = 0; i < numOfStateUpdates; i++) {
     const numberOfStructs = decoding.readVarUint(restDecoder)
-    const client = decoder.readClient()
+    const client = canonClient(decoder.readClient())
     let clock = decoding.readVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || seenClients.has(client)) {
       throw error.unexpectedCase()
@@ -203,16 +219,53 @@ function * lazyStructReaderGenerator (decoder) {
         }
         default: { // Item with content
           const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+          const hasOrigin = (info & binary.BIT8) === binary.BIT8
+          let originClient = 0
+          let originClock = 0
+          if (hasOrigin) {
+            if (fastLeftV1) {
+              originClient = canonClient(readSafeVarUint(restDecoder))
+              originClock = readSafeVarUint(restDecoder)
+            } else if (fastLeftV2) {
+              const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+              originClient = canonClient(readUintOptRle(d2.clientDecoder))
+              originClock = readIntDiffOptRle(d2.leftClockDecoder)
+            } else {
+              const oid = decoder.readLeftID()
+              originClient = canonClient(oid.client)
+              originClock = oid.clock
+            }
+          }
+          const hasRightOrigin = (info & binary.BIT7) === binary.BIT7
+          let rightOriginClient = 0
+          let rightOriginClock = 0
+          if (hasRightOrigin) {
+            if (fastRightV1) {
+              rightOriginClient = canonClient(readSafeVarUint(restDecoder))
+              rightOriginClock = readSafeVarUint(restDecoder)
+            } else if (fastRightV2) {
+              const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+              rightOriginClient = canonClient(readUintOptRle(d2.clientDecoder))
+              rightOriginClock = readIntDiffOptRle(d2.rightClockDecoder)
+            } else {
+              const roid = decoder.readRightID()
+              rightOriginClient = canonClient(roid.client)
+              rightOriginClock = roid.clock
+            }
+          }
           // If parent = null and neither left nor right are defined, then we know that `parent` is child of `y`
           // and we read the next string as parentYKey.
           // It indicates how we store/retrieve parent from `y.share`
-          // @type {string|null}
-          const struct = new Item(
+          const struct = createItemRawOrigin(
             createID(client, clock),
             null, // left
-            (info & binary.BIT8) === binary.BIT8 ? decoder.readLeftID() : null, // origin
+            originClient,
+            originClock,
+            hasOrigin,
             null, // right
-            (info & binary.BIT7) === binary.BIT7 ? decoder.readRightID() : null, // right origin
+            rightOriginClient,
+            rightOriginClock,
+            hasRightOrigin,
             cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
             cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
             readItemContent(decoder, info) // item content
@@ -440,12 +493,16 @@ export const sliceStruct = (left, diff) => {
   } else {
     const leftItem = /** @type {Item} */ (left)
     const { client, clock } = leftItem.id
-    return new Item(
+    return createItemRawOrigin(
       createID(client, clock + diff),
       null,
-      createID(client, clock + diff - 1),
+      client,
+      clock + diff - 1,
+      true,
       null,
-      leftItem.rightOrigin,
+      leftItem._rightOriginClient,
+      leftItem._rightOriginClock,
+      (leftItem.info & binary.BIT7) !== 0,
       leftItem.parent,
       leftItem.parentSub,
       leftItem.content.splice(diff)

@@ -5,12 +5,13 @@ import * as object from 'lib0/object'
 
 import { AbstractStruct, addStructToIdSet } from '../structs/AbstractStruct.js'
 
-import { ID, createID, compareIDs, findRootTypeKey } from '../utils/ID.js'
+import { ID, createID, findRootTypeKey } from '../utils/ID.js'
 import { GC } from '../structs/GC.js'
+import { writeLeftIDRaw, writeRightIDRaw } from '../utils/UpdateEncoder.js'
 
 import {
   replaceStruct,
-  getItemCleanEnd,
+  getItemCleanEndRaw,
   addChangedTypeToTransaction
 } from '../utils/transaction-helpers.js'
 
@@ -85,10 +86,15 @@ export class Item extends AbstractStruct {
   constructor (id, left, origin, right, rightOrigin, parent, parentSub, content) {
     super(id, content.getLength())
     /**
-     * The item that was originally to the left of this item.
-     * @type {ID | null}
+     * Inline client component of `origin` (valid when `(this.info & binary.BIT8) !== 0`).
+     * @type {number}
      */
-    this.origin = origin
+    this._originClient = origin !== null ? origin.client : 0
+    /**
+     * Inline clock component of `origin` (valid when `(this.info & binary.BIT8) !== 0`).
+     * @type {number}
+     */
+    this._originClock = origin !== null ? origin.clock : 0
     /**
      * The item that is currently to the left of this item.
      * @type {Item | null}
@@ -100,10 +106,15 @@ export class Item extends AbstractStruct {
      */
     this.right = right
     /**
-     * The item that was originally to the right of this item.
-     * @type {ID | null}
+     * Inline client component of `rightOrigin` (valid when `(this.info & binary.BIT7) !== 0`).
+     * @type {number}
      */
-    this.rightOrigin = rightOrigin
+    this._rightOriginClient = rightOrigin !== null ? rightOrigin.client : 0
+    /**
+     * Inline clock component of `rightOrigin` (valid when `(this.info & binary.BIT7) !== 0`).
+     * @type {number}
+     */
+    this._rightOriginClock = rightOrigin !== null ? rightOrigin.clock : 0
     /**
      * @type {YNode|ID|string|null}
      */
@@ -126,9 +137,61 @@ export class Item extends AbstractStruct {
      * bit3: deleted
      * bit4: mark - mark node as fast-search-marker
      * bit5: hasRedone - item has an entry in `_redoneMap`
+     * bit7: hasRightOrigin - `_rightOriginClient`/`_rightOriginClock` are valid
+     * bit8: hasOrigin - `_originClient`/`_originClock` are valid
      * @type {number} byte
      */
-    this.info = this.content.isCountable() ? binary.BIT2 : 0
+    this.info = (this.content.isCountable() ? binary.BIT2 : 0) |
+      (origin !== null ? binary.BIT8 : 0) |
+      (rightOrigin !== null ? binary.BIT7 : 0)
+  }
+
+  /**
+   * The item that was originally to the left of this item.
+   *
+   * @type {ID | null}
+   */
+  get origin () {
+    return (this.info & binary.BIT8) !== 0 ? createID(this._originClient, this._originClock) : null
+  }
+
+  /**
+   * @param {ID | null} id
+   */
+  set origin (id) {
+    if (id == null) {
+      this.info &= ~binary.BIT8
+      this._originClient = 0
+      this._originClock = 0
+    } else {
+      this._originClient = id.client
+      this._originClock = id.clock
+      this.info |= binary.BIT8
+    }
+  }
+
+  /**
+   * The item that was originally to the right of this item.
+   *
+   * @type {ID | null}
+   */
+  get rightOrigin () {
+    return (this.info & binary.BIT7) !== 0 ? createID(this._rightOriginClient, this._rightOriginClock) : null
+  }
+
+  /**
+   * @param {ID | null} id
+   */
+  set rightOrigin (id) {
+    if (id == null) {
+      this.info &= ~binary.BIT7
+      this._rightOriginClient = 0
+      this._rightOriginClock = 0
+    } else {
+      this._rightOriginClient = id.client
+      this._rightOriginClock = id.clock
+      this.info |= binary.BIT7
+    }
   }
 
   /**
@@ -213,8 +276,10 @@ export class Item extends AbstractStruct {
   integrate (transaction, offset) {
     if (offset > 0) {
       this.id.clock += offset
-      this.left = getItemCleanEnd(transaction, transaction.doc.store, createID(this.id.client, this.id.clock - 1))
-      this.origin = this.left.lastId
+      this.left = getItemCleanEndRaw(transaction, transaction.doc.store, this.id.client, this.id.clock - 1)
+      this._originClient = this.id.client
+      this._originClock = this.id.clock - 1
+      this.info |= binary.BIT8
       this.content = this.content.splice(offset)
       this.length -= offset
     }
@@ -254,24 +319,40 @@ export class Item extends AbstractStruct {
         // Let c in conflictingItems, b in itemsBeforeOrigin
         // ***{origin}bbbb{this}{c,b}{c,b}{o}***
         // Note that conflictingItems is a subset of itemsBeforeOrigin
+        const thisHasOrigin = (this.info & binary.BIT8) !== 0
+        const thisOriginClient = this._originClient
+        const thisOriginClock = this._originClock
+        const thisHasRightOrigin = (this.info & binary.BIT7) !== 0
+        const thisRightOriginClient = this._rightOriginClient
+        const thisRightOriginClock = this._rightOriginClock
+        const store = transaction.doc.store
         while (o !== null && o !== this.right) {
           itemsBeforeOrigin.add(o)
           conflictingItems.add(o)
-          if (compareIDs(this.origin, o.origin)) {
+          const oHasOrigin = (o.info & binary.BIT8) !== 0
+          if (thisHasOrigin === oHasOrigin && (!thisHasOrigin || (thisOriginClient === o._originClient && thisOriginClock === o._originClock))) {
             // case 1
             if (o.id.client < this.id.client) {
               left = o
               conflictingItems.clear()
-            } else if (compareIDs(this.rightOrigin, o.rightOrigin)) {
+            } else if (
+              thisHasRightOrigin === ((o.info & binary.BIT7) !== 0) &&
+              (!thisHasRightOrigin || (thisRightOriginClient === o._rightOriginClient && thisRightOriginClock === o._rightOriginClock))
+            ) {
               // this and o are conflicting and point to the same integration points. The id decides which item comes first.
               // Since this is to the left of o, we can break here
               break
             } // else, o might be integrated before an item that this conflicts with. If so, we will find it in the next iterations
-          } else if (o.origin !== null && itemsBeforeOrigin.has(transaction.doc.store.getItem(o.origin))) { // use getItem instead of getItemCleanEnd because we don't want / need to split items.
-            // case 2
-            if (!conflictingItems.has(transaction.doc.store.getItem(o.origin))) {
-              left = o
-              conflictingItems.clear()
+          } else if (oHasOrigin) {
+            const oOriginItem = store.getItemRaw(o._originClient, o._originClock)
+            if (itemsBeforeOrigin.has(oOriginItem)) { // use getItemRaw instead of getItemCleanEnd because we don't want / need to split items.
+              // case 2
+              if (!conflictingItems.has(oOriginItem)) {
+                left = o
+                conflictingItems.clear()
+              }
+            } else {
+              break
             }
           } else {
             break
@@ -372,12 +453,14 @@ export class Item extends AbstractStruct {
   mergeWith (right) {
     if (
       this.constructor === right.constructor &&
-      compareIDs(right.origin, this.lastId) &&
       this.right === right &&
-      compareIDs(this.rightOrigin, right.rightOrigin) &&
       this.id.client === right.id.client &&
       this.id.clock + this.length === right.id.clock &&
-      this.deleted === right.deleted &&
+      (right.info & binary.BIT8) !== 0 &&
+      right._originClient === this.id.client &&
+      right._originClock === this.id.clock + this.length - 1 &&
+      ((this.info ^ right.info) & (binary.BIT3 | binary.BIT7)) === 0 &&
+      ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
       this.content.constructor === right.content.constructor &&
       this.content.mergeWith(right.content)
@@ -476,12 +559,16 @@ export class Item extends AbstractStruct {
   split (transaction, diff) {
     // create rightItem
     const { client, clock } = this.id
-    const rightItem = new Item(
+    const rightItem = createItemRawOrigin(
       createID(client, clock + diff),
       this,
-      createID(client, clock + diff - 1),
+      client,
+      clock + diff - 1,
+      true,
       this.right,
-      this.rightOrigin,
+      this._rightOriginClient,
+      this._rightOriginClock,
+      (this.info & binary.BIT7) !== 0,
       this.parent,
       this.parentSub,
       this.content.splice(diff)
@@ -530,21 +617,25 @@ export class Item extends AbstractStruct {
    * @param {number} offsetEnd
    */
   write (encoder, offset, offsetEnd) {
-    const origin = offset > 0 ? createID(this.id.client, this.id.clock + offset - 1) : this.origin
-    const rightOrigin = this.rightOrigin
+    const hasOrigin = offset > 0 || (this.info & binary.BIT8) !== 0
+    const hasRightOrigin = (this.info & binary.BIT7) !== 0
     const parentSub = this.parentSub
     const info = (this.content.getRef() & binary.BITS5) |
-      (origin === null ? 0 : binary.BIT8) | // origin is defined
-      (rightOrigin === null ? 0 : binary.BIT7) | // right origin is defined
+      (hasOrigin ? binary.BIT8 : 0) | // origin is defined
+      (hasRightOrigin ? binary.BIT7 : 0) | // right origin is defined
       (parentSub === null ? 0 : binary.BIT6) // parentSub is non-null
     encoder.writeInfo(info)
-    if (origin !== null) {
-      encoder.writeLeftID(origin)
+    if (hasOrigin) {
+      if (offset > 0) {
+        writeLeftIDRaw(encoder, this.id.client, this.id.clock + offset - 1)
+      } else {
+        writeLeftIDRaw(encoder, this._originClient, this._originClock)
+      }
     }
-    if (rightOrigin !== null) {
-      encoder.writeRightID(rightOrigin)
+    if (hasRightOrigin) {
+      writeRightIDRaw(encoder, this._rightOriginClient, this._rightOriginClock)
     }
-    if (origin === null && rightOrigin === null) {
+    if (!hasOrigin && !hasRightOrigin) {
       const parent = /** @type {YNode} */ (this.parent)
       if (parent._item !== undefined) {
         const parentItem = parent._item
@@ -583,6 +674,42 @@ export class Item extends AbstractStruct {
  * @type {true}
  */
 Item.prototype.isItem = true
+
+/**
+ * Construct an `Item` from primitive origin/rightOrigin coordinates without allocating
+ * intermediate `ID` objects, preserving V8's single monomorphic `Item` hidden class.
+ *
+ * @param {ID} id
+ * @param {Item | null} left
+ * @param {number} originClient
+ * @param {number} originClock
+ * @param {boolean} hasOrigin
+ * @param {Item | null} right
+ * @param {number} rightOriginClient
+ * @param {number} rightOriginClock
+ * @param {boolean} hasRightOrigin
+ * @param {YNode | ID | string | null} parent
+ * @param {string | null} parentSub
+ * @param {AbstractContent} content
+ * @return {Item}
+ *
+ * @private
+ * @function
+ */
+export const createItemRawOrigin = (id, left, originClient, originClock, hasOrigin, right, rightOriginClient, rightOriginClock, hasRightOrigin, parent, parentSub, content) => {
+  const item = new Item(id, left, null, right, null, parent, parentSub, content)
+  if (hasOrigin) {
+    item._originClient = originClient
+    item._originClock = originClock
+    item.info |= binary.BIT8
+  }
+  if (hasRightOrigin) {
+    item._rightOriginClient = rightOriginClient
+    item._rightOriginClock = rightOriginClock
+    item.info |= binary.BIT7
+  }
+  return item
+}
 
 /**
  * Do not implement this class!
@@ -1899,3 +2026,28 @@ export class ContentType {
     return 7
   }
 }
+
+/**
+ * Warm V8's initial hidden class for `Item` so inline origin/rightOrigin slots
+ * settle on `Tagged` representation (zero extra bytes for Smi, zero per-Item
+ * mutable `HeapNumber` allocations when `uint53` client IDs or high clocks occur).
+ */
+const _warmItemMap = () => {
+  const dummyId = createID(0, 0)
+  const dummyContent = new ContentDeleted(1)
+  /** @type {any} */
+  const tag = null
+  /** @type {Item | null} */
+  let w = null
+  for (let i = 0; i < 8; i++) {
+    w = new Item(dummyId, null, null, null, null, null, null, dummyContent)
+    if (i === 0) {
+      w._originClient = tag
+      w._originClock = tag
+      w._rightOriginClient = tag
+      w._rightOriginClock = tag
+    }
+  }
+  return w
+}
+_warmItemMap()

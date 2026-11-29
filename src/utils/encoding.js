@@ -16,6 +16,7 @@
 
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
+import * as binary from 'lib0/binary'
 import * as error from 'lib0/error'
 import * as map from 'lib0/map'
 import * as math from 'lib0/math'
@@ -23,7 +24,7 @@ import * as number from 'lib0/number'
 import * as array from 'lib0/array'
 
 import { getStateVector, StructStore } from './StructStore.js'
-import { findIndexSS, getItemCleanStart, getItemCleanEnd } from './transaction-helpers.js'
+import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1 } from './UpdateDecoder.js'
@@ -457,12 +458,12 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder = n
       if (struct.constructor === Item) {
         const item = /** @type {Item} */ (struct)
         const clock = item.id.clock
-        const origin = item.origin
-        const rightOrigin = item.rightOrigin
+        const hasOrigin = (item.info & binary.BIT8) !== 0
+        const hasRightOrigin = (item.info & binary.BIT7) !== 0
         const parent = item.parent
         if (
-          (origin !== null && origin.client === client && origin.clock >= clock) ||
-          (rightOrigin !== null && rightOrigin.client === client && rightOrigin.clock >= clock) ||
+          (hasOrigin && item._originClient === client && item._originClock >= clock) ||
+          (hasRightOrigin && item._rightOriginClient === client && item._rightOriginClock >= clock) ||
           (parent instanceof ID && parent.client === client && parent.clock >= clock)
         ) {
           throw error.create('Malformed update: item depends on same-client future or self ID')
@@ -871,27 +872,31 @@ export const encodeStateVector = doc => encodeStateVectorV2(doc, new IdSetEncode
 const getMissing = (struct, transaction, store) => {
   if (struct.constructor !== Item) return null
   // we may not access these variables anymore after they have been written!
-  const origin = struct.origin
-  const rightOrigin = struct.rightOrigin
+  const hasOrigin = (struct.info & binary.BIT8) !== 0
+  const originClient = struct._originClient
+  const originClock = struct._originClock
+  const hasRightOrigin = (struct.info & binary.BIT7) !== 0
+  const rightOriginClient = struct._rightOriginClient
+  const rightOriginClock = struct._rightOriginClock
   const parent = struct.parent
-  if (origin && (origin.clock >= store.getClock(origin.client) || store.skips.hasId(origin))) {
-    return origin
+  if (hasOrigin && (originClock >= store.getClock(originClient) || store.skips.has(originClient, originClock))) {
+    return createID(originClient, originClock)
   }
-  if (rightOrigin && (rightOrigin.clock >= store.getClock(rightOrigin.client) || store.skips.hasId(rightOrigin))) {
-    return rightOrigin
+  if (hasRightOrigin && (rightOriginClock >= store.getClock(rightOriginClient) || store.skips.has(rightOriginClient, rightOriginClock))) {
+    return createID(rightOriginClient, rightOriginClock)
   }
-  if (parent && parent.constructor === ID && (parent.clock >= store.getClock(parent.client) || store.skips.hasId(parent))) {
+  if (parent && parent.constructor === ID && (parent.clock >= store.getClock(parent.client) || store.skips.has(parent.client, parent.clock))) {
     return parent
   }
   // We have all missing ids, now find the items
-  if (origin) {
-    struct.left = getItemCleanEnd(transaction, store, origin)
-    // copy left id to so that the original id can be gc'd
-    struct.origin = struct.left.lastId
+  if (hasOrigin) {
+    struct.left = getItemCleanEndRaw(transaction, store, originClient, originClock)
+    // canonicalize _originClient to reuse the store's client HeapNumber (for uint53 IDs)
+    struct._originClient = struct.left.id.client
   }
-  if (rightOrigin) {
-    struct.right = getItemCleanStart(transaction, rightOrigin)
-    struct.rightOrigin = struct.right.id
+  if (hasRightOrigin) {
+    struct.right = getItemCleanStartRaw(transaction, rightOriginClient, rightOriginClock)
+    struct._rightOriginClient = struct.right.id.client
   }
   if ((struct.left && struct.left.constructor === GC) || (struct.right && struct.right.constructor === GC)) {
     struct.parent = null

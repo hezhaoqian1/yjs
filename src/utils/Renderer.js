@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { findIndexSS, getItemCleanStart } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
-import { ContentDeleted, ContentFormat, ContentType, Item } from '../structs/Item.js'
+import { ContentDeleted, ContentFormat, ContentType, Item, createItemRawOrigin } from '../structs/Item.js'
 import { createID } from './ID.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
 import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
@@ -305,10 +305,13 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
       if (srcItem.deleted) continue
       const content = srcItem.content.copy()
       /** @type {Item} */
-      const newItem = new Item(
+      const newItem = createItemRawOrigin(
         createID(ownClientID, store.getClock(ownClientID)),
-        left, left && left.lastId,
-        null, null,
+        left,
+        left !== null ? left.id.client : 0,
+        left !== null ? left.id.clock + left.length - 1 : 0,
+        left !== null,
+        null, 0, 0, false,
         dst,
         null,
         content
@@ -1110,11 +1113,11 @@ const getWireDepsForSegment = (client, struct, segStart) => {
     const offset = segStart - struct.id.clock
     if (offset > 0) {
       deps.push([client, segStart - 1])
-    } else if (struct.origin !== null) {
-      deps.push([struct.origin.client, struct.origin.clock])
+    } else if ((struct.info & binary.BIT8) !== 0) {
+      deps.push([struct._originClient, struct._originClock])
     }
-    if (struct.rightOrigin !== null) {
-      deps.push([struct.rightOrigin.client, struct.rightOrigin.clock])
+    if ((struct.info & binary.BIT7) !== 0) {
+      deps.push([struct._rightOriginClient, struct._rightOriginClock])
     }
     if (struct.parent !== null && /** @type {any} */ (struct.parent)._item != null) {
       const pid = /** @type {ID} */ (/** @type {any} */ (struct.parent)._item.id)
