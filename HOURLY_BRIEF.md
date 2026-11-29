@@ -1,47 +1,38 @@
-# Yjs Hardening Lab — Milestone Brief (90 Commits | 66/67 Reproducers Green | `ID` & `ContentDeleted` Eliminated | V1/V2 Retained `15.96/16.07 -> 12.20/12.30 MB`, Encode `-54%/-56%`, Cold-Load CPU `-44%/-46%`)
+# Yjs Hardening Lab — Milestone Brief (100 Commits | Audit R4 CLEAN | Cold-Load Allocs `-61.1%/-55.5%` | Retained `-23.6%/-23.4%` | `AUDIT-08` DoS Closed)
 
-- **Updated**: 2026-11-29 21:20 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`90` commits, HEAD `e08cda1`; `github` at `4b28c49` — 51 local commits pending GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020` (V8 heap-snapshot memory wave `HEAP-01..06`, empirical rejection of `HEAP-04` `WeakMap` on `map-50k`, 3 rounds of read-only red-team audits closed)
+- **Updated**: 2026-11-30 01:08 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`101` commits incl. this docs refresh, HEAD `79bb83e`; `github` at `4b28c49` — 62 local commits pending GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020` (`HEAP-01..06` retained heap wave) | `D-021` (`AUDIT-08b1/b2` worst-case DoS closure, `HEAP-07..09` cold-load allocation floor, Audit R4/4b/4c/4d CLEAN, pivot to `src/utils/updates.js`)
 
-## 1. Memory Wave (`HEAP-01..06`) & Red-Team Audit Rounds 1–3 Summary (`50ba3e1..e08cda1`)
+## 1. Commits #91–#100 Summary (`a4537c9..79bb83e`)
 
 | Commit | Scope | Impact / Verdict |
 | :--- | :--- | :--- |
-| **`889b0cf` / `bebc191`** | Audit R1 P1 map redone deletes + `iterateStructsWithoutSplits` slice length | Closed 100% of Audit Round 1 findings |
-| **`50ba3e1`** (`HEAP-01`) | `Item.redone` → `BIT5`-gated `WeakMap` + Suite 9a | `Item` `112 → 104 B`, retained `-3.25%` (`0` entries without undo) |
-| **`f982fe8` / `737bd63` / `4692138`** (`HEAP-02a/b/c`) | Inline `Item.origin`/`rightOrigin` (`BIT8`/`BIT7` + `Tagged` warmup) + raw codec helpers + Suite 9b | `-42,782` `ID`s, retained `-6.9%`, encode/load CPU halved |
-| **`9dccfac` / `c133f7e`** | Audit R2 P1 pre-tx live openers + P2 `0x3fffffff` 31-bit Smi client canon ceiling | Closed 100% of Audit Round 2 findings |
-| **`e27c1ea` / `8bd3a50` / `2c2d721` / `5b7b314`** (`HEAP-03a/b1/b2/c`) | Inline `_client`/`_clock` on `AbstractStruct`/`Item`/`GC`/`Skip` + all internal hot paths + Suite 9c + `heap-profile` zero-ID check | **`ID` count `111,615 → 0`**, retained `-20.1%` (`12.75 / 12.86 MB`) |
-| *`HEAP-04` (Rejected)* | Tested `Item.parentSub` → `BIT6`-gated `WeakMap` | **Empirically rejected**: saved `-0.52 MB` on rich-text, but regressed `map-50k` cold-load `+141%` (`38.2 → 91.9 ms`) and heap `+1.80 MB` (`13.25 → 15.05 MB`) |
-| **`4074fc4`** (`HEAP-05`) | Exact-sized arrays in `readContentAny`/`readContentJSON` (`[x]` / `[x,y]` / `new Array(<=256)` + `>256` OOM guard) + Suite 9d | Rich-text `-330 KB`; **`map-50k` cold-load `17.28 → 11.17 MB` (`-6.11 MB / -35.4%`) & `-22.4%` faster** |
-| **`0b42741`** (`HEAP-06`) | Small-length `ContentDeleted(1..64)` flyweight singletons + CoW replacement + runtime write-guard + dev-only freeze + Suite 9e | **`ContentDeleted` delta `7,169 → 0`**, retained `-220 KB`; caught & fixed V8 frozen-Map deopt (`406 → 313 ms`) |
-| **`e08cda1`** (Audit R3 P1) | `recordRemoteDeletedClosers` + `refreshRemoteDeletedClosers` (`sawLiveLocalOpener` guard) + `BUG-COLLAB-02` `J3`–`J8` | Closed 100% of Audit Round 3 findings (all 7 memory commits verified CLEAN) |
+| **`a4537c9`** (`AUDIT-08b1`) | Copy-on-split in `applyDeleteSet` (`src/utils/ids.js`) + `invariants.js` `String(s.parent)` $O(N^2)$ fix | `BUG-AUDIT-08B1-APPLYDS-SPLICE`: Part A `2374.5 → 26.3 ms` (**90×**), Part B `831.6 → 19.6 ms` (**42×**); Audit R4 **CLEAN** |
+| **`4f99f76`** | Separate `J8` purple span from `O3(red)` in `BUG-COLLAB-02` | Eliminated false YATA gap collision in `J8` fixture; restored `67/68` reproducers |
+| **`8079420`** (`HEAP-07`) | Reuse format Maps in `cleanupYTextFormatting` (`Transaction.js`) + Suite 9f | Eliminated `38,095` `map.copy` allocs: `v1/v2.coldLoadAlloc` **`-8.4 / -8.8 MB`**; Audit R4 **CLEAN** |
+| **`54781fe`** (`HEAP-08`) | Eliminate closure, `ID`, `softFrame`, and conflict-`Set` churn (`encoding.js`, `Item.js`) + Suite 9g | Single-sibling fast path + flat DFS arrays + scratch `missingId`: `v1/v2.coldLoadAlloc` **`-6.7 / -6.5 MB`**; Audit R4 **CLEAN** |
+| **`b985957`** (`AUDIT-08b2`) | `StructBTree` lazy batch promotion + deferred linear `skips` rebuild (`StructStore.js`, `Skip.js`, `encoding.js`, `Item.js`, `transaction-helpers.js`) | Closed all worst-case `StructStore`/Skip/reverse-split $O(N^2)$ DoS vectors (`BUG-AUDIT-08B2-BTREE-DOS` Parts A–E); Audit R4 **CLEAN** |
+| **`8e05631`** (`HEAP-09`) | Zero-subarray ASCII `readFastVarString` (0..64B pooled) + exact nested arrays in `UpdateDecoder.js` + Suite 9h | `v1/v2.coldLoadAlloc` **`-10.6 / -3.7 MB`** (`22.39 / 23.10 MB` — within `1.8×` of retained heap!); Audit R4b **CLEAN** |
+| **`1fb17e1` / `dc5d393` / `79bb83e`** (Audit R4/4b/4c P1) | Hardened `refreshRemoteDeletedClosers` (`sawLiveLocalNonCloser` + `firstRestoredExternal`) & `recordRemoteDeletedClosers` (`UndoManager.js`) + `BUG-COLLAB-02` `J9`–`J17` | Closed all 5 P1 edge cases from Audit R4/4b/4c (live format barriers, coalesced closers, split-tx `R2+R3`, Ordering B, remote unformat-to-`null`); Audit R4d **CLEAN** |
 
-## 2. Quiet `perf-gate.js` v2 Scorecard (`e08cda1` vs v2 Baseline `a7844be` & Original Baseline)
+## 2. Quiet `perf-gate.js` v2 Scorecard (`79bb83e` vs v2 Baseline `a7844be` & Original Baseline)
 
-| Metric | Original Baseline | v2 Baseline (`a7844be`) | Current (`e08cda1`) | Delta vs v2 Baseline | Status |
+| Metric | Original Baseline | v2 Baseline (`a7844be`) | Current (`79bb83e`) | Delta vs v2 Baseline | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact | **exact (`13/13`)** | **`0%`** | PASS |
-| **`v1.encodeCpuMs`** | — | `43.00 ms` | **`19.63 ms`** | **`-54.35%`** | PASS |
-| **`v2.encodeCpuMs`** | — | `52.88 ms` | **`23.38 ms`** | **`-55.79%`** | PASS |
-| **`v1.coldLoadCpuMs`** | — | `360.00 ms` | **`203.00 ms`** | **`-43.61%`** | PASS |
-| **`v2.coldLoadCpuMs`** | — | `375.00 ms` | **`203.00 ms`** | **`-45.87%`** | PASS |
-| **`v1.coldLoadAlloc`** | — | `57.52 MB` | **`47.81 MB`** | **`-16.89%`** | PASS |
-| **`v2.coldLoadAlloc`** | — | `51.94 MB` | **`42.40 MB`** | **`-18.37%`** | PASS |
-| **`v1.coldLoadRetainedHeap`** | `17.22 MB` | `15.96 MB` | **`12.20 MB`** | **`-23.60%`** (`-29.2%` vs orig) | PASS |
-| **`v2.coldLoadRetainedHeap`** | `18.02 MB` | `16.07 MB` | **`12.30 MB`** | **`-23.43%`** (`-31.7%` vs orig) | PASS |
+| **`v1.encodeCpuMs`** | — | `43.00 ms` | **`17.50 ms`** | **`-59.30%`** | PASS |
+| **`v2.encodeCpuMs`** | — | `52.88 ms` | **`19.63 ms`** | **`-62.88%`** | PASS |
+| **`v1.coldLoadCpuMs`** | — | `360.00 ms` | **`140.00 ms`** | **`-61.11%`** | PASS |
+| **`v2.coldLoadCpuMs`** | — | `375.00 ms` | **`250.00 ms`** | **`-33.33%`** | PASS |
+| **`v1.coldLoadAlloc`** | — | `57.52 MB` | **`22.39 MB`** | **`-61.08%`** | PASS |
+| **`v2.coldLoadAlloc`** | — | `51.94 MB` | **`23.10 MB`** | **`-55.52%`** | PASS |
+| **`v1.coldLoadRetainedHeap`** | `17.22 MB` | `15.96 MB` | **`12.20 MB`** | **`-23.55%`** (`-29.2%` vs orig) | PASS |
+| **`v2.coldLoadRetainedHeap`** | `18.02 MB` | `16.07 MB` | **`12.32 MB`** | **`-23.35%`** (`-31.6%` vs orig) | PASS |
 
-## 3. Remaining Retained Heap Breakdown (`12.19 MB` V1 Post-GC, `185.6 B/struct`, `8.85x` Wire)
+## 3. Cold-Load Memory Floor Reached (`HEAP-01..09`)
+- **Retained heap (`12.20 / 12.32 MB`)**: `99.3%` irreducible (`Item` `8.40 MB`, `(string)` `1.40 MB`, `ContentString` `1.16 MB`, `(array)` `717 KB`, `Object` `422 KB`; `ID = 0`, `ContentDeleted = 0`).
+- **Transient cold-load allocations (`22.39 / 23.10 MB`)**: Cut by **`-35.1 / -28.8 MB` (`-61.1% / -55.5%`)** down to `1.8×` retained heap; remaining sampled allocations (`8.65 / 8.99 MB`) are live `Item` (`3.54 MB`), UTF-16 text (`1.47–1.85 MB`), `ContentString` (`0.82 MB`), `StructStore.add` packed growth (`0.81 MB`), and `readBlockSet` (`0.70–0.77 MB`).
 
-| Rank | Bucket | Count | Shallow Bytes | % Retained | Notes |
-|---:|---|---:|---:|---:|---|
-| 1 | `Item` | `68,833` × `128 B` | `8.40 MB` | `66.2%` | Monomorphic `Tagged`-warmed struct (0 `ID` boxes) |
-| 2 | `(string)` | `49,519` | `1.40 MB` | `11.0%` | Document text (`506 KB` UTF-16) + comment strings |
-| 3 | `ContentString` | `38,095` × `32 B` | `1.16 MB` | `9.2%` | Public `instanceof ContentString` API |
-| 4 | `(array)` | `2,798` | `716.6 KB` | `5.5%` | 14 `StructStore.clients` arrays + exact-sized `ContentAny` |
-| 5 | `Object` | `9,666` | `421.6 KB` | `3.2%` | User comment objects + `ContentFormat` link objects |
-| — | `ID` / `ContentDeleted` | **`0` / `0`** | **`0 B`** | **`0.0%`** | **Completely eliminated from retained V8 heap!** |
-
-## 4. Verification Scorecard (100% GREEN at `e08cda1`)
-- Native **353 / 353** ✅ | `wire-compat-oracle` **13 / 13** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **66 / 67** (only deferred `#830`) ✅ | `undo-gc-fuzzer` ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅.
-- **Next Queue**: `AUDIT-08b` (worst-case $O(N \log N)$ `applyDeleteSet` copy-on-split + `StructBTree` lazy batch promotion & deferred `store.skips`).
+## 4. Verification Scorecard (100% GREEN at `79bb83e`)
+- Native **353 / 353** ✅ | `wire-compat-oracle` **16 / 16** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **68 / 69** (only deferred `BUG-RT-2` / `#830`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audit Rounds 1–4d **CLEAN** ✅.
+- **Next Priority Track**: Profile and optimize **`src/utils/updates.js`** (`mergeUpdates` / `mergeUpdatesV2` / `diffUpdate` / `diffUpdateV2` / `convertUpdateFormatV1ToV2` / `V2ToV1` — currently `26.8–46.9 ms` and `5.4–10.1 MB/iter` on the 112.8p doc, plus multi-update server compaction scaling at `K = 500..2,000` incremental updates).
