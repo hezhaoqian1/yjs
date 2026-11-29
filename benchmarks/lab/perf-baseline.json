@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "recordedAt": "2026-11-27T20:08:46.398Z",
+  "version": 2,
+  "recordedAt": "2026-11-29T07:06:07.482Z",
   "env": {
     "node": "v24.19.0",
     "platform": "win32-x64",
@@ -17,7 +17,7 @@
     "aliveItems": 61664,
     "deletedItems": 7169,
     "gcStructs": 0,
-    "buildMs": 1505.27
+    "buildMs": 1349.76
   },
   "wire": {
     "v1Bytes": 1444062,
@@ -28,20 +28,20 @@
   },
   "v1": {
     "encodeMs": 43,
-    "encodeWallMs": 46.48,
-    "coldLoadMs": 485,
-    "coldLoadWallMs": 285.91,
-    "coldLoadPeakHeapBytes": 38241640,
-    "coldLoadRetainedHeapBytes": 18060904,
-    "coldLoadRssBytes": 238764032
+    "encodeWallMs": 47.02,
+    "coldLoadMs": 360,
+    "coldLoadWallMs": 194.36,
+    "coldLoadAllocBytes": 60316160,
+    "coldLoadRetainedHeapBytes": 16739072,
+    "coldLoadRssBytes": 234741760
   },
   "v2": {
-    "encodeMs": 52.75,
-    "encodeWallMs": 47.37,
-    "coldLoadMs": 547,
-    "coldLoadWallMs": 289.09,
-    "coldLoadPeakHeapBytes": 31964816,
-    "coldLoadRetainedHeapBytes": 18897752,
-    "coldLoadRssBytes": 239284224
+    "encodeMs": 52.88,
+    "encodeWallMs": 42.82,
+    "coldLoadMs": 375,
+    "coldLoadWallMs": 167.97,
+    "coldLoadAllocBytes": 54468248,
+    "coldLoadRetainedHeapBytes": 16847648,
+    "coldLoadRssBytes": 237228032
   }
 }

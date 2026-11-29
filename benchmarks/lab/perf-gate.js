@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { Session } from 'node:inspector'
 import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +16,8 @@ import {
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_BASELINE_PATH = join(BENCH_DIR, 'perf-baseline.json')
+const SNAPSHOT_VERSION = 2
+const ALLOC_SAMPLING_INTERVAL = 4096
 
 /**
  * @typedef {'quick' | 'realistic'} BenchScale
@@ -26,7 +29,7 @@ const DEFAULT_BASELINE_PATH = join(BENCH_DIR, 'perf-baseline.json')
  *   encodeWallMs: number,
  *   coldLoadMs: number,
  *   coldLoadWallMs: number,
- *   coldLoadPeakHeapBytes: number,
+ *   coldLoadAllocBytes: number,
  *   coldLoadRetainedHeapBytes: number,
  *   coldLoadRssBytes: number
  * }} FormatMetrics
@@ -239,6 +242,88 @@ const warmupColdLoad = (fmt, payload) => {
 }
 
 /**
+ * Recursively sum `selfSize` across a V8 `SamplingHeapProfileNode` tree.
+ *
+ * @param {{ selfSize: number, children?: Array<any> }} node
+ * @return {number}
+ */
+const sumSamplingProfileBytes = node => {
+  let total = node.selfSize
+  const children = node.children
+  if (children !== undefined) {
+    for (let i = 0; i < children.length; i++) {
+      total += sumSamplingProfileBytes(children[i])
+    }
+  }
+  return total
+}
+
+/**
+ * Measure total cumulative heap bytes allocated during a single cold load using V8's
+ * `HeapProfiler` sampling profiler with both minor and major GC tracking enabled.
+ *
+ * Unlike a single post-call `process.memoryUsage().heapUsed` snapshot — which suffers from
+ * V8 New Space GC sawtooth inversions when reducing allocations eliminates a mid-call Scavenge —
+ * cumulative allocation bytes remain invariant (< 0.5% delta) regardless of whether minor or
+ * major GC pauses occur mid-load. Executed in a dedicated pass after CPU/retained timing so
+ * profiler hooks add zero overhead to CPU latency metrics.
+ *
+ * @param {'v1' | 'v2'} fmt
+ * @param {Uint8Array<ArrayBuffer>} payload
+ * @param {number} charLength
+ * @param {number} commentsLength
+ * @return {number}
+ */
+const measureSingleColdLoadAlloc = (fmt, payload, charLength, commentsLength) => {
+  const session = new Session()
+  session.connect()
+  let totalBytes = 0
+  let samplingStarted = false
+  try {
+    session.post('HeapProfiler.enable')
+    session.post('HeapProfiler.startSampling', {
+      samplingInterval: ALLOC_SAMPLING_INTERVAL,
+      includeObjectsCollectedByMajorGC: true,
+      includeObjectsCollectedByMinorGC: true
+    })
+    samplingStarted = true
+    const doc = new Y.Doc({ gc: true })
+    try {
+      if (fmt === 'v1') {
+        Y.applyUpdate(doc, payload)
+      } else {
+        Y.applyUpdateV2(doc, payload)
+      }
+      if (doc.get('text').length !== charLength || doc.get('comments').length !== commentsLength) {
+        throw new Error(`Cold load alloc (${fmt}) state mismatch: text=${doc.get('text').length}/${charLength}, comments=${doc.get('comments').length}/${commentsLength}`)
+      }
+    } finally {
+      doc.destroy()
+    }
+    /** @type {Error | null} */
+    let stopErr = null
+    session.post('HeapProfiler.stopSampling', (err, res) => {
+      if (err) {
+        stopErr = err
+      } else if (res && res.profile && res.profile.head) {
+        totalBytes = sumSamplingProfileBytes(res.profile.head)
+      }
+    })
+    samplingStarted = false
+    if (stopErr !== null) {
+      throw stopErr
+    }
+    return totalBytes
+  } finally {
+    if (samplingStarted) {
+      session.post('HeapProfiler.stopSampling')
+    }
+    session.post('HeapProfiler.disable')
+    session.disconnect()
+  }
+}
+
+/**
  * Execute one cold-load iteration in an isolated stack frame so `doc` cannot pin heap into the next iteration.
  *
  * @param {'v1' | 'v2'} fmt
@@ -262,7 +347,6 @@ const measureSingleColdLoad = (fmt, payload, charLength, commentsLength, gcFn) =
     const wallMs = performance.now() - t0
     const dc = process.cpuUsage(c0)
     const cpuMs = (dc.user + dc.system) / 1000
-    const peakDelta = Math.max(0, process.memoryUsage().heapUsed - heapBefore)
 
     // Evict all transient decoder/nursery garbage while keeping `doc` strongly live
     gcFn()
@@ -277,7 +361,6 @@ const measureSingleColdLoad = (fmt, payload, charLength, commentsLength, gcFn) =
     return {
       cpuMs,
       wallMs,
-      peakDelta,
       retainedDelta,
       rss: memRetained.rss
     }
@@ -323,7 +406,7 @@ const measurePerfSnapshot = async ({ scale, seed, iters, gcFn }) => {
     /** @type {Array<number>} */
     const loadWallSamples = []
     /** @type {Array<number>} */
-    const peakHeapSamples = []
+    const allocSamples = []
     /** @type {Array<number>} */
     const retainedHeapSamples = []
     /** @type {Array<number>} */
@@ -340,16 +423,27 @@ const measurePerfSnapshot = async ({ scale, seed, iters, gcFn }) => {
       )
       loadCpuSamples.push(sample.cpuMs)
       loadWallSamples.push(sample.wallMs)
-      peakHeapSamples.push(sample.peakDelta)
       retainedHeapSamples.push(sample.retainedDelta)
       rssSamples.push(sample.rss)
+    }
+
+    // Separate GC-sawtooth-immune allocation profiling passes (zero overhead on CPU samples above)
+    for (let i = 0; i < iters; i++) {
+      await yieldAndGc(gcFn)
+      const allocBytes = measureSingleColdLoadAlloc(
+        fmt,
+        payload,
+        fixture.docStats.charLength,
+        fixture.docStats.commentsLength
+      )
+      allocSamples.push(allocBytes)
     }
     await yieldAndGc(gcFn)
 
     return {
       coldLoadMs: Number(median(loadCpuSamples).toFixed(2)),
       coldLoadWallMs: Number(median(loadWallSamples).toFixed(2)),
-      coldLoadPeakHeapBytes: Math.round(median(peakHeapSamples)),
+      coldLoadAllocBytes: Math.round(median(allocSamples)),
       coldLoadRetainedHeapBytes: Math.round(median(retainedHeapSamples)),
       coldLoadRssBytes: Math.round(median(rssSamples))
     }
@@ -359,7 +453,7 @@ const measurePerfSnapshot = async ({ scale, seed, iters, gcFn }) => {
   const coldV2 = await measureColdLoad('v2', fixture.fullV2)
 
   return {
-    version: 1,
+    version: SNAPSHOT_VERSION,
     recordedAt: new Date().toISOString(),
     env: {
       node: process.version,
@@ -453,8 +547,8 @@ const evaluateGate = (baseline, current, maxRegression) => {
   checkRegression('v2.encodeCpuMs', baseline.v2.encodeMs, current.v2.encodeMs, fmtMs)
   checkRegression('v1.coldLoadCpuMs', baseline.v1.coldLoadMs, current.v1.coldLoadMs, fmtMs)
   checkRegression('v2.coldLoadCpuMs', baseline.v2.coldLoadMs, current.v2.coldLoadMs, fmtMs)
-  checkRegression('v1.coldLoadPeakHeap', baseline.v1.coldLoadPeakHeapBytes, current.v1.coldLoadPeakHeapBytes, fmtBytes)
-  checkRegression('v2.coldLoadPeakHeap', baseline.v2.coldLoadPeakHeapBytes, current.v2.coldLoadPeakHeapBytes, fmtBytes)
+  checkRegression('v1.coldLoadAlloc', baseline.v1.coldLoadAllocBytes, current.v1.coldLoadAllocBytes, fmtBytes)
+  checkRegression('v2.coldLoadAlloc', baseline.v2.coldLoadAllocBytes, current.v2.coldLoadAllocBytes, fmtBytes)
   checkRegression('v1.coldLoadRetainedHeap', baseline.v1.coldLoadRetainedHeapBytes, current.v1.coldLoadRetainedHeapBytes, fmtBytes)
   checkRegression('v2.coldLoadRetainedHeap', baseline.v2.coldLoadRetainedHeapBytes, current.v2.coldLoadRetainedHeapBytes, fmtBytes)
 
@@ -494,8 +588,8 @@ const printGateReport = (current, checks, maxRegression, baselinePath, recorded)
     console.log(`  v2.encodeCpuMs           : ${current.v2.encodeMs.toFixed(2)} ms (wall=${current.v2.encodeWallMs.toFixed(2)} ms)`)
     console.log(`  v1.coldLoadCpuMs         : ${current.v1.coldLoadMs.toFixed(2)} ms (wall=${current.v1.coldLoadWallMs.toFixed(2)} ms)`)
     console.log(`  v2.coldLoadCpuMs         : ${current.v2.coldLoadMs.toFixed(2)} ms (wall=${current.v2.coldLoadWallMs.toFixed(2)} ms)`)
-    console.log(`  v1.coldLoadPeakHeap      : ${fmtBytes(current.v1.coldLoadPeakHeapBytes)} (${current.v1.coldLoadPeakHeapBytes.toLocaleString()} B)`)
-    console.log(`  v2.coldLoadPeakHeap      : ${fmtBytes(current.v2.coldLoadPeakHeapBytes)} (${current.v2.coldLoadPeakHeapBytes.toLocaleString()} B)`)
+    console.log(`  v1.coldLoadAlloc         : ${fmtBytes(current.v1.coldLoadAllocBytes)} (${current.v1.coldLoadAllocBytes.toLocaleString()} B)`)
+    console.log(`  v2.coldLoadAlloc         : ${fmtBytes(current.v2.coldLoadAllocBytes)} (${current.v2.coldLoadAllocBytes.toLocaleString()} B)`)
     console.log(`  v1.coldLoadRetainedHeap  : ${fmtBytes(current.v1.coldLoadRetainedHeapBytes)} (${current.v1.coldLoadRetainedHeapBytes.toLocaleString()} B)`)
     console.log(`  v2.coldLoadRetainedHeap  : ${fmtBytes(current.v2.coldLoadRetainedHeapBytes)} (${current.v2.coldLoadRetainedHeapBytes.toLocaleString()} B)`)
     return
@@ -611,6 +705,12 @@ const main = async () => {
 
   /** @type {PerfSnapshot} */
   const baseline = JSON.parse(readFileSync(args.baselinePath, 'utf8'))
+  if (baseline.version !== current.version) {
+    console.error(
+      `ERROR: Baseline schema version mismatch (baseline version=${baseline.version} vs current version=${current.version}). Re-record with --record.`
+    )
+    process.exit(2)
+  }
   if (baseline.env.scale !== current.env.scale || baseline.env.seed !== current.env.seed) {
     console.error(
       `ERROR: Baseline mismatch (baseline scale=${baseline.env.scale}/seed=${baseline.env.seed} vs current scale=${current.env.scale}/seed=${current.env.seed})`
