@@ -11881,6 +11881,128 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part J (Audit Round 2 Finding 1 P1): When a remote peer deletes an earlier closer C1 from
+      // targetStackItem while an earlier live opener O1 from targetStackItem is active to the left of
+      // C1, the effective external state at C1 is O1's pre-tx live format value (NOT null / pre-O1
+      // external value). Both single-closer and multi-closer paths must record C2 in m.closers under
+      // gc:false and gc:true so undo() preserves disjoint remote formatting.
+      const runPartJ = () => {
+        for (const gc of [false, true]) {
+          for (const multiCloser of [false, true]) {
+            // J1 (Reproducer 1A): Plain 'AAABBBCCC' -> A bolds 'AAABBB' (O1+C1) -> B bolds 'CCC'
+            // (deletes C1) -> A unbolds 'BBB' within captureTimeout (O2+C2(bold=true)).
+            // umA.undo() must preserve B's bold on 'CCC'; umA.redo() must restore 'AAA' bold + 'CCC' bold.
+            {
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, 'AAABBBCCC')
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(0, 6, { bold: true }) // O1(true)@0, C1(null)@6
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(6, 3, { bold: true }) // deletes C1(null)@6, inserts CB(null)@9
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                if (!multiCloser) {
+                  tA.format(3, 3, { bold: null }) // single closer C2(true)@6
+                } else {
+                  docA.transact(() => {
+                    tA.format(0, 1, { italic: true }) // second closer -> multi-closer forward pass
+                    tA.format(3, 3, { bold: null }) // C2(true)@6
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J1,gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) &&
+                    opsA.length === 2 &&
+                    opsA[0].insert === 'AAABBB' && opsA[0].format === undefined &&
+                    opsA[1].insert === 'CCC' && opsA[1].format?.bold === true,
+                  `BUG-COLLAB-02(J1:liveOpenerBeforeRemDel,gc=${gc},m=${multiCloser}): undo destroyed Doc B's bold on 'CCC'! opsA=${JSON.stringify(opsA)}`
+                )
+
+                umA.redo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const redoOpsA = getTextOps(tA)
+                const redoOpsB = getTextOps(tB)
+                const redoTail = redoOpsA[redoOpsA.length - 1]
+                assertInvariant(
+                  deepEqualValues(redoOpsA, redoOpsB) && redoTail.insert === 'CCC' && redoTail.format?.bold === true,
+                  `BUG-COLLAB-02(J1:redo,gc=${gc},m=${multiCloser}): redo diverged! opsA=${JSON.stringify(redoOpsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J1:A:gc=${gc}:m=${multiCloser}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J1:B:gc=${gc}:m=${multiCloser}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
+
+            // J2 (Reproducer 1B): Pre-existing live external F_ext(bold=true) on '000AAABBBCCC' ->
+            // A unbolds 'AAABBB' (O1(null)@3 + C1(true)@9) -> B unbolds 'CCC' (deletes C1 + F_end) ->
+            // A re-bolds either 'BBB' (O1 stays live) or 'AAABBB' (deletes O1 in Tx 3!) within captureTimeout.
+            // umA.undo() must restore '000AAABBB' bold while keeping Doc B's unbold on 'CCC'.
+            for (const fullRebold of [false, true]) {
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, '000AAABBBCCC', { bold: true })
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(3, 6, { bold: null }) // F_ext(true) stays LIVE; O1(null)@3, C1(true)@9
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(9, 3, { bold: null }) // deletes C1(true)@9 and F_end(null)
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                const reboldStart = fullRebold ? 3 : 6
+                const reboldLen = fullRebold ? 6 : 3
+                if (!multiCloser) {
+                  tA.format(reboldStart, reboldLen, { bold: true }) // C2(null)@9
+                } else {
+                  docA.transact(() => {
+                    tA.format(0, 1, { italic: true }) // second closer -> multi-closer forward pass
+                    tA.format(reboldStart, reboldLen, { bold: true }) // C2(null)@9
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J2,gc=${gc},m=${multiCloser},full=${fullRebold}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) &&
+                    opsA.length === 2 &&
+                    opsA[0].insert === '000AAABBB' && opsA[0].format?.bold === true &&
+                    opsA[1].insert === 'CCC' && opsA[1].format === undefined,
+                  `BUG-COLLAB-02(J2:preExtLiveOpener,gc=${gc},m=${multiCloser},full=${fullRebold}): undo wiped Doc B's unbold on 'CCC'! opsA=${JSON.stringify(opsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J2:A:gc=${gc}:m=${multiCloser}:f=${fullRebold}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J2:B:gc=${gc}:m=${multiCloser}:f=${fullRebold}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
+          }
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -11890,6 +12012,7 @@ export const REPRODUCERS = [
       runPartG()
       runPartH()
       runPartI()
+      runPartJ()
     }
   },
   {

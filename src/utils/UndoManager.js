@@ -744,21 +744,27 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           let cur = closer.left
           while (cur !== null) {
             if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
-              const isCloser = closersForKey !== null && closersForKey.hasId(cur.id)
-              const isExternal = !targetStackItem.inserts.hasId(cur.id)
-              if (isExternal || isCloser) {
-                if (!cur.deleted) {
-                  if (!hitRemoteDeletedCloser || isExternal) {
+              if (hitRemoteDeletedCloser) {
+                if (!transaction.insertSet.hasId(cur.id) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.hasId(cur.id)))) {
+                  extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                  break
+                }
+              } else {
+                const isCloser = closersForKey !== null && closersForKey.hasId(cur.id)
+                const isExternal = !targetStackItem.inserts.hasId(cur.id)
+                if (isExternal || isCloser) {
+                  if (!cur.deleted) {
+                    extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                    break
+                  } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
+                    // A remote peer deleted this StackItem's earlier closer, reverting the
+                    // external state here to the format value that was live immediately before
+                    // this transaction (including this StackItem's own pre-tx openers).
+                    hitRemoteDeletedCloser = true
+                  } else if (cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
                     extVal = (/** @type {ContentFormat} */ (cur.content)).value
                     break
                   }
-                } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
-                  // A remote peer deleted this StackItem's earlier closer, reverting the
-                  // external state here to the nearest preceding LIVE external marker.
-                  hitRemoteDeletedCloser = true
-                } else if (!hitRemoteDeletedCloser && cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
-                  extVal = (/** @type {ContentFormat} */ (cur.content)).value
-                  break
                 }
               }
             } else if (!hitRemoteDeletedCloser && hasRemoteDeletedCloser(closersForKey, cur)) {
@@ -793,10 +799,10 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           entry.closers.add(closer)
         }
         byParent.forEach((entry, parent) => {
-          /** @type {Map<string, { liveExtVal: any, extVal: any }>} */
+          /** @type {Map<string, { preTxLiveVal: any, extVal: any }>} */
           const keyState = new Map()
           entry.keys.forEach(k => {
-            keyState.set(k, { liveExtVal: null, extVal: null })
+            keyState.set(k, { preTxLiveVal: null, extVal: null })
           })
           let remaining = entry.closers.size
           let cur = parent._start
@@ -811,16 +817,16 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                     addCloserToMeta(m, cf.key, cur.id.client, cur.id.clock)
                   }
                 }
+                if (!transaction.insertSet.hasId(cur.id) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.hasId(cur.id)))) {
+                  st.preTxLiveVal = cf.value
+                }
                 const isCloser = m.closers !== null && m.closers.hasId(cur.id)
                 const isExternal = !targetStackItem.inserts.hasId(cur.id)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
-                    if (isExternal) {
-                      st.liveExtVal = cf.value
-                    }
                     st.extVal = cf.value
                   } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
-                    st.extVal = st.liveExtVal
+                    st.extVal = st.preTxLiveVal
                   } else if (cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
                     st.extVal = cf.value
                   }
@@ -831,7 +837,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
               const curItem = cur
               keyState.forEach((st, k) => {
                 if (hasRemoteDeletedCloser(byKey.get(k) || null, curItem)) {
-                  st.extVal = st.liveExtVal
+                  st.extVal = st.preTxLiveVal
                 }
               })
             }
