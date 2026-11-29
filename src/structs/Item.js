@@ -2022,7 +2022,7 @@ export class ContentType {
         } else {
           item.delete(transaction)
         }
-      } else if (!transaction.insertSet.has(item._client, item._clock)) {
+      } else if (transaction.doc.store._batchActive || !transaction.insertSet.has(item._client, item._clock)) {
         // This will be gc'd later and we want to merge it if possible
         // We try to merge all deleted items after each transaction,
         // but we have no knowledge about that this needs to be merged

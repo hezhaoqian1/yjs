@@ -36,7 +36,9 @@ export class Skip extends AbstractStruct {
       this.length -= offset
     }
     const store = transaction.doc.store
-    store.skips.add(this._client, this._clock, this.length)
+    if (!store._batchActive) {
+      store.skips.add(this._client, this._clock, this.length)
+    }
     store.add(this)
   }
 

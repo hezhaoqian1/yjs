@@ -324,98 +324,108 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
    * @type {Item | GC | null}
    */
   let stackHead = nextMainStruct()
-  // iterate over all struct readers until we are done
-  while (stackHead !== null) {
-    if (getMissing(/** @type {any} */ (stackHead), transaction, store, missingId)) {
-      const mClient = missingId.client
-      const mClock = missingId.clock
-      const dep = findStructInUpdate(mClient, mClock)
-      if (
-        dep === null ||
-        dep === stackHead ||
-        (mClient === stackHead._client && mClock >= stackHead._clock) ||
-        (deferred !== null && deferred.has(dep))
-      ) {
-        // Externally missing, covered by a Skip, same-client future/self, or blocked on an
-        // already-deferred dep — provably un-integrable under any topological order.
-        if (missingSV === null) {
-          missingSV = new Map()
-        }
-        const prevClock = missingSV.get(mClient)
-        if (prevClock == null || prevClock > mClock) {
-          missingSV.set(mClient, mClock)
-        }
-        if (deferred === null) {
-          deferred = new Set()
-        }
-        deferred.add(stackHead)
-        advanceIfAtHead(stackHead, stackHead._client)
-      } else if (inStack !== null && inStack.has(dep)) {
-        if (softDepths.length > 0) {
-          // Cycle involves a soft sequential edge (non-Lamport update): unwind soft catch-up
-          // cleanly to the base hard dep and continue in pure hard-edge causal DFS mode.
-          stackHead = abortSoftCatchup()
+  const startedBatch = !store._batchActive
+  if (startedBatch) {
+    store.beginBatch()
+  }
+  try {
+    // iterate over all struct readers until we are done
+    while (stackHead !== null) {
+      if (getMissing(/** @type {any} */ (stackHead), transaction, store, missingId)) {
+        const mClient = missingId.client
+        const mClock = missingId.clock
+        const dep = findStructInUpdate(mClient, mClock)
+        if (
+          dep === null ||
+          dep === stackHead ||
+          (mClient === stackHead._client && mClock >= stackHead._clock) ||
+          (deferred !== null && deferred.has(dep))
+        ) {
+          // Externally missing, covered by a Skip, same-client future/self, or blocked on an
+          // already-deferred dep — provably un-integrable under any topological order.
+          if (missingSV === null) {
+            missingSV = new Map()
+          }
+          const prevClock = missingSV.get(mClient)
+          if (prevClock == null || prevClock > mClock) {
+            missingSV.set(mClient, mClock)
+          }
+          if (deferred === null) {
+            deferred = new Set()
+          }
+          deferred.add(stackHead)
+          advanceIfAtHead(stackHead, stackHead._client)
+        } else if (inStack !== null && inStack.has(dep)) {
+          if (softDepths.length > 0) {
+            // Cycle involves a soft sequential edge (non-Lamport update): unwind soft catch-up
+            // cleanly to the base hard dep and continue in pure hard-edge causal DFS mode.
+            stackHead = abortSoftCatchup()
+            continue
+          }
+          // True hard-edge causal cycle.
+          if (missingSV === null) {
+            missingSV = new Map()
+          }
+          const prevClock = missingSV.get(mClient)
+          if (prevClock == null || prevClock > mClock) {
+            missingSV.set(mClient, mClock)
+          }
+          if (deferred === null) {
+            deferred = new Set()
+          }
+          deferred.add(stackHead)
+          advanceIfAtHead(stackHead, stackHead._client)
+        } else {
+          // Resolve intra-update dependency first, then re-evaluate `stackHead` (which may have
+          // additional missing dependencies: origin, rightOrigin, parent).
+          if (inStack === null) {
+            inStack = new Set()
+          }
+          stack.push(stackHead)
+          inStack.add(stackHead)
+          const dt = /** @type {{ i: number, refs: Array<GC | Item | Skip> } | null} */ (depTarget)
+          if (allowSoftCatchup && dt !== null && depIdx > dt.i) {
+            stack.push(dep)
+            inStack.add(dep)
+            softDepths.push(stack.length)
+            softTargets.push(dt)
+            softTargetIdxs.push(depIdx)
+            stackHead = popNext()
+          } else {
+            stackHead = dep
+          }
           continue
         }
-        // True hard-edge causal cycle.
-        if (missingSV === null) {
-          missingSV = new Map()
-        }
-        const prevClock = missingSV.get(mClient)
-        if (prevClock == null || prevClock > mClock) {
-          missingSV.set(mClient, mClock)
-        }
-        if (deferred === null) {
-          deferred = new Set()
-        }
-        deferred.add(stackHead)
-        advanceIfAtHead(stackHead, stackHead._client)
       } else {
-        // Resolve intra-update dependency first, then re-evaluate `stackHead` (which may have
-        // additional missing dependencies: origin, rightOrigin, parent).
-        if (inStack === null) {
-          inStack = new Set()
+        // All causal dependencies resolved — integrate `stackHead`
+        const client = stackHead._client
+        let localClock = state.get(client)
+        if (localClock === undefined) {
+          localClock = store.getClock(client)
         }
-        stack.push(stackHead)
-        inStack.add(stackHead)
-        const dt = /** @type {{ i: number, refs: Array<GC | Item | Skip> } | null} */ (depTarget)
-        if (allowSoftCatchup && dt !== null && depIdx > dt.i) {
-          stack.push(dep)
-          inStack.add(dep)
-          softDepths.push(stack.length)
-          softTargets.push(dt)
-          softTargetIdxs.push(depIdx)
-          stackHead = popNext()
-        } else {
-          stackHead = dep
+        const offset = localClock - stackHead._clock
+        if (offset < 0) {
+          const skip = createSkipRaw(client, localClock, -offset)
+          skip.integrate(transaction, 0)
         }
-        continue
-      }
-    } else {
-      // All causal dependencies resolved — integrate `stackHead`
-      const client = stackHead._client
-      let localClock = state.get(client)
-      if (localClock === undefined) {
-        localClock = store.getClock(client)
-      }
-      const offset = localClock - stackHead._clock
-      if (offset < 0) {
-        const skip = createSkipRaw(client, localClock, -offset)
-        skip.integrate(transaction, 0)
-      }
-      stackHead.integrate(transaction, 0)
-      state.set(client, math.max(stackHead._clock + stackHead.length, localClock))
-      if (integratedClients !== null) {
-        integratedClients.add(client)
-      }
-      if (!advanceIfAtHead(stackHead, client)) {
-        if (integratedOutOfOrder === null) {
-          integratedOutOfOrder = new Set()
+        stackHead.integrate(transaction, 0)
+        state.set(client, math.max(stackHead._clock + stackHead.length, localClock))
+        if (integratedClients !== null) {
+          integratedClients.add(client)
         }
-        integratedOutOfOrder.add(stackHead)
+        if (!advanceIfAtHead(stackHead, client)) {
+          if (integratedOutOfOrder === null) {
+            integratedOutOfOrder = new Set()
+          }
+          integratedOutOfOrder.add(stackHead)
+        }
       }
+      stackHead = popNext()
     }
-    stackHead = popNext()
+  } finally {
+    if (startedBatch) {
+      store.endBatch()
+    }
   }
   if (deferred !== null && deferred.size > 0 && missingSV !== null) {
     /**
@@ -902,17 +912,17 @@ const getMissing = (struct, transaction, store, missingOut) => {
   const rightOriginClient = struct._rightOriginClient
   const rightOriginClock = struct._rightOriginClock
   const parent = struct.parent
-  if (hasOrigin && (originClock >= store.getClock(originClient) || store.skips.has(originClient, originClock))) {
+  if (hasOrigin && !store.hasNonSkipRaw(originClient, originClock)) {
     missingOut.client = originClient
     missingOut.clock = originClock
     return true
   }
-  if (hasRightOrigin && (rightOriginClock >= store.getClock(rightOriginClient) || store.skips.has(rightOriginClient, rightOriginClock))) {
+  if (hasRightOrigin && !store.hasNonSkipRaw(rightOriginClient, rightOriginClock)) {
     missingOut.client = rightOriginClient
     missingOut.clock = rightOriginClock
     return true
   }
-  if (parent && parent.constructor === ID && (parent.clock >= store.getClock(parent.client) || store.skips.has(parent.client, parent.clock))) {
+  if (parent && parent.constructor === ID && !store.hasNonSkipRaw(parent.client, parent.clock)) {
     missingOut.client = parent.client
     missingOut.clock = parent.clock
     return true

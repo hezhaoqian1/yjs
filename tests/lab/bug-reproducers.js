@@ -13616,6 +13616,496 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-08B2-BTREE-DOS',
+    targetPr: 'AUDIT-08b2',
+    title: 'Worst-case O(N^2) StructStore.add / Item.split / store.skips DoS on forced reverse & strided updates',
+    run: () => {
+      // Part A (Pattern D1): Forced non-Lamport reverse cross-client chain
+      // 1:(N-1) -> 2:0 -> 1:(N-2) -> 2:1 -> ... -> 2:(N-2) -> 1:0 (~60B V2).
+      // Forces abortSoftCatchup() and reverse Skip splits at index 0 -> O(N^2) without StructBTree.
+      {
+        const N = 20000
+        const doc = new Y.Doc({ gc: false })
+        try {
+          const enc = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc.restEncoder, 2) // 2 clients: 2 and 1
+          // Client 2: N-1 items, clock k depends on 1:(N-1-k)
+          encoding.writeVarUint(enc.restEncoder, N - 1)
+          enc.writeClient(2)
+          encoding.writeVarUint(enc.restEncoder, 0)
+          for (let k = 0; k < N - 1; k++) {
+            new Y.Item(
+              Y.createID(2, k),
+              null,
+              Y.createID(1, N - 1 - k),
+              null,
+              null,
+              null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc, 0, 0)
+          }
+          // Client 1: N items, clock N-1 is root, clock k < N-1 depends on 2:(N-2-k)
+          encoding.writeVarUint(enc.restEncoder, N)
+          enc.writeClient(1)
+          encoding.writeVarUint(enc.restEncoder, 0)
+          for (let k = 0; k < N; k++) {
+            const isRoot = k === N - 1
+            new Y.Item(
+              Y.createID(1, k),
+              null,
+              isRoot ? null : Y.createID(2, N - 2 - k),
+              null,
+              null,
+              isRoot ? 't' : null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc, 0, 0)
+          }
+          encoding.writeVarUint(enc.restEncoder, 0) // empty ds
+          const payload = enc.toUint8Array()
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(doc, payload)
+          const elapsedMs = performance.now() - t0
+
+          assertInvariant(
+            doc.store.pendingStructs === null && doc.store.skips.isEmpty(),
+            'AUDIT-08b2(A:D1): expected zero pendingStructs and zero skips'
+          )
+          assertInvariant(
+            doc.store.getClock(1) === N && doc.store.getClock(2) === N - 1,
+            `AUDIT-08b2(A:D1): unexpected clocks (${doc.store.getClock(1)}, ${doc.store.getClock(2)})`
+          )
+          assertInvariant(
+            elapsedMs < 500,
+            `AUDIT-08b2(A:D1): forced reverse cross-client chain took ${elapsedMs.toFixed(1)}ms (budget < 500ms for N=${N})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'AUDIT-08b2:A' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part B (Pattern D3): Forced strided reverse chain hitting odd clocks 1:(2N-1), 1:(2N-3), ..., 1:1
+      // First apply WITHOUT even clocks to verify exact N sorted Skips in store.skips & getStateVector,
+      // then apply even clocks in a second update and verify skips drain cleanly to empty!
+      {
+        const N = 12000
+        const doc = new Y.Doc({ gc: false })
+        try {
+          const enc1 = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc1.restEncoder, 2)
+          // Client 2: N-1 items, clock k depends on 1:(2*(N-1-k) + 1)
+          encoding.writeVarUint(enc1.restEncoder, N - 1)
+          enc1.writeClient(2)
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          for (let k = 0; k < N - 1; k++) {
+            new Y.Item(
+              Y.createID(2, k),
+              null,
+              Y.createID(1, 2 * (N - 1 - k) + 1),
+              null,
+              null,
+              null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc1, 0, 0)
+          }
+          // Client 1: alternating Skip(2j, 1) and Item(2j+1, 1) where odd item 2j+1 depends on 2:(N-2-j)
+          encoding.writeVarUint(enc1.restEncoder, 2 * N)
+          enc1.writeClient(1)
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          for (let j = 0; j < N; j++) {
+            new Y.Skip(Y.createID(1, 2 * j), 1).write(enc1, 0, 0)
+            const isRoot = j === N - 1
+            new Y.Item(
+              Y.createID(1, 2 * j + 1),
+              null,
+              isRoot ? null : Y.createID(2, N - 2 - j),
+              null,
+              null,
+              isRoot ? 't' : null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc1, 0, 0)
+          }
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          const payload1 = enc1.toUint8Array()
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(doc, payload1)
+          const elapsed1 = performance.now() - t0
+
+          const skipRanges = doc.store.skips.clients.get(1)
+          assertInvariant(
+            skipRanges !== undefined && skipRanges.sorted === true && skipRanges.getIds().length === N,
+            `AUDIT-08b2(B:D3:partial): expected ${N} sorted Skip ranges, got ${skipRanges ? skipRanges.getIds().length : 0}`
+          )
+          // Clock 0 is a Skip so state vector must omit client 1 (clock 0 missing)
+          const sv1 = Y.decodeStateVector(Y.encodeStateVector(doc))
+          assertInvariant(
+            !sv1.has(1) && sv1.get(2) === N - 1,
+            `AUDIT-08b2(B:D3:sv): unexpected state vector (c1=${String(sv1.get(1))}, c2=${String(sv1.get(2))})`
+          )
+          assertInvariant(
+            elapsed1 < 500,
+            `AUDIT-08b2(B:D3:partial): strided reverse chain took ${elapsed1.toFixed(1)}ms (budget < 500ms for N=${N})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'AUDIT-08b2:B:partial' })
+
+          // Now fill all N even clocks 1:0, 1:2, ..., 1:(2N-2) in ascending order (Attack 7 in-place Skip fill!)
+          const enc2 = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc2.restEncoder, 1)
+          encoding.writeVarUint(enc2.restEncoder, 2 * N - 1)
+          enc2.writeClient(1)
+          encoding.writeVarUint(enc2.restEncoder, 0)
+          for (let j = 0; j < N; j++) {
+            new Y.Item(
+              Y.createID(1, 2 * j),
+              null,
+              j === 0 ? null : Y.createID(1, 2 * (j - 1)),
+              null,
+              null,
+              j === 0 ? 'even' : null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc2, 0, 0)
+            if (j < N - 1) {
+              new Y.Skip(Y.createID(1, 2 * j + 1), 1).write(enc2, 0, 0)
+            }
+          }
+          encoding.writeVarUint(enc2.restEncoder, 0)
+
+          const t1 = performance.now()
+          Y.applyUpdateV2(doc, enc2.toUint8Array())
+          const elapsed2 = performance.now() - t1
+
+          assertInvariant(
+            doc.store.skips.isEmpty() && doc.store.getClock(1) === 2 * N,
+            `AUDIT-08b2(B:D3:fill): expected empty skips and clock=${2 * N}`
+          )
+          assertInvariant(
+            elapsed2 < 500,
+            `AUDIT-08b2(B:D3:Attack7): ascending in-place Skip(2k,1) fill took ${elapsed2.toFixed(1)}ms (budget < 500ms for N=${N})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'AUDIT-08b2:B:filled' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part C (Pattern E): Reverse `getItemCleanEnd` split bomb on a single ContentDeleted(N)
+      // Client 1 has 1 ContentDeleted(N) at clock 0; Client 2 has N-1 items with origin = 1:(N-2)..1:0.
+      {
+        const N = 25000
+        const doc = new Y.Doc({ gc: false })
+        try {
+          const enc = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc.restEncoder, 2)
+          // Client 2: N-1 items pointing at 1:(N-2), 1:(N-3), ..., 1:0
+          encoding.writeVarUint(enc.restEncoder, N - 1)
+          enc.writeClient(2)
+          encoding.writeVarUint(enc.restEncoder, 0)
+          for (let k = 0; k < N - 1; k++) {
+            new Y.Item(
+              Y.createID(2, k),
+              null,
+              Y.createID(1, N - 2 - k),
+              null,
+              Y.createID(1, N - 1 - k),
+              null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc, 0, 0)
+          }
+          // Client 1: single giant ContentDeleted(N)
+          encoding.writeVarUint(enc.restEncoder, 1)
+          enc.writeClient(1)
+          encoding.writeVarUint(enc.restEncoder, 0)
+          new Y.Item(
+            Y.createID(1, 0),
+            null,
+            null,
+            null,
+            null,
+            't',
+            null,
+            new Y.ContentDeleted(N)
+          ).write(enc, 0, 0)
+          encoding.writeVarUint(enc.restEncoder, 0)
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(doc, enc.toUint8Array())
+          const elapsedMs = performance.now() - t0
+
+          assertInvariant(
+            doc.store.getClock(1) === N && doc.store.getClock(2) === N - 1 && doc.store.pendingStructs === null,
+            `AUDIT-08b2(C:PatternE): unexpected clocks (${doc.store.getClock(1)}, ${doc.store.getClock(2)})`
+          )
+          assertInvariant(
+            elapsedMs < 500,
+            `AUDIT-08b2(C:PatternE): reverse getItemCleanEnd split bomb took ${elapsedMs.toFixed(1)}ms (budget < 500ms for N=${N})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'AUDIT-08b2:C' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part D (Pre-existing Skip fill + getItemCleanStart split bomb + uint53 client canonicalization in BTree):
+      // Update 1 creates Skip(uint53Client, 0, N) ahead of 5000 tail structs;
+      // Update 2 fills clocks 0..N-1 in ascending order ahead of the 5000-struct tail AND triggers reverse
+      // getItemCleanStart splits on a single ContentString('a'.repeat(5000)).
+      {
+        const N = 15000
+        const TAIL = 5000
+        const BIG_CLIENT = 4294967297 // 2^32 + 1 (> 0x3fffffff uint53 HeapNumber canonicalization test)
+        const doc = new Y.Doc({ gc: false })
+        try {
+          // Update 1: Skip(BIG_CLIENT, 0, N) + TAIL non-mergeable items at N..N+TAIL-1
+          const enc1 = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc1.restEncoder, 1)
+          encoding.writeVarUint(enc1.restEncoder, 1 + TAIL)
+          enc1.writeClient(BIG_CLIENT)
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          new Y.Skip(Y.createID(BIG_CLIENT, 0), N).write(enc1, 0, 0)
+          for (let i = 0; i < TAIL; i++) {
+            const c = (i & 1) === 0 ? new Y.ContentString('z') : new Y.ContentAny([i])
+            new Y.Item(
+              Y.createID(BIG_CLIENT, N + i),
+              null,
+              i === 0 ? null : Y.createID(BIG_CLIENT, N + i - 1),
+              null,
+              null,
+              i === 0 ? 'tail' : null,
+              null,
+              c
+            ).write(enc1, 0, 0)
+          }
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          Y.applyUpdateV2(doc, enc1.toUint8Array())
+
+          // Update 2: fill clocks 0..N-1 of BIG_CLIENT (promotes BIG_CLIENT to StructBTree!)
+          // PLUS client 3 reverse getItemCleanStart splits on client 4's giant ContentString(5000)
+          const SPLIT_N = 5000
+          const enc2 = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc2.restEncoder, 3)
+          // Client BIG_CLIENT: N non-mergeable items filling Skip(0, N)
+          encoding.writeVarUint(enc2.restEncoder, N)
+          enc2.writeClient(BIG_CLIENT)
+          encoding.writeVarUint(enc2.restEncoder, 0)
+          for (let i = 0; i < N; i++) {
+            const c = (i & 1) === 0 ? new Y.ContentString('a') : new Y.ContentAny([i])
+            new Y.Item(
+              Y.createID(BIG_CLIENT, i),
+              null,
+              i === 0 ? null : Y.createID(BIG_CLIENT, i - 1),
+              null,
+              null,
+              i === 0 ? 'head' : null,
+              null,
+              c
+            ).write(enc2, 0, 0)
+          }
+          // Client 4: single 5000-char ContentString
+          encoding.writeVarUint(enc2.restEncoder, 1)
+          enc2.writeClient(4)
+          encoding.writeVarUint(enc2.restEncoder, 0)
+          new Y.Item(
+            Y.createID(4, 0),
+            null,
+            null,
+            null,
+            null,
+            'splitTarget',
+            null,
+            new Y.ContentString('s'.repeat(SPLIT_N))
+          ).write(enc2, 0, 0)
+          // Client 3: SPLIT_N-1 items with origin = 4:(SPLIT_N-2-k) and rightOrigin = 4:(SPLIT_N-1-k)
+          // triggering getItemCleanStart splits from right to left on client 4 with zero YATA conflict
+          encoding.writeVarUint(enc2.restEncoder, SPLIT_N - 1)
+          enc2.writeClient(3)
+          encoding.writeVarUint(enc2.restEncoder, 0)
+          for (let k = 0; k < SPLIT_N - 1; k++) {
+            new Y.Item(
+              Y.createID(3, k),
+              null,
+              Y.createID(4, SPLIT_N - 2 - k),
+              null,
+              Y.createID(4, SPLIT_N - 1 - k),
+              null,
+              null,
+              new Y.ContentDeleted(1)
+            ).write(enc2, 0, 0)
+          }
+          encoding.writeVarUint(enc2.restEncoder, 0)
+
+          const t0 = performance.now()
+          Y.applyUpdateV2(doc, enc2.toUint8Array())
+          const elapsedMs = performance.now() - t0
+
+          assertInvariant(
+            doc.store.skips.isEmpty() && doc.store.getClock(BIG_CLIENT) === N + TAIL && doc.store.getClock(4) === SPLIT_N,
+            `AUDIT-08b2(D:preSkip+cleanStart): unexpected state (skips=${doc.store.skips.isEmpty()}, big=${doc.store.getClock(BIG_CLIENT)}, c4=${doc.store.getClock(4)})`
+          )
+          assertInvariant(
+            doc.get('splitTarget').toString().length === SPLIT_N,
+            `AUDIT-08b2(D:cleanStart): expected splitTarget len=${SPLIT_N}, got ${doc.get('splitTarget').toString().length}`
+          )
+          assertInvariant(
+            elapsedMs < 500,
+            `AUDIT-08b2(D:preSkip+cleanStart): pre-existing Skip fill + getItemCleanStart took ${elapsedMs.toFixed(1)}ms (budget < 500ms)`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'AUDIT-08b2:D' })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part E: Exhaustive StructBTree branch coverage & byte-exact parity against flat-array reference:
+      // exercises all 4 Skip-replacement cases (middle, prefix, suffix, exact), rightmost-append leaf
+      // overflow (> BTREE_MAX_LEAF=128) AFTER promotion, partial leftover Skips in endBatch(), and
+      // ContentType map overwrite during `_batchActive`.
+      {
+        const N = 800 // triggers promotion (> 256 shift threshold)
+        const docTree = new Y.Doc({ gc: false })
+        const docRef = new Y.Doc({ gc: false })
+        try {
+          // Step 1: Pre-create Skip(77, 0, N * 4) + tail of 600 items at clocks 4N .. 4N+599
+          const TAIL = 600
+          const enc1 = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(enc1.restEncoder, 1)
+          encoding.writeVarUint(enc1.restEncoder, 1 + TAIL)
+          enc1.writeClient(77)
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          new Y.Skip(Y.createID(77, 0), N * 4).write(enc1, 0, 0)
+          for (let i = 0; i < TAIL; i++) {
+            const c = (i & 1) === 0 ? new Y.ContentString('t') : new Y.ContentAny([i])
+            new Y.Item(
+              Y.createID(77, N * 4 + i),
+              null,
+              i === 0 ? null : Y.createID(77, N * 4 + i - 1),
+              null,
+              null,
+              i === 0 ? 'tail' : null,
+              null,
+              c
+            ).write(enc1, 0, 0)
+          }
+          encoding.writeVarUint(enc1.restEncoder, 0)
+          const u1 = enc1.toUint8Array()
+          Y.applyUpdateV2(docTree, u1)
+          Y.applyUpdateV2(docRef, u1)
+
+          // Step 2: Build operations covering:
+          // - middle-of-Skip punches [4i+1] (diffStart > 0 && diffEnd > 0) for all i=0..N-1
+          // - suffix-of-Skip fills [4i] (diffStart === 0 && diffEnd > 0) for even i
+          // - prefix-of-Skip fills [4i+2] (diffStart > 0 && diffEnd === 0) for even i (leaves [4i+3] as Skip!)
+          // - exact-Skip fills [4i+3] (diffStart === 0 && diffEnd === 0) for i % 4 === 0
+          // - PLUS 200 rightmost appends at 4N+TAIL .. 4N+TAIL+199 (overflows BTREE_MAX_LEAF=128 on lastLeaf!)
+          const APPEND = 200
+          /** @type {Array<{ clock: number, item: Y.Item }>} */
+          const ops = []
+          for (let i = 0; i < N; i++) {
+            ops.push({
+              clock: i * 4 + 1,
+              item: new Y.Item(Y.createID(77, i * 4 + 1), null, null, null, null, 'm', `a${i}`, new Y.ContentAny([i]))
+            })
+            if ((i & 1) === 0) {
+              ops.push({
+                clock: i * 4,
+                item: new Y.Item(Y.createID(77, i * 4), null, null, null, null, 'm', `b${i}`, new Y.ContentAny([i]))
+              })
+              ops.push({
+                clock: i * 4 + 2,
+                item: new Y.Item(Y.createID(77, i * 4 + 2), null, null, null, null, 'm', `c${i}`, new Y.ContentAny([i]))
+              })
+              if ((i & 3) === 0) {
+                ops.push({
+                  clock: i * 4 + 3,
+                  item: new Y.Item(Y.createID(77, i * 4 + 3), null, null, null, null, 'm', `d${i}`, new Y.ContentAny([i]))
+                })
+              }
+            }
+          }
+          // Append 200 items strictly past current clock 4N+TAIL (forces lastLeaf overflow split inside BTree!)
+          for (let j = 0; j < APPEND; j++) {
+            const clk = N * 4 + TAIL + j
+            const c = (j & 1) === 0 ? new Y.ContentString('r') : new Y.ContentAny([j])
+            ops.push({
+              clock: clk,
+              item: new Y.Item(
+                Y.createID(77, clk),
+                null,
+                Y.createID(77, clk - 1),
+                null,
+                null,
+                null,
+                null,
+                c
+              )
+            })
+          }
+          ops.sort((a, b) => a.clock - b.clock)
+
+          // Encode ALL ops into ONE update for docTree (promotes to StructBTree and hits all 4 Skip branches + rightmost append overflow!)
+          /** @param {Array<{ clock: number, item: Y.Item }>} list */
+          const encodeOps = list => {
+            const enc = new Y.UpdateEncoderV2()
+            encoding.writeVarUint(enc.restEncoder, 1)
+            // Build contiguous list with Skips between non-adjacent clocks
+            /** @type {Array<Y.Item | Y.Skip>} */
+            const seq = []
+            for (let k = 0; k < list.length; k++) {
+              if (k > 0) {
+                const prevEnd = list[k - 1].clock + list[k - 1].item.length
+                const gap = list[k].clock - prevEnd
+                if (gap > 0) {
+                  seq.push(new Y.Skip(Y.createID(77, prevEnd), gap))
+                }
+              }
+              seq.push(list[k].item)
+            }
+            encoding.writeVarUint(enc.restEncoder, seq.length)
+            enc.writeClient(77)
+            encoding.writeVarUint(enc.restEncoder, list[0].clock)
+            for (let k = 0; k < seq.length; k++) {
+              seq[k].write(enc, 0, 0)
+            }
+            encoding.writeVarUint(enc.restEncoder, 0)
+            return enc.toUint8Array()
+          }
+
+          Y.applyUpdateV2(docTree, encodeOps(ops))
+          // Apply ops one-by-one on docRef (never exceeds promotion threshold -> stays on flat array!)
+          for (let k = 0; k < ops.length; k++) {
+            Y.applyUpdateV2(docRef, encodeOps([ops[k]]))
+          }
+
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(docTree), Y.encodeStateAsUpdate(docRef)),
+            'AUDIT-08b2(E:parity): V1 bytes diverged between StructBTree and flat-array reference'
+          )
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdateV2(docTree), Y.encodeStateAsUpdateV2(docRef)),
+            'AUDIT-08b2(E:parity): V2 bytes diverged between StructBTree and flat-array reference'
+          )
+          assertInvariant(
+            Y.equalIdSets(docTree.store.skips, docRef.store.skips),
+            'AUDIT-08b2(E:skips): rebuilt store.skips diverged from flat-array reference'
+          )
+          compareStructStores(docTree.store, docRef.store, 'AUDIT-08b2:E:tree', 'AUDIT-08b2:E:ref')
+          verifyDocInvariants(docTree, { expectNoPending: true, label: 'AUDIT-08b2:E:tree' })
+          verifyDocInvariants(docRef, { expectNoPending: true, label: 'AUDIT-08b2:E:ref' })
+        } finally {
+          docTree.destroy()
+          docRef.destroy()
+        }
+      }
+    }
   }
 ]
 

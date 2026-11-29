@@ -93,7 +93,11 @@ export const findIndexCleanStart = (transaction, structs, clock) => {
  * @function
  */
 export const getItemCleanStart = (transaction, id) => {
-  const structs = /** @type {Array<Item>} */ (transaction.doc.store.clients.get(id.client))
+  const store = transaction.doc.store
+  if (store._batchActive) {
+    return store._getItemCleanStartRaw(transaction, id.client, id.clock)
+  }
+  const structs = /** @type {Array<Item>} */ (store.clients.get(id.client))
   return structs[findIndexCleanStart(transaction, structs, id.clock)]
 }
 
@@ -109,7 +113,11 @@ export const getItemCleanStart = (transaction, id) => {
  * @function
  */
 export const getItemCleanStartRaw = (transaction, client, clock) => {
-  const structs = /** @type {Array<Item>} */ (transaction.doc.store.clients.get(client))
+  const store = transaction.doc.store
+  if (store._batchActive) {
+    return store._getItemCleanStartRaw(transaction, client, clock)
+  }
+  const structs = /** @type {Array<Item>} */ (store.clients.get(client))
   return structs[findIndexCleanStart(transaction, structs, clock)]
 }
 
@@ -125,6 +133,9 @@ export const getItemCleanStartRaw = (transaction, client, clock) => {
  * @function
  */
 export const getItemCleanEnd = (transaction, store, id) => {
+  if (store._batchActive) {
+    return store._getItemCleanEndRaw(transaction, id.client, id.clock)
+  }
   const structs = store.clients.get(id.client) || []
   const index = findIndexSS(structs, id.clock)
   const struct = structs[index]
@@ -147,6 +158,9 @@ export const getItemCleanEnd = (transaction, store, id) => {
  * @function
  */
 export const getItemCleanEndRaw = (transaction, store, client, clock) => {
+  if (store._batchActive) {
+    return store._getItemCleanEndRaw(transaction, client, clock)
+  }
   const structs = store.clients.get(client) || []
   const index = findIndexSS(structs, clock)
   const struct = structs[index]
