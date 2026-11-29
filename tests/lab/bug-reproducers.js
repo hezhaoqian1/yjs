@@ -6397,6 +6397,234 @@ export const REPRODUCERS = [
           dst.destroy()
         }
       }
+
+      /**
+       * Helper asserting all 9 public V2 APIs succeed on a legitimate V2 update.
+       *
+       * @param {string} label
+       * @param {Uint8Array<ArrayBuffer>} u2
+       * @param {number} expectedStructs
+       * @param {function(Y.Doc):void} assertApplied
+       */
+      const assertAll9V2Apis = (label, u2, expectedStructs, assertApplied) => {
+        const emptyDoc = new Y.Doc()
+        const emptyU2 = Y.encodeStateAsUpdateV2(emptyDoc)
+        emptyDoc.destroy()
+
+        const dst = new Y.Doc()
+        try {
+          Y.applyUpdateV2(dst, u2)
+          assertApplied(dst)
+        } finally {
+          dst.destroy()
+        }
+        const decoded = Y.decodeUpdateV2(u2)
+        assertInvariant(
+          decoded.structs.length === expectedStructs,
+          `${label}(decodeUpdateV2): expected ${expectedStructs} structs, got ${decoded.structs.length}`
+        )
+        const merged = Y.mergeUpdatesV2([u2, emptyU2])
+        assertInvariant(merged.byteLength > 0, `${label}(mergeUpdatesV2): empty merge`)
+        const diffed = Y.diffUpdateV2(u2, new Uint8Array([0]))
+        assertInvariant(diffed.byteLength > 0, `${label}(diffUpdateV2): empty diff`)
+        const convV1 = Y.convertUpdateFormatV2ToV1(u2)
+        const dstV1 = new Y.Doc()
+        try {
+          Y.applyUpdate(dstV1, convV1)
+          assertApplied(dstV1)
+        } finally {
+          dstV1.destroy()
+        }
+        const sv = Y.decodeStateVector(Y.encodeStateVectorFromUpdateV2(u2))
+        assertInvariant(sv.size > 0, `${label}(encodeStateVectorFromUpdateV2): empty sv`)
+        const cids = Y.createContentIdsFromUpdateV2(u2)
+        assertInvariant(!cids.inserts.isEmpty(), `${label}(createContentIdsFromUpdateV2): empty inserts`)
+        const inter = Y.intersectUpdateWithContentIdsV2(u2, cids)
+        assertInvariant(inter.byteLength > 0, `${label}(intersectUpdateWithContentIdsV2): empty intersection`)
+        const obf = Y.obfuscateUpdateV2(u2)
+        assertInvariant(obf.byteLength > 0, `${label}(obfuscateUpdateV2): empty obfuscated update`)
+      }
+
+      // Part E (Finding 2 Scenario A): 2-peer interleaved 70,000 deleted Y.Text chars under default gc:true
+      // (~80 B standalone AND +50 KB extra live text in both orders) must pass all 9 public V2 APIs.
+      for (const mode of ['standalone', 'liveBefore', 'liveAfter']) {
+        const doc = new Y.Doc() // default gc: true
+        const t = doc.get('t')
+        try {
+          if (mode === 'liveBefore') {
+            doc.clientID = 3
+            t.insert(0, 'x'.repeat(50000))
+          }
+          // Fast-construct 70,000 alternating client 1 / client 2 single-char inserts -> 70,000 unmergeable ContentDeleted(1)
+          const baseOffset = mode === 'liveBefore' ? 50000 : 0
+          doc.transact(() => {
+            for (let i = 0; i < 35000; i++) {
+              doc.clientID = 1
+              t.insert(baseOffset + i * 2, 'a')
+              doc.clientID = 2
+              t.insert(baseOffset + i * 2 + 1, 'b')
+            }
+          })
+          doc.clientID = 2
+          t.delete(baseOffset, 70000)
+          if (mode === 'liveAfter') {
+            doc.clientID = 3
+            t.insert(0, 'x'.repeat(50000))
+          }
+          const u2 = Y.encodeStateAsUpdateV2(doc)
+          const expectedStructs = mode === 'standalone' ? 70000 : 70001
+          const expectedTextLen = mode === 'standalone' ? 0 : 50000
+          assertAll9V2Apis(`BUG-V2-LEGIT-YNODE-BUDGET(E:${mode})`, u2, expectedStructs, d => {
+            assertInvariant(
+              d.get('t').length === expectedTextLen,
+              `BUG-V2-LEGIT-YNODE-BUDGET(E:${mode}): expected text len ${expectedTextLen}, got ${d.get('t').length}`
+            )
+          })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part F (Finding 2 Scenario B): 100,000 empty unnamed Y.Node()s (~35 B V2) must pass all 9 public V2 APIs
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 1
+        try {
+          doc.get('r').insert(0, Array.from({ length: 100000 }, () => new Y.Node()))
+          const u2 = Y.encodeStateAsUpdateV2(doc)
+          assertAll9V2Apis('BUG-V2-LEGIT-YNODE-BUDGET(F:empty100k)', u2, 100000, d => {
+            assertInvariant(
+              d.get('r').length === 100000,
+              `BUG-V2-LEGIT-YNODE-BUDGET(F:empty100k): expected 100000 nodes, got ${d.get('r').length}`
+            )
+          })
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part G (Finding 2 Scenario C): Multi-MB legitimate V2 update (>2,000,000 structs with >1 struct/byte)
+      // must stream cleanly via remainingBytes * maxV2BlocksHardPerByte without hitting the old 1.0 struct/byte cap.
+      {
+        const count = 2050000
+        const enc = new Y.UpdateEncoderV2()
+        // Encode 2,050,000 1-char ContentString structs for client 1 (info=0x04 first, then 0x84 with origin)
+        encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+        encoding.writeVarUint(enc.restEncoder, count)
+        enc.writeClient(1)
+        encoding.writeVarUint(enc.restEncoder, 0) // start clock 0
+        enc.writeInfo(4) // first ContentString without origin, parent='t'
+        enc.writeParentInfo(true)
+        enc.writeString('t')
+        enc.writeString('a')
+        for (let i = 1; i < count; i++) {
+          enc.writeInfo(4 | 0x80) // ContentString with origin=(1, i-1)
+          enc.writeLeftID(Y.createID(1, i - 1))
+          enc.writeString('a')
+        }
+        encoding.writeVarUint(enc.restEncoder, 0) // empty deleteSet
+        const bigU2 = enc.toUint8Array()
+        const sv = Y.decodeStateVector(Y.encodeStateVectorFromUpdateV2(bigU2))
+        assertInvariant(
+          sv.get(1) === count,
+          `BUG-V2-LEGIT-YNODE-BUDGET(G:multiMb2M): expected sv clock ${count}, got ${sv.get(1)}`
+        )
+      }
+
+      // Part H (Finding 2 DoS Regressions): huge declared count, 1M GC RLE bomb (unpadded & 64KB padded),
+      // and truncated RLE substream must still be rejected cleanly.
+      {
+        const buildV2GcBomb = (/** @type {number} */ count, /** @type {number} */ trailingZeros, /** @type {number} */ lenRepeat = count) => {
+          const empty = new Uint8Array(0)
+          const clientEnc = encoding.createEncoder()
+          encoding.writeVarInt(clientEnc, 1)
+          const lenEnc = encoding.createEncoder()
+          if (lenRepeat >= 2) {
+            encoding.writeVarInt(lenEnc, -1)
+            encoding.writeVarUint(lenEnc, lenRepeat - 2)
+          } else {
+            encoding.writeVarInt(lenEnc, 1)
+          }
+          const restEnc = encoding.createEncoder()
+          encoding.writeVarUint(restEnc, 1) // numOfStateUpdates = 1
+          encoding.writeVarUint(restEnc, count)
+          encoding.writeVarUint(restEnc, 0) // startClock = 0
+          encoding.writeVarUint(restEnc, 0) // empty deleteSet
+          if (trailingZeros > 0) {
+            encoding.writeUint8Array(restEnc, new Uint8Array(trailingZeros))
+          }
+          const enc = encoding.createEncoder()
+          encoding.writeVarUint(enc, 0) // feature flag
+          encoding.writeVarUint8Array(enc, empty) // keyClock
+          encoding.writeVarUint8Array(enc, encoding.toUint8Array(clientEnc)) // client
+          encoding.writeVarUint8Array(enc, empty) // leftClock
+          encoding.writeVarUint8Array(enc, empty) // rightClock
+          encoding.writeVarUint8Array(enc, new Uint8Array([0])) // info: RLE 0 (GC)
+          encoding.writeVarUint8Array(enc, new Uint8Array([0])) // string: empty VarString
+          encoding.writeVarUint8Array(enc, empty) // parentInfo
+          encoding.writeVarUint8Array(enc, empty) // typeRef
+          encoding.writeVarUint8Array(enc, encoding.toUint8Array(lenEnc)) // len: RLE 1
+          encoding.writeUint8Array(enc, encoding.toUint8Array(restEnc))
+          return encoding.toUint8Array(enc)
+        }
+
+        // H1: 1e9 and 0x7fffffff declared blocks rejected upfront O(1) with infoDecoder.pos === 0
+        for (const huge of [1000000000, 0x7fffffff]) {
+          const hugeBomb = buildV2GcBomb(huge, 0)
+          const dec = new Y.UpdateDecoderV2(decoding.createDecoder(hugeBomb))
+          const d = new Y.Doc()
+          let err = null
+          try {
+            Y.readUpdateV2(dec.restDecoder, d, null, dec)
+          } catch (e) {
+            err = e
+          } finally {
+            d.destroy()
+          }
+          assertInvariant(
+            err !== null && String(err).includes('Update exceeds maximum block limit') && dec.infoDecoder.pos === 0,
+            `BUG-V2-LEGIT-YNODE-BUDGET(H1:${huge}): expected upfront reject with infoDecoder.pos===0, got err=${err}, pos=${dec.infoDecoder.pos}`
+          )
+        }
+
+        // H2: 1,000,000 GC RLE bomb (unpadded and 64KB padded) rejected cleanly without OOM
+        for (const pad of [0, 65536]) {
+          const gcBomb = buildV2GcBomb(1000000, pad)
+          const d = new Y.Doc()
+          let threwApply = false
+          let threwDecode = false
+          try {
+            try {
+              Y.applyUpdateV2(d, gcBomb)
+            } catch (e) {
+              threwApply = String(e).includes('Update exceeds maximum block limit')
+            }
+            try {
+              Y.decodeUpdateV2(gcBomb)
+            } catch (e) {
+              threwDecode = String(e).includes('Update exceeds maximum block limit')
+            }
+            assertInvariant(
+              threwApply && threwDecode && d.store.clients.size === 0,
+              `BUG-V2-LEGIT-YNODE-BUDGET(H2:gc1M,pad=${pad}): expected block-limit rejection, apply=${threwApply}, decode=${threwDecode}`
+            )
+          } finally {
+            d.destroy()
+          }
+        }
+
+        // H3: Truncated RLE substream (declares 1000 GC blocks but lenDecoder only encodes 10)
+        {
+          const trunc = buildV2GcBomb(1000, 0, 10)
+          let threw = false
+          try {
+            Y.decodeUpdateV2(trunc)
+          } catch (e) {
+            threw = true
+          }
+          assertInvariant(threw, 'BUG-V2-LEGIT-YNODE-BUDGET(H3:truncatedRle): expected truncated RLE substream to throw')
+        }
+      }
     }
   },
   {

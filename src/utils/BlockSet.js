@@ -21,6 +21,8 @@ import {
   maxV2BlocksBase,
   maxV2BlocksPerByte,
   maxV2BlocksHard,
+  maxV2BlocksHardPerByte,
+  v2ContentTypeExtraCost,
   v2BlockBudgetCheckMask,
   v2BlockBudgetCheckStep
 } from './updates.js'
@@ -71,12 +73,13 @@ export const readBlockSet = (decoder) => {
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxBlocks = enforceV2Limit
-    ? math.min(math.max(maxV2BlocksHard, remainingBytes), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
     : 0
   let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
   let totalBlocks = 0
   let decodedBlocks = 0
   let v2Budget = maxV2BlocksBase
+  let v2WindowExtraCost = 0
   for (let i = 0; i < numOfStateUpdates; i++) {
     const numberOfBlocks = decoding.readVarUint(restDecoder)
     const client = decoder.readClient()
@@ -90,7 +93,7 @@ export const readBlockSet = (decoder) => {
       }
     } else if (enforceV2Limit) {
       totalBlocks += numberOfBlocks
-      if (!(totalBlocks <= maxBlocks)) {
+      if (!(numberOfBlocks >= 0) || !(totalBlocks <= maxBlocks)) {
         throw error.create('Update exceeds maximum block limit')
       }
     }
@@ -103,20 +106,25 @@ export const readBlockSet = (decoder) => {
     const refs = []
     clientRefs.clients.set(client, new BlockRange(refs))
     for (let j = 0; j < numberOfBlocks; j++) {
+      const info = decoder.readInfo()
+      const ref = binary.BITS5 & info
       if (enforceV2Limit) {
         decodedBlocks++
+        if (ref === 7) {
+          v2WindowExtraCost += v2ContentTypeExtraCost
+        }
         if ((decodedBlocks & v2BlockBudgetCheckMask) === 0) {
           const readPos = getDecoderReadPos(decoder)
           const deltaConsumed = readPos - lastReadPos
           lastReadPos = readPos
-          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - v2BlockBudgetCheckStep)
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + v2WindowExtraCost))
+          v2WindowExtraCost = 0
           if (!(v2Budget >= 0)) {
             throw error.create('Update exceeds maximum block limit')
           }
         }
       }
-      const info = decoder.readInfo()
-      switch (binary.BITS5 & info) {
+      switch (ref) {
         case 0: { // GC
           const len = decoder.readLen()
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {

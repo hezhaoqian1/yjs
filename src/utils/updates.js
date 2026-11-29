@@ -32,9 +32,11 @@ import {
 } from '../ynode.js'
 import { Skip } from '../structs/Skip.js'
 
-export const maxV2BlocksBase = 65536
+export const maxV2BlocksBase = 524288
 export const maxV2BlocksPerByte = 16
 export const maxV2BlocksHard = 2000000
+export const maxV2BlocksHardPerByte = 4
+export const v2ContentTypeExtraCost = 3
 export const v2BlockBudgetCheckMask = 1023
 export const v2BlockBudgetCheckStep = v2BlockBudgetCheckMask + 1
 
@@ -129,12 +131,13 @@ function * lazyStructReaderGenerator (decoder) {
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxStructs = enforceV2Limit
-    ? math.min(math.max(maxV2BlocksHard, remainingBytes), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
     : 0
   let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
   let totalStructs = 0
   let decodedStructs = 0
   let v2Budget = maxV2BlocksBase
+  let v2WindowExtraCost = 0
   /**
    * @type {Set<number>}
    */
@@ -152,7 +155,7 @@ function * lazyStructReaderGenerator (decoder) {
       }
     } else if (enforceV2Limit) {
       totalStructs += numberOfStructs
-      if (!(totalStructs <= maxStructs)) {
+      if (!(numberOfStructs >= 0) || !(totalStructs <= maxStructs)) {
         throw error.create('Update exceeds maximum block limit')
       }
     }
@@ -161,20 +164,25 @@ function * lazyStructReaderGenerator (decoder) {
     }
     seenClients.add(client)
     for (let j = 0; j < numberOfStructs; j++) {
+      const info = decoder.readInfo()
+      const ref = binary.BITS5 & info
       if (enforceV2Limit) {
         decodedStructs++
+        if (ref === 7) {
+          v2WindowExtraCost += v2ContentTypeExtraCost
+        }
         if ((decodedStructs & v2BlockBudgetCheckMask) === 0) {
           const readPos = getDecoderReadPos(decoder)
           const deltaConsumed = readPos - lastReadPos
           lastReadPos = readPos
-          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - v2BlockBudgetCheckStep)
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + v2WindowExtraCost))
+          v2WindowExtraCost = 0
           if (!(v2Budget >= 0)) {
             throw error.create('Update exceeds maximum block limit')
           }
         }
       }
-      const info = decoder.readInfo()
-      switch (binary.BITS5 & info) {
+      switch (ref) {
         case 0: { // GC
           const len = decoder.readLen()
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
