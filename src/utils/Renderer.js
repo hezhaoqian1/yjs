@@ -540,6 +540,24 @@ const getBaselineFormatValue = (renderer, item, key) => {
 }
 
 /**
+ * Find the live (`nextDoc`) format value for `key` active immediately before `item`.
+ *
+ * @param {Item} item
+ * @param {string} key
+ * @return {any}
+ */
+const getCurrentFormatValue = (item, key) => {
+  let cur = item.left
+  while (cur !== null) {
+    if (!cur.deleted && cur.content instanceof ContentFormat && cur.content.key === key) {
+      return cur.content.value
+    }
+    cur = cur.left
+  }
+  return null
+}
+
+/**
  * @param {Transaction?} tr - only specify this if you want to fill the content of deleted content
  * @param {DiffRenderer} renderer
  * @param {ID} start
@@ -567,6 +585,42 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
    * @type {Map<string, any> | null}
    */
   let baselineFormats = null
+  /**
+   * Lazily cached live (`nextDoc`) format values tracked along `itemLoop`.
+   * @type {Map<string, any> | null}
+   */
+  let currentFormats = null
+  /**
+   * Record a committed `ContentFormat(key, val)` deleted in `nextDoc` (`renderer.deletes`),
+   * updating `baselineFormats` and reconciling `openedCollectedFormats` against live `nextDoc`
+   * formatting (`currentFormats`): closes `key` if live `nextDoc` now matches `val`, or opens
+   * `key` if deleting this committed marker introduced a format divergence with no opener item.
+   *
+   * @param {string} key
+   * @param {any} val
+   * @param {Item} curItem
+   */
+  const recordCommittedFormatDelete = (key, val, curItem) => {
+    if (baselineFormats === null) {
+      baselineFormats = new Map()
+    }
+    baselineFormats.set(key, val)
+    if (currentFormats === null) {
+      currentFormats = new Map()
+    }
+    let currVal
+    if (currentFormats.has(key)) {
+      currVal = currentFormats.get(key)
+    } else {
+      currVal = getCurrentFormatValue(curItem, key)
+      currentFormats.set(key, currVal)
+    }
+    if (equalFormats(currVal, val)) {
+      openedCollectedFormats.delete(key)
+    } else {
+      openedCollectedFormats.add(key)
+    }
+  }
   /**
    * @type {Item?}
    */
@@ -618,35 +672,33 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
     const nextRight = item.right
     foundEndItem ||= item === endItem
     if (item.deleted) {
-      if (baselineFormats !== null) {
-        if (
-          item.content instanceof ContentFormat &&
-          !renderer.inserts.has(itemClient, item._clock) &&
-          renderer.deletes.has(itemClient, item._clock)
-        ) {
-          baselineFormats.set(item.content.key, item.content.value)
-        } else if (item.content instanceof ContentDeleted) {
-          const prevStore = renderer._prevDocStore
-          const prevClock = prevStore.getClock(itemClient)
-          if (prevClock > item._clock && renderer.deletes.clients.has(itemClient)) {
-            const slices = renderer.deletes.slice(itemClient, item._clock, item.length)
-            for (let si = 0; si < slices.length; si++) {
-              const s = slices[si]
-              if (s.attrs == null) continue
-              const endClock = math.min(s.clock + s.len, prevClock)
-              let clock = s.clock
-              while (clock < endClock) {
-                const prevStruct = prevStore.getRaw(itemClient, clock)
-                if (
-                  prevStruct instanceof Item &&
-                  !prevStruct.deleted &&
-                  prevStruct.content instanceof ContentFormat &&
-                  !renderer.inserts.has(itemClient, prevStruct._clock)
-                ) {
-                  baselineFormats.set(prevStruct.content.key, prevStruct.content.value)
-                }
-                clock = prevStruct._clock + prevStruct.length
+      if (
+        item.content instanceof ContentFormat &&
+        !renderer.inserts.has(itemClient, item._clock) &&
+        renderer.deletes.has(itemClient, item._clock)
+      ) {
+        recordCommittedFormatDelete(item.content.key, item.content.value, item)
+      } else if (item.content instanceof ContentDeleted) {
+        const prevStore = renderer._prevDocStore
+        const prevClock = prevStore.getClock(itemClient)
+        if (prevClock > item._clock && renderer.deletes.clients.has(itemClient)) {
+          const slices = renderer.deletes.slice(itemClient, item._clock, item.length)
+          for (let si = 0; si < slices.length; si++) {
+            const s = slices[si]
+            if (s.attrs == null) continue
+            const endClock = math.min(s.clock + s.len, prevClock)
+            let clock = s.clock
+            while (clock < endClock) {
+              const prevStruct = prevStore.getRaw(itemClient, clock)
+              if (
+                prevStruct instanceof Item &&
+                !prevStruct.deleted &&
+                prevStruct.content instanceof ContentFormat &&
+                !renderer.inserts.has(itemClient, prevStruct._clock)
+              ) {
+                recordCommittedFormatDelete(prevStruct.content.key, prevStruct.content.value, item)
               }
+              clock = prevStruct._clock + prevStruct.length
             }
           }
         }
@@ -693,6 +745,10 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
             baseVal = getBaselineFormatValue(renderer, item, key)
             baselineFormats.set(key, baseVal)
           }
+          if (currentFormats === null) {
+            currentFormats = new Map()
+          }
+          currentFormats.set(key, value)
           if (equalFormats(value, baseVal)) {
             openedCollectedFormats.delete(key)
           } else if (ignoreFormatOpenInserts === null || !ignoreFormatOpenInserts.has(itemClient, item._clock)) {
@@ -702,9 +758,10 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
           if (baselineFormats !== null) {
             baselineFormats.set(key, value)
           }
-          if (value == null) {
-            openedCollectedFormats.delete(key)
+          if (currentFormats !== null) {
+            currentFormats.set(key, value)
           }
+          openedCollectedFormats.delete(key)
         }
       }
       for (let i = 0; i < slice.length; i++) {
@@ -1850,12 +1907,15 @@ export class DiffRenderer extends ObservableV2 {
     let rejectTrDeletes = null
     /** @type {IdSet | null} */
     let rejectedSuggestedInserts = null
+    /** @type {IdSet | null} */
+    let rejectedSuggestedDeletes = null
     this._nextDoc.transact(tr => {
       /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
       const rehydratedTypes = []
       const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
       rejectedSuggestedInserts = inserts
       resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes)
+      rejectedSuggestedDeletes = deletes
       const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(inserts, deletes))
@@ -1891,8 +1951,43 @@ export class DiffRenderer extends ObservableV2 {
       rejectTrDeletes = tr.deleteSet
     }, diffRendererRejectOrigin)
     const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true, null, null, null, rejectTrInserts)
-    if (rejectTrInserts !== null && !(/** @type {IdSet} */ (rejectTrInserts)).isEmpty()) {
-      insertIntoIdSet(inserts, rejectTrInserts)
+    const trIns = /** @type {IdSet | null} */ (rejectTrInserts)
+    const hasRejectTrInserts = trIns !== null && !trIns.isEmpty()
+    if (hasRejectTrInserts) {
+      insertIntoIdSet(inserts, trIns)
+    }
+    if ((hasRejectTrInserts || !keptRedoneInserts.isEmpty()) && rejectedSuggestedDeletes !== null && !(/** @type {IdSet} */ (rejectedSuggestedDeletes)).isEmpty()) {
+      // Ensure every committed delete whose `.redone` chain terminates in `rejectTrInserts` or
+      // `keptRedoneInserts` (including deleted committed ContentFormat markers separated from
+      // `start` by unattributed text, even across multi-hop undo/redo chains) is shipped in
+      // `deletes` alongside its replacement so `prevDoc` does not retain duplicate live markers
+      // or leak phantom entries in `renderer.deletes`.
+      const nextStore = this._nextDoc.store
+      ;(/** @type {IdSet} */ (rejectedSuggestedDeletes)).forEach((range, client) => {
+        const structs = nextStore.clients.get(client)
+        if (structs == null || structs.length === 0) return
+        const endClock = range.clock + range.len
+        for (let si = findIndexSS(structs, range.clock); si < structs.length && structs[si]._clock < endClock; si++) {
+          const s = structs[si]
+          if (s instanceof Item && s.deleted && s.redone !== null) {
+            const segStart = math.max(s._clock, range.clock)
+            const segEnd = math.min(s._clock + s.length, endClock)
+            let off = 0
+            while (segStart + off < segEnd) {
+              const { hops, len } = followRedoneRange(nextStore, client, segStart + off, segEnd - (segStart + off))
+              const lastHop = hops.length > 0 ? hops[hops.length - 1] : null
+              if (
+                lastHop !== null && len > 0 &&
+                ((hasRejectTrInserts && trIns.intersects(lastHop.item._client, lastHop.clock, len)) ||
+                  keptRedoneInserts.intersects(lastHop.item._client, lastHop.clock, len))
+              ) {
+                deletes.add(client, segStart + off, len)
+              }
+              off += len > 0 ? len : 1
+            }
+          }
+        }
+      })
     }
     if (rejectTrDeletes !== null && !(/** @type {IdSet} */ (rejectTrDeletes)).isEmpty()) {
       insertIntoIdSet(deletes, rejectTrDeletes)

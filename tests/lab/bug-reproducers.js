@@ -15517,6 +15517,238 @@ export const REPRODUCERS = [
         dRef.destroy()
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R6-RENDERER-FORMAT-SYNC',
+    targetPr: 'Audit R6 Findings 1-2 P1',
+    title: 'DiffRenderer collectSuggestedChanges misses deleted committed format openers and fails to close on deleted-format reconciliation or unattributed non-null formats',
+    run: () => {
+      // Part A (Audit R6 Finding 1): Unformat prefix of bold text -> deletes E0(1,0) without inserting an opener,
+      // inserts closing C1(2,0) after 'AAA'. Both acceptChanges(1,0) and rejectChanges(1,0) must collect C1 across gc modes.
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          prevDoc.get('t').insert(0, 'AAABBB', { bold: true })
+          const nextDoc = new Y.Doc({ gc, isSuggestionDoc: true })
+          nextDoc.clientID = 2
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const r = Y.createDiffRenderer(prevDoc, nextDoc)
+          nextDoc.get('t').format(0, 3, { bold: null }) // deletes E0(1,0), inserts C1(2,0): bold=true
+
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(1, 0))
+            const expected = [
+              { type: 'insert', insert: 'AAA' },
+              { type: 'insert', insert: 'BBB', format: { bold: true } }
+            ]
+            assertInvariant(
+              prevDoc.store.pendingStructs === null &&
+              r.inserts.isEmpty() && r.deletes.isEmpty() &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expected).equal &&
+              deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expected).equal,
+              `BUG-AUDIT-R6-RENDERER(PartA:accept:gc=${gc}): diverged or leaked C1! prev=${JSON.stringify(prevDoc.get('t').toDelta().toJSON().children)}, next=${JSON.stringify(nextDoc.get('t').toDelta().toJSON().children)}, insEmpty=${r.inserts.isEmpty()}, delEmpty=${r.deletes.isEmpty()}`
+            )
+          } else {
+            r.rejectChanges(Y.createID(1, 0))
+            const expected = [{ type: 'insert', insert: 'AAABBB', format: { bold: true } }]
+            assertInvariant(
+              prevDoc.store.pendingStructs === null &&
+              r.inserts.isEmpty() && r.deletes.isEmpty() &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expected).equal &&
+              deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expected).equal,
+              `BUG-AUDIT-R6-RENDERER(PartA:reject:gc=${gc}): diverged or leaked C1! prev=${JSON.stringify(prevDoc.get('t').toDelta().toJSON().children)}, next=${JSON.stringify(nextDoc.get('t').toDelta().toJSON().children)}, insEmpty=${r.inserts.isEmpty()}, delEmpty=${r.deletes.isEmpty()}`
+            )
+          }
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartA:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartA:${mode}:gc=${gc}:next` })
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part B (Audit R6 Finding 1 mid-document): "012"[red] "AAABBB"[blue] -> format(3, 3, { color: 'red' })
+      // deletes committed E_blue and inserts closing C_blue after 'AAA' (no opener inserted).
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          const pt = prevDoc.get('t')
+          pt.insert(0, '012', { color: 'red' })
+          pt.insert(3, 'AAABBB', { color: 'blue' })
+          const nextDoc = new Y.Doc({ gc, isSuggestionDoc: true })
+          nextDoc.clientID = 2
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const r = Y.createDiffRenderer(prevDoc, nextDoc)
+          nextDoc.get('t').format(3, 3, { color: 'red' })
+          // Locate the deleted committed color='blue' marker ID
+          /** @type {Array<Y.ID>} */
+          const delIds = []
+          r.deletes.forEach((range, client) => {
+            delIds.push(Y.createID(client, range.clock))
+          })
+          assertInvariant(delIds.length > 0, `BUG-AUDIT-R6-RENDERER(PartB:${mode}:gc=${gc}): expected committed format delete`)
+          if (mode === 'accept') {
+            r.acceptChanges(delIds[0])
+            const expected = [
+              { type: 'insert', insert: '012AAA', format: { color: 'red' } },
+              { type: 'insert', insert: 'BBB', format: { color: 'blue' } }
+            ]
+            assertInvariant(
+              r.inserts.isEmpty() && r.deletes.isEmpty() &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expected).equal &&
+              deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expected).equal,
+              `BUG-AUDIT-R6-RENDERER(PartB:accept:gc=${gc}): mid-doc format delete diverged!`
+            )
+          } else {
+            r.rejectChanges(delIds[0])
+            const expected = [
+              { type: 'insert', insert: '012', format: { color: 'red' } },
+              { type: 'insert', insert: 'AAABBB', format: { color: 'blue' } }
+            ]
+            assertInvariant(
+              r.inserts.isEmpty() && r.deletes.isEmpty() &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expected).equal &&
+              deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expected).equal,
+              `BUG-AUDIT-R6-RENDERER(PartB:reject:gc=${gc}): mid-doc format reject diverged!`
+            )
+          }
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartB:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartB:${mode}:gc=${gc}:next` })
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part C (Audit R6 Finding 2 — deleted committed format reconciliation):
+      // Extend yellow leftward over 'AAA' -> inserts O1(yellow) and deletes committed E2(yellow) (no closer).
+      // Unrelated suggestion 'ZZZ' inside 'BBBCCC' must NOT be swallowed by acceptChanges(O1) or rejectChanges(O1).
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          const pt = prevDoc.get('t')
+          pt.insert(0, 'AAA')
+          pt.insert(3, 'BBBCCC', { color: 'yellow' })
+          const nextDoc = new Y.Doc({ gc, isSuggestionDoc: true })
+          nextDoc.clientID = 2
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const r = Y.createDiffRenderer(prevDoc, nextDoc)
+          nextDoc.get('t').format(0, 3, { color: 'yellow' }) // O1: (2,0) yellow, deletes E2
+          nextDoc.get('t').insert(6, 'ZZZ', { color: 'yellow' }) // unrelated suggestion (2,1..3)
+
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(2, 0))
+            assertInvariant(
+              r.deletes.isEmpty() &&
+              prevDoc.get('t').toString() === 'AAABBBCCC' &&
+              nextDoc.get('t').toString() === 'AAABBBZZZCCC' &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, [{ type: 'insert', insert: 'AAABBBCCC', format: { color: 'yellow' } }]).equal,
+              `BUG-AUDIT-R6-RENDERER(PartC:accept:gc=${gc}): swallowed unrelated ZZZ or leaked delete! prev=${prevDoc.get('t').toString()}, next=${nextDoc.get('t').toString()}, delEmpty=${r.deletes.isEmpty()}`
+            )
+          } else {
+            r.rejectChanges(Y.createID(2, 0))
+            const expectedPrev = [
+              { type: 'insert', insert: 'AAA' },
+              { type: 'insert', insert: 'BBBCCC', format: { color: 'yellow' } }
+            ]
+            const expectedNext = [
+              { type: 'insert', insert: 'AAA' },
+              { type: 'insert', insert: 'BBBZZZCCC', format: { color: 'yellow' } }
+            ]
+            assertInvariant(
+              r.deletes.isEmpty() &&
+              prevDoc.get('t').toString() === 'AAABBBCCC' &&
+              nextDoc.get('t').toString() === 'AAABBBZZZCCC' &&
+              deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expectedPrev).equal &&
+              deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expectedNext).equal,
+              `BUG-AUDIT-R6-RENDERER(PartC:reject:gc=${gc}): destroyed unrelated ZZZ or leaked delete! delEmpty=${r.deletes.isEmpty()}, prev=${JSON.stringify(prevDoc.get('t').toDelta().toJSON().children)}, next=${JSON.stringify(nextDoc.get('t').toDelta().toJSON().children)}`
+            )
+          }
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartC:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartC:${mode}:gc=${gc}:next` })
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part D (Audit R6 Finding 2 — unattributed live non-null ContentFormat reconciliation):
+      // "AAA" [E3: color='green'] "BBBCCC" -> format(0, 3, { color: 'yellow' }) stops at E3(green) without emitting null.
+      // Unrelated 'ZZZ' inside green 'BBBCCC' must NOT be swallowed by acceptChanges(O1) or rejectChanges(O1).
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prevDoc = new Y.Doc({ gc })
+          prevDoc.clientID = 1
+          const pt = prevDoc.get('t')
+          pt.insert(0, 'AAA')
+          pt.insert(3, 'BBBCCC', { color: 'green' })
+          const nextDoc = new Y.Doc({ gc, isSuggestionDoc: true })
+          nextDoc.clientID = 2
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const r = Y.createDiffRenderer(prevDoc, nextDoc)
+          nextDoc.get('t').format(0, 3, { color: 'yellow' }) // O1: (2,0) yellow, reconciled by unattributed E3(green)
+          nextDoc.get('t').insert(6, 'ZZZ', { color: 'green' }) // unrelated suggestion
+
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(2, 0))
+            assertInvariant(
+              prevDoc.get('t').toString() === 'AAABBBCCC' &&
+              nextDoc.get('t').toString() === 'AAABBBZZZCCC',
+              `BUG-AUDIT-R6-RENDERER(PartD:accept:gc=${gc}): unattributed non-null format failed to close! prev=${prevDoc.get('t').toString()}`
+            )
+          } else {
+            r.rejectChanges(Y.createID(2, 0))
+            assertInvariant(
+              prevDoc.get('t').toString() === 'AAABBBCCC' &&
+              nextDoc.get('t').toString() === 'AAABBBZZZCCC',
+              `BUG-AUDIT-R6-RENDERER(PartD:reject:gc=${gc}): unattributed non-null format failed to close! next=${nextDoc.get('t').toString()}`
+            )
+          }
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartD:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartD:${mode}:gc=${gc}:next` })
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part E (Audit R6b Finding 1): Multi-hop `.redone` chain (format -> userUm.undo -> userUm.redo -> rejectChanges)
+      // must follow the full `.redone` chain so committed E2(1,3) is shipped in Pass 2 deletes alongside E2_hop2.
+      for (const gc of [false, true]) {
+        const prevDoc = new Y.Doc({ gc })
+        prevDoc.clientID = 1
+        const pt = prevDoc.get('t')
+        pt.insert(0, 'AAA')
+        pt.insert(3, 'BBBCCC', { color: 'yellow' })
+        const nextDoc = new Y.Doc({ gc, isSuggestionDoc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const r = Y.createDiffRenderer(prevDoc, nextDoc)
+        const nt = nextDoc.get('t')
+        const userUm = new Y.UndoManager(nt, { captureTimeout: 0 })
+        try {
+          nt.format(0, 3, { color: 'yellow' }) // O1(2,0), deletes E2(1,3)
+          userUm.undo() // E2(1,3) -> E2_hop1(2,1), deletes O1(2,0)
+          userUm.redo() // O1(2,0) -> O1_hop1(2,2), deletes E2_hop1(2,1)
+          r.rejectChanges(Y.createID(2, 2))
+          const expected = [
+            { type: 'insert', insert: 'AAA' },
+            { type: 'insert', insert: 'BBBCCC', format: { color: 'yellow' } }
+          ]
+          assertInvariant(
+            r.inserts.isEmpty() && r.deletes.isEmpty() &&
+            deepEqualValues(prevDoc.get('t').toDelta().toJSON().children, expected).equal &&
+            deepEqualValues(nextDoc.get('t').toDelta().toJSON().children, expected).equal,
+            `BUG-AUDIT-R6-RENDERER(PartE:multi-hop:gc=${gc}): multi-hop redone leaked E2! insEmpty=${r.inserts.isEmpty()}, delEmpty=${r.deletes.isEmpty()}`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartE:gc=${gc}:prev` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-AUDIT-R6-RENDERER:PartE:gc=${gc}:next` })
+        } finally {
+          userUm.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+    }
   }
 ]
 
