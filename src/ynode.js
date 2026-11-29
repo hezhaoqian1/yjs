@@ -17,6 +17,7 @@ import {
   ContentAny,
   ContentBinary,
   ContentDeleted,
+  createContentDeleted,
   ContentEmbed,
   ContentFormat,
   createContentFormat,
@@ -3179,7 +3180,7 @@ export const readContentDeleted = decoder => {
   if (len <= 0) {
     throw error.unexpectedCase()
   }
-  return new ContentDeleted(len)
+  return createContentDeleted(len)
 }
 
 /**

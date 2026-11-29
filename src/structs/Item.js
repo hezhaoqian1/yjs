@@ -278,7 +278,9 @@ export class Item extends AbstractStruct {
       this._originClient = this._client
       this._originClock = this._clock - 1
       this.info |= binary.BIT8
-      this.content = this.content.splice(offset)
+      this.content = this.content.constructor === ContentDeleted
+        ? createContentDeleted(this.length - offset)
+        : this.content.splice(offset)
       this.length -= offset
     }
 
@@ -448,6 +450,7 @@ export class Item extends AbstractStruct {
    * @return {boolean}
    */
   mergeWith (right) {
+    const isDeletedContent = this.content.constructor === ContentDeleted
     if (
       this.constructor === right.constructor &&
       this.right === right &&
@@ -460,7 +463,7 @@ export class Item extends AbstractStruct {
       ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
       this.content.constructor === right.content.constructor &&
-      this.content.mergeWith(right.content)
+      (isDeletedContent || this.content.mergeWith(right.content))
     ) {
       const searchMarker = /** @type {YNode} */ (this.parent)._searchMarker
       if (searchMarker && right.marker) {
@@ -491,6 +494,9 @@ export class Item extends AbstractStruct {
         this.right.left = this
       }
       this.length += right.length
+      if (isDeletedContent) {
+        this.content = createContentDeleted(this.length)
+      }
       return true
     }
     return false
@@ -543,7 +549,7 @@ export class Item extends AbstractStruct {
     if (parentGCd && (this.info & binary.BIT5) === 0) {
       replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
-      this.content = new ContentDeleted(this.length)
+      this.content = createContentDeleted(this.length)
     }
   }
 
@@ -557,6 +563,14 @@ export class Item extends AbstractStruct {
     // create rightItem
     const client = this._client
     const clock = this._clock
+    /** @type {AbstractContent} */
+    let rightContent
+    if (this.content.constructor === ContentDeleted) {
+      rightContent = createContentDeleted(this.length - diff)
+      this.content = createContentDeleted(diff)
+    } else {
+      rightContent = this.content.splice(diff)
+    }
     const rightItem = createItemRaw(
       client,
       clock + diff,
@@ -570,7 +584,7 @@ export class Item extends AbstractStruct {
       (this.info & binary.BIT7) !== 0,
       this.parent,
       this.parentSub,
-      this.content.splice(diff)
+      rightContent
     )
     if (this.deleted) {
       rightItem.markDeleted()
@@ -1056,6 +1070,9 @@ export class ContentDeleted {
    * @return {ContentDeleted}
    */
   splice (offset) {
+    if (_contentDeletedCache[this.len] === this) {
+      throw error.create('Cannot mutate cached ContentDeleted instance; call copy() first')
+    }
     const right = new ContentDeleted(this.len - offset)
     this.len = offset
     return right
@@ -1066,6 +1083,9 @@ export class ContentDeleted {
    * @return {boolean}
    */
   mergeWith (right) {
+    if (_contentDeletedCache[this.len] === this) {
+      throw error.create('Cannot mutate cached ContentDeleted instance; call copy() first')
+    }
     this.len += right.len
     return true
   }
@@ -1102,6 +1122,41 @@ export class ContentDeleted {
   getRef () {
     return 1
   }
+}
+
+const maxContentDeletedCacheLen = 64
+
+/**
+ * Lazily populated pool of frozen flyweight `ContentDeleted` instances for lengths `1..64`.
+ *
+ * @type {Array<ContentDeleted | undefined>}
+ */
+const _contentDeletedCache = new Array(maxContentDeletedCacheLen + 1)
+
+/**
+ * Return an immutable flyweight `ContentDeleted` for small integer lengths (`1..64`), or a fresh
+ * `ContentDeleted` instance for larger lengths. Internal callers replace `item.content` rather
+ * than mutating `.len` in place; `ContentDeleted#copy` always returns a fresh mutable instance.
+ *
+ * @param {number} len
+ * @return {ContentDeleted}
+ *
+ * @private
+ * @function
+ */
+export const createContentDeleted = len => {
+  if (len >= 1 && len <= maxContentDeletedCacheLen && (len | 0) === len) {
+    let cached = _contentDeletedCache[len]
+    if (cached === undefined) {
+      cached = new ContentDeleted(len)
+      if (isDevMode) {
+        Object.freeze(cached)
+      }
+      _contentDeletedCache[len] = cached
+    }
+    return cached
+  }
+  return new ContentDeleted(len)
 }
 
 /**
@@ -1811,7 +1866,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
           if (item.marker) {
             clearParentSearchMarkers(type)
           }
-          item.content = new ContentDeleted(item.length)
+          item.content = createContentDeleted(item.length)
         }
       }
       itemProtected = true
@@ -2035,7 +2090,7 @@ export class ContentType {
  * mutable `HeapNumber` allocations when `uint53` client IDs or high clocks occur).
  */
 const _warmItemMap = () => {
-  const dummyContent = new ContentDeleted(1)
+  const dummyContent = createContentDeleted(1)
   /** @type {any} */
   const tag = null
   /** @type {Item | null} */

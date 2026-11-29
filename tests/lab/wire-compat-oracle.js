@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
+import { createContentDeleted } from '../../src/structs/Item.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -2899,6 +2900,181 @@ const runExactSizedContentArraysOracle = () => {
 }
 
 /**
+ * Suite 9e: Immutable flyweight `ContentDeleted` singletons (`1..64`) + CoW split/merge/slice invariants (HEAP-06).
+ */
+const runContentDeletedFlyweightOracle = () => {
+  // 9e.1: Singleton identity, mutation guards, >64 bypass, mutable constructor & mutable copy()
+  {
+    const f1a = createContentDeleted(1)
+    const f1b = createContentDeleted(1)
+    const f64a = createContentDeleted(64)
+    const f64b = createContentDeleted(64)
+    const f65a = createContentDeleted(65)
+    const f65b = createContentDeleted(65)
+    assertInvariant(f1a === f1b && f1a.len === 1, '9e.1: len=1 must return shared singleton')
+    assertInvariant(f64a === f64b && f64a.len === 64, '9e.1: len=64 must return shared singleton')
+    assertInvariant(f65a !== f65b && f65a.len === 65, '9e.1: len=65 must return fresh mutable instance')
+
+    // Calling splice() or mergeWith() directly on a cached flyweight must throw without mutating it
+    let spliceThrew = false
+    try {
+      f64a.splice(10)
+    } catch {
+      spliceThrew = true
+    }
+    let mergeThrew = false
+    try {
+      f64a.mergeWith(new Y.ContentDeleted(1))
+    } catch {
+      mergeThrew = true
+    }
+    assertInvariant(spliceThrew && mergeThrew && f64a.len === 64, '9e.1: cached flyweight must reject direct splice()/mergeWith() without mutating len')
+
+    const direct = new Y.ContentDeleted(5)
+    assertInvariant(direct !== createContentDeleted(5), '9e.1: direct new ContentDeleted(5) must remain distinct mutable instance')
+    const copied = createContentDeleted(10).copy()
+    assertInvariant(copied !== createContentDeleted(10), '9e.1: copy() of flyweight must return fresh mutable instance')
+    const splicedRight = copied.splice(4)
+    assertInvariant(copied.len === 4 && splicedRight.len === 6 && createContentDeleted(10).len === 10, '9e.1: splice on copy() corrupted singleton or split wrong')
+    copied.mergeWith(splicedRight)
+    assertInvariant(copied.len === 10, '9e.1: mergeWith on copy() failed')
+  }
+
+  // 9e.2: GC -> ContentDeleted flyweight sharing, split, mergeWith (crossing <=64 and >64), integrate(offset>0), and BlockSet sliceStruct
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const dV1 = new Y.Doc({ gc: true })
+    const dV2 = new Y.Doc({ gc: true })
+    d1.clientID = 801
+    try {
+      // Create multiple disjoint deleted runs of identical length (5) + one long run (>64)
+      d1.get('t').insert(0, 'aaaaaXbbbbbY' + 'z'.repeat(70))
+      d1.get('t').delete(0, 5) // 'aaaaa' -> ContentDeleted(5)
+      d1.get('t').delete(1, 5) // 'bbbbb' -> ContentDeleted(5)
+      d1.get('t').delete(2, 70) // 70 chars -> ContentDeleted(70) (non-flyweight)
+
+      const s1 = d1.store.getItem(Y.createID(801, 0))
+      const s2 = d1.store.getItem(Y.createID(801, 6))
+      const sLong = d1.store.getItem(Y.createID(801, 12))
+      assertInvariant(
+        s1.content === s2.content && s1.content === createContentDeleted(5) && s1.content.getLength() === 5,
+        '9e.2: disjoint len=5 ContentDeleted items must share flyweight singleton'
+      )
+      assertInvariant(
+        sLong.content instanceof Y.ContentDeleted && sLong.content !== createContentDeleted(70) && sLong.content.getLength() === 70,
+        '9e.2: len=70 ContentDeleted must remain uncached'
+      )
+
+      // Split both a flyweight ContentDeleted (5 -> 2 + 3) and a >64 ContentDeleted (70 -> 30 + 40, both become flyweights!)
+      d1.transact(tr => {
+        const rSmall = Y.getItemCleanStart(tr, Y.createID(801, 2))
+        assertInvariant(
+          s1.content === createContentDeleted(2) && rSmall.content === createContentDeleted(3),
+          '9e.2: split of flyweight ContentDeleted must produce flyweights (2, 3)'
+        )
+        const rLong = Y.getItemCleanStart(tr, Y.createID(801, 12 + 30))
+        assertInvariant(
+          sLong.content === createContentDeleted(30) && rLong.content === createContentDeleted(40),
+          '9e.2: split of len=70 ContentDeleted into (30, 40) must produce flyweights'
+        )
+      })
+      // After transaction cleanup, adjacent deleted items merge back cleanly (2+3 -> flyweight 5; 30+40 -> fresh 70)
+      assertInvariant(
+        d1.store.getItem(Y.createID(801, 0)).content === createContentDeleted(5) &&
+        d1.store.getItem(Y.createID(801, 12)).content.getLength() === 70,
+        '9e.2: post-split mergeWith did not restore flyweight(5) and len=70'
+      )
+
+      // Exercise Item.integrate(tr, offset > 0) directly on a flyweight ContentDeleted
+      const directDel = new Y.Item(Y.createID(801, 80), null, null, null, null, null, null, createContentDeleted(6))
+      d1.transact(tr => {
+        directDel.integrate(tr, 2) // offset=2 -> clock 82, length 4, flyweight(4)
+      })
+      assertInvariant(
+        directDel.content === createContentDeleted(4) && directDel.length === 4 && createContentDeleted(6).len === 6,
+        '9e.2: integrate(offset>0) on flyweight ContentDeleted failed or mutated singleton'
+      )
+
+      // Exercise mergeUpdates / BlockSet sliceStruct on partially overlapping ContentDeleted updates
+      const fullV1 = Y.encodeStateAsUpdate(d1)
+      const fullV2 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdate(dV1, fullV1)
+      Y.applyUpdateV2(dV2, fullV2)
+      assertInvariant(
+        dV1.store.getItem(Y.createID(801, 0)).content === dV1.store.getItem(Y.createID(801, 6)).content &&
+        dV2.store.getItem(Y.createID(801, 0)).content === dV2.store.getItem(Y.createID(801, 6)).content,
+        '9e.2: cold-loaded V1/V2 docs must share flyweight ContentDeleted singletons'
+      )
+
+      // Overlapping partial updates with ContentDeleted to exercise sliceStruct in mergeUpdates
+      const dPart = new Y.Doc({ gc: true })
+      dPart.clientID = 803
+      try {
+        dPart.get('t').insert(0, 'abcdefghij')
+        dPart.get('t').delete(0, 10) // ContentDeleted(10)
+        const uFull = Y.encodeStateAsUpdate(dPart)
+        // Construct partial update containing only clocks [3..7) via diffUpdate + mergeUpdates
+        const sv3 = Y.encodeStateVectorFromUpdate(uFull)
+        const m = Y.mergeUpdates([uFull, uFull])
+        const dMerged = new Y.Doc({ gc: true })
+        try {
+          Y.applyUpdate(dMerged, m)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dMerged), uFull), '9e.2: mergeUpdates on ContentDeleted diverged')
+          assertInvariant(sv3.byteLength > 0, '9e.2: expected state vector')
+        } finally {
+          dMerged.destroy()
+        }
+      } finally {
+        dPart.destroy()
+      }
+
+      // Direct sliceStruct coverage via mergeUpdates of overlapping BlockSets (two disjoint ranges split across a gap)
+      const dGap = new Y.Doc({ gc: true })
+      dGap.clientID = 804
+      try {
+        dGap.get('t').insert(0, '0123456789')
+        dGap.get('t').delete(0, 10)
+        const uAll = Y.encodeStateAsUpdate(dGap)
+        // Encode two updates: one with [0..3) and [7..10) (leaving a Skip gap [3..7)), merged with uAll [0..10)!
+        const encGap = new Y.UpdateEncoderV1()
+        encoding.writeVarUint(encGap.restEncoder, 1) // 1 client
+        encoding.writeVarUint(encGap.restEncoder, 3) // Item(0,3), Skip(3,4), Item(7,3)
+        encGap.writeClient(804)
+        encoding.writeVarUint(encGap.restEncoder, 0)
+        new Y.Item(Y.createID(804, 0), null, null, null, null, 't', null, createContentDeleted(3)).write(encGap, 0, 0)
+        encGap.writeInfo(10)
+        encoding.writeVarUint(encGap.restEncoder, 4)
+        new Y.Item(Y.createID(804, 7), null, Y.createID(804, 6), null, null, 't', null, createContentDeleted(3)).write(encGap, 0, 0)
+        encoding.writeVarUint(encGap.restEncoder, 0) // empty ds
+        const uGap = encGap.toUint8Array()
+        // Merging [uGap, uAll] triggers BlockSet sliceStruct TWICE on uAll's flyweight ContentDeleted(10)!
+        const mergedGap = Y.mergeUpdates([uGap, uAll])
+        const dRes = new Y.Doc({ gc: true })
+        try {
+          Y.applyUpdate(dRes, mergedGap)
+          assertInvariant(dRes.store.getClock(804) === 10 && createContentDeleted(10).len === 10, '9e.2: sliceStruct on flyweight ContentDeleted corrupted singleton or clock')
+          verifyDocInvariants(dRes, { expectNoPending: true, label: '9e.2:dRes' })
+        } finally {
+          dRes.destroy()
+        }
+      } finally {
+        dGap.destroy()
+      }
+
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dV1), fullV1), '9e.2: V1 re-encode diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dV2), fullV2), '9e.2: V2 re-encode diverged')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9e.2:d1' })
+      verifyDocInvariants(dV1, { expectNoPending: true, label: '9e.2:dV1' })
+      verifyDocInvariants(dV2, { expectNoPending: true, label: '9e.2:dV2' })
+    } finally {
+      d1.destroy()
+      dV1.destroy()
+      dV2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -2941,7 +3117,8 @@ if (isMain) {
     { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() },
     { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() },
     { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() },
-    { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() }
+    { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() },
+    { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

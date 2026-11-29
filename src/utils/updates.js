@@ -20,6 +20,7 @@ import {
   ContentAny,
   ContentBinary,
   ContentDeleted,
+  createContentDeleted,
   ContentDoc,
   ContentEmbed,
   ContentFormat,
@@ -491,6 +492,14 @@ export const sliceStruct = (left, diff) => {
     const leftItem = /** @type {Item} */ (left)
     const client = leftItem._client
     const clock = leftItem._clock
+    /** @type {import('../structs/Item.js').AbstractContent} */
+    let rightContent
+    if (leftItem.content.constructor === ContentDeleted) {
+      rightContent = createContentDeleted(leftItem.length - diff)
+      leftItem.content = createContentDeleted(diff)
+    } else {
+      rightContent = leftItem.content.splice(diff)
+    }
     return createItemRaw(
       client,
       clock + diff,
@@ -504,7 +513,7 @@ export const sliceStruct = (left, diff) => {
       (leftItem.info & binary.BIT7) !== 0,
       leftItem.parent,
       leftItem.parentSub,
-      leftItem.content.splice(diff)
+      rightContent
     )
   }
 }
