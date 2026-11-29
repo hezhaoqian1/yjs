@@ -14803,6 +14803,230 @@ export const REPRODUCERS = [
         dst.destroy()
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL',
+    targetPr: 'Audit R5 Finding 3 P0',
+    title: 'DiffRenderer collectSuggestedChanges breaks on attributed ContentFormat(null) openers, wedging pendingStructs on accept and diverging on reject',
+    run: () => {
+      // Part A: acceptChanges on plain 'XYZ' inside bold 'hello world!' must integrate cleanly
+      // without wedging prevDoc.store.pendingStructs and without swallowing unrelated later 'QQQ'
+      {
+        const prev = new Y.Doc()
+        prev.clientID = 1
+        prev.get('text').insert(0, 'hello world!', { bold: true })
+        const next = new Y.Doc({ isSuggestionDoc: true })
+        next.clientID = 2
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const r = Y.createDiffRenderer(prev, next)
+
+        next.get('text').insert(6, 'XYZ') // (2,0) bold:null, (2,1..3) 'XYZ', (2,4) bold:true
+        next.get('text').insert(15, 'QQQ', { bold: true }) // (2,5..7) unrelated suggestion
+        r.acceptChanges(Y.createID(2, 1))
+
+        assertInvariant(
+          prev.store.pendingStructs === null,
+          'BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartA): prevDoc.store.pendingStructs wedged after acceptChanges'
+        )
+        assertInvariant(
+          prev.get('text').toString() === 'hello XYZworld!',
+          `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartA): expected 'hello XYZworld!', got ${JSON.stringify(prev.get('text').toString())}`
+        )
+        const expectedPrev = [
+          { type: 'insert', insert: 'hello ', format: { bold: true } },
+          { type: 'insert', insert: 'XYZ' },
+          { type: 'insert', insert: 'world!', format: { bold: true } }
+        ]
+        assertInvariant(
+          deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal,
+          `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartA): prev delta mismatch: ${JSON.stringify(prev.get('text').toDelta().toJSON().children)}`
+        )
+        verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartA:prev' })
+        verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartA:next' })
+        prev.destroy()
+        next.destroy()
+      }
+
+      // Part B: rejectChanges on plain 'XYZ' inside bold 'hello world!' must restore full bold
+      // and keep unrelated later 'QQQ' intact without diverging prevDoc vs nextDoc
+      {
+        const prev = new Y.Doc()
+        prev.clientID = 1
+        prev.get('text').insert(0, 'hello world!', { bold: true })
+        const next = new Y.Doc({ isSuggestionDoc: true })
+        next.clientID = 2
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const r = Y.createDiffRenderer(prev, next)
+
+        next.get('text').insert(6, 'XYZ')
+        next.get('text').insert(15, 'QQQ', { bold: true })
+        r.rejectChanges(Y.createID(2, 1))
+
+        assertInvariant(
+          prev.store.pendingStructs === null && next.store.pendingStructs === null,
+          'BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartB): pendingStructs left non-null after rejectChanges'
+        )
+        const expectedPrev = [{ type: 'insert', insert: 'hello world!', format: { bold: true } }]
+        const expectedNext = [{ type: 'insert', insert: 'hello world!QQQ', format: { bold: true } }]
+        assertInvariant(
+          deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal &&
+          deepEqualValues(next.get('text').toDelta().toJSON().children, expectedNext).equal,
+          `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartB): diverged! prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}, next=${JSON.stringify(next.get('text').toDelta().toJSON().children)}`
+        )
+        verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartB:prev' })
+        verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartB:next' })
+        prev.destroy()
+        next.destroy()
+      }
+
+      // Part C: Suggested unformat (bold: null) inside bold text — both acceptChanges and rejectChanges across gc modes
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 1
+          prev.get('text').insert(0, 'hello world!', { bold: true })
+          const next = new Y.Doc({ gc, isSuggestionDoc: true })
+          next.clientID = 2
+          Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+          const r = Y.createDiffRenderer(prev, next)
+
+          next.get('text').format(6, 5, { bold: null }) // (2,0) bold:null, (2,1) bold:true
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(2, 0))
+          } else {
+            r.rejectChanges(Y.createID(2, 0))
+          }
+          assertInvariant(
+            prev.store.pendingStructs === null &&
+            deepEqualValues(prev.get('text').toDelta().toJSON().children, next.get('text').toDelta().toJSON().children).equal,
+            `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartC:${mode}:gc=${gc}): prev/next diverged! prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}, next=${JSON.stringify(next.get('text').toDelta().toJSON().children)}`
+          )
+          verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartC:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartC:${mode}:gc=${gc}:next` })
+          prev.destroy()
+          next.destroy()
+        }
+      }
+
+      // Part D: Adjacent bold + italic suggestions on plain text — rejecting italic must NOT
+      // delete bold's closing ContentFormat(bold: null) marker and leak bold onto ' world'
+      {
+        const prev = new Y.Doc()
+        prev.clientID = 1
+        prev.get('text').insert(0, 'hello world')
+        const next = new Y.Doc({ isSuggestionDoc: true })
+        next.clientID = 2
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+        const r = Y.createDiffRenderer(prev, next)
+
+        next.get('text').format(0, 5, { bold: true }) // (2,0) bold:true, (2,1) bold:null
+        next.get('text').format(5, 5, { italic: true }) // (2,2) italic:true, (2,3) italic:null
+        r.rejectChanges(Y.createID(2, 2))
+
+        const expectedNext = [
+          { type: 'insert', insert: 'hello', format: { bold: true } },
+          { type: 'insert', insert: ' world' }
+        ]
+        assertInvariant(
+          deepEqualValues(next.get('text').toDelta().toJSON().children, expectedNext).equal,
+          `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartD): rejecting italic leaked bold! next=${JSON.stringify(next.get('text').toDelta().toJSON().children)}`
+        )
+        verifyDocInvariants(prev, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartD:prev' })
+        verifyDocInvariants(next, { expectNoPending: true, label: 'BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartD:next' })
+        prev.destroy()
+        next.destroy()
+      }
+
+      // Part E (DiffReviewer blocking finding under gc:true): Deleting committed (1,0) bold:true
+      // downgrades it to ContentDeleted in nextDoc while prevDocStore still holds live ContentFormat.
+      // Baseline lookup must resolve deleted ContentDeleted against _prevDocStore across gc modes.
+      for (const gc of [false, true]) {
+        for (const mode of ['accept', 'reject']) {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 1
+          prev.get('text').insert(0, 'hello world!', { bold: true }) // (1,0) bold:true
+          const next = new Y.Doc({ gc, isSuggestionDoc: true })
+          next.clientID = 2
+          Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+          const r = Y.createDiffRenderer(prev, next)
+
+          next.get('text').format(0, 2, { bold: null }) // deletes (1,0) -> ContentDeleted under gc:true; inserts (2,0) bold:true
+          next.get('text').insert(6, 'XYZ') // (2,1) bold:null, (2,2..4) 'XYZ', (2,5) bold:true
+          next.get('text').insert(15, 'QQQ', { bold: true }) // (2,6..8) unrelated suggestion
+
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(2, 2))
+            const expectedPrev = [
+              { type: 'insert', insert: 'hello ', format: { bold: true } },
+              { type: 'insert', insert: 'XYZ' },
+              { type: 'insert', insert: 'world!', format: { bold: true } }
+            ]
+            assertInvariant(
+              prev.store.pendingStructs === null &&
+              deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal,
+              `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartE:accept:gc=${gc}): failed! pending=${String(prev.store.pendingStructs !== null)}, prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}`
+            )
+          } else {
+            r.rejectChanges(Y.createID(2, 2))
+            const expectedPrev = [{ type: 'insert', insert: 'hello world!', format: { bold: true } }]
+            const expectedNext = [
+              { type: 'insert', insert: 'he' },
+              { type: 'insert', insert: 'llo world!QQQ', format: { bold: true } }
+            ]
+            assertInvariant(
+              prev.store.pendingStructs === null &&
+              deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal &&
+              deepEqualValues(next.get('text').toDelta().toJSON().children, expectedNext).equal,
+              `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartE:reject:gc=${gc}): failed! prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}, next=${JSON.stringify(next.get('text').toDelta().toJSON().children)}`
+            )
+          }
+          verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartE:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartE:${mode}:gc=${gc}:next` })
+          prev.destroy()
+          next.destroy()
+        }
+
+        // Also test unformatting from index 0 (deleting committed (1,0) directly) + unrelated 'QQQ'
+        for (const mode of ['accept', 'reject']) {
+          const prev = new Y.Doc({ gc })
+          prev.clientID = 1
+          prev.get('text').insert(0, 'hello world!', { bold: true })
+          const next = new Y.Doc({ gc, isSuggestionDoc: true })
+          next.clientID = 2
+          Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+          const r = Y.createDiffRenderer(prev, next)
+
+          next.get('text').format(0, 5, { bold: null }) // deletes (1,0) -> ContentDeleted under gc:true; inserts (2,0) bold:true
+          next.get('text').insert(12, 'QQQ', { bold: true }) // (2,1..3) unrelated suggestion
+          if (mode === 'accept') {
+            r.acceptChanges(Y.createID(1, 0), Y.createID(2, 0))
+            const expectedPrev = [
+              { type: 'insert', insert: 'hello' },
+              { type: 'insert', insert: ' world!', format: { bold: true } }
+            ]
+            assertInvariant(
+              prev.store.pendingStructs === null &&
+              deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal,
+              `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartE2:accept:gc=${gc}): failed! prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}`
+            )
+          } else {
+            r.rejectChanges(Y.createID(1, 0), Y.createID(2, 0))
+            const expectedPrev = [{ type: 'insert', insert: 'hello world!', format: { bold: true } }]
+            const expectedNext = [{ type: 'insert', insert: 'hello world!QQQ', format: { bold: true } }]
+            assertInvariant(
+              prev.store.pendingStructs === null &&
+              deepEqualValues(prev.get('text').toDelta().toJSON().children, expectedPrev).equal &&
+              deepEqualValues(next.get('text').toDelta().toJSON().children, expectedNext).equal,
+              `BUG-AUDIT-R5-RENDERER-FORMAT-NULL(PartE2:reject:gc=${gc}): failed! prev=${JSON.stringify(prev.get('text').toDelta().toJSON().children)}, next=${JSON.stringify(next.get('text').toDelta().toJSON().children)}`
+            )
+          }
+          verifyDocInvariants(prev, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartE2:${mode}:gc=${gc}:prev` })
+          verifyDocInvariants(next, { expectNoPending: true, label: `BUG-AUDIT-R5-RENDERER-FORMAT-NULL:PartE2:${mode}:gc=${gc}:next` })
+          prev.destroy()
+          next.destroy()
+        }
+      }
+    }
   }
 ]
 
