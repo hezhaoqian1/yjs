@@ -3355,6 +3355,131 @@ const runIntegrateConflictAndDfsOracle = () => {
 }
 
 /**
+ * Suite 9h (HEAP-09): `UpdateDecoder` ASCII VarString fast path & exact-sized `_readSafeAny`
+ * nested array invariants across boundary lengths (0, 1..4, 5..64, 65+), UTF-8 multi-byte / emoji /
+ * BOM / NUL characters, `__proto__` safety, truncated buffers, and V1/V2 wire parity.
+ */
+const runUpdateDecoderFastStringAndAnyOracle = () => {
+  // 9h.1 ASCII lengths 0..70, NUL bytes, multi-byte UTF-8 (CJK, emoji surrogate pairs, 2/3/4-byte),
+  // UTF-8 BOM, nested objects & nested arrays of lengths 0, 1, 2, 3, 256, 300, and __proto__ key
+  const src = new Y.Doc({ gc: false })
+  const dstV1 = new Y.Doc({ gc: false })
+  const dstV2 = new Y.Doc({ gc: false })
+  src.clientID = 98
+  try {
+    const t = src.get('t')
+    const samples = [
+      '',
+      'a',
+      'ab',
+      'abc',
+      'abcd',
+      'abcde',
+      'x'.repeat(12),
+      'y'.repeat(13),
+      'z'.repeat(64),
+      'w'.repeat(65),
+      'a\u0000b\u007fc', // control + NUL + DEL ASCII
+      'é', // 2-byte UTF-8 (len=2 bytes)
+      '中', // 3-byte UTF-8 (len=3 bytes)
+      '🚀', // 4-byte UTF-8 surrogate pair (len=4 bytes)
+      'ab中cd', // mixed ASCII + CJK (len <= 64)
+      'prefix_' + '🎉'.repeat(20) + '_suffix', // > 64 bytes UTF-8
+      '\uFEFFbom' // UTF-8 BOM (0xEF 0xBB 0xBF)
+    ]
+    for (let i = 0; i < samples.length; i++) {
+      if (samples[i].length > 0) {
+        t.insert(t.length, samples[i])
+      }
+    }
+    const arr = src.get('arr')
+    const protoObj = Object.defineProperty({ id: 'p-1' }, '__proto__', { value: { safe: true }, enumerable: true, writable: true, configurable: true })
+    arr.push([
+      {
+        emptyStr: '',
+        s1: 'x',
+        s2: 'xy',
+        s3: 'xyz',
+        s4: 'wxyz',
+        s64: 'k'.repeat(64),
+        s65: 'm'.repeat(65),
+        utf8: '你好🚀世界',
+        nul: 'a\u0000b',
+        a0: [],
+        a1: [42],
+        a2: ['a', 'b'],
+        a3: [1, 2, 3],
+        a256: Array.from({ length: 256 }, (_, i) => i),
+        a300: Array.from({ length: 300 }, (_, i) => i)
+      },
+      protoObj
+    ])
+    // Map attributes with short, long, and UTF-8 keys (tests V1 readKey)
+    const m = src.get('m')
+    m.setAttr('a', 1)
+    m.setAttr('abcd', 2)
+    m.setAttr('k'.repeat(64), 3)
+    m.setAttr('k'.repeat(65), 4)
+    m.setAttr('键🔑', '值🎉')
+
+    const v1 = Y.encodeStateAsUpdate(src)
+    const v2 = Y.encodeStateAsUpdateV2(src)
+    Y.applyUpdate(dstV1, v1)
+    Y.applyUpdateV2(dstV2, v2)
+
+    assertInvariant(
+      dstV1.get('t').toString() === src.get('t').toString() && dstV2.get('t').toString() === src.get('t').toString(),
+      '9h.1: decoded text mismatch across ASCII/UTF-8/BOM/NUL samples'
+    )
+    const cmpArrV1 = deepEqualValues(dstV1.get('arr').toArray(), src.get('arr').toArray(), '9h.1.arrV1')
+    const cmpArrV2 = deepEqualValues(dstV2.get('arr').toArray(), src.get('arr').toArray(), '9h.1.arrV2')
+    assertInvariant(cmpArrV1.equal, `9h.1: V1 nested any/array mismatch (${cmpArrV1.reason})`)
+    assertInvariant(cmpArrV2.equal, `9h.1: V2 nested any/array mismatch (${cmpArrV2.reason})`)
+    const cmpMapV1 = deepEqualValues(dstV1.get('m').getAttrs(), src.get('m').getAttrs(), '9h.1.mapV1')
+    const cmpMapV2 = deepEqualValues(dstV2.get('m').getAttrs(), src.get('m').getAttrs(), '9h.1.mapV2')
+    assertInvariant(cmpMapV1.equal, `9h.1: V1 map keys mismatch (${cmpMapV1.reason})`)
+    assertInvariant(cmpMapV2.equal, `9h.1: V2 map keys mismatch (${cmpMapV2.reason})`)
+    // Verify __proto__ stayed an own property and never polluted Object.prototype
+    const decodedProto = dstV1.get('arr').get(1)
+    assertInvariant(
+      Object.prototype.hasOwnProperty.call(decodedProto, '__proto__') && /** @type {any} */ ({}).safe === undefined,
+      '9h.1: __proto__ own-property safety violated'
+    )
+    assertInvariant(
+      equalBytes(Y.encodeStateAsUpdate(dstV1), v1) && equalBytes(Y.encodeStateAsUpdate(dstV2), v1),
+      '9h.1: V1/V2 wire bytes diverged after fast VarString decode'
+    )
+    verifyDocInvariants(dstV1, { expectNoPending: true, label: '9h.1:v1' })
+    verifyDocInvariants(dstV2, { expectNoPending: true, label: '9h.1:v2' })
+  } finally {
+    src.destroy()
+    dstV1.destroy()
+    dstV2.destroy()
+  }
+
+  // 9h.2 Truncated VarString and truncated nested array must still throw cleanly (EOF / OOM guard)
+  {
+    const truncStr = new Uint8Array([119, 10, 97, 98]) // tag 119 (string), claimed len=10, only 2 bytes
+    let threwStr = false
+    try {
+      new Y.UpdateDecoderV1(decoding.createDecoder(truncStr)).readAny()
+    } catch (_e) {
+      threwStr = true
+    }
+    assertInvariant(threwStr, '9h.2: truncated VarString should throw')
+
+    const truncArr = new Uint8Array([117, 10, 120, 120]) // tag 117 (array), claimed len=10, only 2 bytes
+    let threwArr = false
+    try {
+      new Y.UpdateDecoderV1(decoding.createDecoder(truncArr)).readAny()
+    } catch (_e) {
+      threwArr = true
+    }
+    assertInvariant(threwArr, '9h.2: truncated nested array should throw')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -3400,7 +3525,8 @@ if (isMain) {
     { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() },
     { name: 'contentDeleted-flyweight-invariants', fn: () => runContentDeletedFlyweightOracle() },
     { name: 'cleanupYTextFormatting-invariants', fn: () => runCleanupYTextFormattingOracle() },
-    { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() }
+    { name: 'integrate-conflict-and-dfs-invariants', fn: () => runIntegrateConflictAndDfsOracle() },
+    { name: 'updateDecoder-fastString-and-any-invariants', fn: () => runUpdateDecoderFastStringAndAnyOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

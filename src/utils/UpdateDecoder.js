@@ -165,6 +165,79 @@ const copyFlatStringSlice = (str, spos, len) => {
 }
 
 /**
+ * Read a length-prefixed UTF-8 string with a zero-allocation ASCII fast path for short strings
+ * (`<= 64` bytes), avoiding `Uint8Array.subarray` allocation and C++ `TextDecoder` boundary
+ * overhead while falling back to `decoding.readVarString` for non-ASCII or longer strings.
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {string}
+ */
+const readFastVarString = decoder => {
+  const startPos = decoder.pos
+  const len = decoding.readVarUint(decoder)
+  if (len === 0) {
+    return ''
+  }
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (len > arr.length - pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (len <= 4) {
+    if (len === 1) {
+      const b0 = arr[pos]
+      if (b0 < 0x80) {
+        decoder.pos = pos + 1
+        return String.fromCharCode(b0)
+      }
+    } else if (len === 2) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      if ((b0 | b1) < 0x80) {
+        decoder.pos = pos + 2
+        return String.fromCharCode(b0, b1)
+      }
+    } else if (len === 3) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      const b2 = arr[pos + 2]
+      if ((b0 | b1 | b2) < 0x80) {
+        decoder.pos = pos + 3
+        return String.fromCharCode(b0, b1, b2)
+      }
+    } else {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      const b2 = arr[pos + 2]
+      const b3 = arr[pos + 3]
+      if ((b0 | b1 | b2 | b3) < 0x80) {
+        decoder.pos = pos + 4
+        return String.fromCharCode(b0, b1, b2, b3)
+      }
+    }
+  } else if (len <= 64) {
+    let buf = _charCodePool[len]
+    if (buf === undefined) {
+      buf = []
+      for (let i = 0; i < len; i++) buf.push(0)
+      _charCodePool[len] = buf
+    }
+    let mask = 0
+    for (let i = 0; i < len; i++) {
+      const b = arr[pos + i]
+      buf[i] = b
+      mask |= b
+    }
+    if (mask < 0x80) {
+      decoder.pos = pos + len
+      return String.fromCharCode.apply(null, buf)
+    }
+  }
+  decoder.pos = startPos
+  return decoding.readVarString(decoder)
+}
+
+/**
  * Guarded replacement for `lib0/decoding.readAny` with EOF checks, tag validation,
  * container-length bounds checks, and nesting depth limits.
  *
@@ -199,7 +272,7 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
     case 120:
       return true
     case 119:
-      return decoding.readVarString(decoder)
+      return readFastVarString(decoder)
     case 118: {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
@@ -214,7 +287,7 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
       const obj = {}
       const nextDepth = depth + 1
       for (let i = 0; i < len; i++) {
-        const key = decoding.readVarString(decoder)
+        const key = readFastVarString(decoder)
         const val = _readSafeAny(decoder, maxDepth, nextDepth)
         if (key === '__proto__') {
           Object.defineProperty(obj, key, { value: val, enumerable: true, writable: true, configurable: true })
@@ -232,8 +305,24 @@ const _readSafeAny = (decoder, maxDepth, depth) => {
       if (len > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
-      const arr = []
       const nextDepth = depth + 1
+      if (len === 0) {
+        return []
+      }
+      if (len === 1) {
+        return [_readSafeAny(decoder, maxDepth, nextDepth)]
+      }
+      if (len === 2) {
+        return [_readSafeAny(decoder, maxDepth, nextDepth), _readSafeAny(decoder, maxDepth, nextDepth)]
+      }
+      if (len <= 256) {
+        const arr = new Array(len)
+        for (let i = 0; i < len; i++) {
+          arr[i] = _readSafeAny(decoder, maxDepth, nextDepth)
+        }
+        return arr
+      }
+      const arr = []
       for (let i = 0; i < len; i++) {
         arr.push(_readSafeAny(decoder, maxDepth, nextDepth))
       }
@@ -322,7 +411,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {string}
    */
   readString () {
-    return decoding.readVarString(this.restDecoder)
+    return readFastVarString(this.restDecoder)
   }
 
   /**
@@ -372,14 +461,14 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {any}
    */
   readJSON () {
-    return JSON.parse(decoding.readVarString(this.restDecoder))
+    return JSON.parse(readFastVarString(this.restDecoder))
   }
 
   /**
    * @return {string}
    */
   readKey () {
-    return decoding.readVarString(this.restDecoder)
+    return readFastVarString(this.restDecoder)
   }
 }
 
