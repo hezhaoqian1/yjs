@@ -15857,6 +15857,100 @@ export const REPRODUCERS = [
         )
       }
     }
+  },
+  {
+    id: 'BUG-MERGE-IDSET-QUADRATIC',
+    title: 'mergeIdSets and mergeIdMaps suffer O(C*K) quadratic lookup blowup across many distinct clients (UPDATES-05)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: mergeIdSets with K=8000 single-client IdSets (distinct clients -> 32M Map.get before fix)
+      {
+        const K = 8000
+        /** @type {Array<Y.IdSet>} */
+        const sets = []
+        for (let i = 0; i < K; i++) {
+          const s = Y.createIdSet()
+          s.add(i + 1, 0, 3)
+          sets.push(s)
+        }
+        const t0 = performance.now()
+        const merged = Y.mergeIdSets(sets)
+        const elapsed = performance.now() - t0
+        assertInvariant(
+          merged.clients.size === K && merged.has(1, 0) && merged.has(K, 2) && !merged.has(K, 3),
+          `BUG-MERGE-IDSET-QUADRATIC(A): merged size=${merged.clients.size}`
+        )
+        assertInvariant(
+          elapsed < 120,
+          `BUG-MERGE-IDSET-QUADRATIC(A:IdSet): K=${K} distinct clients took ${elapsed.toFixed(1)}ms (expected <120ms, O(K) single-pass)`
+        )
+      }
+
+      // Part B: mergeIdMaps with K=8000 single-client IdMaps (distinct clients -> 32M Map.get before fix)
+      {
+        const K = 8000
+        const attr = Y.createContentAttribute('author', 'alice')
+        /** @type {Array<Y.IdMap<any>>} */
+        const maps = []
+        for (let i = 0; i < K; i++) {
+          const m = Y.createIdMap()
+          m.add(i + 1, 0, 2, [attr])
+          maps.push(m)
+        }
+        const t0 = performance.now()
+        const merged = Y.mergeIdMaps(maps)
+        const elapsed = performance.now() - t0
+        assertInvariant(
+          merged.clients.size === K && merged.attrs.size === 1 && merged.has(K, 1),
+          `BUG-MERGE-IDSET-QUADRATIC(B): merged size=${merged.clients.size}, attrs=${merged.attrs.size}`
+        )
+        assertInvariant(
+          elapsed < 150,
+          `BUG-MERGE-IDSET-QUADRATIC(B:IdMap): K=${K} distinct clients took ${elapsed.toFixed(1)}ms (expected <150ms, O(K) single-pass)`
+        )
+      }
+
+      // Part C: Overlapping/adjacent/empty multi-client merge parity + non-aliasing after subsequent .add()
+      {
+        const s1 = Y.createIdSet()
+        s1.add(1, 10, 5)
+        s1.add(2, 0, 3)
+        const s2 = Y.createIdSet()
+        s2.add(1, 0, 12) // overlaps [10,15)
+        s2.add(3, 5, 2)
+        const s3 = Y.createIdSet()
+        s3.add(1, 15, 4) // adjacent to [0,15)
+        const m = Y.mergeIdSets([s1, s2, s3])
+        // Mutating merged must NOT alias input IdRange instances (ID-COPY-2 invariant)
+        m.add(2, 3, 5)
+        m.add(3, 7, 5)
+        assertInvariant(
+          !s1.has(2, 3) && !s2.has(3, 7) &&
+          m.has(1, 0) && m.has(1, 18) && !m.has(1, 19) &&
+          m.has(2, 7) && m.has(3, 11),
+          'BUG-MERGE-IDSET-QUADRATIC(C:IdSet): overlap/adjacency or aliasing failure'
+        )
+        const a1 = Y.createContentAttribute('k', 'v1')
+        const a2 = Y.createContentAttribute('k', 'v2')
+        const a1Dup = Y.createContentAttribute('k', 'v1')
+        const im1 = Y.createIdMap()
+        im1.add(1, 0, 5, [a1])
+        const im2 = Y.createIdMap()
+        im2.add(1, 3, 5, [a2])
+        im2.add(2, 0, 4, [a1Dup])
+        const im = Y.mergeIdMaps([im1, im2])
+        const r1 = im.clients.get(1)?.getIds() || []
+        assertInvariant(
+          im.attrs.size === 2 &&
+          r1.length === 3 &&
+          r1[0].clock === 0 && r1[0].len === 3 && r1[0].attrs.length === 1 &&
+          r1[1].clock === 3 && r1[1].len === 2 && r1[1].attrs.length === 2 &&
+          r1[2].clock === 5 && r1[2].len === 3 && r1[2].attrs.length === 1 &&
+          (im.clients.get(2)?.getIds()[0].attrs[0] === r1[0].attrs[0]),
+          'BUG-MERGE-IDSET-QUADRATIC(C:IdMap): overlap/dedup mismatch'
+        )
+      }
+    }
   }
 ]
 

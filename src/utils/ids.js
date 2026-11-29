@@ -186,6 +186,19 @@ export class IdRanges {
   }
 
   /**
+   * Append `IdRange`s from another `IdRanges` (used by `mergeIdSets`), preserving
+   * `_lastIsUsed = true` so input `IdRange` instances are never mutated in place.
+   *
+   * @param {Array<IdRange>} srcIds
+   */
+  appendIds (srcIds) {
+    if (srcIds.length === 0) return
+    array.appendTo(this._ids, srcIds)
+    this.sorted = false
+    this._lastIsUsed = true
+  }
+
+  /**
    * Return the list of immutable id ranges, sorted and merged.
    */
   getIds () {
@@ -650,19 +663,15 @@ export const mergeIdSets = idSets => {
   const merged = new IdSet()
   for (let dssI = 0; dssI < idSets.length; dssI++) {
     idSets[dssI].clients.forEach((rangesLeft, client) => {
-      if (!merged.clients.has(client)) {
-        // Write all missing keys from current ds and all following.
-        // If merged already contains `client` current ds has already been added.
-        const ids = rangesLeft.getIds().slice()
-        for (let i = dssI + 1; i < idSets.length; i++) {
-          const nextIds = idSets[i].clients.get(client)
-          if (nextIds) {
-            array.appendTo(ids, nextIds.getIds())
-          }
-        }
-        const mergedRanges = new IdRanges(ids)
+      const srcIds = rangesLeft.getIds()
+      const existing = merged.clients.get(client)
+      if (existing === undefined) {
+        const mergedRanges = new IdRanges(srcIds.slice())
+        mergedRanges.sorted = !rangesLeft._hasAttrs
         mergedRanges._lastIsUsed = true
         merged.clients.set(client, mergedRanges)
+      } else {
+        existing.appendIds(srcIds)
       }
     })
   }
@@ -1503,6 +1512,16 @@ export class AttrRanges {
   }
 
   /**
+   * Append a pre-constructed `AttrRange` (used by `mergeIdMaps`), invalidating `sorted`.
+   *
+   * @param {AttrRange<Attrs>} range
+   */
+  appendRange (range) {
+    this.sorted = false
+    this._ids.push(range)
+  }
+
+  /**
    * Return the list of id ranges, sorted and merged.
    */
   getIds () {
@@ -1752,18 +1771,16 @@ export const mergeIdMaps = ams => {
   const merged = createIdMap()
   for (let amsI = 0; amsI < ams.length; amsI++) {
     ams[amsI].clients.forEach((rangesLeft, client) => {
-      if (!merged.clients.has(client)) {
-        // Write all missing keys from current set and all following.
-        // If merged already contains `client` current ds has already been added.
-        let ids = rangesLeft.getIds().slice()
-        for (let i = amsI + 1; i < ams.length; i++) {
-          const nextIds = ams[i].clients.get(client)
-          if (nextIds) {
-            array.appendTo(ids, nextIds.getIds())
-          }
+      const srcIds = rangesLeft.getIds()
+      const existing = merged.clients.get(client)
+      if (existing === undefined) {
+        const mapped = srcIds.map(id => new AttrRange(id.clock, id.len, mapAttrsWithCache(merged, attrMapper, id.attrs)))
+        merged.clients.set(client, new AttrRanges(mapped))
+      } else {
+        for (let i = 0; i < srcIds.length; i++) {
+          const id = srcIds[i]
+          existing.appendRange(new AttrRange(id.clock, id.len, mapAttrsWithCache(merged, attrMapper, id.attrs)))
         }
-        ids = ids.map(id => new AttrRange(id.clock, id.len, mapAttrsWithCache(merged, attrMapper, id.attrs)))
-        merged.clients.set(client, new AttrRanges(ids))
       }
     })
   }
