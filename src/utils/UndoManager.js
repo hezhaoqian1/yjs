@@ -408,12 +408,12 @@ const recordConcurrentMapConflicts = (um, transaction) => {
           let w = head
           /** @type {IdSet | null} */
           let overwrittenIds = null
-          const checkRedoneDeletes = head.left !== cur && parentsWithRedoneMapItems.has(parent)
+          const checkRedoneDeletes = (head.deleted || head.left !== cur) && parentsWithRedoneMapItems.has(parent)
           while (w !== null && w !== cur) {
             if (w.id.client === headClient) {
               um._conflictedMapHeads.add(w.id.client, w.id.clock, w.length)
             }
-            if (checkRedoneDeletes && w !== head) {
+            if (checkRedoneDeletes && (w !== head || head.deleted)) {
               if (overwrittenIds === null) {
                 overwrittenIds = createIdSet()
               }

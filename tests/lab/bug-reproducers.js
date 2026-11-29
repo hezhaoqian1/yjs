@@ -8340,6 +8340,114 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part J (Audit Finding 4 P1): recordConcurrentMapConflicts must include a deleted redone
+      // map head (head.deleted === true) in _conflictedRedoneDeletes so offline
+      // deleteAttr -> undo -> deleteAttr and setAttr -> undo -> deleteAttr cannot resurrect
+      // stale pre-conflict values over a concurrent remote write, while preserving online
+      // post-sync deleteAttr undo on a converged live redone head.
+      const runPartJ = () => {
+        for (const gc of [false, true]) {
+          // J1: Offline deleteAttr -> undo -> deleteAttr vs remote setAttr('vB')
+          for (const variant of ['deleteUndoDelete', 'setUndoDelete']) {
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 2
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 1
+            dA.get('map').setAttr('k', 'v0')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const umA = new Y.UndoManager(dA.get('map'), { captureTimeout: 0 })
+            try {
+              dA.get('map').setAttr('other', 'keep')
+              // Offline edits
+              dB.get('map').setAttr('k', 'vB')
+              if (variant === 'deleteUndoDelete') {
+                dA.get('map').deleteAttr('k')
+              } else {
+                dA.get('map').setAttr('k', 'vA1')
+              }
+              umA.undo() // restores I0 -> I0' (live head)
+              dA.get('map').deleteAttr('k') // deletes I0' -> deleted redone head!
+
+              // Sync both ways: both converge to k === undefined
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                !dA.get('map').hasAttr('k') && !dB.get('map').hasAttr('k'),
+                `BUG-COLLAB-03(J1:${variant},gc=${gc}): expected undefined after sync`
+              )
+
+              // Undo on Doc A must abort resurrecting stale 'v0' and fall through to 'other'
+              umA.undo()
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              assertInvariant(
+                !dA.get('map').hasAttr('k') && !dB.get('map').hasAttr('k') && !dA.get('map').hasAttr('other'),
+                `BUG-COLLAB-03(J1:${variant},gc=${gc}): resurrected stale 'v0'! A=${String(dA.get('map').getAttr('k'))}, B=${String(dB.get('map').getAttr('k'))}, other=${String(dA.get('map').getAttr('other'))}`
+              )
+              verifyDocInvariants(dA, { expectNoPending: true, label: `BUG-COLLAB-03:J1:${variant}:A:gc=${gc}` })
+              verifyDocInvariants(dB, { expectNoPending: true, label: `BUG-COLLAB-03:J1:${variant}:B:gc=${gc}` })
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+
+          // J2 (zero false positive): Online post-sync deleteAttr on a converged LIVE redone head
+          // must STILL undo cleanly back to 'v0'.
+          const dA2 = new Y.Doc({ gc })
+          dA2.clientID = 2
+          const dB2 = new Y.Doc({ gc })
+          dB2.clientID = 1
+          dA2.get('map').setAttr('k', 'v0')
+          Y.applyUpdate(dB2, Y.encodeStateAsUpdate(dA2), 'remote')
+          const umA2 = new Y.UndoManager(dA2.get('map'), { captureTimeout: 0 })
+          try {
+            dB2.get('map').setAttr('k', 'vB')
+            dA2.get('map').setAttr('k', 'vA1')
+            umA2.undo() // live redone head I0' ('v0')
+            // Sync while I0' is LIVE -> I0' wins at sync ('v0')
+            Y.applyUpdate(dA2, Y.encodeStateAsUpdate(dB2), 'remote')
+            assertInvariant(dA2.get('map').getAttr('k') === 'v0', `BUG-COLLAB-03(J2:setup,gc=${gc}): expected 'v0'`)
+            // Online post-sync deleteAttr -> undo MUST restore 'v0'
+            dA2.get('map').deleteAttr('k')
+            umA2.undo()
+            assertInvariant(
+              dA2.get('map').getAttr('k') === 'v0',
+              `BUG-COLLAB-03(J2:onlineDelete,gc=${gc}): false positive blocked post-sync deleteAttr undo! got ${String(dA2.get('map').getAttr('k'))}`
+            )
+          } finally {
+            umA2.destroy()
+            dA2.destroy()
+            dB2.destroy()
+          }
+        }
+
+        // J3: ignoreRemoteAttributeChanges: true still restores 'v0'
+        const dA3 = new Y.Doc({ gc: false })
+        dA3.clientID = 2
+        const dB3 = new Y.Doc({ gc: false })
+        dB3.clientID = 1
+        dA3.get('map').setAttr('k', 'v0')
+        Y.applyUpdate(dB3, Y.encodeStateAsUpdate(dA3), 'remote')
+        const umA3 = new Y.UndoManager(dA3.get('map'), { captureTimeout: 0, ignoreRemoteAttributeChanges: true })
+        try {
+          dB3.get('map').setAttr('k', 'vB')
+          dA3.get('map').deleteAttr('k')
+          umA3.undo()
+          dA3.get('map').deleteAttr('k')
+          Y.applyUpdate(dA3, Y.encodeStateAsUpdate(dB3), 'remote')
+          umA3.undo()
+          assertInvariant(
+            dA3.get('map').getAttr('k') === 'v0',
+            `BUG-COLLAB-03(J3:ignoreTrue): expected 'v0', got ${String(dA3.get('map').getAttr('k'))}`
+          )
+        } finally {
+          umA3.destroy()
+          dA3.destroy()
+          dB3.destroy()
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -8349,6 +8457,7 @@ export const REPRODUCERS = [
       runPartG()
       runPartH()
       runPartI()
+      runPartJ()
     }
   },
   {
