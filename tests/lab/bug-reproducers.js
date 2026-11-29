@@ -14677,6 +14677,132 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R5-SPLIT-SKIP-ADD',
+    targetPr: 'Audit R5 Finding 1 P0',
+    title: 'StructStore.add and StructBTree.add corrupt store with overlapping clocks when replacing split adjacent Skips',
+    run: () => {
+      // Part A: Observer applies u0 during undoContentIds after Skip(0,10) was split into [Skip(0,5), Skip(5,5)]
+      {
+        const doc1 = new Y.Doc()
+        doc1.clientID = 1
+        /** @type {Array<Uint8Array>} */
+        const updates = []
+        doc1.on('update', u => updates.push(u))
+        doc1.get('text').insert(0, 'abcdefghij') // u0: Item(1, 0, 10)
+        doc1.get('other').insert(0, 'Z') // u1: Item(1, 10, 1)
+
+        const doc2 = new Y.Doc()
+        doc2.clientID = 2
+        Y.applyUpdate(doc2, updates[1])
+
+        let applied = false
+        doc2.get('other').observe(() => {
+          if (!applied) {
+            applied = true
+            Y.applyUpdate(doc2, updates[0])
+          }
+        })
+        const ins = Y.createIdSet()
+        ins.add(1, 5, 6) // splits Skip(1,0,10) -> [Skip(1,0,5), Skip(1,5,5)], deletes Item(1,10,1)
+        Y.undoContentIds(doc2, { inserts: ins, deletes: Y.createIdSet() })
+
+        /** @type {Array<Uint8Array<ArrayBuffer>>} */
+        const delUpdates = []
+        /** @param {Uint8Array<ArrayBuffer>} u */
+        const onUpd = u => { delUpdates.push(u) }
+        doc1.on('update', onUpd)
+        doc1.get('text').delete(5, 5)
+        doc1.off('update', onUpd)
+        Y.applyUpdate(doc2, delUpdates[0])
+
+        const sv2 = Y.decodeStateVector(Y.encodeStateVector(doc2))
+        assertInvariant(
+          doc1.get('text').toString() === 'abcde' && doc2.get('text').toString() === 'abcde' && sv2.get(1) === 11,
+          `BUG-AUDIT-R5-SPLIT-SKIP-ADD(PartA): diverged! doc1=${doc1.get('text').toString()}, doc2=${doc2.get('text').toString()}, sv2[1]=${String(sv2.get(1))}`
+        )
+        verifyDocInvariants(doc1, { expectNoPending: true, label: 'BUG-AUDIT-R5-SPLIT-SKIP-ADD:PartA:doc1' })
+        verifyDocInvariants(doc2, { expectNoPending: true, label: 'BUG-AUDIT-R5-SPLIT-SKIP-ADD:PartA:doc2' })
+        doc1.destroy()
+        doc2.destroy()
+      }
+
+      // Part B: 4-way split Skip(0,12) partially replaced across interior boundaries (diffStart>0 && diffEnd>0, delCount=4)
+      {
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 1
+        /** @type {Array<Uint8Array>} */
+        const ups = []
+        src.on('update', u => ups.push(u))
+        src.get('t0').insert(0, 'ab') // clocks 0..1
+        src.get('t1').insert(0, 'cdefghij') // clocks 2..9
+        src.get('t2').insert(0, 'kl') // clocks 10..11
+        src.get('t3').insert(0, 'Z') // clock 12
+
+        const dst = new Y.Doc({ gc: false })
+        dst.clientID = 2
+        Y.applyUpdate(dst, ups[3]) // [Skip(0,12), Item(12,1)]
+        dst.transact(tr => {
+          Y.getItemCleanStart(tr, Y.createID(1, 3))
+          Y.getItemCleanStart(tr, Y.createID(1, 6))
+          Y.getItemCleanStart(tr, Y.createID(1, 9))
+          // Now store[1] = [Skip(0,3), Skip(3,3), Skip(6,3), Skip(9,3), Item(12,1)]
+          Y.applyUpdate(dst, ups[1]) // Item(2,8) spans all 4 split Skips with diffStart=2, diffEnd=2!
+        })
+        Y.applyUpdate(dst, ups[0])
+        Y.applyUpdate(dst, ups[2])
+
+        const wireSrc = Y.encodeStateAsUpdate(src)
+        const wireDst = Y.encodeStateAsUpdate(dst)
+        assertInvariant(
+          wireSrc.length === wireDst.length && wireSrc.every((b, i) => b === wireDst[i]),
+          'BUG-AUDIT-R5-SPLIT-SKIP-ADD(PartB): wire bytes diverged after 4-way split Skip replacement'
+        )
+        verifyDocInvariants(dst, { expectNoPending: true, label: 'BUG-AUDIT-R5-SPLIT-SKIP-ADD:PartB:dst' })
+        src.destroy()
+        dst.destroy()
+      }
+
+      // Part C: StructBTree promotion path with pre-existing split Skips + large suffix forcing promotion
+      {
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 1
+        /** @type {Array<Uint8Array<ArrayBuffer>>} */
+        const ups = []
+        src.on('update', u => ups.push(u))
+        src.get('head').insert(0, '0123456789') // u0: clocks 0..9
+        src.get('mid').insert(0, 'abcdefghij') // u1: clocks 10..19
+        const tail = src.get('tail')
+        src.transact(() => {
+          for (let i = 0; i < 320; i++) {
+            tail.insert(0, 'x') // 320 separate items at clocks 20..339
+          }
+        }) // u2: clocks 20..339
+
+        const dst = new Y.Doc({ gc: false })
+        dst.clientID = 2
+        Y.applyUpdate(dst, ups[2]) // [Skip(0,20), 320 items]
+        dst.transact(tr => {
+          // Split Skip(0,20) into 4 pieces [0..5, 5..10, 10..15, 15..20] before batch promotion
+          Y.getItemCleanStart(tr, Y.createID(1, 5))
+          Y.getItemCleanStart(tr, Y.createID(1, 10))
+          Y.getItemCleanStart(tr, Y.createID(1, 15))
+          // Single merged update filling clocks 0..19 triggers shiftWork > 256 -> StructBTree promotion
+          Y.applyUpdate(dst, Y.mergeUpdates([ups[0], ups[1]]))
+        })
+
+        const wireSrc = Y.encodeStateAsUpdate(src)
+        const wireDst = Y.encodeStateAsUpdate(dst)
+        assertInvariant(
+          wireSrc.length === wireDst.length && wireSrc.every((b, i) => b === wireDst[i]),
+          'BUG-AUDIT-R5-SPLIT-SKIP-ADD(PartC): wire bytes diverged on StructBTree promotion over split Skips'
+        )
+        verifyDocInvariants(dst, { expectNoPending: true, label: 'BUG-AUDIT-R5-SPLIT-SKIP-ADD:PartC:dst' })
+        src.destroy()
+        dst.destroy()
+      }
+    }
   }
 ]
 

@@ -33,6 +33,60 @@ class StructInternalNode {
 }
 
 /**
+ * Replace one or more contiguous `Skip` structs in a flat sorted client array covering
+ * `[struct._clock, struct._clock + struct.length)` with `[leftSkip?, struct, rightSkip?]`.
+ *
+ * @param {Array<GC|Item|Skip>} structs
+ * @param {number} index
+ * @param {number} endIdx
+ * @param {GC|Item|Skip} struct
+ */
+const replaceFlatSkipRange = (structs, index, endIdx, struct) => {
+  const skip = structs[index]
+  const lastSkip = structs[endIdx]
+  const client = struct._client
+  const structEnd = struct._clock + struct.length
+  const diffStart = struct._clock - skip._clock
+  const diffEnd = lastSkip._clock + lastSkip.length - structEnd
+  const delCount = endIdx - index + 1
+  if (diffStart > 0 && diffEnd > 0) {
+    const leftSkip = createSkipRaw(client, skip._clock, diffStart)
+    const rightSkip = createSkipRaw(client, structEnd, diffEnd)
+    if (delCount === 3) {
+      structs[index] = leftSkip
+      structs[index + 1] = struct
+      structs[index + 2] = rightSkip
+    } else {
+      structs[index] = leftSkip
+      structs.splice(index + 1, delCount - 1, struct, rightSkip)
+    }
+  } else if (diffStart > 0) {
+    const leftSkip = createSkipRaw(client, skip._clock, diffStart)
+    if (delCount === 2) {
+      structs[index] = leftSkip
+      structs[index + 1] = struct
+    } else {
+      structs[index] = leftSkip
+      structs.splice(index + 1, delCount - 1, struct)
+    }
+  } else if (diffEnd > 0) {
+    const rightSkip = createSkipRaw(client, structEnd, diffEnd)
+    if (delCount === 2) {
+      structs[index] = struct
+      structs[index + 1] = rightSkip
+    } else {
+      structs[index] = struct
+      structs.splice(index + 1, delCount - 1, rightSkip)
+    }
+  } else {
+    structs[index] = struct
+    if (delCount > 1) {
+      structs.splice(index + 1, delCount - 1)
+    }
+  }
+}
+
+/**
  * Append/split-only B+Tree used transiently during `StructStore` batch integration when a client
  * hits mid-array splice pressure (`Skip` replacements or `Item.split` bombs). Because every
  * mutation only appends at the right end or partitions an existing clock interval `[a, b)` into
@@ -66,14 +120,39 @@ class StructBTree {
    * @return {StructBTree}
    */
   static fromArray (structs) {
-    const len = structs.length
-    const last = structs[len - 1]
+    let source = structs
+    let len = source.length
+    for (let i = 1; i < len; i++) {
+      if (source[i - 1].constructor === Skip && source[i].constructor === Skip) {
+        /** @type {Array<GC|Item|Skip>} */
+        const normalized = []
+        let j = 0
+        while (j < len) {
+          const s = source[j]
+          if (s.constructor === Skip) {
+            let totalLen = s.length
+            while (j + 1 < len && source[j + 1].constructor === Skip) {
+              j++
+              totalLen += source[j].length
+            }
+            normalized.push(totalLen === s.length ? s : createSkipRaw(s._client, s._clock, totalLen))
+          } else {
+            normalized.push(s)
+          }
+          j++
+        }
+        source = normalized
+        len = source.length
+        break
+      }
+    }
+    const last = source[len - 1]
     const clock = last._clock + last.length
     /** @type {Array<StructLeafNode>} */
     const leaves = []
     for (let i = 0; i < len; i += BTREE_BUILD_LEAF) {
       const end = i + BTREE_BUILD_LEAF < len ? i + BTREE_BUILD_LEAF : len
-      leaves.push(new StructLeafNode(structs.slice(i, end), null))
+      leaves.push(new StructLeafNode(source.slice(i, end), null))
     }
     for (let i = 0; i < leaves.length - 1; i++) {
       leaves[i].next = leaves[i + 1]
@@ -259,6 +338,24 @@ class StructBTree {
     const skip = items[idx]
     const diffStart = struct._clock - skip._clock
     const diffEnd = skip._clock + skip.length - struct._clock - struct.length
+    if (diffEnd < 0) {
+      // Defensive fallback if split adjacent Skips ever exist inside the tree: coalesce and replace cleanly.
+      const flat = this.toArray()
+      const fIdx = findIndexSS(flat, struct._clock)
+      const structEnd = struct._clock + struct.length
+      let fEndIdx = fIdx
+      while (flat[fEndIdx]._clock + flat[fEndIdx].length < structEnd && fEndIdx + 1 < flat.length) {
+        fEndIdx++
+      }
+      replaceFlatSkipRange(flat, fIdx, fEndIdx, struct)
+      const rebuilt = StructBTree.fromArray(flat)
+      this.root = rebuilt.root
+      this.firstLeaf = rebuilt.firstLeaf
+      this.lastLeaf = rebuilt.lastLeaf
+      this.count = rebuilt.count
+      this.clock = rebuilt.clock
+      return
+    }
     const client = struct._client
     if (diffStart > 0 && diffEnd > 0) {
       items[idx] = createSkipRaw(client, skip._clock, diffStart)
@@ -505,32 +602,31 @@ export class StructStore {
     }
     const lastStruct = structs[structs.length - 1]
     if (lastStruct._clock + lastStruct.length !== struct._clock) {
-      // this replaces an integrated skip
+      // this replaces an integrated skip (which may have been split into adjacent Skips before
+      // cleanupTransactions coalesced them)
       const index = findIndexSS(structs, struct._clock)
       const skip = structs[index]
+      const structEnd = struct._clock + struct.length
+      let endIdx = index
+      let lastSkip = skip
+      while (lastSkip._clock + lastSkip.length < structEnd && endIdx + 1 < structs.length) {
+        endIdx++
+        lastSkip = structs[endIdx]
+      }
       const diffStart = struct._clock - skip._clock
-      const diffEnd = skip._clock + skip.length - struct._clock - struct.length
-      const extra = (diffStart > 0 ? 1 : 0) + (diffEnd > 0 ? 1 : 0)
-      if (extra > 0 && this._batchActive) {
-        const tree = this._maybePromote(client, structs, extra * (structs.length - (index + 1)))
+      const diffEnd = lastSkip._clock + lastSkip.length - structEnd
+      const delCount = endIdx - index + 1
+      const repCount = 1 + (diffStart > 0 ? 1 : 0) + (diffEnd > 0 ? 1 : 0)
+      if (repCount !== delCount && this._batchActive) {
+        const shiftMult = repCount > delCount ? repCount - delCount : 1
+        const tree = this._maybePromote(client, structs, shiftMult * (structs.length - (endIdx + 1)))
         if (tree !== null) {
           this._markSkipDirty(client)
           tree.add(struct)
           return
         }
       }
-      if (diffStart > 0 && diffEnd > 0) {
-        structs[index] = createSkipRaw(client, skip._clock, diffStart)
-        structs.splice(index + 1, 0, struct, createSkipRaw(client, struct._clock + struct.length, diffEnd))
-      } else if (diffStart > 0) {
-        structs[index] = createSkipRaw(client, skip._clock, diffStart)
-        structs.splice(index + 1, 0, struct)
-      } else if (diffEnd > 0) {
-        structs[index] = struct
-        structs.splice(index + 1, 0, createSkipRaw(client, struct._clock + struct.length, diffEnd))
-      } else {
-        structs[index] = struct
-      }
+      replaceFlatSkipRange(structs, index, endIdx, struct)
       if (this._batchActive) {
         this._markSkipDirty(client)
       } else {
