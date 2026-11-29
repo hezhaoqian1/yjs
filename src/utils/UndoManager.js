@@ -26,7 +26,7 @@ const docUndoManagers = new WeakMap()
  * Private per-`StackItem` closing `ContentFormat` provenance recorded at capture/undo/redo time
  * (zero `StackItem` shape changes, zero leaks when a `StackItem` is collected).
  *
- * @type {WeakMap<StackItem, { closers: IdSet | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }>}
+ * @type {WeakMap<StackItem, { closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }>}
  */
 const stackItemFormatMeta = new WeakMap()
 
@@ -623,10 +623,58 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
   const hadFormatsBeforeTx = !didAdd && meta !== undefined && meta.hasFormats
   const ensureMeta = () => {
     if (meta === undefined) {
-      meta = { closers: null, deletedClosers: null, hasFormats: false, hasFormatDeletes: false }
+      meta = { closers: null, closersByKey: null, deletedClosers: null, hasFormats: false, hasFormatDeletes: false }
       stackItemFormatMeta.set(targetStackItem, meta)
     }
     return meta
+  }
+  /**
+   * @param {{ closers: IdSet | null, closersByKey: Map<string, IdSet> | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }} targetMeta
+   * @param {string} key
+   * @param {number} client
+   * @param {number} clock
+   */
+  const addCloserToMeta = (targetMeta, key, client, clock) => {
+    if (targetMeta.closers === null) {
+      targetMeta.closers = createIdSet()
+    }
+    targetMeta.closers.add(client, clock, 1)
+    if (targetMeta.closersByKey === null) {
+      targetMeta.closersByKey = new Map()
+    }
+    let keySet = targetMeta.closersByKey.get(key)
+    if (keySet === undefined) {
+      keySet = createIdSet()
+      targetMeta.closersByKey.set(key, keySet)
+    }
+    keySet.add(client, clock, 1)
+  }
+  /**
+   * Return true iff deleted `item` contains at least one closer clock in `closersForKey` that
+   * was NOT deleted by `targetStackItem` (i.e. deleted remotely, including after GC merged it
+   * into a `ContentDeleted` tombstone).
+   *
+   * @param {IdSet | null} closersForKey
+   * @param {Item} item
+   * @return {boolean}
+   */
+  const hasRemoteDeletedCloser = (closersForKey, item) => {
+    if (!item.deleted || closersForKey === null || !closersForKey.intersects(item.id.client, item.id.clock, item.length)) {
+      return false
+    }
+    const cSlices = closersForKey.slice(item.id.client, item.id.clock, item.length)
+    for (let i = 0; i < cSlices.length; i++) {
+      const cs = cSlices[i]
+      if (cs.exists) {
+        const dSlices = targetStackItem.deletes.slice(item.id.client, cs.clock, cs.len)
+        for (let j = 0; j < dSlices.length; j++) {
+          if (!dSlices[j].exists) {
+            return true
+          }
+        }
+      }
+    }
+    return false
   }
   if (hasTxOps) {
     const store = doc.store
@@ -649,12 +697,9 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       }
       if (opMeta.deletedClosers !== null) {
         forEachResolvedFormatItem(store, opMeta.deletedClosers, resolved => {
-          if (transaction.insertSet.hasId(resolved.id)) {
+          if (transaction.insertSet.hasId(resolved.id) && resolved.content.constructor === ContentFormat) {
             const m = ensureMeta()
-            if (m.closers === null) {
-              m.closers = createIdSet()
-            }
-            m.closers.add(resolved.id.client, resolved.id.clock, 1)
+            addCloserToMeta(m, (/** @type {ContentFormat} */ (resolved.content)).key, resolved.id.client, resolved.id.clock)
             m.hasFormats = true
           }
         })
@@ -670,36 +715,120 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
     if (hasTxClosings) {
       const closings = /** @type {Array<Item>} */ (transaction._closingFormats)
       const fastExternal = !hadFormatsBeforeTx && !m.hasFormatDeletes && !transaction._hasMultiFormatOps
-      for (let i = 0; i < closings.length; i++) {
-        const closer = closings[i]
-        if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
-          continue
+      if (fastExternal) {
+        for (let i = 0; i < closings.length; i++) {
+          const closer = closings[i]
+          if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
+            continue
+          }
+          addCloserToMeta(m, (/** @type {ContentFormat} */ (closer.content)).key, closer.id.client, closer.id.clock)
         }
-        let isExternal = fastExternal
-        if (!isExternal) {
+      } else if (closings.length === 1) {
+        const closer = closings[0]
+        if (closer.content.constructor === ContentFormat && isItemInScope(doc, scope, closer)) {
           const cf = /** @type {ContentFormat} */ (closer.content)
           const key = cf.key
+          const closersForKey = m.closersByKey !== null ? (m.closersByKey.get(key) || null) : null
+          let hitRemoteDeletedCloser = false
+          /** @type {any} */
+          let extVal = null
           let cur = closer.left
           while (cur !== null) {
-            if (
-              cur.content.constructor === ContentFormat &&
-              (/** @type {ContentFormat} */ (cur.content)).key === key &&
-              (!targetStackItem.inserts.hasId(cur.id) || (m.closers !== null && m.closers.hasId(cur.id))) &&
-              (!cur.deleted || (cur.redone === null && targetStackItem.deletes.hasId(cur.id)))
-            ) {
-              break
+            if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
+              const isCloser = closersForKey !== null && closersForKey.hasId(cur.id)
+              const isExternal = !targetStackItem.inserts.hasId(cur.id)
+              if (isExternal || isCloser) {
+                if (!cur.deleted) {
+                  if (!hitRemoteDeletedCloser || isExternal) {
+                    extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                    break
+                  }
+                } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
+                  // A remote peer deleted this StackItem's earlier closer, reverting the
+                  // external state here to the nearest preceding LIVE external marker.
+                  hitRemoteDeletedCloser = true
+                } else if (!hitRemoteDeletedCloser && cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
+                  extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                  break
+                }
+              }
+            } else if (!hitRemoteDeletedCloser && hasRemoteDeletedCloser(closersForKey, cur)) {
+              // Under gc:true a remotely deleted closer becomes ContentDeleted (and may merge).
+              hitRemoteDeletedCloser = true
             }
             cur = cur.left
           }
-          const extVal = cur !== null ? (/** @type {ContentFormat} */ (cur.content)).value : null
-          isExternal = equalFormats(cf.value, extVal)
-        }
-        if (isExternal) {
-          if (m.closers === null) {
-            m.closers = createIdSet()
+          if (equalFormats(cf.value, extVal)) {
+            addCloserToMeta(m, key, closer.id.client, closer.id.clock)
           }
-          m.closers.add(closer.id.client, closer.id.clock, 1)
         }
+      } else {
+        /**
+         * Group multi-closer classifications by parent so we classify all K closers in a single
+         * O(N + K) left-to-right pass instead of O(K * N) backward linked-list scans.
+         * @type {Map<YNode, { keys: Set<string>, closers: Set<Item> }>}
+         */
+        const byParent = new Map()
+        for (let i = 0; i < closings.length; i++) {
+          const closer = closings[i]
+          if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
+            continue
+          }
+          const parent = /** @type {YNode} */ (closer.parent)
+          let entry = byParent.get(parent)
+          if (entry === undefined) {
+            entry = { keys: new Set(), closers: new Set() }
+            byParent.set(parent, entry)
+          }
+          entry.keys.add((/** @type {ContentFormat} */ (closer.content)).key)
+          entry.closers.add(closer)
+        }
+        byParent.forEach((entry, parent) => {
+          /** @type {Map<string, { liveExtVal: any, extVal: any }>} */
+          const keyState = new Map()
+          entry.keys.forEach(k => {
+            keyState.set(k, { liveExtVal: null, extVal: null })
+          })
+          let remaining = entry.closers.size
+          let cur = parent._start
+          while (cur !== null && remaining > 0) {
+            if (cur.content.constructor === ContentFormat) {
+              const cf = /** @type {ContentFormat} */ (cur.content)
+              const st = keyState.get(cf.key)
+              if (st !== undefined) {
+                if (entry.closers.has(cur)) {
+                  remaining--
+                  if (equalFormats(cf.value, st.extVal)) {
+                    addCloserToMeta(m, cf.key, cur.id.client, cur.id.clock)
+                  }
+                }
+                const isCloser = m.closers !== null && m.closers.hasId(cur.id)
+                const isExternal = !targetStackItem.inserts.hasId(cur.id)
+                if (isExternal || isCloser) {
+                  if (!cur.deleted) {
+                    if (isExternal) {
+                      st.liveExtVal = cf.value
+                    }
+                    st.extVal = cf.value
+                  } else if (isCloser && !targetStackItem.deletes.hasId(cur.id)) {
+                    st.extVal = st.liveExtVal
+                  } else if (cur.redone === null && targetStackItem.deletes.hasId(cur.id)) {
+                    st.extVal = cf.value
+                  }
+                }
+              }
+            } else if (cur.deleted && m.closers !== null && m.closersByKey !== null && m.closers.intersects(cur.id.client, cur.id.clock, cur.length)) {
+              const byKey = m.closersByKey
+              const curItem = cur
+              keyState.forEach((st, k) => {
+                if (hasRemoteDeletedCloser(byKey.get(k) || null, curItem)) {
+                  st.extVal = st.liveExtVal
+                }
+              })
+            }
+            cur = cur.right
+          }
+        })
       }
     }
   }

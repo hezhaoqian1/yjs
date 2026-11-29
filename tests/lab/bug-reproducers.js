@@ -11579,6 +11579,197 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part I (Audit Findings 3 P1 & 5 P2):
+      // I1: Intervening remote format deletion of an earlier closer within captureTimeout must NOT
+      //     misclassify a subsequent closer as non-external and leak pre-StackItem formatting onto
+      //     the remote peer's unformatted tail (gc: false & true).
+      // I2: Multi-format tx after intervening remote closer deletion must still classify inner
+      //     internal closer as non-external while protecting the outer external closer.
+      // I3: Multi-format batch (N=15,000 items, K=1,000 distinct format keys) must run in O(N+K)
+      //     linear time (<500ms) rather than O(K*N) quadratic backward scans.
+      // I4: Earlier live closer C_prev from Tx 1 in same captureTimeout left of remotely deleted C1
+      //     must NOT poison liveExtVal in either single-closer or multi-closer branch.
+      const runPartI = () => {
+        for (const gc of [false, true]) {
+          // I1: Exact Finding 3 reproducer
+          const docA = new Y.Doc({ gc })
+          docA.clientID = 1
+          const docB = new Y.Doc({ gc })
+          docB.clientID = 2
+          const ytextA = docA.get('t')
+          const ytextB = docB.get('t')
+          ytextA.insert(0, 'AAABBBCCC', { bold: true })
+          Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+          const umA = new Y.UndoManager(ytextA, { captureTimeout: 500 })
+          try {
+            // Tx 1 (Doc A): unbold 'AAABBB', leaving closer C1(bold=true) before 'CCC'
+            ytextA.format(0, 6, { bold: null })
+            Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+            // Tx 2 (Doc B, remote): unbold 'CCC' -> deletes C1 and F_end
+            ytextB.format(6, 3, { bold: null })
+            Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+            // Tx 3 (Doc A, within captureTimeout -> merges into ST1): bold 'BBB' -> O2(bold=true) + C2(bold=null)
+            ytextA.format(3, 3, { bold: true })
+            assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(I1,gc=${gc}): expected 1 merged StackItem`)
+            Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+            // Undo on Doc A must restore 'AAABBB' bold while preserving Doc B's remote unbold on 'CCC'!
+            umA.undo()
+            Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+            const opsA = getTextOps(ytextA)
+            const opsB = getTextOps(ytextB)
+            const tailA = opsA[opsA.length - 1]
+            assertInvariant(
+              deepEqualValues(opsA, opsB) && tailA.insert === 'CCC' && tailA.format === undefined,
+              `BUG-COLLAB-02(I1:remoteCloserDelete,gc=${gc}): leaked bold onto Doc B's unbolded 'CCC'! opsA=${JSON.stringify(opsA)}, opsB=${JSON.stringify(opsB)}`
+            )
+            assertInvariant(
+              opsA.length === 2 && opsA[0].insert === 'AAABBB' && opsA[0].format?.bold === true,
+              `BUG-COLLAB-02(I1:remoteCloserDelete,gc=${gc}): expected 'AAABBB' bold + 'CCC' plain, got ${JSON.stringify(opsA)}`
+            )
+            verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:I1:A:gc=${gc}` })
+            verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:I1:B:gc=${gc}` })
+          } finally {
+            umA.destroy()
+            docA.destroy()
+            docB.destroy()
+          }
+
+          // I2: Multi-format Tx 3 after Doc B deleted C1: outer closer C2(null) is external,
+          // inner closer C3(bold=true) is internal (preTxVal=null !== true) and NOT falsely protected.
+          const pA = new Y.Doc({ gc })
+          pA.clientID = 1
+          const pB = new Y.Doc({ gc })
+          pB.clientID = 2
+          const tA = pA.get('t')
+          const tB = pB.get('t')
+          tA.insert(0, 'AAABBBCCC', { bold: true })
+          Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+          const uA = new Y.UndoManager(tA, { captureTimeout: 500 })
+          try {
+            tA.format(0, 6, { bold: null })
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            tB.format(6, 3, { bold: null }) // deletes C1
+            Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+            pA.transact(() => {
+              tA.format(0, 6, { bold: true }) // O2(true) + C2(null) before 'CCC'
+              tA.format(2, 2, { bold: null }) // O3(null) + inner C3(true) before 'BB'
+            })
+            assertInvariant(uA.undoStack.length === 1, `BUG-COLLAB-02(I2,gc=${gc}): expected 1 merged StackItem`)
+            uA.undo()
+            const ops = getTextOps(tA)
+            const tail = ops[ops.length - 1]
+            assertInvariant(
+              tail.insert === 'CCC' && tail.format === undefined && ops[0].insert === 'AAABBB' && ops[0].format?.bold === true,
+              `BUG-COLLAB-02(I2:multiFormatAfterRemoteDel,gc=${gc}): unexpected ops=${JSON.stringify(ops)}`
+            )
+            verifyDocInvariants(pA, { expectNoPending: true, label: `BUG-COLLAB-02:I2:gc=${gc}` })
+          } finally {
+            uA.destroy()
+            pA.destroy()
+            pB.destroy()
+          }
+
+          // I4 (DiffReviewer P1): Earlier live closer C_prev from Tx 1 in same captureTimeout left
+          // of remotely deleted C1 must NOT poison liveExtVal in single-closer or multi-closer branch.
+          for (const multiCloser of [false, true]) {
+            const qA = new Y.Doc({ gc })
+            qA.clientID = 1
+            const qB = new Y.Doc({ gc })
+            qB.clientID = 2
+            const qtA = qA.get('t')
+            const qtB = qB.get('t')
+            qtA.insert(0, 'AAABBBCCCDDD', { bold: true })
+            Y.applyUpdate(qB, Y.encodeStateAsUpdate(qA), 'remote')
+            const quA = new Y.UndoManager(qtA, { captureTimeout: 500 })
+            try {
+              qA.transact(() => {
+                qtA.format(0, 3, { bold: null })
+                qtA.format(6, 3, { bold: null })
+              })
+              Y.applyUpdate(qB, Y.encodeStateAsUpdate(qA), 'remote')
+              qtB.format(9, 3, { bold: null }) // deletes C1(true)@9 and F_end
+              Y.applyUpdate(qA, Y.encodeStateAsUpdate(qB), 'remote')
+              if (!multiCloser) {
+                qtA.format(6, 3, { bold: true }) // Branch A: single closer C2(null)@9
+              } else {
+                qA.transact(() => {
+                  qtA.format(6, 3, { bold: true }) // Branch B: C2(null)@9 + inner closer@7
+                  qtA.format(6, 1, { bold: null })
+                })
+              }
+              assertInvariant(quA.undoStack.length === 1, `BUG-COLLAB-02(I4,gc=${gc},multi=${multiCloser}): expected 1 merged StackItem`)
+              Y.applyUpdate(qB, Y.encodeStateAsUpdate(qA), 'remote')
+
+              quA.undo()
+              Y.applyUpdate(qB, Y.encodeStateAsUpdate(qA), 'remote')
+              const opsA = getTextOps(qtA)
+              const opsB = getTextOps(qtB)
+              const tail = opsA[opsA.length - 1]
+              assertInvariant(
+                deepEqualValues(opsA, opsB) && tail.insert === 'DDD' && tail.format === undefined,
+                `BUG-COLLAB-02(I4:priorCloserBeforeRemoteDel,gc=${gc},multi=${multiCloser}): C_prev poisoned liveExtVal & leaked bold onto 'DDD'! opsA=${JSON.stringify(opsA)}`
+              )
+              assertInvariant(
+                opsA.length === 2 && opsA[0].insert === 'AAABBBCCC' && opsA[0].format?.bold === true,
+                `BUG-COLLAB-02(I4:priorCloserBeforeRemoteDel,gc=${gc},multi=${multiCloser}): expected 'AAABBBCCC' bold + 'DDD' plain, got ${JSON.stringify(opsA)}`
+              )
+              verifyDocInvariants(qA, { expectNoPending: true, label: `BUG-COLLAB-02:I4:A:gc=${gc}:m=${multiCloser}` })
+              verifyDocInvariants(qB, { expectNoPending: true, label: `BUG-COLLAB-02:I4:B:gc=${gc}:m=${multiCloser}` })
+            } finally {
+              quA.destroy()
+              qA.destroy()
+              qB.destroy()
+            }
+          }
+        }
+
+        // I3 (Audit Finding 5 P2): O(N + K) linear classification for multi-format batch (N=15,000 items, K=1,000 closers)
+        {
+          const doc = new Y.Doc({ gc: false })
+          const ytext = doc.get('t')
+          const doc2 = new Y.Doc({ gc: false })
+          doc.clientID = 1
+          doc2.clientID = 2
+          const t2 = doc2.get('t')
+          doc.transact(() => {
+            for (let i = 0; i < 7500; i++) {
+              ytext.insert(i, 'a')
+            }
+          })
+          Y.applyUpdate(doc2, Y.encodeStateAsUpdate(doc))
+          doc2.transact(() => {
+            for (let i = 0; i < 7500; i++) {
+              t2.insert(i * 2, 'b')
+            }
+          })
+          Y.applyUpdate(doc, Y.encodeStateAsUpdate(doc2))
+          doc2.destroy()
+          const um = new Y.UndoManager(ytext, { captureTimeout: 0 })
+          try {
+            const t0 = performance.now()
+            doc.transact(() => {
+              for (let i = 0; i < 1000; i++) {
+                ytext.insert(ytext.length, 'x', { [`mark_${i}`]: true })
+              }
+            })
+            const elapsed = performance.now() - t0
+            assertInvariant(
+              elapsed < 500,
+              `BUG-COLLAB-02(I3:linearMultiFormat): expected <500ms for O(N+K) scan, got ${elapsed.toFixed(1)}ms`
+            )
+            um.undo()
+            assertInvariant(
+              ytext.length === 15000,
+              `BUG-COLLAB-02(I3:linearMultiFormat): expected len=15000 after undo, got ${ytext.length}`
+            )
+          } finally {
+            um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -11587,6 +11778,7 @@ export const REPRODUCERS = [
       runPartF()
       runPartG()
       runPartH()
+      runPartI()
     }
   },
   {
