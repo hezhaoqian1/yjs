@@ -8238,6 +8238,429 @@ export const REPRODUCERS = [
       runPartC()
       runPartD()
     }
+  },
+  {
+    id: 'BUG-COLLAB-10-DIFFRENDERER-ORIGINS',
+    title: 'DiffRenderer internal applyUpdate/transact calls omit non-null origin, poisoning UndoManagers and prematurely mirroring rejectChanges (COLLAB-10)',
+    targetPr: 'COLLAB-10',
+    run: () => {
+      // Part A: prevDoc -> nextDoc mirroring (_prevUpdateListener) must pass non-null origin (renderer)
+      // so nextDoc UndoManager does not capture prevDoc edits, does not wipe redoStack, and still
+      // records concurrent map LWW conflicts.
+      const runPartA = () => {
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 1
+        const nextDoc = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        nextDoc.clientID = 2
+        prevDoc.get('t').insert(0, 'hello')
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        const nextText = nextDoc.get('t')
+        nextText.useRenderer(renderer)
+        const umNext = new Y.UndoManager(nextText, { captureTimeout: 0 })
+        try {
+          // Local suggestion + undo so umNext has a live redoStack entry
+          nextText.insert(5, '!')
+          umNext.undo()
+          assertInvariant(umNext.undoStack.length === 0 && umNext.canRedo(), 'BUG-COLLAB-10(A): setup redoStack failed')
+
+          /** @type {Array<any>} */
+          const nextUpdateOrigins = []
+          /** @type {Array<any>} */
+          const nextDeltaOrigins = []
+          nextDoc.on('update', (_u, origin) => { nextUpdateOrigins.push(origin) })
+          nextText.on('delta', (_d, origin) => { nextDeltaOrigins.push(origin) })
+
+          // Local edit on prevDoc (origin=null) and remote edit on prevDoc (origin='peer')
+          prevDoc.get('t').insert(5, ' world')
+          const peer = new Y.Doc({ gc: false })
+          peer.clientID = 3
+          try {
+            Y.applyUpdate(peer, Y.encodeStateAsUpdate(prevDoc))
+            peer.get('t').insert(11, '2')
+            Y.applyUpdate(prevDoc, Y.encodeStateAsUpdate(peer), 'peer')
+          } finally {
+            peer.destroy()
+          }
+
+          assertInvariant(
+            umNext.undoStack.length === 0,
+            `BUG-COLLAB-10(A): nextDoc UndoManager captured prevDoc mirrored edits! undoStack=${umNext.undoStack.length}`
+          )
+          assertInvariant(
+            umNext.canRedo(),
+            'BUG-COLLAB-10(A): prevDoc mirrored edits wiped nextDoc UndoManager redoStack!'
+          )
+          assertInvariant(
+            nextUpdateOrigins.length === 2 && nextUpdateOrigins.every(o => o === renderer),
+            `BUG-COLLAB-10(A): nextDoc update origins should equal renderer, got ${nextUpdateOrigins.length}`
+          )
+          assertInvariant(
+            nextDeltaOrigins.length === 2 && nextDeltaOrigins.every(o => o === renderer),
+            `BUG-COLLAB-10(A): nextDoc delta origins should equal renderer, got ${nextDeltaOrigins.length}`
+          )
+
+          // Redo must restore only '!', and subsequent undo must leave 'hello world2' intact
+          umNext.redo()
+          assertInvariant(nextText.toString() === 'hello world2!', `BUG-COLLAB-10(A): redo unexpected text=${JSON.stringify(nextText.toString())}`)
+          umNext.undo()
+          assertInvariant(nextText.toString() === 'hello world2', `BUG-COLLAB-10(A): undo corrupted prevDoc content, text=${JSON.stringify(nextText.toString())}`)
+
+          // Concurrent map overwrite arriving from prevDoc must be recorded as conflict by umNext (ignoreRemoteAttributeChanges:false)
+          const prevMap = prevDoc.get('m')
+          const nextMap = nextDoc.get('m')
+          prevMap.setAttr('k', 'base')
+          const umMap = new Y.UndoManager(nextMap, { captureTimeout: 0, ignoreRemoteAttributeChanges: false })
+          try {
+            nextMap.setAttr('k', 'local') // client 2 (higher clientID)
+            prevMap.setAttr('k', 'remote') // client 1 (lower clientID) -> concurrent LWW sibling under 'local'
+            assertInvariant(umMap.undoStack.length === 1, `BUG-COLLAB-10(A:map): umMap captured remote prevDoc attr! len=${umMap.undoStack.length}`)
+            assertInvariant(nextMap.getAttr('k') === 'local', 'BUG-COLLAB-10(A:map): expected LWW winner local')
+            umMap.undo()
+            // Because 'remote' was concurrent and untracked, ignoreRemoteAttributeChanges:false must NOT roll back 'local' over 'remote'
+            assertInvariant(
+              nextMap.getAttr('k') === 'local',
+              `BUG-COLLAB-10(A:map): umMap failed to record prevDoc concurrent map conflict! k=${JSON.stringify(nextMap.getAttr('k'))}`
+            )
+          } finally {
+            umMap.destroy()
+          }
+        } finally {
+          umNext.destroy()
+          renderer.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part B: rejectAllChanges() must NOT poison prevDoc or nextDoc UndoManagers, MUST still mirror
+      // rejection back to nextDoc, and umPrev.undo() must never destroy base content.
+      const runPartB = () => {
+        for (const nextGc of [false, true]) {
+          const prevDoc = new Y.Doc({ gc: false })
+          prevDoc.clientID = 10
+          const nextDoc = new Y.Doc({ gc: nextGc, isSuggestionDoc: true })
+          nextDoc.clientID = 20
+          prevDoc.get('t').insert(0, 'base')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          const prevText = prevDoc.get('t')
+          const nextText = nextDoc.get('t')
+          const umPrev = new Y.UndoManager(prevText, { captureTimeout: 0 })
+          try {
+            // Give umPrev a redoStack entry so we verify rejectAllChanges preserves redoStack
+            prevText.insert(4, 'P')
+            umPrev.undo()
+            assertInvariant(prevText.toString() === 'base' && umPrev.undoStack.length === 0 && umPrev.canRedo(), 'BUG-COLLAB-10(B): prev setup')
+
+            // Make suggestions on nextDoc (delete 'base' and insert 'draft')
+            nextText.delete(0, 4)
+            nextText.insert(0, 'draft')
+
+            // Attach umNext after suggestion and give it a redoStack entry
+            const umNext = new Y.UndoManager(nextText, { captureTimeout: 0 })
+            try {
+              nextText.insert(5, 'N')
+              umNext.undo()
+              assertInvariant(umNext.undoStack.length === 0 && umNext.canRedo(), 'BUG-COLLAB-10(B): next setup')
+
+              /** @type {Array<any>} */
+              const prevUpdateOrigins = []
+              prevDoc.on('update', (_u, origin) => { prevUpdateOrigins.push(origin) })
+
+              renderer.rejectAllChanges()
+
+              assertInvariant(prevText.toString() === 'base', `BUG-COLLAB-10(B,gc=${nextGc}): prevText=${JSON.stringify(prevText.toString())}`)
+              assertInvariant(nextText.toString() === 'base', `BUG-COLLAB-10(B,gc=${nextGc}): rejection did not mirror to nextDoc! nextText=${JSON.stringify(nextText.toString())}`)
+              assertInvariant(
+                renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+                `BUG-COLLAB-10(B,gc=${nextGc}): leftover attributions after rejectAllChanges`
+              )
+              assertInvariant(
+                prevUpdateOrigins.length === 1 && prevUpdateOrigins[0] !== null && prevUpdateOrigins[0] !== renderer,
+                `BUG-COLLAB-10(B,gc=${nextGc}): expected single non-null non-renderer origin on prevDoc update`
+              )
+              assertInvariant(
+                umPrev.undoStack.length === 0 && umPrev.canRedo(),
+                `BUG-COLLAB-10(B,gc=${nextGc}): rejectAllChanges poisoned umPrev! undo=${umPrev.undoStack.length} canRedo=${umPrev.canRedo()}`
+              )
+              assertInvariant(
+                umNext.undoStack.length === 0 && umNext.canRedo(),
+                `BUG-COLLAB-10(B,gc=${nextGc}): rejectAllChanges poisoned umNext! undo=${umNext.undoStack.length} canRedo=${umNext.canRedo()}`
+              )
+
+              // Calling umPrev.undo() must be a no-op and NEVER destroy 'base'
+              umPrev.undo()
+              assertInvariant(prevText.toString() === 'base' && nextText.toString() === 'base', `BUG-COLLAB-10(B,gc=${nextGc}): umPrev.undo() destroyed base!`)
+              // Calling umPrev.redo() must still restore 'P' on both docs
+              umPrev.redo()
+              assertInvariant(prevText.toString() === 'baseP' && nextText.toString() === 'baseP', `BUG-COLLAB-10(B,gc=${nextGc}): umPrev.redo() failed! prev=${prevText.toString()} next=${nextText.toString()}`)
+              verifyDocInvariants(prevDoc, { label: `BUG-COLLAB-10(B,gc=${nextGc}:prev)` })
+              verifyDocInvariants(nextDoc, { label: `BUG-COLLAB-10(B,gc=${nextGc}:next)` })
+            } finally {
+              umNext.destroy()
+            }
+          } finally {
+            umPrev.destroy()
+            renderer.destroy()
+            prevDoc.destroy()
+            nextDoc.destroy()
+          }
+        }
+      }
+
+      // Part C: rejectChanges(start, end) must isolate both UndoManagers AND must NOT prematurely
+      // mirror intermediate nextDoc state to prevDoc when suggestionMode === false.
+      const runPartC = () => {
+        // C1: UndoManager isolation on both prevDoc and nextDoc
+        for (const nextGc of [false, true]) {
+          const prevDoc = new Y.Doc({ gc: false })
+          prevDoc.clientID = 11
+          const nextDoc = new Y.Doc({ gc: nextGc, isSuggestionDoc: true })
+          nextDoc.clientID = 21
+          prevDoc.get('t').insert(0, 'base') // (11, 0..3)
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+          const prevText = prevDoc.get('t')
+          const nextText = nextDoc.get('t')
+          const umPrev = new Y.UndoManager(prevText, { captureTimeout: 0 })
+          try {
+            prevText.insert(4, 'P') // (11, 4)
+            umPrev.undo()
+            assertInvariant(prevText.toString() === 'base' && umPrev.undoStack.length === 0 && umPrev.canRedo(), 'BUG-COLLAB-10(C1): prev setup')
+
+            nextText.delete(0, 4) // suggested delete of (11, 0..3)
+            nextText.insert(0, 'draft') // (21, 0..4)
+
+            const umNext = new Y.UndoManager(nextText, { captureTimeout: 0 })
+            try {
+              nextText.insert(5, 'N')
+              umNext.undo()
+              assertInvariant(umNext.undoStack.length === 0 && umNext.canRedo(), 'BUG-COLLAB-10(C1): next setup')
+
+              renderer.rejectChanges(Y.createID(11, 0), Y.createID(11, 3))
+              renderer.rejectChanges(Y.createID(21, 0), Y.createID(21, 4))
+
+              assertInvariant(prevText.toString() === 'base' && nextText.toString() === 'base', `BUG-COLLAB-10(C1,gc=${nextGc}): prev=${prevText.toString()} next=${nextText.toString()}`)
+              assertInvariant(
+                renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+                `BUG-COLLAB-10(C1,gc=${nextGc}): leftover attributions`
+              )
+              assertInvariant(
+                umPrev.undoStack.length === 0 && umPrev.canRedo(),
+                `BUG-COLLAB-10(C1,gc=${nextGc}): rejectChanges poisoned umPrev! undo=${umPrev.undoStack.length} canRedo=${umPrev.canRedo()}`
+              )
+              assertInvariant(
+                umNext.undoStack.length === 0 && umNext.canRedo(),
+                `BUG-COLLAB-10(C1,gc=${nextGc}): rejectChanges poisoned umNext! undo=${umNext.undoStack.length} canRedo=${umNext.canRedo()}`
+              )
+              umPrev.undo()
+              assertInvariant(prevText.toString() === 'base' && nextText.toString() === 'base', `BUG-COLLAB-10(C1,gc=${nextGc}): umPrev.undo() destroyed base!`)
+              umPrev.redo()
+              assertInvariant(prevText.toString() === 'baseP' && nextText.toString() === 'baseP', `BUG-COLLAB-10(C1,gc=${nextGc}): umPrev.redo() failed!`)
+            } finally {
+              umNext.destroy()
+            }
+          } finally {
+            umPrev.destroy()
+            renderer.destroy()
+            prevDoc.destroy()
+            nextDoc.destroy()
+          }
+        }
+
+        // C2: rejectChanges when suggestionMode === false must NOT prematurely mirror intermediate
+        // nextDoc state (which transiently duplicates deleted nodes on prevDoc before the delete arrives).
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 12
+        const nextDoc = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        nextDoc.clientID = 22
+        const p = new Y.Node('paragraph')
+        p.insert(0, 'hello')
+        prevDoc.get('pm').insert(0, [p])
+        const pId = /** @type {Y.Item} */ (prevDoc.get('pm')._start).id
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const renderer = Y.createDiffRenderer(prevDoc, nextDoc)
+        const umPrev = new Y.UndoManager(prevDoc.get('pm'), { captureTimeout: 0 })
+        try {
+          // Make a suggested deletion while suggestionMode === true
+          nextDoc.get('pm').delete(0, 1)
+          // Switch back to direct-edit mode (suggestionOrigins === null)
+          renderer.suggestionMode = false
+
+          let prevTxCount = 0
+          let maxParagraphsSeen = 0
+          prevDoc.on('afterTransaction', () => {
+            prevTxCount++
+            const len = prevDoc.get('pm').length
+            if (len > maxParagraphsSeen) maxParagraphsSeen = len
+          })
+
+          renderer.rejectChanges(pId, pId)
+
+          assertInvariant(
+            prevTxCount === 1,
+            `BUG-COLLAB-10(C2): rejectChanges with suggestionMode=false triggered ${prevTxCount} prevDoc transactions (expected 1 atomic tx)!`
+          )
+          assertInvariant(
+            maxParagraphsSeen === 1,
+            `BUG-COLLAB-10(C2): prevDoc transiently observed ${maxParagraphsSeen} duplicate paragraphs during rejectChanges!`
+          )
+          assertInvariant(umPrev.undoStack.length === 0, `BUG-COLLAB-10(C2): umPrev captured rejectChanges! len=${umPrev.undoStack.length}`)
+          assertInvariant(
+            prevDoc.get('pm').toDeltaDeep().equals(nextDoc.get('pm').toDeltaDeep()),
+            'BUG-COLLAB-10(C2): prevDoc and nextDoc diverged'
+          )
+          assertInvariant(
+            renderer.inserts.isEmpty() && renderer.deletes.isEmpty() && renderer.attributed.isEmpty(),
+            'BUG-COLLAB-10(C2): leftover attributions'
+          )
+        } finally {
+          umPrev.destroy()
+          renderer.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Part D: acceptAllChanges() and acceptChanges() must isolate both UndoManagers, preserve
+      // maintained ynode.delta cache, and still fire prevDoc 'update' with non-null origin.
+      const runPartD = () => {
+        for (const mode of ['acceptAll', 'acceptRange']) {
+          const prevDoc = new Y.Doc({ gc: false })
+          prevDoc.clientID = 13
+          const nextDoc = new Y.Doc({ gc: false, isSuggestionDoc: true })
+          nextDoc.clientID = 23
+          prevDoc.get('t').insert(0, 'base')
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+          const renderer = Y.createDiffRenderer(prevDoc, nextDoc, { attributions: Y.createContentMap() })
+          const prevText = prevDoc.get('t')
+          const nextText = nextDoc.get('t')
+          nextText.useRenderer(renderer)
+          assertInvariant(nextText.delta != null, 'BUG-COLLAB-10(D): materialize delta cache')
+          const umPrev = new Y.UndoManager(prevText, { captureTimeout: 0 })
+          try {
+            prevText.insert(4, 'P')
+            umPrev.undo()
+            assertInvariant(prevText.toString() === 'base' && umPrev.undoStack.length === 0 && umPrev.canRedo(), 'BUG-COLLAB-10(D): prev setup')
+
+            nextText.insert(4, '!') // (23, 0)
+            const umNext = new Y.UndoManager(nextText, { captureTimeout: 0 })
+            try {
+              nextText.insert(5, 'N')
+              umNext.undo()
+              assertInvariant(umNext.undoStack.length === 0 && umNext.canRedo(), 'BUG-COLLAB-10(D): next setup')
+
+              /** @type {Array<any>} */
+              const prevUpdateOrigins = []
+              prevDoc.on('update', (_u, origin) => { prevUpdateOrigins.push(origin) })
+
+              if (mode === 'acceptAll') {
+                renderer.acceptAllChanges()
+              } else {
+                renderer.acceptChanges(Y.createID(23, 0), Y.createID(23, 0))
+              }
+
+              assertInvariant(prevText.toString() === 'base!' && nextText.toString() === 'base!', `BUG-COLLAB-10(D,${mode}): text mismatch`)
+              assertInvariant(nextText.delta.equals(nextText.toDelta({ deep: true })), `BUG-COLLAB-10(D,${mode}): delta cache drifted`)
+              assertInvariant(
+                prevUpdateOrigins.length === 1 && prevUpdateOrigins[0] !== null && prevUpdateOrigins[0] !== renderer,
+                `BUG-COLLAB-10(D,${mode}): prevDoc update must emit non-null non-renderer origin`
+              )
+              assertInvariant(
+                umPrev.undoStack.length === 0 && umPrev.canRedo(),
+                `BUG-COLLAB-10(D,${mode}): accept poisoned umPrev! undo=${umPrev.undoStack.length} canRedo=${umPrev.canRedo()}`
+              )
+              assertInvariant(
+                umNext.undoStack.length === 0 && umNext.canRedo(),
+                `BUG-COLLAB-10(D,${mode}): accept poisoned umNext! undo=${umNext.undoStack.length} canRedo=${umNext.canRedo()}`
+              )
+              umPrev.redo()
+              assertInvariant(prevText.toString() === 'baseP!' || prevText.toString() === 'base!P', `BUG-COLLAB-10(D,${mode}): umPrev.redo() failed: ${prevText.toString()}`)
+              assertInvariant(prevText.toString() === nextText.toString(), `BUG-COLLAB-10(D,${mode}): docs diverged after umPrev.redo()`)
+            } finally {
+              umNext.destroy()
+            }
+          } finally {
+            umPrev.destroy()
+            renderer.destroy()
+            prevDoc.destroy()
+            nextDoc.destroy()
+          }
+        }
+      }
+
+      // Part E: Multi-renderer topologies (sibling renderers sharing prevDoc + chained renderers d0 -> d1 -> d2)
+      const runPartE = () => {
+        // E1: Sibling renderers sharing prevDoc
+        const prevDoc = new Y.Doc({ gc: false })
+        prevDoc.clientID = 30
+        const s1 = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        s1.clientID = 31
+        const s2 = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        s2.clientID = 32
+        prevDoc.get('t').insert(0, 'init')
+        Y.applyUpdate(s1, Y.encodeStateAsUpdate(prevDoc))
+        Y.applyUpdate(s2, Y.encodeStateAsUpdate(prevDoc))
+        const r1 = Y.createDiffRenderer(prevDoc, s1)
+        const r2 = Y.createDiffRenderer(prevDoc, s2)
+        const umPrev = new Y.UndoManager(prevDoc.get('t'), { captureTimeout: 0 })
+        const umS2 = new Y.UndoManager(s2.get('t'), { captureTimeout: 0 })
+        try {
+          s1.get('t').insert(4, '1')
+          r1.acceptAllChanges()
+          assertInvariant(prevDoc.get('t').toString() === 'init1' && s2.get('t').toString() === 'init1', 'BUG-COLLAB-10(E1:accept): sibling sync failed')
+          assertInvariant(umPrev.undoStack.length === 0 && umS2.undoStack.length === 0, 'BUG-COLLAB-10(E1:accept): sibling accept poisoned UndoManagers')
+
+          s1.get('t').insert(5, 'X')
+          r1.rejectAllChanges()
+          assertInvariant(prevDoc.get('t').toString() === 'init1' && s1.get('t').toString() === 'init1' && s2.get('t').toString() === 'init1', 'BUG-COLLAB-10(E1:reject): sibling reject sync failed')
+          assertInvariant(umPrev.undoStack.length === 0 && umS2.undoStack.length === 0, 'BUG-COLLAB-10(E1:reject): sibling reject poisoned UndoManagers')
+        } finally {
+          umPrev.destroy()
+          umS2.destroy()
+          r1.destroy()
+          r2.destroy()
+          prevDoc.destroy()
+          s1.destroy()
+          s2.destroy()
+        }
+
+        // E2: Chained renderers d0 -> d1 -> d2
+        const d0 = new Y.Doc({ gc: false })
+        d0.clientID = 40
+        const d1 = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        d1.clientID = 41
+        const d2 = new Y.Doc({ gc: false, isSuggestionDoc: true })
+        d2.clientID = 42
+        d0.get('t').insert(0, 'root')
+        Y.applyUpdate(d1, Y.encodeStateAsUpdate(d0))
+        Y.applyUpdate(d2, Y.encodeStateAsUpdate(d0))
+        const r01 = Y.createDiffRenderer(d0, d1)
+        const r12 = Y.createDiffRenderer(d1, d2)
+        const umD1 = new Y.UndoManager(d1.get('t'), { captureTimeout: 0 })
+        const umD2 = new Y.UndoManager(d2.get('t'), { captureTimeout: 0 })
+        try {
+          d0.get('t').insert(4, '+')
+          assertInvariant(d1.get('t').toString() === 'root+' && d2.get('t').toString() === 'root+', 'BUG-COLLAB-10(E2): chain propagation failed')
+          assertInvariant(umD1.undoStack.length === 0 && umD2.undoStack.length === 0, 'BUG-COLLAB-10(E2): chain propagation poisoned UndoManagers')
+        } finally {
+          umD1.destroy()
+          umD2.destroy()
+          r01.destroy()
+          r12.destroy()
+          d0.destroy()
+          d1.destroy()
+          d2.destroy()
+        }
+      }
+
+      runPartA()
+      runPartB()
+      runPartC()
+      runPartD()
+      runPartE()
+    }
   }
 ]
 

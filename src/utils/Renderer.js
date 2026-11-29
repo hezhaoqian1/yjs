@@ -831,6 +831,16 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
 const extractAttributions = (attrs, slice) => attrs == null ? createIdMapFromIdSet(slice, []) : mergeIdMaps([intersectMaps(attrs, slice), createIdMapFromIdSet(slice, [])])
 
 /**
+ * Internal non-null transaction origins used by {@link DiffRenderer} accept/reject operations so
+ * they never masquerade as default `null`-origin local edits (which would pollute user
+ * `UndoManager`s on `prevDoc` / `nextDoc` and wipe their `redoStack`s), while remaining distinct
+ * from the renderer instance (`this`) so `_prevUpdateListener` still mirrors `prevDoc` updates
+ * (including `rejectAllChanges()` and unblocked `pendingStructs`) back into `nextDoc`.
+ */
+const diffRendererAcceptOrigin = Symbol('yjs-diffrenderer-accept')
+const diffRendererRejectOrigin = Symbol('yjs-diffrenderer-reject')
+
+/**
  * @implements AbstractRenderer
  *
  * @extends {ObservableV2<{change:(idset:IdSet,origin:any,local:boolean)=>void}>}
@@ -907,18 +917,18 @@ export class DiffRenderer extends ObservableV2 {
     // changes from prevDoc should always flow into suggestionDoc
     // changes from suggestionDoc only flow into ydoc if suggestion-mode is disabled
     this._prevUpdateListener = prevDoc.on('update', (update, origin) => {
-      origin !== this && applyUpdate(nextDoc, update)
+      origin !== this && applyUpdate(nextDoc, update, this)
     })
     this._ndUpdateListener = nextDoc.on('update', (update, origin, _doc, tr) => {
-      // only if event is local and suggestion mode is enabled
-      if (!this.suggestionMode && tr.local && (this.suggestionOrigins == null || this.suggestionOrigins.some(o => o === origin))) {
+      // only if event is local and suggestion mode is disabled
+      if (!this.suggestionMode && tr.local && origin !== diffRendererRejectOrigin && (this.suggestionOrigins == null || this.suggestionOrigins.some(o => o === origin))) {
         applyUpdate(prevDoc, update, this)
       }
     })
     this._afterTrListener = nextDoc.on('afterTransaction', (tr) => {
       // apply deletes on attributed deletes (content that is already deleted, but is rendered by
       // the renderer)
-      if (!this.suggestionMode && tr.local && (this.suggestionOrigins == null || this.suggestionOrigins.some(o => o === tr.origin))) {
+      if (!this.suggestionMode && tr.local && tr.origin !== diffRendererRejectOrigin && (this.suggestionOrigins == null || this.suggestionOrigins.some(o => o === tr.origin))) {
         const attributedDeletes = tr.meta.get('attributedDeletes')
         if (attributedDeletes != null) {
           transact(prevDoc, () => {
@@ -926,7 +936,7 @@ export class DiffRenderer extends ObservableV2 {
             const ds = new UpdateEncoderV1()
             encoding.writeVarUint(ds.restEncoder, 0) // encode 0 structs
             writeIdSet(ds, attributedDeletes)
-            applyUpdate(prevDoc, ds.toUint8Array())
+            applyUpdate(prevDoc, ds.toUint8Array(), this)
           }, this)
         }
       }
@@ -969,12 +979,12 @@ export class DiffRenderer extends ObservableV2 {
   }
 
   acceptAllChanges () {
-    applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc))
+    applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc), diffRendererAcceptOrigin)
   }
 
   rejectAllChanges () {
     this._prevDoc.transact(tr => {
-      applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc))
+      applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc), diffRendererRejectOrigin)
       const um = new UndoManager(this._prevDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
@@ -983,7 +993,7 @@ export class DiffRenderer extends ObservableV2 {
         um.clear()
         um.destroy()
       }
-    })
+    }, diffRendererRejectOrigin)
   }
 
   /**
@@ -996,7 +1006,7 @@ export class DiffRenderer extends ObservableV2 {
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
     writeIdSet(encoder, deletes)
-    applyUpdate(this._prevDoc, encoder.toUint8Array())
+    applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererAcceptOrigin)
   }
 
   /**
@@ -1050,7 +1060,7 @@ export class DiffRenderer extends ObservableV2 {
       }
       rejectTrInserts = tr.insertSet
       rejectTrDeletes = tr.deleteSet
-    })
+    }, diffRendererRejectOrigin)
     const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true)
     if (rejectTrInserts !== null && !(/** @type {IdSet} */ (rejectTrInserts)).isEmpty()) {
       insertIntoIdSet(inserts, rejectTrInserts)
@@ -1089,7 +1099,7 @@ export class DiffRenderer extends ObservableV2 {
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
     writeIdSet(encoder, deletes)
-    applyUpdate(this._prevDoc, encoder.toUint8Array())
+    applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererRejectOrigin)
   }
 
   /**
