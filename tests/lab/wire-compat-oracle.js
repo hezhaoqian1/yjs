@@ -2407,6 +2407,227 @@ const runItemRedoneWeakMapOracle = () => {
 }
 
 /**
+ * Suite 9b: Inline `Item.origin`/`rightOrigin` (`BIT8`/`BIT7`), custom encoder/decoder subclass
+ * dispatch, `integrate(offset > 0)` over `GC`, and real `uint53` client ID invariants (HEAP-02).
+ */
+const runItemInlineOriginOracle = () => {
+  // 9b.1: Own-property absence, getter/setter lifecycle, and BIT8/BIT7 sync
+  {
+    const o1 = Y.createID(1, 5)
+    const r1 = Y.createID(2, 9)
+    const item = new Y.Item(Y.createID(3, 0), null, o1, null, r1, 't', null, new Y.ContentString('hi'))
+    assertInvariant(!Object.prototype.hasOwnProperty.call(item, 'origin'), '9b.1: origin must not be own property')
+    assertInvariant(!Object.prototype.hasOwnProperty.call(item, 'rightOrigin'), '9b.1: rightOrigin must not be own property')
+    assertInvariant((item.info & binary.BIT8) !== 0 && (item.info & binary.BIT7) !== 0, '9b.1: BIT8 and BIT7 must be set')
+    assertInvariant(Y.compareIDs(item.origin, o1), '9b.1: origin getter mismatch')
+    assertInvariant(Y.compareIDs(item.rightOrigin, r1), '9b.1: rightOrigin getter mismatch')
+
+    item.origin = null
+    item.rightOrigin = null
+    assertInvariant((item.info & (binary.BIT8 | binary.BIT7)) === 0, '9b.1: clearing origin/rightOrigin must clear BIT8/BIT7')
+    assertInvariant(item.origin === null && item.rightOrigin === null, '9b.1: cleared getters must return null')
+
+    const o2 = Y.createID(Number.MAX_SAFE_INTEGER - 7, 42)
+    const r2 = Y.createID(Number.MAX_SAFE_INTEGER - 3, 99)
+    item.origin = o2
+    item.rightOrigin = r2
+    assertInvariant((item.info & binary.BIT8) !== 0 && Y.compareIDs(item.origin, o2), '9b.1: uint53 origin setter/getter mismatch')
+    assertInvariant((item.info & binary.BIT7) !== 0 && Y.compareIDs(item.rightOrigin, r2), '9b.1: uint53 rightOrigin setter/getter mismatch')
+  }
+
+  // 9b.2: Item.integrate(offset > 0) when left neighbor is an unsplit GC struct
+  {
+    const src = new Y.Doc({ gc: false })
+    src.clientID = 11
+    const dst = new Y.Doc({ gc: true })
+    dst.clientID = 12
+    try {
+      const box = new Y.Node('box')
+      box.insert(0, 'abcdef') // box=(11,0), 'abcdef'=(11,1..7)
+      src.get('r').push([box])
+      const fullUpdate = Y.encodeStateAsUpdate(src)
+
+      // Apply only box + prefix 'ab' (11,0..3) and delete box on dst so 'ab' becomes GC(11,1,2)
+      const prefixDoc = new Y.Doc({ gc: false })
+      prefixDoc.clientID = 11
+      const pBox = new Y.Node('box')
+      pBox.insert(0, 'ab')
+      prefixDoc.get('r').push([pBox])
+      const prefixUpdate = Y.encodeStateAsUpdate(prefixDoc)
+      prefixDoc.destroy()
+
+      Y.applyUpdate(dst, prefixUpdate)
+      dst.get('r').delete(0, 1) // gc:true replaces (11,1..3) with GC(11,1,2)
+      const structsBefore = dst.store.clients.get(11) || []
+      assertInvariant(structsBefore.length === 2 && structsBefore[1] instanceof Y.GC, '9b.2: expected GC at (11,1,2)')
+
+      // Now apply fullUpdate containing (11,1..7): integrates with offset=2 where left is GC(11,1,2)!
+      Y.applyUpdate(dst, fullUpdate)
+      verifyDocInvariants(dst, { expectNoPending: true, label: '9b.2:gcOffset' })
+      assertInvariant(dst.store.getClock(11) === 7, `9b.2: expected clock 7, got ${dst.store.getClock(11)}`)
+    } finally {
+      src.destroy()
+      dst.destroy()
+    }
+  }
+
+  // 9b.3: Custom UpdateEncoderV1/V2 & UpdateDecoderV1/V2 subclasses overriding writeLeftID/writeRightID/readLeftID/readRightID
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 50
+    const peer = new Y.Doc({ gc: false })
+    peer.clientID = 51
+    try {
+      doc.get('t').insert(0, 'hello')
+      doc.get('t').insert(2, 'XX') // creates both origin and rightOrigin!
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+      peer.get('t').insert(4, 'YY')
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer))
+
+      const refV1 = Y.encodeStateAsUpdate(doc)
+      const refV2 = Y.encodeStateAsUpdateV2(doc)
+
+      let encV1Left = 0
+      let encV1Right = 0
+      class CountingEncV1 extends Y.UpdateEncoderV1 {
+        /** @param {Y.ID} id */
+        writeLeftID (id) {
+          encV1Left++
+          super.writeLeftID(id)
+        }
+
+        /** @param {Y.ID} id */
+        writeRightID (id) {
+          encV1Right++
+          super.writeRightID(id)
+        }
+      }
+
+      let encV2Left = 0
+      let encV2Right = 0
+      class CountingEncV2 extends Y.UpdateEncoderV2 {
+        /** @param {Y.ID} id */
+        writeLeftID (id) {
+          encV2Left++
+          super.writeLeftID(id)
+        }
+
+        /** @param {Y.ID} id */
+        writeRightID (id) {
+          encV2Right++
+          super.writeRightID(id)
+        }
+      }
+
+      const customV1 = Y.encodeStateAsUpdateV2(doc, undefined, new CountingEncV1())
+      const customV2 = Y.encodeStateAsUpdateV2(doc, undefined, new CountingEncV2())
+      assertInvariant(encV1Left > 0 && encV1Right > 0, `9b.3: custom UpdateEncoderV1 overrides bypassed! left=${encV1Left}, right=${encV1Right}`)
+      assertInvariant(encV2Left > 0 && encV2Right > 0, `9b.3: custom UpdateEncoderV2 overrides bypassed! left=${encV2Left}, right=${encV2Right}`)
+      assertInvariant(equalBytes(customV1, refV1), '9b.3: custom UpdateEncoderV1 bytes diverged')
+      assertInvariant(equalBytes(customV2, refV2), '9b.3: custom UpdateEncoderV2 bytes diverged')
+
+      let decV1Left = 0
+      let decV1Right = 0
+      class CountingDecV1 extends Y.UpdateDecoderV1 {
+        readLeftID () {
+          decV1Left++
+          return super.readLeftID()
+        }
+
+        readRightID () {
+          decV1Right++
+          return super.readRightID()
+        }
+      }
+
+      let decV2Left = 0
+      let decV2Right = 0
+      class CountingDecV2 extends Y.UpdateDecoderV2 {
+        readLeftID () {
+          decV2Left++
+          return super.readLeftID()
+        }
+
+        readRightID () {
+          decV2Right++
+          return super.readRightID()
+        }
+      }
+
+      const d1 = new Y.Doc({ gc: false })
+      const d2 = new Y.Doc({ gc: false })
+      try {
+        Y.readUpdateV2(decoding.createDecoder(refV1), d1, null, new CountingDecV1(decoding.createDecoder(refV1)))
+        Y.readUpdateV2(decoding.createDecoder(refV2), d2, null, new CountingDecV2(decoding.createDecoder(refV2)))
+        assertInvariant(decV1Left > 0 && decV1Right > 0, `9b.3: custom UpdateDecoderV1 overrides bypassed! left=${decV1Left}, right=${decV1Right}`)
+        assertInvariant(decV2Left > 0 && decV2Right > 0, `9b.3: custom UpdateDecoderV2 overrides bypassed! left=${decV2Left}, right=${decV2Right}`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), refV1), '9b.3: custom UpdateDecoderV1 roundtrip diverged')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d2), refV2), '9b.3: custom UpdateDecoderV2 roundtrip diverged')
+      } finally {
+        d1.destroy()
+        d2.destroy()
+      }
+    } finally {
+      doc.destroy()
+      peer.destroy()
+    }
+  }
+
+  // 9b.4: Real uint53 (> 2^31 - 1) multi-client doc + V1/V2 roundtrip + mergeUpdates + diffUpdate
+  {
+    const c1 = 281474976710657 // 2^48 + 1
+    const c2 = 562949953421319 // 2^49 + 7
+    const c3 = 1125899906842633 // 2^50 + 9
+    const docs = [c1, c2, c3].map(cid => {
+      const d = new Y.Doc({ gc: false })
+      d.clientID = cid
+      return d
+    })
+    try {
+      docs[0].get('t').insert(0, 'Hello world!')
+      const u0 = Y.encodeStateAsUpdate(docs[0])
+      Y.applyUpdate(docs[1], u0)
+      Y.applyUpdate(docs[2], u0)
+
+      // Concurrent interleaved edits across uint53 clients (generates origin + rightOrigin + conflict resolution)
+      for (let i = 0; i < 40; i++) {
+        const d = docs[i % 3]
+        const t = d.get('t')
+        const pos = i % (t.length + 1)
+        t.insert(pos, String.fromCharCode(65 + (i % 26)))
+        if (i % 5 === 0) {
+          d.get('m').setAttr(`k${i % 4}`, i)
+        }
+      }
+      const updatesV1 = docs.map(d => Y.encodeStateAsUpdate(d))
+      const updatesV2 = docs.map(d => Y.encodeStateAsUpdateV2(d))
+      const mergedV1 = Y.mergeUpdates(updatesV1)
+      const mergedV2 = Y.mergeUpdatesV2(updatesV2)
+
+      const dV1 = new Y.Doc({ gc: false })
+      const dV2 = new Y.Doc({ gc: false })
+      try {
+        Y.applyUpdate(dV1, mergedV1)
+        Y.applyUpdateV2(dV2, mergedV2)
+        assertInvariant(dV1.get('t').toString() === dV2.get('t').toString(), '9b.4: uint53 V1 vs V2 text diverged')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dV1), Y.encodeStateAsUpdate(dV2)), '9b.4: uint53 V1 vs V2 re-encode V1 diverged')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dV1), Y.encodeStateAsUpdateV2(dV2)), '9b.4: uint53 V1 vs V2 re-encode V2 diverged')
+        const diff = Y.diffUpdateV2(mergedV2, Y.encodeStateVector(docs[0]))
+        Y.applyUpdateV2(docs[0], diff)
+        assertInvariant(docs[0].get('t').toString() === dV2.get('t').toString(), '9b.4: uint53 diffUpdateV2 diverged')
+        verifyDocInvariants(dV1, { expectNoPending: true, label: '9b.4:dV1' })
+        verifyDocInvariants(dV2, { expectNoPending: true, label: '9b.4:dV2' })
+      } finally {
+        dV1.destroy()
+        dV2.destroy()
+      }
+    } finally {
+      for (const d of docs) d.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -2446,7 +2667,8 @@ if (isMain) {
     { name: 'decoder-buffer-non-pinning', fn: () => runDecoderBufferNonPinningOracle() },
     { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() },
     { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() },
-    { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() }
+    { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() },
+    { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

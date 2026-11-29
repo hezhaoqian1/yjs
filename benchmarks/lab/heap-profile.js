@@ -1,5 +1,6 @@
 import os from 'node:os'
 import v8 from 'node:v8'
+import * as binary from 'lib0/binary'
 import * as Y from '../../src/index.js'
 import {
   CHARS_PER_PAGE,
@@ -323,17 +324,21 @@ const inspectYjsDomain = doc => {
         if (s.deleted) deletedItems++
         else aliveItems++
 
-        if (s.origin !== null) {
+        if ((s.info & binary.BIT8) !== 0) {
           nonNullOriginCount++
-          uniqueIdInstances.add(s.origin)
-          if (s.left !== null && s.origin.client === s.left.id.client && s.origin.clock === s.left.id.clock + s.left.length - 1) {
+          if (Object.prototype.hasOwnProperty.call(s, 'origin') && s.origin !== null) {
+            uniqueIdInstances.add(s.origin)
+          }
+          if (s.left !== null && s._originClient === s.left.id.client && s._originClock === s.left.id.clock + s.left.length - 1) {
             originMatchesLeftLastId++
           }
         }
-        if (s.rightOrigin !== null) {
+        if ((s.info & binary.BIT7) !== 0) {
           nonNullRightOriginCount++
-          uniqueIdInstances.add(s.rightOrigin)
-          if (s.right !== null && s.rightOrigin.client === s.right.id.client && s.rightOrigin.clock === s.right.id.clock) {
+          if (Object.prototype.hasOwnProperty.call(s, 'rightOrigin') && s.rightOrigin !== null) {
+            uniqueIdInstances.add(s.rightOrigin)
+          }
+          if (s.right !== null && s._rightOriginClient === s.right.id.client && s._rightOriginClock === s.right.id.clock) {
             rightOriginMatchesRightId++
           }
         }
