@@ -3053,6 +3053,17 @@ export const readContentString = decoder => {
 }
 
 /**
+ * Decode a single JSON-encoded item element from `decoder`.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @return {any}
+ */
+const readJSONElement = decoder => {
+  const c = decoder.readString()
+  return c === 'undefined' ? undefined : JSON.parse(c)
+}
+
+/**
  * @private
  *
  * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
@@ -3070,14 +3081,22 @@ export const readContentJSON = decoder => {
   } else if (len * 2 > decoder.restDecoder.arr.length - decoder.restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
+  if (len === 1) {
+    return new ContentJSON([readJSONElement(decoder)])
+  }
+  if (len === 2) {
+    return new ContentJSON([readJSONElement(decoder), readJSONElement(decoder)])
+  }
+  if (len <= 256) {
+    const cs = new Array(len)
+    for (let i = 0; i < len; i++) {
+      cs[i] = readJSONElement(decoder)
+    }
+    return new ContentJSON(cs)
+  }
   const cs = []
   for (let i = 0; i < len; i++) {
-    const c = decoder.readString()
-    if (c === 'undefined') {
-      cs.push(undefined)
-    } else {
-      cs.push(JSON.parse(c))
-    }
+    cs.push(readJSONElement(decoder))
   }
   return new ContentJSON(cs)
 }
@@ -3122,6 +3141,19 @@ export const readContentAny = decoder => {
   }
   if (len > decoder.restDecoder.arr.length - decoder.restDecoder.pos) {
     throw error.create('Unexpected end of array')
+  }
+  if (len === 1) {
+    return new ContentAny([decoder.readAny()])
+  }
+  if (len === 2) {
+    return new ContentAny([decoder.readAny(), decoder.readAny()])
+  }
+  if (len <= 256) {
+    const cs = new Array(len)
+    for (let i = 0; i < len; i++) {
+      cs[i] = decoder.readAny()
+    }
+    return new ContentAny(cs)
   }
   const cs = []
   for (let i = 0; i < len; i++) {

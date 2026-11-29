@@ -2837,6 +2837,68 @@ const runStructInlineIdOracle = () => {
 }
 
 /**
+ * Suite 9d: Exact-sized decoded `ContentAny` / `ContentJSON` array boundaries (`len = 1, 2, 3, 256, 257`) (HEAP-05).
+ */
+const runExactSizedContentArraysOracle = () => {
+  const lengths = [1, 2, 3, 256, 257]
+
+  // 9d.1: ContentAny V1 & V2 roundtrip + post-load mergeWith/splice across every sizing branch
+  for (let li = 0; li < lengths.length; li++) {
+    const len = lengths[li]
+    const src = new Y.Doc({ gc: false })
+    const dV1 = new Y.Doc({ gc: false })
+    const dV2 = new Y.Doc({ gc: false })
+    src.clientID = 700 + li
+    try {
+      const payload = Array.from({ length: len }, (_, idx) => idx % 3 === 0 ? { i: idx } : (idx % 3 === 1 ? `s${idx}` : idx))
+      src.get('arr').push(payload)
+      const u1 = Y.encodeStateAsUpdate(src)
+      const u2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdate(dV1, u1)
+      Y.applyUpdateV2(dV2, u2)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dV1), u1), `9d.1(len=${len}): V1 re-encode diverged`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dV2), u2), `9d.1(len=${len}): V2 re-encode diverged`)
+      const cmp1 = deepEqualValues(dV1.get('arr').toArray(), payload, `9d.1.v1.${len}`)
+      const cmp2 = deepEqualValues(dV2.get('arr').toArray(), payload, `9d.1.v2.${len}`)
+      assertInvariant(cmp1.equal && cmp2.equal, `9d.1(len=${len}): decoded array mismatch`)
+
+      // Verify post-cold-load splice + mergeWith on decoded exact-sized ContentAny
+      if (len >= 2) {
+        dV1.get('arr').delete(1, 1)
+      }
+      dV1.get('arr').push(['tail'])
+      assertInvariant(dV1.get('arr').length === (len >= 2 ? len : len + 1), `9d.1(len=${len}): post-load edit length mismatch`)
+      verifyDocInvariants(dV1, { expectNoPending: true, label: `9d.1:dV1:${len}` })
+      verifyDocInvariants(dV2, { expectNoPending: true, label: `9d.1:dV2:${len}` })
+    } finally {
+      src.destroy()
+      dV1.destroy()
+      dV2.destroy()
+    }
+  }
+
+  // 9d.2: ContentJSON V1 & V2 roundtrip across every sizing branch (including 'undefined' sentinel)
+  for (let li = 0; li < lengths.length; li++) {
+    const len = lengths[li]
+    const vals = Array.from({ length: len }, (_, idx) => idx === 0 ? undefined : (idx % 2 === 0 ? { k: idx } : idx))
+    const cj = new Y.ContentJSON(vals)
+    for (const isV2 of [false, true]) {
+      const enc = isV2 ? new Y.UpdateEncoderV2() : new Y.UpdateEncoderV1()
+      cj.write(enc, 0, 0)
+      const bytes = enc.toUint8Array()
+      const dec = isV2 ? new Y.UpdateDecoderV2(decoding.createDecoder(bytes)) : new Y.UpdateDecoderV1(decoding.createDecoder(bytes))
+      const decoded = readContentJSON(dec)
+      assertInvariant(decoded.getLength() === len, `9d.2(${isV2 ? 'v2' : 'v1'}, len=${len}): length mismatch`)
+      assertInvariant(decoded.arr[0] === undefined, `9d.2(${isV2 ? 'v2' : 'v1'}, len=${len}): undefined sentinel lost`)
+      if (len > 1) {
+        const cmp = deepEqualValues(decoded.arr.slice(1), vals.slice(1), `9d.2.${len}`)
+        assertInvariant(cmp.equal, `9d.2(${isV2 ? 'v2' : 'v1'}, len=${len}): payload mismatch (${cmp.reason})`)
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -2878,7 +2940,8 @@ if (isMain) {
     { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() },
     { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() },
     { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() },
-    { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() }
+    { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() },
+    { name: 'exact-sized-content-arrays', fn: () => runExactSizedContentArraysOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
