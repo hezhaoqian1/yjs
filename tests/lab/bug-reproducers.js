@@ -12720,6 +12720,180 @@ export const REPRODUCERS = [
                 docB.destroy()
               }
             }
+
+            // J16 (Audit R4c Finding 1 P1): When remote peer overwrites O2(blue) to the LEFT of E1(null, del by TX2)
+            // in either a single tx (R2) or two split txs (R2 then R3) — inserting O_B2(yellow) or extending pre-existing
+            // E0(green) across '234567' — no live local non-closer remains between C1 and O_B2/E0, so E1 in
+            // topStackItem.deletes must NOT shadow O_B2 / extended E0 -> undo preserves Doc B's untouched color on '7'.
+            for (const splitTx of [false, true]) {
+              for (const variant of ['yellow', 'yellowLocalC2', 'extendGreen']) {
+                const docA = new Y.Doc({ gc })
+                docA.clientID = 1
+                const docB = new Y.Doc({ gc })
+                docB.clientID = 2
+                const tA = docA.get('t')
+                const tB = docB.get('t')
+                tA.insert(0, '0123456789')
+                tA.format(0, 2, { color: 'green' }) // [E0: green] '01' [E1: null] '23456789'
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+                try {
+                  tA.format(4, 2, { color: 'red' }) // TX1: '45' red
+                  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                  tB.format(6, 2, { color: 'red' }) // R1: '67' red -> deletes C1
+                  Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                  if (variant === 'yellowLocalC2') {
+                    tA.format(2, 3, { color: 'blue' }) // TX2: deletes E1 & O1, inserts O2(blue)@2 and local non-closer C2(red)@5
+                  } else {
+                    tA.format(2, 2, { color: 'blue' }) // TX2: deletes E1, inserts O2(blue)@2 and closer C2(null)@4
+                  }
+                  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                  const expectedColor = variant === 'extendGreen' ? 'green' : 'yellow'
+                  if (!splitTx) {
+                    tB.format(2, 6, { color: expectedColor }) // R2: single tx deleting O2 left of E1
+                    Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                  } else {
+                    tB.format(2, 2, { color: expectedColor }) // R2: deletes O2 and inserts O_B2 / extends E0
+                    Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                    tB.format(4, 4, { color: expectedColor }) // R3: deletes O1/C2 without re-inserting O_B2 or deleting O2
+                    Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                  }
+                  if (!multiCloser) {
+                    tA.format(4, 3, { color: 'purple' }) // TX3: '456' purple -> inserts C3(expectedColor) before '7'
+                  } else {
+                    docA.transact(() => {
+                      tA.format(8, 1, { italic: true })
+                      tA.format(4, 3, { color: 'purple' })
+                    })
+                  }
+                  assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J16:${variant},split=${splitTx},gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                  umA.undo()
+                  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                  const opsA = getTextOps(tA)
+                  const opsB = getTextOps(tB)
+                  const kept7 = opsA.some(op => op.insert.includes('7') && op.format?.color === expectedColor)
+                  assertInvariant(
+                    deepEqualValues(opsA, opsB) && kept7,
+                    `BUG-COLLAB-02(J16:${variant},split=${splitTx},gc=${gc},m=${multiCloser}): undo destroyed Doc B's '${expectedColor}' on '7'! opsA=${JSON.stringify(opsA)}`
+                  )
+                  verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J16:${variant}:split=${splitTx}:A:gc=${gc}:m=${multiCloser}` })
+                  verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J16:${variant}:split=${splitTx}:B:gc=${gc}:m=${multiCloser}` })
+                } finally {
+                  umA.destroy()
+                  docA.destroy()
+                  docB.destroy()
+                }
+              }
+            }
+
+            // J17 (Audit R4c companion invariants for sawLiveLocalNonCloser):
+            // (a) Ordering B: live local O2(blue) to the RIGHT of E1(null, del by TX2a) must still honor E1
+            //     so E0(green) does not leak onto '7' when R2 extends O2(blue).
+            // (b) Explicit remote unformat to null across E1(green, del by TX2) with no live opener left
+            //     of C1 (cur === null, sawLiveLocalNonCloser === false) must preserve Doc B's null on '7'.
+            {
+              // (a) Ordering B
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, '0123456789')
+              tA.format(0, 2, { color: 'green' })
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(4, 2, { color: 'red' })
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(6, 2, { color: 'red' })
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                tA.format(2, 2, { color: 'green' }) // TX2a: deletes E1(null)
+                tA.format(3, 1, { color: 'blue' }) // TX2b: live local O2(blue) RIGHT of deleted E1(null)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(4, 4, { color: 'blue' }) // R2: extends live O2(blue) across '4567'
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                tA.format(4, 4, { color: 'green' })
+                if (!multiCloser) {
+                  tA.format(4, 3, { color: 'purple' })
+                } else {
+                  docA.transact(() => {
+                    tA.format(8, 1, { italic: true })
+                    tA.format(4, 3, { color: 'purple' })
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J17:orderingB,gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                const ghostGreen7 = opsA.some(op => op.insert.includes('7') && op.format?.color === 'green')
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) && !ghostGreen7,
+                  `BUG-COLLAB-02(J17:orderingB,gc=${gc},m=${multiCloser}): undo leaked ghost 'green' onto '7'! opsA=${JSON.stringify(opsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J17:orderingB:A:gc=${gc}:m=${multiCloser}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J17:orderingB:B:gc=${gc}:m=${multiCloser}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
+            {
+              // (b) Explicit remote unformat to null across E1(green, del by TX2)
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, '0123456789')
+              tA.format(0, 2, { color: 'blue' })
+              tA.format(2, 8, { color: 'green' })
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(4, 2, { color: 'red' })
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(6, 2, { color: 'red' })
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                tA.format(0, 4, { color: null }) // TX2: deletes E0(blue) & E1(green) into topStackItem.deletes
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                tB.format(4, 4, { color: null }) // R2: unformats '4567' to null (cur walks to null)
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), 'remote')
+                if (!multiCloser) {
+                  tA.format(4, 3, { color: 'purple' })
+                } else {
+                  docA.transact(() => {
+                    tA.format(8, 1, { italic: true })
+                    tA.format(4, 3, { color: 'purple' })
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J17:unformatNull,gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                const keptNull7 = opsA.some(op => op.insert.includes('7') && op.format?.color === undefined)
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) && keptNull7,
+                  `BUG-COLLAB-02(J17:unformatNull,gc=${gc},m=${multiCloser}): undo overwrote Doc B's null on '7'! opsA=${JSON.stringify(opsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J17:unformatNull:A:gc=${gc}:m=${multiCloser}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J17:unformatNull:B:gc=${gc}:m=${multiCloser}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
           }
         }
       }

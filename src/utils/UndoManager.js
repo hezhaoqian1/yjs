@@ -648,6 +648,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
       }
       let sawRemoteDeleteForKey = false
       let sawExternalOrOpenerDelete = false
+      let sawLiveLocalNonCloser = false
       /** @type {Item | null} */
       let firstRestoredExternal = null
       let updated = false
@@ -658,11 +659,11 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
           if (!cur.deleted) {
             const isLocalNonCloser = topStackItem.inserts.has(cur._client, cur._clock) && !metaClosers.has(cur._client, cur._clock)
             if (!isLocalNonCloser) {
-              if (firstRestoredExternal !== null) {
+              if (sawLiveLocalNonCloser && firstRestoredExternal !== null) {
                 rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
                 rec.openerClient = firstRestoredExternal._client
                 rec.openerClock = firstRestoredExternal._clock
-              } else if (insertSet.has(cur._client, cur._clock) || sawRemoteDeleteForKey) {
+              } else if (sawRemoteDeleteForKey || insertSet.has(cur._client, cur._clock)) {
                 rec.val = (/** @type {ContentFormat} */ (cur.content)).value
                 rec.openerClient = cur._client
                 rec.openerClock = cur._clock
@@ -672,6 +673,14 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
             } else if (!sawExternalOrOpenerDelete) {
               updated = true
               break
+            } else if (firstRestoredExternal !== null) {
+              rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+              rec.openerClient = firstRestoredExternal._client
+              rec.openerClock = firstRestoredExternal._clock
+              updated = true
+              break
+            } else {
+              sawLiveLocalNonCloser = true
             }
           } else if (deleteSet.has(cur._client, cur._clock)) {
             sawRemoteDeleteForKey = true
@@ -682,21 +691,12 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
             sawRemoteDeleteForKey = true
             sawExternalOrOpenerDelete = true
           } else if (
-            sawRemoteDeleteForKey &&
+            firstRestoredExternal === null &&
             cur.redone === null &&
             topStackItem.deletes.has(cur._client, cur._clock) &&
             (!topStackItem.inserts.has(cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock))
           ) {
-            if (sawExternalOrOpenerDelete) {
-              rec.val = (/** @type {ContentFormat} */ (cur.content)).value
-              rec.openerClient = cur._client
-              rec.openerClock = cur._clock
-              updated = true
-              break
-            }
-            if (firstRestoredExternal === null) {
-              firstRestoredExternal = cur
-            }
+            firstRestoredExternal = cur
           }
         } else if (isOldOpener) {
           if (!cur.deleted) {
@@ -711,7 +711,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
         cur = cur.left
       }
       if (!updated && sawRemoteDeleteForKey) {
-        if (firstRestoredExternal !== null) {
+        if (sawLiveLocalNonCloser && firstRestoredExternal !== null) {
           rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
           rec.openerClient = firstRestoredExternal._client
           rec.openerClock = firstRestoredExternal._clock
