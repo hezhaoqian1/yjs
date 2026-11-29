@@ -35,7 +35,7 @@ export class StructStore {
       structs = []
       this.clients.set(struct.id.client, structs)
     } else {
-      if (struct.id.client > 0x7fffffff && structs.length > 0) {
+      if (struct.id.client > 0x3fffffff && structs.length > 0) {
         struct.id.client = structs[0].id.client
       }
       const lastStruct = structs[structs.length - 1]

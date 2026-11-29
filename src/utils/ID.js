@@ -25,7 +25,8 @@ export class ID {
 /**
  * Warm V8's initial hidden class for `ID` so `client` and `clock` settle on
  * `Tagged` representation rather than transitioning to mutable `Double`
- * `HeapNumber` boxes when `uint53` client IDs (`> 2^31 - 1`) are stored.
+ * `HeapNumber` boxes when `uint53` or pointer-compressed non-Smi (`> 2^30 - 1`)
+ * client IDs are stored.
  */
 const _warmIDMap = () => {
   /** @type {any} */

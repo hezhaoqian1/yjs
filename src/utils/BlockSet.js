@@ -78,7 +78,7 @@ export const readBlockSet = (decoder) => {
   let clientCache = null
   /** @param {number} c */
   const canonClient = c => {
-    if (c <= 0x7fffffff) return c
+    if (c <= 0x3fffffff) return c
     if (clientCache === null) clientCache = new Map()
     const cached = clientCache.get(c)
     if (cached !== undefined) return cached

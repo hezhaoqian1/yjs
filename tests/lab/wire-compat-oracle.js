@@ -2461,7 +2461,22 @@ const runItemInlineOriginOracle = () => {
       const structsBefore = dst.store.clients.get(11) || []
       assertInvariant(structsBefore.length === 2 && structsBefore[1] instanceof Y.GC, '9b.2: expected GC at (11,1,2)')
 
-      // Now apply fullUpdate containing (11,1..7): integrates with offset=2 where left is GC(11,1,2)!
+      // Exercise direct Item.integrate(tr, offset > 0) over unsplit GC(11,1,2) AND applyUpdate(fullUpdate)
+      const rawItem = new Y.Item(
+        Y.createID(11, 1),
+        null, null,
+        null, null,
+        null,
+        null,
+        new Y.ContentString('abcdef')
+      )
+      dst.transact(tr => {
+        rawItem.integrate(tr, 2) // offset=2 where left is GC(11,1,2)
+      })
+      assertInvariant(
+        (rawItem.info & binary.BIT8) !== 0 && Y.compareIDs(rawItem.origin, Y.createID(11, 2)),
+        `9b.2: direct integrate(offset=2) over GC failed to set origin (11,2), got ${String(rawItem.origin?.client)}:${String(rawItem.origin?.clock)}`
+      )
       Y.applyUpdate(dst, fullUpdate)
       verifyDocInvariants(dst, { expectNoPending: true, label: '9b.2:gcOffset' })
       assertInvariant(dst.store.getClock(11) === 7, `9b.2: expected clock 7, got ${dst.store.getClock(11)}`)
@@ -2573,11 +2588,11 @@ const runItemInlineOriginOracle = () => {
     }
   }
 
-  // 9b.4: Real uint53 (> 2^31 - 1) multi-client doc + V1/V2 roundtrip + mergeUpdates + diffUpdate
+  // 9b.4: Real uint53 (> 2^31 - 1) and legacy v13 uint32 ([2^30, 2^31 - 1]) multi-client doc + V1/V2 roundtrip + mergeUpdates + diffUpdate
   {
     const c1 = 281474976710657 // 2^48 + 1
     const c2 = 562949953421319 // 2^49 + 7
-    const c3 = 1125899906842633 // 2^50 + 9
+    const c3 = 1500000000 // 0x59682f00 (legacy v13 uint32 in [0x40000000, 0x7fffffff])
     const docs = [c1, c2, c3].map(cid => {
       const d = new Y.Doc({ gc: false })
       d.clientID = cid
