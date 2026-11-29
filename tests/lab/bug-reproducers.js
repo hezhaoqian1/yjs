@@ -15133,6 +15133,98 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R5-MERGESTRUCTS-DOS',
+    targetPr: 'Audit R5 Finding 5 P1',
+    title: 'cleanupTransactions mergeStructs loop triggers O(N^2) structs.splice storm on descending GC splits and YNode deletion',
+    run: () => {
+      // Part A: Pure local root.delete(0, 1) on a YNode with N=18,000 pre-deleted prepended children
+      // (ContentType.gc walks _start in descending clock order, pushing 18,000 GC structs to _mergeStructs)
+      {
+        const N = 18000
+        const doc = new Y.Doc() // gc: true
+        doc.clientID = 1
+        const root = doc.get('root')
+        const container = new Y.Node()
+        root.insert(0, [container])
+        doc.transact(() => {
+          for (let i = 0; i < N; i++) {
+            container.insert(0, 'a') // origin === null => clocks N..1 in reverse list order
+          }
+        })
+        container.delete(0, N)
+
+        const t0 = performance.now()
+        root.delete(0, 1)
+        const elapsed = performance.now() - t0
+
+        const structs = doc.store.clients.get(1)
+        assertInvariant(
+          structs !== undefined && structs.length === 2 && structs[0].length === 1 && structs[1].length === N,
+          `BUG-AUDIT-R5-MERGESTRUCTS-DOS(PartA): expected 2 compacted structs [len=1, GC len=${N}], got len=${String(structs?.length)}`
+        )
+        assertInvariant(
+          elapsed < 250,
+          `BUG-AUDIT-R5-MERGESTRUCTS-DOS(PartA): root.delete O(N^2) mergeStructs storm took ${elapsed.toFixed(1)}ms (expected <250ms)`
+        )
+        verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-AUDIT-R5-MERGESTRUCTS-DOS:PartA' })
+        doc.destroy()
+      }
+
+      // Part B: Remote GC split bomb (Client 2 items referencing descending rightOrigin clocks in Client 1's GC)
+      // StructBTree splits GC in O(N log N), and cleanupTransactions mergeStructs must NOT fall back to O(N^2) splice!
+      {
+        const N = 15000
+        const doc1 = new Y.Doc() // gc: true
+        doc1.clientID = 1
+        const root1 = doc1.get('root')
+        const sub1 = new Y.Node()
+        root1.insert(0, [sub1]) // clock 0
+        sub1.insert(0, 'a'.repeat(N)) // clocks 1..N
+        root1.delete(0, 1) // compacts children into a single GC(1, 1, N) in doc1.store
+
+        // Build remote update from client 2 with N-1 items referencing rightOrigin=(1, N)..(1, 2)
+        // in descending order (splitting GC(1, 1, N) into N GC(1) structs pushed to _mergeStructs)
+        const enc = new Y.UpdateEncoderV1()
+        encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+        encoding.writeVarUint(enc.restEncoder, N - 1) // N-1 structs
+        enc.writeClient(2)
+        encoding.writeVarUint(enc.restEncoder, 0) // start clock 0
+        for (let i = 0; i < N - 1; i++) {
+          const rightClock = N - i // N down to 2
+          // ContentString (ref=4), hasRightOrigin (BIT7=0x40), and hasOrigin (BIT8=0x80) for i > 0
+          if (i === 0) {
+            enc.writeInfo(4 | 0x40)
+            enc.writeRightID(Y.createID(1, rightClock))
+            enc.writeString('x')
+          } else {
+            enc.writeInfo(4 | 0x40 | 0x80)
+            enc.writeLeftID(Y.createID(2, i - 1))
+            enc.writeRightID(Y.createID(1, rightClock))
+            enc.writeString('x')
+          }
+        }
+        encoding.writeVarUint(enc.restEncoder, 0) // empty deleteSet
+        const bomb = enc.toUint8Array()
+
+        const t0 = performance.now()
+        Y.applyUpdate(doc1, bomb)
+        const elapsed = performance.now() - t0
+
+        const structs1 = doc1.store.clients.get(1)
+        assertInvariant(
+          structs1 !== undefined && structs1.length === 2 && structs1[0].length === 1 && structs1[1].length === N,
+          `BUG-AUDIT-R5-MERGESTRUCTS-DOS(PartB): expected Client 1 re-compacted to [Item(0,1), GC(1,${N})], got len=${String(structs1?.length)}`
+        )
+        assertInvariant(
+          elapsed < 400,
+          `BUG-AUDIT-R5-MERGESTRUCTS-DOS(PartB): remote GC split bomb took ${elapsed.toFixed(1)}ms (expected <400ms)`
+        )
+        verifyDocInvariants(doc1, { expectNoPending: true, label: 'BUG-AUDIT-R5-MERGESTRUCTS-DOS:PartB' })
+        doc1.destroy()
+      }
+    }
   }
 ]
 

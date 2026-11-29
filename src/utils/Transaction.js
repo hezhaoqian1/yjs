@@ -369,19 +369,48 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           }
         })
         // try to merge mergeStructs
-        // @todo: it makes more sense to transform mergeStructs to a DS, sort it, and merge from right to left
-        //        but at the moment DS does not handle duplicates
-        for (let j = mergeStructs.length - 1; j >= 0; j--) {
-          const mergeStruct = mergeStructs[j]
-          const structs = /** @type {Array<GC|Item>} */ (store.clients.get(mergeStruct._client))
-          const replacedStructPos = findIndexSS(structs, mergeStruct._clock)
-          if (replacedStructPos + 1 < structs.length) {
-            if (tryToMergeWithLefts(structs, replacedStructPos + 1) > 1) {
-              continue // no need to perform next check, both are already merged
+        if (mergeStructs.length > 0) {
+          if (mergeStructs.length <= 8) {
+            for (let j = mergeStructs.length - 1; j >= 0; j--) {
+              const mergeStruct = mergeStructs[j]
+              const insIds = transaction.insertSet.clients.get(mergeStruct._client)
+              if (insIds !== undefined && insIds.getIds()[0].clock <= mergeStruct._clock) {
+                continue
+              }
+              const structs = store.clients.get(mergeStruct._client)
+              if (structs == null || structs.length <= 1) continue
+              const replacedStructPos = findIndexSS(structs, mergeStruct._clock)
+              if (replacedStructPos + 1 < structs.length) {
+                if (tryToMergeWithLefts(structs, replacedStructPos + 1) > 1) {
+                  continue // no need to perform next check, both are already merged
+                }
+              }
+              if (replacedStructPos > 0) {
+                tryToMergeWithLefts(structs, replacedStructPos)
+              }
             }
-          }
-          if (replacedStructPos > 0) {
-            tryToMergeWithLefts(structs, replacedStructPos)
+          } else {
+            /** @type {Map<number, number>} */
+            const minClockByClient = new Map()
+            for (let j = 0; j < mergeStructs.length; j++) {
+              const ms = mergeStructs[j]
+              const prev = minClockByClient.get(ms._client)
+              if (prev === undefined || ms._clock < prev) {
+                minClockByClient.set(ms._client, ms._clock)
+              }
+            }
+            minClockByClient.forEach((minClock, client) => {
+              const insIds = transaction.insertSet.clients.get(client)
+              if (insIds !== undefined && insIds.getIds()[0].clock <= minClock) {
+                return
+              }
+              const structs = store.clients.get(client)
+              if (structs == null || structs.length <= 1) return
+              const firstPos = findIndexSS(structs, minClock)
+              if (mergeStructsFrom(structs, firstPos)) {
+                store.clients.set(client, structs.slice())
+              }
+            })
           }
         }
         if (transaction._clientIdCollision) {
