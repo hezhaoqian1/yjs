@@ -12894,6 +12894,112 @@ export const REPRODUCERS = [
                 docB.destroy()
               }
             }
+
+            // J18 (Audit R5 Finding 2 P1): Concurrent remote plain-text delete ('c') between two
+            // same-StackItem bold spans triggers cleanupContextlessFormattingGap, which deletes Closer1
+            // while keeping Opener2(bold:true) ALIVE. recordRemoteDeletedClosers must recognize live
+            // same-StackItem openers with equal format value as coalescing (not remote adoption) so
+            // subsequent unbold + undo leaves 'abdef' completely unformatted with canUndo() === false.
+            {
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, 'abcdef')
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(1, 1, { bold: true }) // 'b' bold
+                tA.format(3, 2, { bold: true }) // 'de' bold (same StackItem S1)
+                // Concurrently Doc B deletes plain 'c' (Doc B never touches bold)
+                const svBeforeB = Y.encodeStateVector(docB)
+                tB.delete(2, 1)
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB, svBeforeB), 'remote')
+                if (!multiCloser) {
+                  tA.format(2, 1, { bold: null }) // unbold 'd' (merged into S1)
+                } else {
+                  docA.transact(() => {
+                    tA.format(0, 1, { italic: true })
+                    tA.format(2, 1, { bold: null })
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J18,gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                const hasBold = opsA.some(op => op.format?.bold !== undefined)
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) && !hasBold && tA.toString() === 'abdef' && !umA.canUndo(),
+                  `BUG-COLLAB-02(J18:contextlessLiveCoalesce,gc=${gc},m=${multiCloser}): undo left stuck bold! opsA=${JSON.stringify(opsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J18:A:gc=${gc}:m=${multiCloser}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J18:B:gc=${gc}:m=${multiCloser}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
+
+            // J18b (DiffReviewer blocking finding on J18): Distinct-value adjacent same-StackItem spans
+            // ('b' red, 'de' blue) separated by plain 'c' — a pure remote plain-text delete of 'c' (both
+            // sequential cleanupFormattingGap and concurrent cleanupContextlessFormattingGap) deletes C1
+            // while keeping live O2(blue). Any live same-StackItem non-closer opener across zero live
+            // countable items is pure gap cleanup (zero characters exposed to 'red'), so TX3+TX4+undo
+            // must NOT leave ghost 'red' on 'e'.
+            for (const concurrent of [false, true]) {
+              const docA = new Y.Doc({ gc })
+              docA.clientID = 1
+              const docB = new Y.Doc({ gc })
+              docB.clientID = 2
+              const tA = docA.get('t')
+              const tB = docB.get('t')
+              tA.insert(0, 'abcdef')
+              Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+              const umA = new Y.UndoManager(tA, { captureTimeout: 500 })
+              try {
+                tA.format(1, 1, { color: 'red' }) // O1(red), C1(null)
+                tA.format(3, 2, { color: 'blue' }) // O2(blue), C2(null)
+                if (!concurrent) {
+                  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                }
+                const svBeforeB = Y.encodeStateVector(docB)
+                tB.delete(2, 1) // pure plain-text delete of 'c'
+                Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB, svBeforeB), 'remote')
+                tA.format(2, 2, { color: 'red' }) // TX3: 'de' red (deletes O2(blue))
+                if (!multiCloser) {
+                  tA.format(2, 1, { color: null }) // TX4: unformat 'd' -> inserts C3(red) before 'e'
+                } else {
+                  docA.transact(() => {
+                    tA.format(0, 1, { italic: true })
+                    tA.format(2, 1, { color: null })
+                  })
+                }
+                assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(J18b:conc=${concurrent},gc=${gc},m=${multiCloser}): expected 1 merged StackItem`)
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+
+                umA.undo()
+                Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), 'remote')
+                const opsA = getTextOps(tA)
+                const opsB = getTextOps(tB)
+                const hasColor = opsA.some(op => op.format?.color !== undefined)
+                assertInvariant(
+                  deepEqualValues(opsA, opsB) && !hasColor && tA.toString() === 'abdef' && !umA.canUndo(),
+                  `BUG-COLLAB-02(J18b:conc=${concurrent},gc=${gc},m=${multiCloser}): undo left ghost color! opsA=${JSON.stringify(opsA)}`
+                )
+                verifyDocInvariants(docA, { expectNoPending: true, label: `BUG-COLLAB-02:J18b:conc=${concurrent}:A:gc=${gc}:m=${multiCloser}` })
+                verifyDocInvariants(docB, { expectNoPending: true, label: `BUG-COLLAB-02:J18b:conc=${concurrent}:B:gc=${gc}:m=${multiCloser}` })
+              } finally {
+                umA.destroy()
+                docA.destroy()
+                docB.destroy()
+              }
+            }
           }
         }
       }

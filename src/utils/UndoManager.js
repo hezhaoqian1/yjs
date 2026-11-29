@@ -791,22 +791,26 @@ const recordRemoteDeletedClosers = (um, transaction) => {
       }
       cur = cur.left
     }
-    // Distinguish remote plain-text delete coalescing two adjacent spans of `topStackItem`
-    // (deleting `closer` + a same-StackItem opener with value `adoptedVal` across zero live
-    // countable items and zero live same-key format barriers) from genuine remote format adoption.
+    // Distinguish remote plain-text delete coalescing / gap-cleaning two adjacent spans of
+    // `topStackItem` from genuine remote format adoption:
+    // - deleted same-StackItem opener in `transaction.deleteSet` with `value === adoptedVal`
+    //   (sequential `cleanupFormattingGap` merging two identically formatted spans), OR
+    // - any live same-StackItem non-closer opener across zero live countable items and zero
+    //   live same-key barriers (sequential distinct-value gap cleanup or concurrent
+    //   `cleanupContextlessFormattingGap`, exposing zero live characters to `adoptedVal`).
     let foundCoalescedOpener = false
     let r = closer.right
     while (r !== null && (r.deleted || !r.countable)) {
       if (r.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (r.content)).key === key) {
-        if (!r.deleted) {
-          break
-        } else if (
+        if (
           topStackItem.inserts.has(r._client, r._clock) &&
           !metaClosers.has(r._client, r._clock) &&
-          transaction.deleteSet.has(r._client, r._clock) &&
-          equalFormats((/** @type {ContentFormat} */ (r.content)).value, adoptedVal)
+          (!r.deleted || (transaction.deleteSet.has(r._client, r._clock) && equalFormats((/** @type {ContentFormat} */ (r.content)).value, adoptedVal)))
         ) {
           foundCoalescedOpener = true
+          break
+        }
+        if (!r.deleted) {
           break
         }
       }
