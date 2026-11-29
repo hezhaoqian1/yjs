@@ -307,6 +307,7 @@ const inspectYjsDomain = doc => {
   const distinctFormats = new Set()
   /** @type {Set<Y.ID>} */
   const uniqueIdInstances = new Set()
+  let storedStructIds = 0
   /** @type {Map<string, { alive: number, deleted: number, total: number }>} */
   const byContentType = new Map()
 
@@ -314,7 +315,10 @@ const inspectYjsDomain = doc => {
     totalStructs += structs.length
     for (let i = 0; i < structs.length; i++) {
       const s = structs[i]
-      uniqueIdInstances.add(s.id)
+      if (Object.prototype.hasOwnProperty.call(s, 'id')) {
+        storedStructIds++
+        uniqueIdInstances.add(s.id)
+      }
       if (s instanceof Y.GC) {
         gcCount++
       } else if (s instanceof Y.Skip) {
@@ -329,7 +333,7 @@ const inspectYjsDomain = doc => {
           if (Object.prototype.hasOwnProperty.call(s, 'origin') && s.origin !== null) {
             uniqueIdInstances.add(s.origin)
           }
-          if (s.left !== null && s._originClient === s.left.id.client && s._originClock === s.left.id.clock + s.left.length - 1) {
+          if (s.left !== null && s._originClient === s.left._client && s._originClock === s.left._clock + s.left.length - 1) {
             originMatchesLeftLastId++
           }
         }
@@ -338,7 +342,7 @@ const inspectYjsDomain = doc => {
           if (Object.prototype.hasOwnProperty.call(s, 'rightOrigin') && s.rightOrigin !== null) {
             uniqueIdInstances.add(s.rightOrigin)
           }
-          if (s.right !== null && s._rightOriginClient === s.right.id.client && s._rightOriginClock === s.right.id.clock) {
+          if (s.right !== null && s._rightOriginClient === s.right._client && s._rightOriginClock === s.right._clock) {
             rightOriginMatchesRightId++
           }
         }
@@ -401,7 +405,7 @@ const inspectYjsDomain = doc => {
     yNodeCount,
     idAccounting: {
       uniqueIdInstances: uniqueIdInstances.size,
-      structIds: totalStructs,
+      structIds: storedStructIds,
       nonNullOrigin: nonNullOriginCount,
       originMatchesLeftLastId,
       nonNullRightOrigin: nonNullRightOriginCount,

@@ -6,6 +6,7 @@ import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
 import * as binary from 'lib0/binary'
 import * as delta from 'lib0/delta'
+import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import {
   assertInvariant,
@@ -2643,6 +2644,199 @@ const runItemInlineOriginOracle = () => {
 }
 
 /**
+ * Suite 9c: Inline `AbstractStruct._client`/`_clock` (`Item`, `GC`, `Skip`) invariants (HEAP-03).
+ */
+const runStructInlineIdOracle = () => {
+  // 9c.1: Own-property absence, get/set id roundtrip, lastId (length === 1 and length > 1), and uint53/high-clock values across Item/GC/Skip
+  {
+    const id1 = Y.createID(7, 10)
+    const item = new Y.Item(id1, null, null, null, null, 't', null, new Y.ContentString('abcd'))
+    const itemSingle = new Y.Item(Y.createID(7, 15), null, null, null, null, 't', null, new Y.ContentString('x'))
+    const gc = new Y.GC(Y.createID(7, 20), 5)
+    const skip = new Y.Skip(Y.createID(7, 30), 1)
+    for (const s of [item, itemSingle, gc, skip]) {
+      assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'id'), `9c.1: ${s.constructor.name} must not have own property 'id'`)
+    }
+    assertInvariant(Y.compareIDs(item.id, id1) && item._client === 7 && item._clock === 10, '9c.1: Item id getter mismatch')
+    assertInvariant(Y.compareIDs(item.lastId, Y.createID(7, 13)), '9c.1: Item lastId (length=4) mismatch')
+    assertInvariant(Y.compareIDs(itemSingle.lastId, Y.createID(7, 15)), '9c.1: Item lastId (length=1) mismatch')
+    assertInvariant(Y.compareIDs(gc.id, Y.createID(7, 20)) && gc._client === 7 && gc._clock === 20 && gc.length === 5, '9c.1: GC id mismatch')
+    assertInvariant(Y.compareIDs(skip.id, Y.createID(7, 30)) && skip._client === 7 && skip._clock === 30 && skip.length === 1, '9c.1: Skip id mismatch')
+
+    const bigId = Y.createID(Number.MAX_SAFE_INTEGER - 5, 4294967301) // uint53 client + >2^32 clock
+    item.id = bigId
+    gc.id = bigId
+    skip.id = bigId
+    for (const s of [item, gc, skip]) {
+      assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'id'), `9c.1: setting id on ${s.constructor.name} must not create own property`)
+      assertInvariant(Y.compareIDs(s.id, bigId) && s._client === bigId.client && s._clock === bigId.clock, `9c.1: ${s.constructor.name} uint53/high-clock setter roundtrip mismatch`)
+    }
+    assertInvariant(Y.compareIDs(item.lastId, Y.createID(bigId.client, bigId.clock + 3)), '9c.1: high-clock Item lastId mismatch')
+  }
+
+  // 9c.2: split / splice / GC replacement / Skip & GC mergeWith / integrate(offset > 0) keep _client/_clock exact with 0 own 'id' slots
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 33
+    try {
+      const box = new Y.Node('box')
+      box.insert(0, 'abcdef') // (33,0)=box, (33,1..7)='abcdef'
+      doc.get('r').push([box])
+      doc.transact(tr => {
+        const right = Y.getItemCleanStart(tr, Y.createID(33, 3))
+        assertInvariant(!Object.prototype.hasOwnProperty.call(right, 'id'), '9c.2: split right Item must not have own id')
+        assertInvariant(right._client === 33 && right._clock === 3 && right.length === 4 && Y.compareIDs(right.lastId, Y.createID(33, 6)), '9c.2: split right Item coordinates mismatch')
+      })
+      // Delete box so children (33,1..3) and (33,3..7) become merged GC(33,1,6)
+      doc.get('r').delete(0, 1)
+      const structs = doc.store.clients.get(33) || []
+      assertInvariant(structs.length === 2 && structs[1] instanceof Y.GC, '9c.2: expected merged GC after box deletion')
+      assertInvariant(!Object.prototype.hasOwnProperty.call(structs[1], 'id'), '9c.2: GC struct must not have own id')
+      assertInvariant(structs[1]._client === 33 && structs[1]._clock === 1 && structs[1].length === 6, '9c.2: merged GC coordinates mismatch')
+
+      // Direct Skip.mergeWith & GC.mergeWith
+      const sk1 = new Y.Skip(Y.createID(99, 0), 3)
+      const sk2 = new Y.Skip(Y.createID(99, 3), 4)
+      assertInvariant(sk1.mergeWith(sk2) && sk1._client === 99 && sk1._clock === 0 && sk1.length === 7, '9c.2: Skip.mergeWith mismatch')
+      const gc1 = new Y.GC(Y.createID(99, 10), 2)
+      const gc2 = new Y.GC(Y.createID(99, 12), 5)
+      assertInvariant(gc1.mergeWith(gc2) && gc1._client === 99 && gc1._clock === 10 && gc1.length === 7, '9c.2: GC.mergeWith mismatch')
+
+      // Direct Item.integrate(tr, offset > 0) advances _clock without creating own id
+      const raw = new Y.Item(Y.createID(33, 4), null, null, null, null, null, null, new Y.ContentString('wxyz'))
+      doc.transact(tr => {
+        raw.integrate(tr, 3) // advances clock from 4 -> 7
+      })
+      assertInvariant(!Object.prototype.hasOwnProperty.call(raw, 'id'), '9c.2: integrate(offset>0) must not create own id')
+      assertInvariant(raw._client === 33 && raw._clock === 7 && raw.length === 1 && Y.compareIDs(raw.origin, Y.createID(33, 6)), '9c.2: integrate(offset>0) _clock/origin mismatch')
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9c.2:splitGcIntegrate' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9c.3: Cold-loaded multi-client doc (Smi + legacy uint32 + uint53 + Item + GC + Skip) retains 0 own ID objects across V1 & V2
+  {
+    const cSmi = 7
+    const cU32 = 1500000000 // > 31-bit Smi ceiling 0x3fffffff
+    const cU53 = 281474976710657 // 2^48 + 1
+    const src = new Y.Doc({ gc: true })
+    const peer = new Y.Doc({ gc: true })
+    const dV1 = new Y.Doc({ gc: true })
+    const dV2 = new Y.Doc({ gc: true })
+    try {
+      src.clientID = cSmi
+      const b1 = new Y.Node('box')
+      b1.insert(0, 'alpha')
+      src.get('t').insert(0, 'hello world')
+      src.get('r').push([b1])
+      src.get('r').delete(0, 1) // produces GC for cSmi
+
+      peer.clientID = cU32
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(src))
+      peer.get('t').insert(5, ' [u32]')
+      peer.get('m').setAttr('k', 'v1')
+
+      src.clientID = cU53
+      src.get('t').insert(0, '[u53] ')
+      src.get('m').setAttr('k', 'v2')
+      Y.applyUpdate(src, Y.encodeStateAsUpdate(peer))
+
+      // Capture base state before creating an independent out-of-order slice on root 'other'
+      // so cold-loading base + afterGap creates a real Skip struct in dV1/dV2.store.clients
+      const uBaseV1 = Y.encodeStateAsUpdate(src)
+      const uBaseV2 = Y.encodeStateAsUpdateV2(src)
+      src.get('t').insert(0, 'gap1')
+      const midSv = Y.encodeStateVector(src)
+      src.get('other').insert(0, 'gap2')
+      const afterGapV1 = Y.encodeStateAsUpdate(src, midSv)
+      const afterGapV2 = Y.encodeStateAsUpdateV2(src, midSv)
+
+      Y.applyUpdate(dV1, uBaseV1)
+      Y.applyUpdate(dV1, afterGapV1)
+      Y.applyUpdateV2(dV2, uBaseV2)
+      Y.applyUpdateV2(dV2, afterGapV2)
+
+      for (const [label, d] of /** @type {Array<[string, Y.Doc]>} */ ([['v1', dV1], ['v2', dV2]])) {
+        let sawItem = false
+        let sawGC = false
+        let sawSkip = false
+        d.store.clients.forEach(structs => {
+          for (let i = 0; i < structs.length; i++) {
+            const s = structs[i]
+            assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'id'), `9c.3(${label}): struct retains own 'id' slot`)
+            assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'origin'), `9c.3(${label}): struct retains own 'origin' slot`)
+            assertInvariant(!Object.prototype.hasOwnProperty.call(s, 'rightOrigin'), `9c.3(${label}): struct retains own 'rightOrigin' slot`)
+            if (s instanceof Y.Item) sawItem = true
+            else if (s instanceof Y.GC) sawGC = true
+            else if (s instanceof Y.Skip) sawSkip = true
+          }
+        })
+        assertInvariant(sawItem && sawGC && sawSkip, `9c.3(${label}): expected Item, GC, and Skip structs (item=${sawItem}, gc=${sawGC}, skip=${sawSkip})`)
+      }
+
+      // Close the gap on both dV1 and dV2 and confirm V1/V2 wire equivalence
+      Y.applyUpdate(dV1, Y.encodeStateAsUpdate(src, Y.encodeStateVector(dV1)))
+      Y.applyUpdateV2(dV2, Y.encodeStateAsUpdateV2(src, Y.encodeStateVector(dV2)))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dV1), Y.encodeStateAsUpdate(dV2)), '9c.3: V1 vs V2 wire diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dV1), Y.encodeStateAsUpdateV2(dV2)), '9c.3: V2 re-encode diverged')
+      verifyDocInvariants(dV1, { expectNoPending: true, label: '9c.3:dV1' })
+      verifyDocInvariants(dV2, { expectNoPending: true, label: '9c.3:dV2' })
+    } finally {
+      src.destroy()
+      peer.destroy()
+      dV1.destroy()
+      dV2.destroy()
+    }
+  }
+
+  // 9c.4: High-clock (> 31-bit Smi ceiling, clock = 1500000005) synthetic V1 update with Skip + Item + deletion roundtrips cleanly across V1 & V2
+  {
+    const highClient = 281474976710659
+    const highClock = 1500000005 // > 0x3fffffff (31-bit Smi ceiling, valid in lib0 IntDiffOptRleEncoder 32-bit V2!)
+    const enc = new Y.UpdateEncoderV1()
+    encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+    encoding.writeVarUint(enc.restEncoder, 2) // 2 structs: Skip(0..highClock) + Item(highClock, 'HI')
+    enc.writeClient(highClient)
+    encoding.writeVarUint(enc.restEncoder, 0) // starting clock = 0
+    enc.writeInfo(10) // Skip ref = 10
+    encoding.writeVarUint(enc.restEncoder, highClock)
+    const hiItem = new Y.Item(Y.createID(highClient, highClock), null, null, null, null, 't', null, new Y.ContentString('HI'))
+    hiItem.write(enc, 0, 0)
+    // DeleteSet: 1 client, 1 range [highClock, len=1]
+    encoding.writeVarUint(enc.restEncoder, 1)
+    encoding.writeVarUint(enc.restEncoder, highClient)
+    encoding.writeVarUint(enc.restEncoder, 1)
+    enc.writeIdSetClock(highClock)
+    enc.writeIdSetLen(1)
+    const syntheticV1 = enc.toUint8Array()
+
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    try {
+      Y.applyUpdate(d1, syntheticV1)
+      assertInvariant(d1.get('t').toString() === 'I', `9c.4: expected 'I', got ${JSON.stringify(d1.get('t').toString())}`)
+      assertInvariant(d1.store.getClock(highClient) === highClock + 2, `9c.4: expected clock ${highClock + 2}, got ${d1.store.getClock(highClient)}`)
+      const rtV1 = Y.encodeStateAsUpdate(d1)
+      const rtV2 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdateV2(d2, rtV2)
+      assertInvariant(d2.get('t').toString() === 'I', '9c.4: V2 roundtrip text mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d2), rtV1), '9c.4: high-clock V1/V2 roundtrip bytes diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d2), rtV2), '9c.4: high-clock V2 re-encode diverged')
+      // Confirm subsequent Smi client edits on the same doc stay intact
+      d2.clientID = 5
+      d2.get('t').insert(1, '!')
+      assertInvariant(d2.get('t').toString() === 'I!', '9c.4: Smi follow-up edit failed after high-clock load')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9c.4:d1' })
+      verifyDocInvariants(d2, { expectNoPending: true, label: '9c.4:d2' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -2683,7 +2877,8 @@ if (isMain) {
     { name: 'structStore-compaction-and-shrink', fn: () => runStructStoreCompactionOracle() },
     { name: 'v2-readString-non-pinning', fn: () => runV2ReadStringNonPinningOracle() },
     { name: 'item-redone-weakmap-invariants', fn: () => runItemRedoneWeakMapOracle() },
-    { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() }
+    { name: 'item-inline-origin-invariants', fn: () => runItemInlineOriginOracle() },
+    { name: 'struct-inline-id-invariants', fn: () => runStructInlineIdOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
