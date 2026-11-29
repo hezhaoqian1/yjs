@@ -130,11 +130,23 @@ export class Transaction {
      */
     this._hasFormatChange = false
     /**
-     * Closing `ContentFormat` markers integrated by `insertNegatedFormats` during this transaction,
-     * paired with exact source provenance so `UndoManager` can classify external-state closers
-     * without heuristic linked-list scans.
+     * Whether any `ContentFormat` item was deleted during this transaction.
      *
-     * @type {Array<{ item: import('../structs/Item.js').Item, deletedSource: import('../structs/Item.js').Item | null, openItem: import('../structs/Item.js').Item | null, prevFormat: import('../structs/Item.js').Item | null | undefined }> | null}
+     * @type {boolean}
+     */
+    this._hasFormatDelete = false
+    /**
+     * Whether multiple format operations ran in this transaction (i.e. `insertFormats` observed
+     * an earlier `ContentFormat` integrate/delete in the same transaction).
+     *
+     * @type {boolean}
+     */
+    this._hasMultiFormatOps = false
+    /**
+     * Closing `ContentFormat` markers integrated by `insertNegatedFormats` during this transaction
+     * so `UndoManager` can classify external-state closers without heuristic linked-list scans.
+     *
+     * @type {Array<import('../structs/Item.js').Item> | null}
      */
     this._closingFormats = null
     /**

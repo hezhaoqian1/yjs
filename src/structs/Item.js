@@ -1239,6 +1239,7 @@ export class ContentFormat {
    */
   delete (transaction) {
     transaction._hasFormatChange = true
+    transaction._hasFormatDelete = true
   }
 
   /**

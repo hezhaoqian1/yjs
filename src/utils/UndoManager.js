@@ -26,7 +26,7 @@ const docUndoManagers = new WeakMap()
  * Private per-`StackItem` closing `ContentFormat` provenance recorded at capture/undo/redo time
  * (zero `StackItem` shape changes, zero leaks when a `StackItem` is collected).
  *
- * @type {WeakMap<StackItem, { closers: IdSet | null, deletedClosers: IdSet | null, hasFormats: boolean }>}
+ * @type {WeakMap<StackItem, { closers: IdSet | null, deletedClosers: IdSet | null, hasFormats: boolean, hasFormatDeletes: boolean }>}
  */
 const stackItemFormatMeta = new WeakMap()
 
@@ -549,7 +549,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
   const hadFormatsBeforeTx = !didAdd && meta !== undefined && meta.hasFormats
   const ensureMeta = () => {
     if (meta === undefined) {
-      meta = { closers: null, deletedClosers: null, hasFormats: false }
+      meta = { closers: null, deletedClosers: null, hasFormats: false, hasFormatDeletes: false }
       stackItemFormatMeta.set(targetStackItem, meta)
     }
     return meta
@@ -590,41 +590,41 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
   if (hasTxFormatChange || hasTxClosings) {
     const m = ensureMeta()
     m.hasFormats = true
+    if (transaction._hasFormatDelete) {
+      m.hasFormatDeletes = true
+    }
     if (hasTxClosings) {
-      const closings = /** @type {Array<{ item: Item, deletedSource: Item | null, openItem: Item | null, prevFormat: Item | null | undefined }>} */ (transaction._closingFormats)
+      const closings = /** @type {Array<Item>} */ (transaction._closingFormats)
+      const fastExternal = !hadFormatsBeforeTx && !m.hasFormatDeletes && !transaction._hasMultiFormatOps
       for (let i = 0; i < closings.length; i++) {
-        const entry = closings[i]
-        if (entry.item.content.constructor !== ContentFormat || !isItemInScope(doc, scope, entry.item)) {
+        const closer = closings[i]
+        if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
           continue
         }
-        let isExternal = false
-        if (entry.deletedSource !== null) {
-          isExternal = !targetStackItem.inserts.hasId(entry.deletedSource.id) || (m.closers !== null && m.closers.hasId(entry.deletedSource.id))
-        } else if (entry.prevFormat !== undefined) {
-          isExternal = entry.prevFormat === null || !targetStackItem.inserts.hasId(entry.prevFormat.id) || (m.closers !== null && m.closers.hasId(entry.prevFormat.id))
-        } else if (!hadFormatsBeforeTx) {
-          isExternal = true
-        } else {
-          const key = (/** @type {ContentFormat} */ (entry.item.content)).key
-          let cur = entry.openItem !== null ? entry.openItem.left : null
+        let isExternal = fastExternal
+        if (!isExternal) {
+          const cf = /** @type {ContentFormat} */ (closer.content)
+          const key = cf.key
+          let cur = closer.left
           while (cur !== null) {
             if (
               cur.content.constructor === ContentFormat &&
               (/** @type {ContentFormat} */ (cur.content)).key === key &&
-              (!cur.deleted || transaction.deleteSet.hasId(cur.id)) &&
-              !transaction.insertSet.hasId(cur.id)
+              (!targetStackItem.inserts.hasId(cur.id) || (m.closers !== null && m.closers.hasId(cur.id))) &&
+              (!cur.deleted || (cur.redone === null && targetStackItem.deletes.hasId(cur.id)))
             ) {
               break
             }
             cur = cur.left
           }
-          isExternal = cur === null || !targetStackItem.inserts.hasId(cur.id) || (m.closers !== null && m.closers.hasId(cur.id))
+          const extVal = cur !== null ? (/** @type {ContentFormat} */ (cur.content)).value : null
+          isExternal = equalFormats(cf.value, extVal)
         }
         if (isExternal) {
           if (m.closers === null) {
             m.closers = createIdSet()
           }
-          m.closers.add(entry.item.id.client, entry.item.id.clock, 1)
+          m.closers.add(closer.id.client, closer.id.clock, 1)
         }
       }
     }
@@ -638,12 +638,20 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
  * the closing marker (deleting it would leak or strip formatting past the undone span all the way
  * to the next format marker or EOF).
  *
+ * Also evaluates `undoManager.deleteFilter` once on non-closer `ContentFormat` items belonging to
+ * any tracked `(parent, key)` so a filter-vetoed opening marker updates `postVal` and keeps its
+ * paired closer protected without invoking `deleteFilter` twice.
+ *
  * @param {Transaction} transaction
  * @param {Array<Item>} itemsToDelete
  * @param {StackItem} stackItem
+ * @param {UndoManager} undoManager
+ * @param {{ set: Set<Item>|null }} conflictedItems
+ * @param {{ set: Set<Item>|null }} filteredDeleteItems
+ * @param {{ set: Set<Item>|null }} approvedDeleteItems
  * @return {Set<Item>|null}
  */
-const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem) => {
+const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems) => {
   const meta = stackItemFormatMeta.get(stackItem)
   if (meta === undefined || meta.closers === null) {
     return null
@@ -663,13 +671,9 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem) =>
    */
   /** @type {Map<YNode, Map<string, FormatKeyState>> | null} */
   let byParent = null
-  let hasCloserInDelete = false
   for (let i = 0; i < itemsToDelete.length; i++) {
     const item = itemsToDelete[i]
-    if (!item.deleted && item.content.constructor === ContentFormat) {
-      if (closingItems.has(item)) {
-        hasCloserInDelete = true
-      }
+    if (!item.deleted && item.content.constructor === ContentFormat && closingItems.has(item)) {
       const parent = /** @type {YNode} */ (item.parent)
       if (byParent === null) {
         byParent = new Map()
@@ -688,8 +692,39 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem) =>
       st.deleteSet.add(item)
     }
   }
-  if (!hasCloserInDelete || byParent === null) {
+  if (byParent === null) {
     return null
+  }
+  for (let i = itemsToDelete.length - 1; i >= 0; i--) {
+    const item = itemsToDelete[i]
+    if (!item.deleted && item.content.constructor === ContentFormat && !closingItems.has(item)) {
+      const byKey = byParent.get(/** @type {YNode} */ (item.parent))
+      if (byKey === undefined) {
+        continue
+      }
+      const st = byKey.get(/** @type {ContentFormat} */ (item.content).key)
+      if (st === undefined) {
+        continue
+      }
+      if (
+        (conflictedItems.set !== null && conflictedItems.set.has(item)) ||
+        (filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item))
+      ) {
+        continue
+      }
+      if (undoManager.deleteFilter(item)) {
+        if (approvedDeleteItems.set === null) {
+          approvedDeleteItems.set = new Set()
+        }
+        approvedDeleteItems.set.add(item)
+        st.deleteSet.add(item)
+      } else {
+        if (filteredDeleteItems.set === null) {
+          filteredDeleteItems.set = new Set()
+        }
+        filteredDeleteItems.set.add(item)
+      }
+    }
   }
   /** @type {Set<Item>|null} */
   let protectedSet = null
@@ -930,7 +965,9 @@ const popStackItem = (undoManager, stack, eventType) => {
               }
             })
           }
-          const protectedFormatDeletes = collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem)
+          /** @type {{ set: Set<Item>|null }} */
+          const approvedDeleteItems = { set: null }
+          const protectedFormatDeletes = collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems)
           // We want to delete in reverse order so that children are deleted before
           // parents, so we have more information available when items are filtered.
           for (let i = itemsToDelete.length - 1; i >= 0; i--) {
@@ -940,7 +977,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               !(conflictedItems.set !== null && conflictedItems.set.has(item)) &&
               !(filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item)) &&
               !(protectedFormatDeletes !== null && protectedFormatDeletes.has(item)) &&
-              undoManager.deleteFilter(item)
+              ((approvedDeleteItems.set !== null && approvedDeleteItems.set.has(item)) || undoManager.deleteFilter(item))
             ) {
               item.delete(transaction)
               performedChange = true

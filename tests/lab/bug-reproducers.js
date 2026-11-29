@@ -10219,6 +10219,255 @@ export const REPRODUCERS = [
         }
       }
 
+      // Part H (StrictReadOnlyAuditor Finding 1 P0): deleting an external format and inserting a new
+      // format in the same doc.transact or captureTimeout MUST NOT protect the non-external closer
+      // over the redone external format; and deleteFilter vetoing an opening ContentFormat must
+      // keep the closing marker protected without double-invoking deleteFilter.
+      const runPartH = () => {
+        for (const gc of [false, true]) {
+          // H1 (Variant A): single doc.transact (captureTimeout: 0) — unbold all then bold prefix
+          {
+            const doc = new Y.Doc({ gc })
+            const t = doc.get('t')
+            t.insert(0, 'abcdef', { bold: true })
+            const baseline = t.toDelta()
+            const um = new Y.UndoManager(t, { captureTimeout: 0 })
+            try {
+              doc.transact(() => {
+                t.format(0, 6, { bold: null })
+                t.format(0, 3, { bold: true })
+              })
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(H1:transact,gc=${gc}): undo corrupted single-user unbold+rebold! ops=${JSON.stringify(getTextOps(t))}`
+              )
+              um.redo()
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(H1:redoUndo,gc=${gc}): redo+undo corrupted! ops=${JSON.stringify(getTextOps(t))}`
+              )
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+
+          // H2 (Variant B): two sequential calls merged via default captureTimeout: 500
+          {
+            const doc = new Y.Doc({ gc })
+            const t = doc.get('t')
+            t.insert(0, 'abcdef', { bold: true })
+            const baseline = t.toDelta()
+            const um = new Y.UndoManager(t)
+            try {
+              t.format(0, 6, { bold: null })
+              t.format(0, 3, { bold: true })
+              assertInvariant(um.undoStack.length === 1, `BUG-COLLAB-02(H2,gc=${gc}): expected 1 merged StackItem`)
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(H2:captureTimeout,gc=${gc}): undo corrupted merged unbold+rebold! ops=${JSON.stringify(getTextOps(t))}`
+              )
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+
+          // H3 (Variant C): unbold all + insert bold 'X' at 0 in one transact -> undo must NOT wipe bold from entire doc
+          {
+            const doc = new Y.Doc({ gc })
+            const t = doc.get('t')
+            t.insert(0, 'abcdef', { bold: true })
+            const baseline = t.toDelta()
+            const um = new Y.UndoManager(t, { captureTimeout: 0 })
+            try {
+              doc.transact(() => {
+                t.format(0, 6, { bold: null })
+                t.insert(0, 'X', { bold: true })
+              })
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(H3:insert,gc=${gc}): undo wiped bold from entire doc! ops=${JSON.stringify(getTextOps(t))}`
+              )
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+
+          // H4 (Variant D): non-null 3-valued external color ('red' + 'blue') -> format to 'red' then 'green'
+          {
+            const doc = new Y.Doc({ gc })
+            const t = doc.get('t')
+            t.insert(0, 'ab', { color: 'red' })
+            t.insert(2, 'cdef', { color: 'blue' })
+            const baseline = t.toDelta()
+            const um = new Y.UndoManager(t, { captureTimeout: 0 })
+            try {
+              doc.transact(() => {
+                t.format(2, 4, { color: 'red' })
+                t.format(2, 2, { color: 'green' })
+              })
+              um.undo()
+              assertInvariant(
+                t.toDelta().equals(baseline),
+                `BUG-COLLAB-02(H4:3color,gc=${gc}): undo corrupted 'ef' from blue to red! ops=${JSON.stringify(getTextOps(t))}`
+              )
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+
+          // H5 (Boundary extension): unbold 0..6 then bold 4..9 (extending past deleted F1(null)@6)
+          // Uncontested undo restores baseline; contested undo (Peer B bold inside 6..9) protects close2(null)@9!
+          {
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 1
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 2
+            dA.get('t').insert(0, 'abcdef', { bold: true })
+            dA.get('t').insert(6, 'ghijk')
+            const baseline = dA.get('t').toDelta()
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 0 })
+            try {
+              dA.transact(() => {
+                dA.get('t').format(0, 6, { bold: null })
+                dA.get('t').format(4, 5, { bold: true }) // 'efghi', close2(null)@9
+              })
+              umA.undo()
+              assertInvariant(
+                dA.get('t').toDelta().equals(baseline),
+                `BUG-COLLAB-02(H5:uncontested,gc=${gc}): boundary extension uncontested undo failed! ops=${JSON.stringify(getTextOps(dA.get('t')))}`
+              )
+              umA.redo()
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              dB.get('t').insert(7, 'Z') // plain insert inside bold 'ghi' -> inserts CF_B2(bold:true) before close2(null)@9
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              umA.undo()
+              const ops = getTextOps(dA.get('t'))
+              const tail = ops[ops.length - 1]
+              assertInvariant(
+                tail.insert === 'jk' && tail.format === undefined,
+                `BUG-COLLAB-02(H5:contested,gc=${gc}): boundary extension contested undo leaked bold onto 'jk'! ops=${JSON.stringify(ops)}`
+              )
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+          }
+
+          // H6 (Secondary flaw): deleteFilter vetoes opening ContentFormat(bold:true) while allowing
+          // closing ContentFormat(bold:null) -> must protect closer (no bold leak to EOF) and call
+          // deleteFilter at most once per item!
+          {
+            const doc = new Y.Doc({ gc })
+            const t = doc.get('t')
+            t.insert(0, 'Hello, rest of doc.')
+            /** @type {Map<Y.Item, number>} */
+            const filterCalls = new Map()
+            const um = new Y.UndoManager(t, {
+              captureTimeout: 0,
+              deleteFilter: item => {
+                filterCalls.set(item, (filterCalls.get(item) ?? 0) + 1)
+                if (item.content instanceof Y.ContentFormat && item.content.value === true) {
+                  return false
+                }
+                return true
+              }
+            })
+            try {
+              t.format(0, 5, { bold: true })
+              um.undo()
+              const ops = getTextOps(t)
+              const tail = ops[ops.length - 1]
+              assertInvariant(
+                tail.insert === ', rest of doc.' && tail.format === undefined,
+                `BUG-COLLAB-02(H6:deleteFilter,gc=${gc}): vetoed opener leaked bold to EOF! ops=${JSON.stringify(ops)}`
+              )
+              filterCalls.forEach((count, it) => {
+                assertInvariant(
+                  count === 1,
+                  `BUG-COLLAB-02(H6:deleteFilterCount,gc=${gc}): deleteFilter invoked ${count} times on (${it.id.client},${it.id.clock})`
+                )
+              })
+            } finally {
+              um.destroy()
+              doc.destroy()
+            }
+          }
+
+          // H7 (DiffReviewer P1): Intervening remote plain insert inside Span 1 within captureTimeout
+          // must NOT poison extVal for (a) rightward extension deleting CF_A2 or (b) disjoint Span 2!
+          {
+            // H7a: Rightward extension within captureTimeout after Peer B plain insert inside Span 1
+            const dA = new Y.Doc({ gc })
+            dA.clientID = 1
+            const dB = new Y.Doc({ gc })
+            dB.clientID = 2
+            dA.get('t').insert(0, 'Hello world, tail.')
+            Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+            const umA = new Y.UndoManager(dA.get('t'), { captureTimeout: 500 })
+            try {
+              dA.get('t').format(0, 5, { bold: true }) // Tx 1: CF_A1(true)@0, CF_A2(null)@5
+              Y.applyUpdate(dB, Y.encodeStateAsUpdate(dA), 'remote')
+              dB.get('t').insert(2, 'XX') // CF_B1(null) 'XX' CF_B2(true) inside 'Hello'
+              Y.applyUpdate(dA, Y.encodeStateAsUpdate(dB), 'remote')
+              dA.get('t').format(5, 8, { bold: true }) // Tx 2 (same captureTimeout): deletes CF_A2, inserts CF_A3(null)@13
+              assertInvariant(umA.undoStack.length === 1, `BUG-COLLAB-02(H7a,gc=${gc}): expected 1 merged StackItem`)
+              umA.undo()
+              const ops = getTextOps(dA.get('t'))
+              const tail = ops[ops.length - 1]
+              assertInvariant(
+                tail.insert === ', tail.' && tail.format === undefined,
+                `BUG-COLLAB-02(H7a:rightExtend,gc=${gc}): intervening remote insert poisoned extVal -> leaked bold to EOF! ops=${JSON.stringify(ops)}`
+              )
+            } finally {
+              umA.destroy()
+              dA.destroy()
+              dB.destroy()
+            }
+
+            // H7b: Disjoint Span 2 within captureTimeout after Peer B plain insert inside Span 1
+            const pA = new Y.Doc({ gc })
+            pA.clientID = 1
+            const pB = new Y.Doc({ gc })
+            pB.clientID = 2
+            pA.get('t').insert(0, 'Hello, rest, tail.')
+            Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+            const uA = new Y.UndoManager(pA.get('t'), { captureTimeout: 500 })
+            try {
+              pA.get('t').format(0, 5, { bold: true }) // Span 1: 'Hello'
+              Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+              pB.get('t').insert(2, 'XX') // Peer B insert inside Span 1
+              Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+              pA.get('t').format(9, 4, { bold: true }) // Span 2: 'rest' (same captureTimeout)
+              assertInvariant(uA.undoStack.length === 1, `BUG-COLLAB-02(H7b,gc=${gc}): expected 1 merged StackItem`)
+              Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA), 'remote')
+              pB.get('t').insert(11, 'YY') // Peer B insert inside Span 2
+              Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+              uA.undo()
+              const ops = getTextOps(pA.get('t'))
+              const tail = ops[ops.length - 1]
+              assertInvariant(
+                tail.insert === ', tail.' && tail.format === undefined,
+                `BUG-COLLAB-02(H7b:disjointSpan2,gc=${gc}): intervening remote insert in Span 1 poisoned Span 2 closer! ops=${JSON.stringify(ops)}`
+              )
+            } finally {
+              uA.destroy()
+              pA.destroy()
+              pB.destroy()
+            }
+          }
+        }
+      }
+
       runPartA()
       runPartB()
       runPartC()
@@ -10226,6 +10475,7 @@ export const REPRODUCERS = [
       runPartE()
       runPartF()
       runPartG()
+      runPartH()
     }
   }
 ]
