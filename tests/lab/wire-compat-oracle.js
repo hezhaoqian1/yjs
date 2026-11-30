@@ -9225,6 +9225,51 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       d.destroy()
     }
 
+    // (A2) Strict StackItem#inserts COW snapshot immutability:
+    // (1) pure-delete -> inspect empty StackItem.inserts -> insert within captureTimeout must NOT mutate snapshot!
+    // (2) pure-insert -> capture StackItem.inserts ref (without calling getIds() on own client) -> insert must NOT mutate snapshot!
+    {
+      const dCow = new Y.Doc({ gc: true })
+      dCow.clientID = 755
+      const tCow = dCow.get('t')
+      tCow.insert(0, 'ab') // clocks 0..1
+      const umCow = new Y.UndoManager(tCow, { captureTimeout: 10000 })
+      try {
+        // Case 1: pure delete -> inspect empty inserts -> insert within captureTimeout
+        tCow.delete(0, 1)
+        const snapEmpty = umCow.undoStack[0].inserts
+        assertInvariant(snapEmpty.isEmpty() && !snapEmpty.has(755, 2), '9ah.10(A2-1): expected empty inserts after pure delete')
+        Y.encodeIdSet(snapEmpty)
+        tCow.insert(0, 'X') // clock 2
+        assertInvariant(
+          umCow.undoStack[0].inserts !== snapEmpty && snapEmpty.isEmpty() && !snapEmpty.has(755, 2),
+          '9ah.10(A2-1): delete->insert mutated previously inspected empty StackItem.inserts in place!'
+        )
+        assertInvariant(umCow.undoStack[0].inserts.has(755, 2), '9ah.10(A2-1): merged StackItem missing new clock 2')
+        umCow.undo()
+        assertInvariant(tCow.toString() === 'ab', `9ah.10(A2-1): undo state mismatch: ${tCow.toString()}`)
+        umCow.redo()
+        assertInvariant(tCow.toString() === 'Xb', `9ah.10(A2-1): redo state mismatch: ${tCow.toString()}`)
+
+        // Case 2: pure insert -> bare property read of StackItem.inserts (no getIds() on own client) -> insert within captureTimeout
+        umCow.stopCapturing()
+        const clockY = dCow.store.getClock(755)
+        tCow.insert(2, 'Y')
+        const snapIns = umCow.undoStack[umCow.undoStack.length - 1].inserts
+        assertInvariant(!snapIns.has(999, 0), '9ah.10(A2-2): unexpected foreign client')
+        tCow.insert(3, 'Z')
+        assertInvariant(
+          umCow.undoStack[umCow.undoStack.length - 1].inserts !== snapIns && snapIns.has(755, clockY) && !snapIns.has(755, clockY + 1),
+          '9ah.10(A2-2): insert->insert mutated previously captured StackItem.inserts reference in place!'
+        )
+        umCow.undo()
+        assertInvariant(tCow.toString() === 'Xb', `9ah.10(A2-2): undo state mismatch: ${tCow.toString()}`)
+      } finally {
+        umCow.destroy()
+        dCow.destroy()
+      }
+    }
+
     // (B) With 'stack-item-added' only (and with both added+updated): origInserts stays immutable
     // and event.changedParentTypes is properly materialized.
     for (const attachUpdated of [false, true]) {

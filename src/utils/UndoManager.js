@@ -49,13 +49,67 @@ export class StackItem {
    * @param {IdSet} deletions
    */
   constructor (insertions, deletions) {
-    this.inserts = insertions
+    /**
+     * Backing field for {@link StackItem#inserts} (`null` while represented inline in
+     * `_insClient`/`_insClock`/`_insLen` prior to first external read).
+     * @type {IdSet | null}
+     */
+    this._inserts = insertions
+    /** @type {number} */
+    this._insClient = -1
+    /** @type {number} */
+    this._insClock = 0
+    /** @type {number} */
+    this._insLen = 0
     this.deletes = deletions
     /**
      * Use this to save and restore metadata like selection range
      */
     this.meta = new Map()
   }
+
+  /**
+   * @type {IdSet}
+   */
+  get inserts () {
+    let is = this._inserts
+    if (is === null) {
+      is = createIdSet()
+      if (this._insClient !== -1) {
+        is.add(this._insClient, this._insClock, this._insLen)
+        this._insClient = -1
+      }
+      this._inserts = is
+    }
+    return is
+  }
+
+  /**
+   * @param {IdSet} v
+   */
+  set inserts (v) {
+    this._insClient = -1
+    this._inserts = v
+  }
+}
+
+/**
+ * Create a `StackItem` storing a single contiguous insert range (or empty inserts when `client === -1`)
+ * inline until first read via `StackItem#inserts`. Because the first read materializes `_inserts`,
+ * subsequent `captureTimeout` merges detect any external reference in O(1) and allocate a fresh `IdSet`.
+ *
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @param {IdSet} deletions
+ * @return {StackItem}
+ */
+const createSingleRangeStackItem = (client, clock, len, deletions) => {
+  const item = new StackItem(/** @type {any} */ (null), deletions)
+  item._insClient = client
+  item._insClock = clock
+  item._insLen = len
+  return item
 }
 
 /**
@@ -670,7 +724,6 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
       if (clearUndoStack) {
         um.undoStack.forEach(item => clearUndoManagerStackItem(tr, um, item))
         um.undoStack = []
-        um._lastOwnedInserts = null
         for (let i = 0; i < pendingEntries.length; i++) {
           pendingEntries[i].clearUndo = true
         }
@@ -1380,9 +1433,6 @@ const popStackItem = (undoManager, stack, eventType) => {
         while (stack.length > 0 && popState.stackItem === null) {
           const store = doc.store
           const stackItem = /** @type {StackItem} */ (stack.pop())
-          if (stack === undoManager.undoStack) {
-            undoManager._lastOwnedInserts = null
-          }
           activeStackItem = stackItem
           performedChange = false
           clockBeforeRedo = store.getClock(doc.clientID)
@@ -1757,16 +1807,6 @@ export class UndoManager extends ObservableV2 {
      */
     this._evictedRedoDeletes = createIdSet()
     this.lastChange = 0
-    /**
-     * Privately-allocated `StackItem#inserts` of the current open `undoStack` top entry when no
-     * `'stack-item-added'` / `'stack-item-updated'` listener is attached and no external code has
-     * exposed its ranges (`_lastIsUsed === false`). Enables zero-allocation O(1) in-place range
-     * extension during `captureTimeout` typing without aliasing `Transaction#insertSet` or sibling
-     * `UndoManager`s.
-     *
-     * @type {IdSet | null}
-     */
-    this._lastOwnedInserts = null
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
     /**
@@ -1864,40 +1904,36 @@ export class UndoManager extends ObservableV2 {
             if (!hasAnyIns) {
               if (hasStackObs) {
                 lastOp.inserts = mergeIdSets([lastOp.inserts])
-                this._lastOwnedInserts = null
               }
-            } else if (!hasStackObs && hasSingleIns && lastOp.inserts === this._lastOwnedInserts) {
+            } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
               const insClient = transaction._insClient
-              const existingRanges = lastOp.inserts.clients.get(insClient)
-              if (existingRanges !== undefined && !existingRanges._lastIsUsed && lastOp.inserts.clients.size === 1) {
-                existingRanges.add(transaction._insClock, transaction._insLen)
-              } else if (existingRanges === undefined && lastOp.inserts.clients.size === 0) {
-                lastOp.inserts.add(insClient, transaction._insClock, transaction._insLen)
+              const insClock = transaction._insClock
+              const insLen = transaction._insLen
+              if (lastOp._insClient === -1) {
+                lastOp._insClient = insClient
+                lastOp._insClock = insClock
+                lastOp._insLen = insLen
+              } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
+                lastOp._insLen += insLen
               } else {
                 lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
-                this._lastOwnedInserts = null
               }
             } else {
               lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
-              this._lastOwnedInserts = null
             }
           } else {
             // create a new stack op
-            let insOwned = false
-            /** @type {IdSet} */
-            let ins
-            if (txInsSet === null) {
-              ins = createIdSet()
-              if (hasSingleIns) {
-                ins.add(transaction._insClient, transaction._insClock, transaction._insLen)
-              }
-              insOwned = true
-            } else {
-              ins = txInsSet
-            }
             const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : createIdSet()
-            stack.push(new StackItem(ins, del))
-            this._lastOwnedInserts = (!undoing && !redoing && insOwned && !hasStackObs) ? ins : null
+            if (txInsSet === null) {
+              stack.push(createSingleRangeStackItem(
+                hasSingleIns ? transaction._insClient : -1,
+                hasSingleIns ? transaction._insClock : 0,
+                hasSingleIns ? transaction._insLen : 0,
+                del
+              ))
+            } else {
+              stack.push(new StackItem(txInsSet, del))
+            }
             didAdd = true
           }
           if (!undoing && !redoing) {
@@ -2026,7 +2062,6 @@ export class UndoManager extends ObservableV2 {
    */
   stopCapturing () {
     this.lastChange = 0
-    this._lastOwnedInserts = null
   }
 
   /**
@@ -2118,7 +2153,6 @@ export class UndoManager extends ObservableV2 {
     this._conflictedMapHeads = createIdSet()
     this._conflictedRedoneDeletes = createIdSet()
     this._evictedRedoDeletes = createIdSet()
-    this._lastOwnedInserts = null
     super.destroy()
   }
 }
