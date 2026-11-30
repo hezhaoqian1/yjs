@@ -6637,6 +6637,258 @@ const runYNodeSharedEmptyMapSentinelOracle = () => {
 }
 
 /**
+ * Suite 9ad (LIVE-DELTA-1): Verify YEvent.getDelta zero-alloc `itemsToRender` fast paths and
+ * YNode.toDelta single-client coverage, plain-retain coalescing, inline renderer-null
+ * ContentFormat state machine, prototype-keyed formats, early-exit boundaries, nested modified
+ * children, partial-item overlap (cov === 2), and attributing DiffRenderer/AttributionsRenderer
+ * parity against fresh full renders.
+ */
+const runToDeltaChangeRenderFastPathOracle = () => {
+  // 9ad.1 YEvent.getDelta / deletes() keep _deleteSet lazy on pure insert, handle pure delete,
+  // disjoint insert+delete, and same-tx churn (empty itemsToRender early exit)
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 11
+    try {
+      const t = doc.get('t')
+      /** @type {Array<{ d: any, dsNull: boolean, delCheck: boolean }>} */
+      const events = []
+      t.observe(ev => {
+        const delCheck = t._start !== null ? ev.deletes(t._start) : false
+        const d = ev.delta
+        events.push({ d, dsNull: ev.transaction._deleteSet === null, delCheck })
+      })
+
+      // Pure insert -> _deleteSet must remain null even after ev.deletes() + ev.delta
+      t.insert(0, 'hello world')
+      assertInvariant(events.length === 1 && events[0].dsNull === true && events[0].delCheck === false, '9ad.1: pure insert materialized _deleteSet')
+      assertInvariant(events[0].d.equals(delta.create().insert('hello world').done()), '9ad.1: pure insert delta mismatch')
+
+      // Pure delete
+      t.delete(5, 6)
+      assertInvariant(events[1].d.equals(delta.create().retain(5).delete(6).done()), '9ad.1: pure delete delta mismatch')
+
+      // Disjoint insert + delete in one tx (both.isEmpty() === true)
+      doc.transact(() => {
+        t.delete(0, 2)
+        t.insert(0, 'HE')
+      })
+      assertInvariant(events[2].d.equals(delta.create().delete(2).insert('HE').done()), '9ad.1: disjoint replace delta mismatch')
+
+      // Pure churn in one tx (insert + delete same fresh chars -> itemsToRender empty!)
+      doc.transact(() => {
+        t.insert(2, 'XYZ')
+        t.delete(2, 3)
+      })
+      assertInvariant(events[3].d.isEmpty(), '9ad.1: pure churn should produce empty delta')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ad.2 Early-exit & format-diff boundary tests:
+  // (a) edit near start of long formatted doc; (b) deleting opening format marker keeps walking
+  // past remainingRenderIds===0 until closing marker clears changedFormatsCount;
+  // (c) deleting closing format marker propagates changedFormats all the way to EOF;
+  // (d) prototype-named format keys ('toString', 'constructor', 'valueOf', 'hasOwnProperty')
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 22
+    try {
+      const t = doc.get('t')
+      // Build 60-segment formatted document
+      doc.transact(() => {
+        for (let i = 0; i < 60; i++) {
+          /** @type {Record<string, any> | undefined} */
+          const fmt = i % 3 === 0
+            ? { bold: true, toString: 's', constructor: 'c' }
+            : i % 3 === 1
+              ? { italic: true, valueOf: 42, hasOwnProperty: 'own' }
+              : undefined
+          t.insert(t.length, `seg${i}_`, fmt)
+        }
+      })
+
+      // Maintain live reference delta by applying every YEvent.delta to a final DeltaBuilder
+      const shadow = delta.create()
+      shadow.isFinal = true
+      shadow.apply(t.toDelta())
+
+      t.observe(ev => {
+        shadow.apply(ev.delta)
+        const fresh = t.toDelta()
+        assertInvariant(
+          shadow.equals(fresh),
+          `9ad.2: shadow event delta diverged from fresh toDelta()\nshadow=${JSON.stringify(shadow.toJSON())}\nfresh=${JSON.stringify(fresh.toJSON())}`
+        )
+      })
+
+      // (a) single-char insert near start (triggers early exit after first few items)
+      t.insert(2, '!')
+      // (b) format toggle near start (changes format span, must NOT early-exit while changedFormatsCount > 0)
+      t.format(0, 12, { bold: null, toString: null, constructor: null })
+      // (c) format all the way to EOF & unformat middle (tests format carry to EOF)
+      t.format(5, t.length - 5, { underline: true })
+      t.format(10, 15, { underline: null, valueOf: null, hasOwnProperty: null })
+      // (d) delete across format boundaries (deletes opening & closing format markers)
+      t.delete(4, 25)
+      // (e) insert with prototype-named keys mid-document
+      t.insert(8, 'proto', { toString: 'x', constructor: 'y', valueOf: 'z', hasOwnProperty: 'w' })
+      // (f) re-format overlapping prototype-named keys to null
+      t.format(6, 12, { toString: null, constructor: null })
+
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9ad.2:doc' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ad.3 Partial-item overlap (cov === 2), multi-client itemsToRender, nested modified child
+  // (hasModifiedChild === true with both deep: false and deep: true), and live YNode.delta cache
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    const d3 = new Y.Doc({ gc: false })
+    d1.clientID = 101
+    d2.clientID = 202
+    d3.clientID = 303
+    try {
+      const root1 = d1.get('root')
+      const childA = new Y.Node('p')
+      const childB = new Y.Node('p')
+      root1.push([childA, childB])
+      childA.insert(0, 'abcdef')
+      childB.insert(0, 'ghijkl')
+      root1.insert(root1.length, 'TAIL_TEXT')
+      // Materialize maintained YNode.delta cache on root1
+      const initCached = root1.delta
+      assertInvariant(initCached.equals(root1.toDeltaDeep()), '9ad.3: initial delta cache mismatch')
+
+      // Partial-item overlap (cov === 2): delete middle of merged 'abcdef' string item
+      childA.delete(2, 2)
+      assertInvariant(root1.delta.equals(root1.toDeltaDeep()), '9ad.3: partial string delete diverged delta cache')
+
+      // Partial-item overlap on ContentAny (array of numbers merged into one Item)
+      const arr = d1.get('arr')
+      const arrCache = arr.delta
+      assertInvariant(arrCache.equals(arr.toDeltaDeep()), '9ad.3: initial arr delta cache mismatch')
+      arr.push([1, 2, 3, 4, 5, 6])
+      arr.delete(2, 2) // splits/partially covers merged ContentAny
+      assertInvariant(arr.delta.equals(arr.toDeltaDeep()), '9ad.3: partial ContentAny delete diverged delta cache')
+
+      // Sync to d2 & d3, make concurrent multi-client edits, apply together into d1
+      const baseUpdate = Y.encodeStateAsUpdate(d1)
+      Y.applyUpdate(d2, baseUpdate)
+      Y.applyUpdate(d3, baseUpdate)
+
+      const d2ChildA = /** @type {Y.Node<any>} */ (d2.get('root').get(0))
+      const d3ChildB = /** @type {Y.Node<any>} */ (d3.get('root').get(1))
+      d2ChildA.insert(1, 'FROM2', { bold: true })
+      d2.get('root').insert(2, 'R2_', { italic: true })
+      d3ChildB.insert(3, 'FROM3', { bold: true })
+      d3.get('root').insert(0, 'R3_')
+
+      const u2 = Y.encodeStateAsUpdate(d2, Y.encodeStateVectorFromUpdate(baseUpdate))
+      const u3 = Y.encodeStateAsUpdate(d3, Y.encodeStateVectorFromUpdate(baseUpdate))
+      const mergedRemote = Y.mergeUpdates([u2, u3])
+
+      /** @type {Array<{ shallow: any, deep: any }>} */
+      const rootEvents = []
+      root1.observe(ev => {
+        rootEvents.push({ shallow: ev.delta, deep: ev.deltaDeep })
+      })
+      Y.applyUpdate(d1, mergedRemote)
+      assertInvariant(rootEvents.length === 1, '9ad.3: expected 1 root event for merged multi-client update')
+      assertInvariant(root1.delta.equals(root1.toDeltaDeep()), '9ad.3: multi-client merged remote update diverged delta cache')
+
+      // Explicitly verify partial-item custom `itemsToRender` (cov === 2 on alive merged string)
+      const tSpan = d1.get('span')
+      tSpan.insert(0, '0123456789')
+      const spanStart = /** @type {Y.Item} */ (tSpan._start)
+      const partialSet = Y.createIdSet()
+      partialSet.add(spanStart._client, spanStart._clock + 3, 4) // middle '3456' of one 10-char Item
+      const partialDelta = tSpan.toDelta({ itemsToRender: partialSet })
+      assertInvariant(
+        partialDelta.equals(delta.create().retain(3).insert('3456').done()),
+        `9ad.3: partial alive string cov===2 mismatch: ${JSON.stringify(partialDelta.toJSON())}`
+      )
+
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9ad.3:d1' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+    }
+  }
+
+  // 9ad.4 Randomized 150-step rich-text live YNode.delta cache + YEvent.delta + DiffRenderer
+  // attributing change-render parity oracle
+  {
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 401
+    work.clientID = 402
+    try {
+      const tb = base.get('t')
+      tb.insert(0, 'Initial formatted base paragraph ', { bold: true })
+      tb.insert(tb.length, 'with unformatted tail and ')
+      tb.insert(tb.length, 'italic section.', { italic: true })
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+
+      const tw = work.get('t')
+      const diffRenderer = Y.createDiffRenderer(base, work)
+      tw.useRenderer(diffRenderer)
+      // Materialize maintained attributing cache
+      assertInvariant(tw.delta.equals(tw.toDeltaDeep({ renderer: diffRenderer })), '9ad.4: initial DiffRenderer cache mismatch')
+
+      const gen = prng.create(90909)
+      const words = ['a', 'bc', 'def ', 'ghij']
+      const fmtChoices = [
+        { bold: true },
+        { bold: null },
+        { italic: true },
+        { italic: null },
+        { code: true },
+        { code: null }
+      ]
+      for (let step = 0; step < 150; step++) {
+        const kind = prng.uint32(gen, 0, 99)
+        const curLen = tw.length
+        if (kind < 30 && curLen > 0) {
+          const p = prng.uint32(gen, 0, curLen - 1)
+          const l = math.min(prng.uint32(gen, 1, 5), curLen - p)
+          tw.delete(p, l)
+        } else if (kind < 55 && curLen > 2) {
+          const p = prng.uint32(gen, 0, curLen - 2)
+          const l = math.min(prng.uint32(gen, 1, 6), curLen - p)
+          tw.format(p, l, fmtChoices[prng.uint32(gen, 0, fmtChoices.length - 1)])
+        } else {
+          const p = prng.uint32(gen, 0, curLen)
+          const w = words[prng.uint32(gen, 0, words.length - 1)]
+          const f = (step & 1) === 0 ? fmtChoices[prng.uint32(gen, 0, fmtChoices.length - 1)] : undefined
+          tw.insert(p, w, f)
+        }
+        // Every 10 steps check full attributing cache parity against fresh render
+        if (step % 10 === 9) {
+          const freshAttr = tw.toDeltaDeep({ renderer: diffRenderer })
+          assertInvariant(
+            tw.delta.equals(freshAttr),
+            `9ad.4: DiffRenderer maintained delta diverged at step ${step}`
+          )
+        }
+      }
+      // Final check with renderer detached too
+      tw.useRenderer(null)
+      assertInvariant(tw.delta.equals(tw.toDeltaDeep()), '9ad.4: post-detach delta cache mismatch')
+      verifyDocInvariants(work, { expectNoPending: true, label: '9ad.4:work' })
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6704,7 +6956,8 @@ if (isMain) {
     { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() },
     { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() },
     { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() },
-    { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() }
+    { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() },
+    { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

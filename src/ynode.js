@@ -36,7 +36,7 @@ import {
 } from './structs/Item.js'
 import { AttributedContent, rendererContentLength, rendererMode } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
-import { createIdSet, iterateStructsByIdSetWithoutSplits } from './utils/ids.js'
+import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits } from './utils/ids.js'
 import { getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
@@ -1371,10 +1371,113 @@ export class YNode extends ObservableV2 {
      * @type {delta.DeltaBuilderAny}
      */
     const d = /** @type {any} */ (delta.create(this.name))
-    const optsAll = object.assign({}, opts, { renderer, modified })
+    /** @type {any} */
+    let optsAll = null
+    const getOptsAll = () => optsAll ?? (optsAll = object.assign({}, opts, { renderer, modified }))
     // opts has been re-computed - do not use opts after this point!
-    nodeMapGetDelta(d, /** @type {any} */ (this), renderAttrs, renderer, deep, modified, itemsToRender, optsAll, optsAll)
+    if (this._map.size > 0) {
+      const oa = getOptsAll()
+      nodeMapGetDelta(d, /** @type {any} */ (this), renderAttrs, renderer, deep, modified, itemsToRender, oa, oa)
+    }
     if (renderChildren) {
+      // Pre-extract fast lookup metadata for `itemsToRender` so change renders skip per-item
+      // `IdSet.slice` allocations (and early-exit once all changed IDs & format diffs settle).
+      let renderSetEmpty = false
+      let singleClient = -1
+      /** @type {Array<import('./utils/ids.js').IdRange> | null} */
+      let singleRanges = null
+      let singleMin = 0
+      let singleMax = 0
+      let singleStart = 0
+      let singleEnd = 0
+      let hasModifiedChild = false
+      if (modified !== null) {
+        modified.forEach((_subs, mnode) => {
+          if (mnode._item !== null && mnode._item.parent === this) {
+            hasModifiedChild = true
+          }
+        })
+      }
+      const canEarlyExit = renderer === null && itemsToRender !== null && !retainInserts && !hasModifiedChild
+      let remainingRenderIds = 0
+      if (itemsToRender !== null) {
+        const clientCount = itemsToRender.clients.size
+        if (clientCount === 0) {
+          renderSetEmpty = true
+        } else if (clientCount === 1) {
+          const entry = itemsToRender.clients.entries().next().value
+          if (entry !== undefined) {
+            const sr = entry[1].getIds()
+            if (sr.length === 0) {
+              renderSetEmpty = true
+            } else {
+              singleClient = entry[0]
+              singleRanges = sr
+              singleMin = sr[0].clock
+              const lastR = sr[sr.length - 1]
+              singleMax = lastR.clock + lastR.len
+              if (sr.length === 1) {
+                singleStart = singleMin
+                singleEnd = singleMax
+                remainingRenderIds = singleEnd - singleStart
+              } else if (canEarlyExit) {
+                for (let i = 0; i < sr.length; i++) {
+                  remainingRenderIds += sr[i].len
+                }
+              }
+            }
+          } else {
+            renderSetEmpty = true
+          }
+        } else if (canEarlyExit) {
+          itemsToRender.clients.forEach(dr => {
+            const sr = dr.getIds()
+            for (let i = 0; i < sr.length; i++) {
+              remainingRenderIds += sr[i].len
+            }
+          })
+          if (remainingRenderIds === 0) {
+            renderSetEmpty = true
+          }
+        }
+      }
+      if (canEarlyExit && remainingRenderIds === 0) {
+        return /** @type {any} */ (d.done(false))
+      }
+      /**
+       * Classify overlap of `[clock, clock + len)` with `itemsToRender`:
+       * - `0`: disjoint
+       * - `1`: fully covered
+       * - `2`: partial overlap (caller must split via `itemsToRender.slice`)
+       *
+       * @param {number} client
+       * @param {number} clock
+       * @param {number} len
+       * @return {0 | 1 | 2}
+       */
+      const itemCoverage = (client, clock, len) => {
+        if (renderSetEmpty) return 0
+        if (singleClient !== -1) {
+          if (client !== singleClient || clock >= singleMax || clock + len <= singleMin) return 0
+          const sr = /** @type {Array<import('./utils/ids.js').IdRange>} */ (singleRanges)
+          if (sr.length === 1) {
+            return (clock >= singleStart && clock + len <= singleEnd) ? 1 : 2
+          }
+          const idx = findRangeStartInIdRanges(sr, clock)
+          if (idx === null) return 0
+          const r = sr[idx]
+          if (r.clock >= clock + len) return 0
+          return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
+        }
+        const dr = /** @type {IdSet} */ (itemsToRender).clients.get(client)
+        if (dr === undefined) return 0
+        const sr = dr.getIds()
+        const idx = findRangeStartInIdRanges(sr, clock)
+        if (idx === null) return 0
+        const r = sr[idx]
+        if (r.clock >= clock + len) return 0
+        return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
+      }
       /**
        * @type {delta.Formats}
        */
@@ -1384,7 +1487,21 @@ export class YNode extends ObservableV2 {
        * @type {delta.Formats}
        */
       let changedFormats = {} // saves changed formats for retain
+      let changedFormatsCount = 0
       let usingChangedFormats = false
+      /**
+       * Coalesced plain-retain length (accumulated only when `changedFormatsCount === 0` and
+       * `d.usedAttribution == null`). Trailing plain retains are dropped at loop end because
+       * `d.done(false)` trims them anyway.
+       */
+      let pendingRetain = 0
+      const flushRetain = () => {
+        if (pendingRetain > 0) {
+          d.useFormats(null)
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+      }
       /**
        * Logic for format attribution
        * Everything that comes after a format is formatted by the user that created it.
@@ -1457,11 +1574,15 @@ export class YNode extends ObservableV2 {
           case ContentDeleted: {
             // fresh (mode 3) content renders as nothing here: the consuming state never saw it,
             // and gc'd content cannot render as an insert — a delete op would misapply
-            if (renderDelete && !c.fresh) d.delete(c.content.getLength())
+            if (renderDelete && !c.fresh) {
+              flushRetain()
+              d.delete(c.content.getLength())
+            }
             break
           }
           case ContentString:
             if (renderContent) {
+              flushRetain()
               if (c.deleted ? (retainDeletes && !c.fresh) : retainInserts) {
                 // a retain expresses the format *diff* against existing (cached) content, so use
                 // `changedFormats`: a format removed this change (e.g. its marker was deleted)
@@ -1486,11 +1607,17 @@ export class YNode extends ObservableV2 {
                 d.insert(/** @type {ContentString} */ (c.content).str, undefined, attribution)
               }
             } else if (renderDelete) {
+              flushRetain()
               d.delete(c.content.getLength())
             } else if (retainContent) {
-              d.useFormats(changedFormats)
-              usingChangedFormats = true
-              d.retain(c.content.getLength())
+              if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                pendingRetain += c.content.getLength()
+              } else {
+                flushRetain()
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+                d.retain(c.content.getLength())
+              }
             }
             break
           case ContentEmbed:
@@ -1500,6 +1627,7 @@ export class YNode extends ObservableV2 {
           case ContentBinary:
           case ContentDoc:
             if (renderContent) {
+              flushRetain()
               if (c.deleted ? (retainDeletes && !c.fresh) : retainInserts) {
                 // a retain expresses the format *diff* → use `changedFormats` (see ContentString)
                 d.useFormats(changedFormats)
@@ -1509,12 +1637,12 @@ export class YNode extends ObservableV2 {
                   : attribution
                 if (c.deleted && c.content.constructor === ContentType) {
                   // @todo use current transaction instead
-                  d.modify(/** @type {any} */ (c.content).type.toDelta(optsAll), undefined, retainAttribution ?? clearedOwnAttribution())
+                  d.modify(/** @type {any} */ (c.content).type.toDelta(getOptsAll()), undefined, retainAttribution ?? clearedOwnAttribution())
                 } else if (c.content.constructor === ContentType && modified?.has(/** @type {ContentType} */ (c.content).type)) {
                   // a de/re-attributed node the renderer still claims (e.g. a partial accept):
                   // merge/clear its own attribution and descend so the nested walk heals exactly
                   // the child ids in `itemsToRender` — other children keep their attribution
-                  d.modify(/** @type {any} */ (c.content).type.toDelta(optsAll), undefined, retainAttribution ?? clearedOwnAttribution())
+                  d.modify(/** @type {any} */ (c.content).type.toDelta(getOptsAll()), undefined, retainAttribution ?? clearedOwnAttribution())
                 } else {
                   d.retain(c.content.getLength(), undefined, retainAttribution ?? clearedOwnAttribution())
                 }
@@ -1530,21 +1658,28 @@ export class YNode extends ObservableV2 {
                 d.insert(c.content.getContent(), undefined, attribution)
               }
             } else if (renderDelete) {
+              flushRetain()
               d.delete(c.content.getLength())
             } else if (retainContent) {
-              d.useFormats(changedFormats)
-              usingChangedFormats = true
               if (c.content.constructor === ContentType && modified?.has(/** @type {ContentType} */ (c.content).type)) {
+                flushRetain()
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
                 // @todo use current transaction instead
-                d.modify(/** @type {any} */ (c.content).type.toDelta(optsAll))
+                d.modify(/** @type {any} */ (c.content).type.toDelta(getOptsAll()))
+              } else if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                pendingRetain += c.content.getLength()
               } else {
+                flushRetain()
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
                 d.retain(c.content.getLength())
               }
             }
             break
           case ContentFormat: {
             const { key, value } = /** @type {ContentFormat} */ (c.content)
-            const currFormatVal = currentFormats[key] ?? null
+            const currFormatVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
             if (attribution != null && (c.deleted || !object.hasProperty(previousUnattributedFormats, key))) {
               previousUnattributedFormats[key] = c.deleted ? value : currFormatVal
             }
@@ -1590,10 +1725,18 @@ export class YNode extends ObservableV2 {
               }
               // the retain diff for following spans is exactly cache (previousFormats) → new
               // state (currentFormats), recomputed per key at every rendered marker
-              if (equalFormats(currentFormats[key] ?? null, previousFormats[key] ?? null)) {
-                delete changedFormats[key]
+              const newCurrVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
+              const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+              if (equalFormats(newCurrVal, prevVal)) {
+                if (object.hasProperty(changedFormats, key)) {
+                  delete changedFormats[key]
+                  changedFormatsCount--
+                }
               } else {
-                changedFormats[key] = currentFormats[key] ?? null
+                if (!object.hasProperty(changedFormats, key)) {
+                  changedFormatsCount++
+                }
+                changedFormats[key] = newCurrVal
               }
             } else if (retainContent && !c.deleted) {
               // fresh reference to currentFormats only
@@ -1601,7 +1744,7 @@ export class YNode extends ObservableV2 {
                 currentFormats = object.assign({}, currentFormats)
                 usingCurrentFormats = false
               }
-              if (usingChangedFormats && changedFormats[key] !== undefined) {
+              if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
                 usingChangedFormats = false
                 changedFormats = object.assign({}, changedFormats)
               }
@@ -1611,7 +1754,10 @@ export class YNode extends ObservableV2 {
                 currentFormats[key] = value
               }
               currentFormatsAttributed[key] = false
-              delete changedFormats[key]
+              if (object.hasProperty(changedFormats, key)) {
+                delete changedFormats[key]
+                changedFormatsCount--
+              }
               previousFormats[key] = value
             }
             // # Update Attributions
@@ -1655,7 +1801,10 @@ export class YNode extends ObservableV2 {
                  */
               const formattingAttribution = object.assign({}, d.usedAttribution)
               const changedAttributedFormats = /** @type {{ [key: string]: Array<any>|null }} */ (formattingAttribution.format = object.assign({}, formattingAttribution.format ?? {}))
-              const sameAsPreviousAttributions = equalFormats(previousUnattributedFormats[key], currentFormats[key] ?? null)
+              const sameAsPreviousAttributions = equalFormats(
+                object.hasProperty(previousUnattributedFormats, key) ? previousUnattributedFormats[key] : undefined,
+                object.hasProperty(currentFormats, key) ? currentFormats[key] : null
+              )
               // An *unattributed* marker rendered by this change (e.g. a fresh base-doc marker)
               // that closes an open attributed same-key range by restoring the previous
               // unattributed value: the spans it governs must drop their stale attribution from
@@ -1731,6 +1880,7 @@ export class YNode extends ObservableV2 {
                 if (attributedAt) formattingAttribution.formatAt = attributedAt
               }
               if (object.isEmpty(changedAttributedFormats)) {
+                flushRetain()
                 d.useAttribution(null)
               } else if (attribution != null || isDeletedFormatClear || isAcceptedFormatClear || isRangeEndClear || (itemsToRender != null && object.every(changedAttributedFormats, v => v == null))) {
                 // the last disjunct: a change-render copy whose remaining leaves are ALL per-key
@@ -1741,6 +1891,7 @@ export class YNode extends ObservableV2 {
                 // it would re-merge the stale key into the cache from the surviving ambient
                 const attributedAt = (c.deleted ? attribution?.deleteAt : attribution?.insertAt)
                 if (attributedAt != null) formattingAttribution.formatAt = attributedAt
+                flushRetain()
                 d.useAttribution(formattingAttribution)
               }
             }
@@ -1759,16 +1910,30 @@ export class YNode extends ObservableV2 {
           const rawContent = item._content
           if (typeof rawContent === 'string') {
             if (item.deleted) {
-              if (itemsToRender !== null && itemsToRender.intersects(item._client, item._clock, item.length)) {
-                const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-                for (let ir = 0; ir < rslice.length; ir++) {
-                  const idrange = rslice[ir]
-                  if (idrange.exists) {
-                    d.delete(idrange.len)
+              if (itemsToRender !== null) {
+                const cov = itemCoverage(item._client, item._clock, item.length)
+                if (cov === 1) {
+                  flushRetain()
+                  d.delete(item.length)
+                  if (canEarlyExit) {
+                    remainingRenderIds -= item.length
+                    if (remainingRenderIds <= 0 && changedFormatsCount === 0) break
                   }
+                } else if (cov === 2) {
+                  const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+                  for (let ir = 0; ir < rslice.length; ir++) {
+                    const idrange = rslice[ir]
+                    if (idrange.exists) {
+                      flushRetain()
+                      d.delete(idrange.len)
+                      if (canEarlyExit) remainingRenderIds -= idrange.len
+                    }
+                  }
+                  if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
                 }
               }
             } else if (itemsToRender == null) {
+              flushRetain()
               if (retainInserts) {
                 d.useFormats(changedFormats)
                 usingChangedFormats = true
@@ -1779,47 +1944,181 @@ export class YNode extends ObservableV2 {
                 d.insert(rawContent)
               }
             } else {
-              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-              let str = rawContent
-              for (let ir = 0; ir < rslice.length; ir++) {
-                const idrange = rslice[ir]
-                const isLast = ir === rslice.length - 1
-                if (!idrange.exists) {
+              const cov = itemCoverage(item._client, item._clock, item.length)
+              if (cov === 0) {
+                if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                  pendingRetain += rawContent.length
+                } else {
+                  flushRetain()
                   d.useFormats(changedFormats)
                   usingChangedFormats = true
-                  d.retain(idrange.len)
-                  if (!isLast) str = splitStringRight(str, idrange.len)
-                } else if (retainInserts) {
+                  d.retain(rawContent.length)
+                }
+              } else if (cov === 1) {
+                flushRetain()
+                if (retainInserts) {
                   d.useFormats(changedFormats)
                   usingChangedFormats = true
-                  d.retain(idrange.len, undefined, clearedOwnAttribution())
-                  if (!isLast) str = splitStringRight(str, idrange.len)
+                  d.retain(rawContent.length, undefined, clearedOwnAttribution())
                 } else {
                   d.useFormats(currentFormats)
                   usingCurrentFormats = true
-                  const curStr = isLast ? str : splitStringLeft(str, idrange.len)
-                  if (!isLast) str = splitStringRight(str, idrange.len)
-                  d.insert(curStr)
+                  d.insert(rawContent)
                 }
+                if (canEarlyExit) {
+                  remainingRenderIds -= item.length
+                  if (remainingRenderIds <= 0 && changedFormatsCount === 0) break
+                }
+              } else {
+                const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+                let str = rawContent
+                for (let ir = 0; ir < rslice.length; ir++) {
+                  const idrange = rslice[ir]
+                  const isLast = ir === rslice.length - 1
+                  if (!idrange.exists) {
+                    if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                      pendingRetain += idrange.len
+                    } else {
+                      flushRetain()
+                      d.useFormats(changedFormats)
+                      usingChangedFormats = true
+                      d.retain(idrange.len)
+                    }
+                    if (!isLast) str = splitStringRight(str, idrange.len)
+                  } else if (retainInserts) {
+                    flushRetain()
+                    d.useFormats(changedFormats)
+                    usingChangedFormats = true
+                    d.retain(idrange.len, undefined, clearedOwnAttribution())
+                    if (!isLast) str = splitStringRight(str, idrange.len)
+                  } else {
+                    flushRetain()
+                    d.useFormats(currentFormats)
+                    usingCurrentFormats = true
+                    const curStr = isLast ? str : splitStringLeft(str, idrange.len)
+                    if (!isLast) str = splitStringRight(str, idrange.len)
+                    d.insert(curStr)
+                    if (canEarlyExit) remainingRenderIds -= idrange.len
+                  }
+                }
+                if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
               }
             }
           } else if (rawContent.constructor === ContentFormat) {
-            // format markers always flow through the shared state machine
-            processContent(new AttributedContent(rawContent, item._clock, item.deleted, null,
-              itemsToRender == null ? 1 : (itemsToRender.has(item._client, item._clock) ? 2 : 0)))
+            if (renderer === null) {
+              const { key, value } = /** @type {ContentFormat} */ (rawContent)
+              if (itemsToRender === null) {
+                if (item.deleted) continue
+                if (usingCurrentFormats) {
+                  currentFormats = object.assign({}, currentFormats)
+                  usingCurrentFormats = false
+                }
+                if (value == null) {
+                  delete currentFormats[key]
+                } else {
+                  currentFormats[key] = value
+                }
+                if (retainInserts) {
+                  previousFormats[key] = value
+                  if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
+                    usingChangedFormats = false
+                    changedFormats = object.assign({}, changedFormats)
+                  }
+                  if (object.hasProperty(changedFormats, key)) {
+                    delete changedFormats[key]
+                    changedFormatsCount--
+                  }
+                }
+              } else {
+                const isRendered = itemCoverage(item._client, item._clock, 1) !== 0
+                if (isRendered) {
+                  if (canEarlyExit) remainingRenderIds -= 1
+                  if (usingCurrentFormats) {
+                    currentFormats = object.assign({}, currentFormats)
+                    usingCurrentFormats = false
+                  }
+                  if (usingChangedFormats) {
+                    usingChangedFormats = false
+                    changedFormats = object.assign({}, changedFormats)
+                  }
+                  if (item.deleted) {
+                    if (!retainInserts) previousFormats[key] = value
+                  } else {
+                    if (retainInserts) previousFormats[key] = value
+                    if (value == null) {
+                      delete currentFormats[key]
+                    } else {
+                      currentFormats[key] = value
+                    }
+                  }
+                  const curVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
+                  const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+                  if (equalFormats(curVal, prevVal)) {
+                    if (object.hasProperty(changedFormats, key)) {
+                      delete changedFormats[key]
+                      changedFormatsCount--
+                    }
+                  } else {
+                    if (!object.hasProperty(changedFormats, key)) {
+                      changedFormatsCount++
+                    }
+                    changedFormats[key] = curVal
+                  }
+                  if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
+                } else if (!item.deleted) {
+                  if (usingCurrentFormats) {
+                    currentFormats = object.assign({}, currentFormats)
+                    usingCurrentFormats = false
+                  }
+                  if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
+                    usingChangedFormats = false
+                    changedFormats = object.assign({}, changedFormats)
+                  }
+                  if (value == null) {
+                    delete currentFormats[key]
+                  } else {
+                    currentFormats[key] = value
+                  }
+                  if (object.hasProperty(changedFormats, key)) {
+                    delete changedFormats[key]
+                    changedFormatsCount--
+                  }
+                  previousFormats[key] = value
+                  if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
+                }
+              }
+            } else {
+              // format markers under a renderer flow through the shared attribution state machine
+              processContent(new AttributedContent(rawContent, item._clock, item.deleted, null,
+                itemsToRender == null ? 1 : (itemCoverage(item._client, item._clock, 1) !== 0 ? 2 : 0)))
+            }
           } else if (item.deleted) {
             // plain deleted content is invisible; in a change render, the ranges deleted by this
             // change emit `delete` ops — position-only, the content itself is not needed
-            if (itemsToRender !== null && itemsToRender.intersects(item._client, item._clock, item.length)) {
-              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-              for (let ir = 0; ir < rslice.length; ir++) {
-                const idrange = rslice[ir]
-                if (idrange.exists) {
-                  d.delete(idrange.len)
+            if (itemsToRender !== null) {
+              const cov = itemCoverage(item._client, item._clock, item.length)
+              if (cov === 1) {
+                flushRetain()
+                d.delete(item.length)
+                if (canEarlyExit) {
+                  remainingRenderIds -= item.length
+                  if (remainingRenderIds <= 0 && changedFormatsCount === 0) break
                 }
+              } else if (cov === 2) {
+                const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+                for (let ir = 0; ir < rslice.length; ir++) {
+                  const idrange = rslice[ir]
+                  if (idrange.exists) {
+                    flushRetain()
+                    d.delete(idrange.len)
+                    if (canEarlyExit) remainingRenderIds -= idrange.len
+                  }
+                }
+                if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
               }
             }
           } else if (itemsToRender == null) {
+            flushRetain()
             if (retainInserts) {
               // attribution-overlay render (e.g. `toDelta({ renderer, retainInserts: true })`):
               // existing content is retained, clearing any formerly cached own-attribution
@@ -1840,34 +2139,31 @@ export class YNode extends ObservableV2 {
             // change render on alive plain content: inserted ranges become inserts, everything
             // else retains (position-only). `retainInserts` (attribution-heal renders) retains
             // previously inserted content while clearing its former attribution.
-            const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-            let itemContent = rslice.length > 1 ? rawContent.copy() : rawContent
-            for (let ir = 0; ir < rslice.length; ir++) {
-              const idrange = rslice[ir]
-              const c = itemContent
-              if (ir !== rslice.length - 1) {
-                itemContent = itemContent.splice(idrange.len)
+            const cov = itemCoverage(item._client, item._clock, item.length)
+            if (cov === 0) {
+              if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
+                flushRetain()
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+                // @todo use current transaction instead
+                d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()))
+              } else if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                pendingRetain += item.length
+              } else {
+                flushRetain()
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+                d.retain(item.length)
               }
-              if (!idrange.exists) {
+            } else if (cov === 1) {
+              flushRetain()
+              if (retainInserts) {
                 d.useFormats(changedFormats)
                 usingChangedFormats = true
                 if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
-                  // @todo use current transaction instead
-                  d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll))
+                  d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()), undefined, clearedOwnAttribution())
                 } else {
-                  d.retain(idrange.len)
-                }
-              } else if (retainInserts) {
-                d.useFormats(changedFormats)
-                usingChangedFormats = true
-                if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
-                  // a de/re-attributed node (e.g. its insert-suggestion was accepted): clear its
-                  // own attribution and descend so the nested walk heals exactly the child ids
-                  // present in `itemsToRender` — children outside the change set keep their
-                  // attribution (id-scoped, never a blanket subtree clear)
-                  d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll), undefined, clearedOwnAttribution())
-                } else {
-                  d.retain(idrange.len, undefined, clearedOwnAttribution())
+                  d.retain(rawContent.getLength(), undefined, clearedOwnAttribution())
                 }
               } else {
                 d.useFormats(currentFormats)
@@ -1875,9 +2171,63 @@ export class YNode extends ObservableV2 {
                 if (deep && rawContent.constructor === ContentType) {
                   d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
                 } else {
-                  d.insert(c.getContent())
+                  d.insert(rawContent.getContent())
                 }
               }
+              if (canEarlyExit) {
+                remainingRenderIds -= item.length
+                if (remainingRenderIds <= 0 && changedFormatsCount === 0) break
+              }
+            } else {
+              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+              let itemContent = rslice.length > 1 ? rawContent.copy() : rawContent
+              for (let ir = 0; ir < rslice.length; ir++) {
+                const idrange = rslice[ir]
+                const c = itemContent
+                if (ir !== rslice.length - 1) {
+                  itemContent = itemContent.splice(idrange.len)
+                }
+                if (!idrange.exists) {
+                  if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
+                    flushRetain()
+                    d.useFormats(changedFormats)
+                    usingChangedFormats = true
+                    // @todo use current transaction instead
+                    d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()))
+                  } else if (changedFormatsCount === 0 && d.usedAttribution == null) {
+                    pendingRetain += idrange.len
+                  } else {
+                    flushRetain()
+                    d.useFormats(changedFormats)
+                    usingChangedFormats = true
+                    d.retain(idrange.len)
+                  }
+                } else if (retainInserts) {
+                  flushRetain()
+                  d.useFormats(changedFormats)
+                  usingChangedFormats = true
+                  if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
+                    // a de/re-attributed node (e.g. its insert-suggestion was accepted): clear its
+                    // own attribution and descend so the nested walk heals exactly the child ids
+                    // present in `itemsToRender` — children outside the change set keep their
+                    // attribution (id-scoped, never a blanket subtree clear)
+                    d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()), undefined, clearedOwnAttribution())
+                  } else {
+                    d.retain(idrange.len, undefined, clearedOwnAttribution())
+                  }
+                } else {
+                  flushRetain()
+                  d.useFormats(currentFormats)
+                  usingCurrentFormats = true
+                  if (deep && rawContent.constructor === ContentType) {
+                    d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
+                  } else {
+                    d.insert(c.getContent())
+                  }
+                  if (canEarlyExit) remainingRenderIds -= idrange.len
+                }
+              }
+              if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
             }
           }
         } else {

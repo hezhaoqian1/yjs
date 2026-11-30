@@ -67,7 +67,8 @@ export class YEvent {
    * @return {boolean}
    */
   deletes (struct) {
-    return this.transaction.deleteSet.has(struct._client, struct._clock)
+    const ds = this.transaction._deleteSet
+    return ds !== null && ds.has(struct._client, struct._clock)
   }
 
   /**
@@ -93,18 +94,27 @@ export class YEvent {
    */
   getDelta ({ renderer = this.target._renderer, deep } = {}) {
     const insertSet = this.transaction.insertSet
-    const deleteSet = this.transaction.deleteSet
+    const deleteSet = this.transaction._deleteSet
     // content that was both inserted AND deleted by this transaction is normally invisible — but a
     // renderer may still render it (e.g. remote content integrated under a suggestion-deleted
     // parent is auto-deleted yet rendered with a delete attribution). Render
     // `(I ∪ D) − ((I ∩ D) − renderer.attributed)`: the symmetric difference plus the attributed
     // part of the intersection.
-    const both = intersectSets(insertSet, deleteSet)
-    const itemsToRender = mergeIdSets(
-      (both.isEmpty() || renderer === null)
-        ? [diffIdSet(insertSet, deleteSet), diffIdSet(deleteSet, insertSet)]
-        : [diffIdSet(insertSet, deleteSet), diffIdSet(deleteSet, insertSet), intersectSets(both, renderer.attributed)]
-    )
+    let itemsToRender
+    if (deleteSet === null || deleteSet.isEmpty()) {
+      itemsToRender = insertSet
+    } else if (insertSet.isEmpty()) {
+      itemsToRender = deleteSet
+    } else {
+      const both = intersectSets(insertSet, deleteSet)
+      itemsToRender = both.isEmpty()
+        ? mergeIdSets([insertSet, deleteSet])
+        : mergeIdSets(
+          renderer === null
+            ? [diffIdSet(insertSet, deleteSet), diffIdSet(deleteSet, insertSet)]
+            : [diffIdSet(insertSet, deleteSet), diffIdSet(deleteSet, insertSet), intersectSets(both, renderer.attributed)]
+        )
+    }
     /**
      * @todo this should be done only one in the transaction step
      *
