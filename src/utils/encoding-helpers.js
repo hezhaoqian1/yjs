@@ -118,10 +118,16 @@ export const writeStructsFromTransaction = (encoder, transaction) => writeStruct
  * @return {boolean} Whether data was written.
  */
 export const writeUpdateMessageFromTransaction = (encoder, transaction) => {
-  if (transaction.deleteSet.clients.size === 0 && transaction.insertSet.clients.size === 0) {
+  const ds = transaction._deleteSet
+  const hasDeletes = ds !== null && ds.clients.size > 0
+  if (!hasDeletes && transaction.insertSet.clients.size === 0) {
     return false
   }
   writeStructsFromTransaction(encoder, transaction)
-  writeIdSet(encoder, transaction.deleteSet)
+  if (hasDeletes) {
+    writeIdSet(encoder, ds)
+  } else {
+    encoding.writeVarUint(encoder.restEncoder, 0)
+  }
   return true
 }

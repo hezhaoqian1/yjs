@@ -6295,6 +6295,146 @@ const runYNodeLazyHandlersAndMarkersOracle = () => {
 }
 
 /**
+ * Suite 9aa (HEAP-20): Lazy `Transaction` containers (`deleteSet`, `cleanUps`,
+ * `changedParentTypes`, `meta`, `subdocsAdded`, `subdocsRemoved`, `subdocsLoaded`) — verifies
+ * zero eager allocation on no-op & pure-insert transactions (including V1/V2 `'update'`
+ * emission), lazy getter & setter API parity, GC/merge of deletes materialized during observer
+ * callbacks, and full 3-Set `'subdocs'` event contract.
+ */
+const runTransactionLazyContainersOracle = () => {
+  const doc = new Y.Doc({ gc: true })
+  const peerV1 = new Y.Doc({ gc: true })
+  const peerV2 = new Y.Doc({ gc: true })
+  doc.clientID = 821
+  try {
+    // 9aa.1 No-op transaction keeps all 7 lazy backing fields null through full cleanup
+    /** @type {Array<Y.Transaction>} */
+    const captured = []
+    const onAfter = (/** @type {Y.Transaction} */ tr) => { captured.push(tr) }
+    doc.on('afterTransaction', onAfter)
+    doc.transact(() => {})
+    assertInvariant(captured.length === 1, '9aa.1: afterTransaction did not fire')
+    const noopTr = captured[0]
+    assertInvariant(
+      noopTr._deleteSet === null &&
+        noopTr._cleanUps === null &&
+        noopTr._changedParentTypes === null &&
+        noopTr._meta === null &&
+        noopTr._subdocsAdded === null &&
+        noopTr._subdocsRemoved === null &&
+        noopTr._subdocsLoaded === null,
+      '9aa.1: no-op transaction unexpectedly materialized lazy containers'
+    )
+
+    // 9aa.2 Pure-insert transaction with update & updateV2 listeners keeps _deleteSet/_cleanUps/_meta/_subdocs* null
+    /** @type {Array<Uint8Array>} */
+    const updatesV1 = []
+    /** @type {Array<Uint8Array>} */
+    const updatesV2 = []
+    let checkPureInsert = true
+    doc.on('update', (u, _o, _d, tr) => {
+      updatesV1.push(u)
+      if (checkPureInsert) {
+        assertInvariant(
+          tr._deleteSet === null && tr._cleanUps === null && tr._meta === null &&
+            tr._subdocsAdded === null && tr._subdocsRemoved === null && tr._subdocsLoaded === null,
+          '9aa.2: pure-insert update listener saw materialized lazy containers'
+        )
+      }
+    })
+    doc.on('updateV2', (u, _o, _d, tr) => {
+      updatesV2.push(u)
+      if (checkPureInsert) {
+        assertInvariant(tr._deleteSet === null, '9aa.2: pure-insert updateV2 listener materialized _deleteSet')
+      }
+    })
+    doc.get('t').insert(0, 'hello world')
+    checkPureInsert = false
+    assertInvariant(updatesV1.length === 1 && updatesV2.length === 1, '9aa.2: expected 1 V1 and 1 V2 update')
+    Y.applyUpdate(peerV1, updatesV1[0])
+    Y.applyUpdateV2(peerV2, updatesV2[0])
+    assertInvariant(
+      peerV1.get('t').toString() === 'hello world' && peerV2.get('t').toString() === 'hello world',
+      '9aa.2: pure-insert V1/V2 incremental updates did not round-trip'
+    )
+    assertInvariant(
+      equalBytes(Y.encodeStateAsUpdate(doc), Y.encodeStateAsUpdate(peerV1)) &&
+        equalBytes(Y.encodeStateAsUpdate(doc), Y.encodeStateAsUpdate(peerV2)),
+      '9aa.2: pure-insert V1/V2 wire bytes diverged'
+    )
+
+    // 9aa.3 Lazy getter & setter contract on fresh Transaction
+    const tr = new Y.Transaction(doc, 'custom', true)
+    assertInvariant(tr._deleteSet === null && tr._cleanUps === null && tr._changedParentTypes === null && tr._meta === null, '9aa.3: fresh tr should start lazy')
+    const ds = tr.deleteSet
+    const cu = tr.cleanUps
+    const cpt = tr.changedParentTypes
+    const m = tr.meta
+    const sa = tr.subdocsAdded
+    const sr = tr.subdocsRemoved
+    const sl = tr.subdocsLoaded
+    assertInvariant(
+      ds === tr.deleteSet && cu === tr.cleanUps && cpt === tr.changedParentTypes &&
+        m === tr.meta && sa === tr.subdocsAdded && sr === tr.subdocsRemoved && sl === tr.subdocsLoaded,
+      '9aa.3: repeated getter reads must return identical materialized instances'
+    )
+    const customMeta = new Map([['k', 1]])
+    tr.meta = customMeta
+    assertInvariant(tr.meta === customMeta && tr._meta === customMeta, '9aa.3: setter parity failed')
+
+    // 9aa.4 Subdocs event still emits 3 real Set instances even when subdocsRemoved is never touched
+    /** @type {any} */
+    let subdocEv = null
+    doc.on('subdocs', ev => { subdocEv = ev })
+    const sub = new Y.Doc()
+    doc.get('m').setAttr('child', sub)
+    assertInvariant(
+      subdocEv !== null &&
+        subdocEv.added instanceof Set && subdocEv.added.has(sub) &&
+        subdocEv.removed instanceof Set && subdocEv.removed.size === 0 &&
+        subdocEv.loaded instanceof Set && subdocEv.loaded.has(sub),
+      '9aa.4: subdocs event must provide 3 real Set instances'
+    )
+
+    // 9aa.5 Deletes materialized during beforeObserverCalls on a pure-insert tx are still GC'd & broadcast
+    doc.off('afterTransaction', onAfter)
+    let triggeredObserverDelete = false
+    const onBeforeObs = (/** @type {Y.Transaction} */ obsTr) => {
+      if (!triggeredObserverDelete && obsTr.origin === 'obs-del-trigger') {
+        triggeredObserverDelete = true
+        assertInvariant(obsTr._deleteSet === null, '9aa.5: expected lazy null _deleteSet before observer delete')
+        const firstItem = doc.get('t')._start
+        if (firstItem !== null && !firstItem.deleted) {
+          firstItem.delete(obsTr)
+        }
+      }
+    }
+    doc.on('beforeObserverCalls', onBeforeObs)
+    doc.transact(() => {
+      doc.get('t').insert(11, '!')
+    }, 'obs-del-trigger')
+    doc.off('beforeObserverCalls', onBeforeObs)
+    assertInvariant(triggeredObserverDelete, '9aa.5: beforeObserverCalls delete trigger did not run')
+    // Deleted item's string content must have been GC'd to ContentDeleted by cleanupTransactions
+    // (proving cleanupTransactions read the materialized _deleteSet after observer calls)
+    assertInvariant(doc.get('t').toString() === '!', `9aa.5: expected '!' after observer delete, got '${doc.get('t').toString()}'`)
+    const gcTarget = /** @type {Y.Item} */ (doc.store.clients.get(821)?.[0])
+    assertInvariant(
+      gcTarget instanceof Y.Item && gcTarget.deleted && gcTarget._content instanceof Y.ContentDeleted,
+      '9aa.5: observer-materialized delete content was not GCd to ContentDeleted!'
+    )
+    Y.applyUpdate(peerV1, updatesV1[updatesV1.length - 1])
+    assertInvariant(peerV1.get('t').toString() === '!', '9aa.5: observer-delete update did not sync to peerV1')
+    verifyDocInvariants(doc, { expectNoPending: true, label: '9aa.5:doc' })
+    verifyDocInvariants(peerV1, { expectNoPending: true, label: '9aa.5:peerV1' })
+  } finally {
+    doc.destroy()
+    peerV1.destroy()
+    peerV2.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6359,7 +6499,8 @@ if (isMain) {
     { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() },
     { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() },
     { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() },
-    { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() }
+    { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() },
+    { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

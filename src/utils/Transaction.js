@@ -53,14 +53,15 @@ export class Transaction {
      */
     this.doc = doc
     /**
-     * Describes the set of deleted items by ids
+     * Backing field for {@link Transaction#deleteSet} (lazily allocated on first access/delete).
+     * @type {IdSet | null}
      */
-    this.deleteSet = createIdSet()
+    this._deleteSet = null
     /**
-     * Describes the set of items that are cleaned up / deleted by ids. It is a subset of
-     * this.deleteSet
+     * Backing field for {@link Transaction#cleanUps} (lazily allocated on formatting cleanup).
+     * @type {IdSet | null}
      */
-    this.cleanUps = createIdSet()
+    this._cleanUps = null
     /**
      * Describes the set of inserted items by ids
      */
@@ -83,11 +84,10 @@ export class Transaction {
      */
     this.changed = new Map()
     /**
-     * Stores the events for the types that observe also child elements.
-     * It is mainly used by `observeDeep`.
-     * @type {Map<YNode,Array<YEvent<any>>>}
+     * Backing field for {@link Transaction#changedParentTypes} (lazily allocated on observer calls).
+     * @type {Map<YNode,Array<YEvent<any>>> | null}
      */
-    this.changedParentTypes = new Map()
+    this._changedParentTypes = null
     /**
      * @type {Array<AbstractStruct>}
      */
@@ -97,27 +97,30 @@ export class Transaction {
      */
     this.origin = origin
     /**
-     * Stores meta information on the transaction
-     * @type {Map<any,any>}
+     * Backing field for {@link Transaction#meta} (lazily allocated on first access).
+     * @type {Map<any,any> | null}
      */
-    this.meta = new Map()
+    this._meta = null
     /**
      * Whether this change originates from this doc.
      * @type {boolean}
      */
     this.local = local
     /**
-     * @type {Set<Doc>}
+     * Backing field for {@link Transaction#subdocsAdded} (lazily allocated when subdocs change).
+     * @type {Set<Doc> | null}
      */
-    this.subdocsAdded = new Set()
+    this._subdocsAdded = null
     /**
-     * @type {Set<Doc>}
+     * Backing field for {@link Transaction#subdocsRemoved} (lazily allocated when subdocs change).
+     * @type {Set<Doc> | null}
      */
-    this.subdocsRemoved = new Set()
+    this._subdocsRemoved = null
     /**
-     * @type {Set<Doc>}
+     * Backing field for {@link Transaction#subdocsLoaded} (lazily allocated when subdocs load).
+     * @type {Set<Doc> | null}
      */
-    this.subdocsLoaded = new Set()
+    this._subdocsLoaded = null
     /**
      * @type {boolean}
      */
@@ -165,6 +168,114 @@ export class Transaction {
      */
     this._clientIdCollision = false
     this._done = false
+  }
+
+  /**
+   * Describes the set of deleted items by ids.
+   *
+   * @type {IdSet}
+   */
+  get deleteSet () {
+    return this._deleteSet ?? (this._deleteSet = createIdSet())
+  }
+
+  /**
+   * @param {IdSet} v
+   */
+  set deleteSet (v) {
+    this._deleteSet = v
+  }
+
+  /**
+   * Describes the set of items that are cleaned up / deleted by ids. It is a subset of
+   * `this.deleteSet`.
+   *
+   * @type {IdSet}
+   */
+  get cleanUps () {
+    return this._cleanUps ?? (this._cleanUps = createIdSet())
+  }
+
+  /**
+   * @param {IdSet} v
+   */
+  set cleanUps (v) {
+    this._cleanUps = v
+  }
+
+  /**
+   * Stores the events for the types that observe also child elements.
+   * It is mainly used by `observeDeep`.
+   *
+   * @type {Map<YNode,Array<YEvent<any>>>}
+   */
+  get changedParentTypes () {
+    return this._changedParentTypes ?? (this._changedParentTypes = new Map())
+  }
+
+  /**
+   * @param {Map<YNode,Array<YEvent<any>>>} v
+   */
+  set changedParentTypes (v) {
+    this._changedParentTypes = v
+  }
+
+  /**
+   * Stores meta information on the transaction.
+   *
+   * @type {Map<any,any>}
+   */
+  get meta () {
+    return this._meta ?? (this._meta = new Map())
+  }
+
+  /**
+   * @param {Map<any,any>} v
+   */
+  set meta (v) {
+    this._meta = v
+  }
+
+  /**
+   * @type {Set<Doc>}
+   */
+  get subdocsAdded () {
+    return this._subdocsAdded ?? (this._subdocsAdded = new Set())
+  }
+
+  /**
+   * @param {Set<Doc>} v
+   */
+  set subdocsAdded (v) {
+    this._subdocsAdded = v
+  }
+
+  /**
+   * @type {Set<Doc>}
+   */
+  get subdocsRemoved () {
+    return this._subdocsRemoved ?? (this._subdocsRemoved = new Set())
+  }
+
+  /**
+   * @param {Set<Doc>} v
+   */
+  set subdocsRemoved (v) {
+    this._subdocsRemoved = v
+  }
+
+  /**
+   * @type {Set<Doc>}
+   */
+  get subdocsLoaded () {
+    return this._subdocsLoaded ?? (this._subdocsLoaded = new Set())
+  }
+
+  /**
+   * @param {Set<Doc>} v
+   */
+  set subdocsLoaded (v) {
+    this._subdocsLoaded = v
   }
 
   /**
@@ -279,7 +390,6 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       const transaction = transactionCleanups[i]
       transaction._done = true
       const store = doc.store
-      const ds = transaction.deleteSet
       const mergeStructs = transaction._mergeStructs
       // insertIntoIdSet(store.ds, ds)
       try {
@@ -304,7 +414,8 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         fs.push(() => {
           // deep observe events + the RDT `'delta'` channel. `changedParentTypes` holds the changed
           // type AND all of its ancestors, so both `observeDeep` and `'delta'` bubble identically.
-          transaction.changedParentTypes.forEach((events, type) => {
+          if (transaction._changedParentTypes === null) return
+          transaction._changedParentTypes.forEach((events, type) => {
             // We need to think about the possibility that the user transforms the
             // Y.Doc in the event.
             // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire
@@ -346,7 +457,8 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       }
       // Replace deleted items with ItemDeleted / GC.
       // This is where content is actually removed from the Yjs Doc.
-      if (doc.gc) {
+      const ds = transaction._deleteSet
+      if (doc.gc && ds !== null && !ds.isEmpty()) {
         try {
           tryGcDeleteSet(transaction, ds, doc.gcFilter)
         } catch (err) {
@@ -357,7 +469,9 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
       }
       try {
-        tryMerge(ds, store)
+        if (ds !== null && !ds.isEmpty()) {
+          tryMerge(ds, store)
+        }
 
         // on all affected store.clients props, try to merge
         transaction.insertSet.clients.forEach((ids, client) => {
@@ -461,25 +575,34 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           }
         }
       }
-      const { subdocsAdded, subdocsLoaded, subdocsRemoved } = transaction
-      if (subdocsAdded.size > 0 || subdocsRemoved.size > 0 || subdocsLoaded.size > 0) {
-        subdocsAdded.forEach(subdoc => {
+      const subdocsAdded = transaction._subdocsAdded
+      const subdocsRemoved = transaction._subdocsRemoved
+      const subdocsLoaded = transaction._subdocsLoaded
+      if (
+        (subdocsAdded !== null && subdocsAdded.size > 0) ||
+        (subdocsRemoved !== null && subdocsRemoved.size > 0) ||
+        (subdocsLoaded !== null && subdocsLoaded.size > 0)
+      ) {
+        const added = transaction.subdocsAdded
+        const removed = transaction.subdocsRemoved
+        const loaded = transaction.subdocsLoaded
+        added.forEach(subdoc => {
           subdoc.clientID = doc.clientID
           if (subdoc.collectionid == null) {
             subdoc.collectionid = doc.collectionid
           }
           doc.subdocs.add(subdoc)
         })
-        subdocsRemoved.forEach(subdoc => doc.subdocs.delete(subdoc))
+        removed.forEach(subdoc => doc.subdocs.delete(subdoc))
         try {
-          doc.emit('subdocs', [{ loaded: subdocsLoaded, added: subdocsAdded, removed: subdocsRemoved }, doc, transaction])
+          doc.emit('subdocs', [{ loaded, added, removed }, doc, transaction])
         } catch (err) {
           if (!hasErr) {
             hasErr = true
             firstErr = err
           }
         }
-        for (const subdoc of subdocsRemoved) {
+        for (const subdoc of removed) {
           try {
             subdoc.destroy()
           } catch (err) {
@@ -542,24 +665,26 @@ export const cleanupYTextAfterTransaction = transaction => {
   transact(doc, (t) => {
     /** @type {Set<string> | null} */
     let scratchAttrs = null
-    iterateStructsByIdSet(transaction, transaction.deleteSet, item => {
-      if (!item.isItem) {
-        return
-      }
-      const it = /** @type {Item} */ (item)
-      const parent = /** @type {YNode} */ (it.parent)
-      if (!parent._hasFormatting || needFullCleanup.has(parent)) {
-        return
-      }
-      if (typeof it._content !== 'string' && it._content.constructor === ContentFormat) {
-        needFullCleanup.add(parent)
-      } else {
-        // If no format was inserted or deleted, we can make due with contextless
-        // formatting cleanups.
-        // Contextless: it is not necessary to compute currentFormats for the affected position.
-        cleanupContextlessFormattingGap(t, it, scratchAttrs ?? (scratchAttrs = new Set()))
-      }
-    })
+    if (transaction._deleteSet !== null && !transaction._deleteSet.isEmpty()) {
+      iterateStructsByIdSet(transaction, transaction._deleteSet, item => {
+        if (!item.isItem) {
+          return
+        }
+        const it = /** @type {Item} */ (item)
+        const parent = /** @type {YNode} */ (it.parent)
+        if (!parent._hasFormatting || needFullCleanup.has(parent)) {
+          return
+        }
+        if (typeof it._content !== 'string' && it._content.constructor === ContentFormat) {
+          needFullCleanup.add(parent)
+        } else {
+          // If no format was inserted or deleted, we can make due with contextless
+          // formatting cleanups.
+          // Contextless: it is not necessary to compute currentFormats for the affected position.
+          cleanupContextlessFormattingGap(t, it, scratchAttrs ?? (scratchAttrs = new Set()))
+        }
+      })
+    }
     // If a formatting item was inserted, we simply clean the whole type.
     // We need to compute currentFormats for the current position anyway.
     for (const yText of needFullCleanup) {
