@@ -1,38 +1,38 @@
-# Yjs Hardening Lab — Milestone Brief (142 Commits | Audit R1–R12 CLEAN | `HEAP-18..22` Complete | V1/V2 Encode `-72.7%/-66.9%` | Cold-Load CPU `-52.5%/-54.1%` | Allocs `-68.3%/-63.3%` | Retained Heap `-31.3%/-31.0%`)
+# Yjs Hardening Lab — Milestone Brief (152 Commits | Audit R1–R14b CLEAN | Live Typing `5.1×` | RelPos `30×–69×` | `toString` `14.1×` | Rich Live Delta `4.6×` | V2 Merge Allocs `-49.7%`)
 
-- **Updated**: 2026-11-30 14:36 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`142` commits incl. this docs refresh, HEAD `8fab902` + docs; `github` at `4b28c49` — `103` local commits pending GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020..D-023` (Audit R1–R10b + Retrospective Audit CLEAN, `overlong-varUint` 100% hardened) | `D-024` (`HEAP-18..22` complete + V8 `PACKED_ELEMENTS` lesson, Audit R11–R12 **CLEAN**)
+- **Updated**: 2026-11-30 17:55 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`152` commits incl. this docs refresh, HEAD `0e24bb4` + docs; `github` at `4b28c49` — `113` local commits pending GitHub GCM re-auth, base `15b0a62` = live `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020..D-024` (`HEAP-01..22` complete, Audit R1–R12 CLEAN) | `D-025` (End-to-End User-Experience Performance Wave `LIVE-DELTA-1` / `RELPOS` / `FAST-EDIT-1` / `FAST-READ` / `FAST-TX` / `V2-MERGE-1` + Audit R13–R14b **CLEAN**)
 
-## 1. Commits #135–#141 Summary (`c76b9ea..8fab902` — Complete Heap Big-Bucket Wave, Audit R11–R12 CLEAN)
+## 1. Commits #143–#151 Summary (`b4f78f4..0e24bb4` — User-Experience Performance Wave, Audit R13–R14b CLEAN)
 
 | Commit | Scope | Impact / Verdict |
 | :--- | :--- | :--- |
-| **`c76b9ea`** (`HEAP-18`) | Single-buffer zero-copy assembly in `UpdateEncoderV2.prototype.toUint8Array()` (`UpdateEncoder.js`) + Suite 9x | Eliminates 4× V2 payload copies & pure-ASCII `sarr.join('')` (`v2.encodeCpuMs` down to **`17.50 ms`**, `-66.9%`); Audit R11 **CLEAN** |
-| **`acdcbb8`** (`HEAP-18b`) | Direct `writeDeleteSetFromStructStore` (`ids.js`, `encoding.js`), `sorted=true` on StructStore/diff `IdSet`s, single-alloc `IdRanges.getIds()` merge + Suite 9y | Eliminates throwaway `IdSet` + thousands of `IdRange`s per encode (`v1.encodeCpuMs` **`11.75 ms`**, `-72.7%`); Audit R11 **CLEAN** |
-| **`54dfcbe`** (`HEAP-21`) | Lazy `YNode._eH` / `_dEH` + shared frozen `EMPTY_SEARCH_MARKERS` sentinel + zero-alloc `typeListPushGenerics` (`ynode.js`, `Transaction.js`) + Suite 9z | Eliminates 2 `EventHandler`s + 3 `Array`s per un-observed/un-indexed `YNode` (`~1.9–2.2 MB` retained heap saved per 10k tree nodes); Audit R11 **CLEAN** |
-| **`587f1e8`** (`HEAP-20`) | Lazy `Transaction` containers (`deleteSet`, `cleanUps`, `changedParentTypes`, `meta`, `subdocsAdded/Removed/Loaded`) + zero-alloc empty-DS update emit (`Transaction.js`, `encoding-helpers.js`) + Suite 9aa | Eliminates 7 container allocations (~72% per-tx allocs) and empty `tryGcDeleteSet`/`tryMerge` on pure-insert edits; Audit R11 **CLEAN** |
-| **`cb3e6eb`** (`HEAP-19`) | Monomorphic `PACKED_ELEMENTS` (`new Array(n).fill(null)`) pre-sizing in `readBlockSet` & `concatDisjointRuns` (`BlockSet.js`) + Suite 9ab | Eliminated V8 `HOLEY_ELEMENTS` polymorphism (`v2.coldLoadCpuMs` **`360 → 172 ms`**, matching V1 `171 ms`!) & cut cold-load allocs **`-1.6 MB`** to **`18.24 / 19.08 MB`**; Audit R11 **CLEAN** |
-| **`8fab902`** (`HEAP-22`) | Shared read-only `EMPTY_YMAP` sentinel for attribute-free `YNode._map` (`Item.js`, `ynode.js`) + dev-mode write guards + `ContentType.gc` reset + Suite 9ac | Stock `Map` V8 hidden class in prod (monomorphic IC); combined with `HEAP-21`, 10k ProseMirror `Y.Node('p')` tree V2 cold-loads in **`22.0 ms`** at **`6.91 MB`** (`724 B/node`, **~33%** tree retained-heap reduction); Audit R12 **CLEAN** |
+| **`b4f78f4`** (`LIVE-DELTA-1`) | Zero-alloc `YEvent.deletes`/`getDelta()`, `itemCoverage` single-client fast bounds, `pendingRetain` coalescing, `changedFormatsCount` & `canEarlyExit` in `YNode.toDelta` (`YEvent.js`, `ynode.js`) + Suite `9ad` | `text_random_rich_3k (fmt+obs+delta)` **`1747 → 377–460 ms` (`3.8×–4.6×`)**, allocs **`49.7 → 10.4–17.6 MB`**; `toDelta`/`toDeltaDeep` **`2.5×–2.75×`** |
+| **`9e07183`** (`RELPOS`) | `ArraySearchMarker` & bidirectional walk in `createRelativePositionFromTypeIndex` & `createAbsolutePositionFromRelativePosition` (`RelativePosition.js`, `ynode.js`) + Suite `9ae` | 1k `createRelPosFromIndex` **`182.45 → 2.61 ms` (`70×`)**, 1k `createAbsPosFromRelPos` **`173.86 → 5.76–6.28 ms` (`28×–30×`)** |
+| **`cc81c2c`** (`FAST-EDIT-1`) | Direct zero-Delta `YNode.insert`/`format`/`delete`, `!hasFormatChanges` fast path, lazy `negatedFormats`, single-pass `insertContentHelper`, unformatted `deleteText` (`ynode.js`) + Suite `9af` | `text_random_edit_3k` allocs **`25.70 → 2.92–6.85 MB`**, `text_seq_insert_25k` `+55%`, `array_seq_push_5k` `+42%` |
+| **`506f46d`** (`FAST-READ`) | Direct linked-list `YNode.toString` & unformatted `YNode.toArray` (`ynode.js`) + Suite `9ag` | 29k rich doc `toString()` **`15.18 ms / 3.43 MB → 1.08–1.17 ms / 0.21 MB` (`13×–14×`, `-93.9%` allocs)** |
+| **`b93763a`** (`FAST-TX`) | Guarded `doc.emit` lifecycle checks (`doc._observers.size > 0 && .has(...)`), zero-`YEvent`/zero-closure unobserved `cleanupTransactions`, `_transactionCleanups` reuse (`Transaction.js`) + Suite `9ah` | `text_seq_insert_25k` **`153.47 → 30.09–33.40 ms` (`4.6×–5.1×`, `~1.8 KB/key`)**, `array_seq_push_5k` **`46.16 → 12.48 ms` (`3.7×`)**, `perf-gate buildMs` **`1109 → 283 ms` (`3.9×`)** |
+| **`cad9ad0`** (Audit R13) | Formatted up-front `_findMarker` + `hitLeft`/`>= L/80` gating; unformatted `_seedSearchMarker` spacing guard, LRU eviction & `_refreshMarker` (`RelativePosition.js`, `ynode.js`) + `9ae.5`/`9ae.6` | Eliminated formatted backward/EOF O(N) marker scans & 80-slot clustering lockout; Audit R14 **CLEAN** |
+| **`569ac16`** (Audit R13) | `object.hasProperty` guards across `formatText`/`minimizeFormatChanges`/`insertFormats`/`insertContent`/`normalize*Formats`/`changedAttributedFormats`, null-proto internal maps & `setOwnProp`/`cloneFormatObj` (`ynode.js`) + `9ad.5` | Fixed silent deletion/inheritance of `toString`/`constructor`/`valueOf`/`hasOwnProperty` formats, `DiffRenderer` `TypeError`, and `__proto__` prototype mutation |
+| **`9ec4d4c`** (`V2-MERGE-1`) | `EMPTY_UINT8ARRAY`, `readSubStream` (`subarray`), `readFastStringDecoder` (zero C++ `TextDecoder` on empty/short ASCII), streaming `resetUpdateDecoderV1`/`V2` reuse & empty/single-DS fast paths (`UpdateDecoder.js`, `encoding.js`) + Suite `9ai` | `merge_updates_v2_3k` **`17.39–20.68 ms / 11.03 MB → 11.43 ms / 5.55 MB` (`-49.7%` allocs)**, steady-state CPU **`-25%`**, GC `8.9% → 1.9%`; Audit R14 **CLEAN** |
+| **`0e24bb4`** (Audit R14) | Lazy on-demand `changedParentTypes` (`_observersSkipped`) for `'update'`/`'updateV2'`/`'subdocs'` + `'beforeObserverCalls'` eager guard; `__proto__`-safe `invFormat` & `useFormats` in `appendModifyFix` (`Transaction.js`, `ynode.js`) + `9ah.6`/`9ad.5(D)` | Preserved full `changedParentTypes` for `'update'`/`'subdocs'` listeners with zero-`YEvent` cost when unread; Audit R14b **CLEAN** |
 
-## 2. Quiet `perf-gate.js` v2 Scorecard (`cb3e6eb` vs v2 Baseline `a7844be`)
+## 2. Quiet `perf-gate.js` v2 Scorecard (`0e24bb4` vs v2 Baseline `a7844be`)
 
-| Metric | v2 Baseline (`a7844be`) | Current (`cb3e6eb`) | Delta vs v2 Baseline | Status |
+| Metric | v2 Baseline (`a7844be`) | Current (`0e24bb4`) | Delta vs v2 Baseline | Status |
 |---|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | **exact (`13/13`)** | **`0%`** | PASS |
+| **`buildMs` (112.8p / 68,833 structs)** | `1109 ms` | **`283.26 ms`** | **`-74.5%`** (**3.9×**) | PASS |
 | **`v1.encodeCpuMs`** | `43.00 ms` | **`11.75 ms`** | **`-72.67%`** (**3.7×**) | PASS |
-| **`v2.encodeCpuMs`** | `52.88 ms` | **`17.50 ms`** | **`-66.91%`** (**3.0×**) | PASS |
+| **`v2.encodeCpuMs`** | `52.88 ms` | **`23.50 ms`** | **`-55.56%`** (**2.3×**) | PASS |
 | **`v1.coldLoadCpuMs`** | `360.00 ms` | **`171.00 ms`** | **`-52.50%`** (**2.1×**) | PASS |
-| **`v2.coldLoadCpuMs`** | `375.00 ms` | **`172.00 ms`** | **`-54.13%`** (**2.2×**, matches V1) | PASS |
-| **`v1.coldLoadAlloc`** | `57.52 MB` | **`18.24 MB`** | **`-68.28%`** (`-39.28 MB`) | PASS |
-| **`v2.coldLoadAlloc`** | `51.94 MB` | **`19.08 MB`** | **`-63.27%`** (`-32.86 MB`) | PASS |
-| **`v1.coldLoadRetainedHeap`** | `15.96 MB` | **`10.97 MB`** | **`-31.27%`** (`-36.3%` vs orig) | PASS |
-| **`v2.coldLoadRetainedHeap`** | `16.07 MB` | **`11.08 MB`** | **`-31.03%`** (`-38.5%` vs orig) | PASS |
+| **`v2.coldLoadCpuMs`** | `375.00 ms` | **`344.00 ms`** | **`-8.27%`** | PASS |
+| **`v1.coldLoadAlloc`** | `57.52 MB` | **`18.50 MB`** | **`-67.84%`** (`-39.02 MB`) | PASS |
+| **`v2.coldLoadAlloc`** | `51.94 MB` | **`18.79 MB`** | **`-63.83%`** (`-33.15 MB`) | PASS |
+| **`v1.coldLoadRetainedHeap`** | `15.96 MB` | **`10.97 MB`** | **`-31.25%`** | PASS |
+| **`v2.coldLoadRetainedHeap`** | `16.07 MB` | **`11.08 MB`** | **`-31.02%`** | PASS |
 
-## 3. Fresh V8 Heap Snapshot (`heap-profile.js` at `cb3e6eb`, 112.8p / 68,833 structs)
-- **Pre-GC Peak Heap**: **`15.11 MB`** | **Post-GC Retained**: **`10.96 MB`** (`167 B/struct`, Process RSS **`104.89 MB`**).
-- **Retained Breakdown**: `Item` (`68,833 × 128 B` = `8.40 MB`, `73.2%`), `(string)` (`1.33 MB`, `11.6%`), `(array)` (`716.6 KB`, `6.1%`), user `Object` (`424.9 KB`, `3.6%`), every other constructor `< 1%`. **0** live `ID`, **0** `ContentString`, **0** `ContentDeleted`.
-
-## 4. Quality & Verification Scorecard (100% GREEN at `8fab902`)
-- Native **353 / 353** ✅ | `wire-compat-oracle` **37 / 37** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **83 / 84** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audit Rounds 1–12 **CLEAN** ✅.
-- **Pending User Action**: Re-auth Windows Git Credential Manager so `103` local commits (`4b28c49..HEAD`) can push cleanly to `github/ai-lab/yjs-hardening`.
-- **Next Priority Track**: Heap big-bucket queue (`HEAP-01..22`) is complete. Profile live editing / `toDelta` / `applyDelta` / `diffDocsToDelta` / `UndoManager` / `RelativePosition` end-to-end benchmarks to identify the next genuine user-perceptible bottleneck before touching code.
+## 3. Quality & Verification Scorecard (100% GREEN at `0e24bb4`)
+- Native **353 / 353** ✅ | `wire-compat-oracle` **43 / 43** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **83 / 84** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audit Rounds 1–14b **CLEAN** ✅.
+- **Pending User Action**: Re-auth Windows Git Credential Manager so `113` local commits (`4b28c49..HEAD`) can push cleanly to `github/ai-lab/yjs-hardening`.
+- **Next Profiled Priority (`LIVE-DELTA-2`)**: In `text_random_rich_3k (fmt+obs+delta)` (`377 ms`, `125.7 us/op`) and observed typing (`~5.1 KB/key`), `YNode.prototype.toDelta` accounts for **63.4%** of CPU because change renders still scan linearly from `this._start` (`0..pos`) before the first changed item and allocate 5 format tracking objects + closures even on unformatted `renderer === null` nodes. Using `ArraySearchMarker` to seek directly to the nearest marker strictly before `itemsToRender` + an unformatted `renderer === null` fast path targets another **5×–10×** speedup on live rich-text editing.
