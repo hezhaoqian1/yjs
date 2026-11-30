@@ -4813,6 +4813,81 @@ export const runReadSafeAnyKeyCacheAndSkipJsonOracle = () => {
 }
 
 /**
+ * Suite 9q (`HEAP-14`): Verify `UndoManager` performs zero `Item.prototype.content` getter
+ * materializations (`ContentString` nursery wrappers) across formatted rich-text edits,
+ * collaborative format undo/redo, remote-deleted closer refresh, and nested `YNode` undo/redo.
+ */
+export const runUndoManagerZeroContentWrapperOracle = () => {
+  const desc = Object.getOwnPropertyDescriptor(Y.Item.prototype, 'content')
+  if (desc === undefined || typeof desc.get !== 'function') {
+    throw new InvariantError('9q: missing Item.prototype.content getter')
+  }
+  const origGet = desc.get
+  let stringGetterCalls = 0
+  Object.defineProperty(Y.Item.prototype, 'content', {
+    configurable: true,
+    enumerable: desc.enumerable,
+    get () {
+      if (typeof this._content === 'string') {
+        stringGetterCalls++
+      }
+      return origGet.call(this)
+    },
+    set: desc.set
+  })
+  const d1 = new Y.Doc({ gc: false })
+  const d2 = new Y.Doc({ gc: false })
+  d1.clientID = 1
+  d2.clientID = 2
+  const t1 = d1.get('text')
+  const t2 = d2.get('text')
+  const r1 = d1.get('root')
+  const um1 = new Y.UndoManager([t1, r1], { captureTimeout: 0 })
+  try {
+    t1.insert(0, 'hello world from yjs')
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1), 'remote')
+    stringGetterCalls = 0
+
+    // Formatted edits (single-closer & multi-closer recordStackItemFormatMeta paths)
+    t1.format(0, 5, { bold: true })
+    t1.format(6, 5, { italic: true, color: '#c00' })
+    // Delete text + undo/redo (collectProtectedFormatDeletes + redoItem string copy)
+    t1.delete(0, 11)
+    um1.undo()
+    um1.redo()
+    um1.undo()
+    // Collaborative remote format edit triggering recordRemoteDeletedClosers / refreshRemoteDeletedClosers
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1), 'remote')
+    t2.format(0, 11, { bold: null })
+    Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2), 'remote')
+    um1.undo()
+    um1.redo()
+    // Nested YNode delete + undo/redo (resolveParentRedone / isParentOrRedoneOf / typeOrRedoneInMap)
+    const child = new Y.Node('p')
+    child.insert(0, 'nested text')
+    r1.insert(0, [child])
+    r1.delete(0, 1)
+    um1.undo()
+    um1.redo()
+    um1.undo()
+
+    assertInvariant(
+      stringGetterCalls === 0,
+      `9q: UndoManager triggered ${stringGetterCalls} ContentString wrapper materializations (expected 0)`
+    )
+    assertInvariant(
+      r1.length === 1 && r1.get(0).toString() === '<p>nested text</p>' && t1.toString() === 'hello world from yjs',
+      `9q: state mismatch after undo/redo (r1=${r1.toString()}, t1=${t1.toString()})`
+    )
+  } finally {
+    Object.defineProperty(Y.Item.prototype, 'content', desc)
+    um1.destroy()
+    d1.destroy()
+    d2.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4867,7 +4942,8 @@ if (isMain) {
     { name: 'updateDecoderV1-readJSON-and-readKey-invariants', fn: () => runUpdateDecoderV1JsonAndKeyOracle() },
     { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() },
     { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() },
-    { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() }
+    { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() },
+    { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

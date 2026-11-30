@@ -102,7 +102,8 @@ const typeOrRedoneInMap = (store, type, changedParentTypes) => {
     if (parentItem === null) {
       break
     }
-    if (parentItem.content instanceof ContentType && changedParentTypes.has(parentItem.content.type)) {
+    const pc = parentItem._content
+    if (typeof pc !== 'string' && pc instanceof ContentType && changedParentTypes.has(pc.type)) {
       return true
     }
   }
@@ -129,7 +130,8 @@ const isParentOrRedoneOf = (store, type, item) => {
     if (parentItem === null) {
       break
     }
-    if (parentItem.content instanceof ContentType && isParentOf(parentItem.content.type, item)) {
+    const pc = parentItem._content
+    if (typeof pc !== 'string' && pc instanceof ContentType && isParentOf(pc.type, item)) {
       return true
     }
   }
@@ -655,16 +657,17 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
       let cur = /** @type {Item} */ (closerStruct).left
       while (cur !== null) {
         const isOldOpener = rec.openerClient !== -1 && cur._client === rec.openerClient && cur._clock <= rec.openerClock && rec.openerClock < cur._clock + cur.length
-        if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === rec.key) {
+        const curContent = cur._content
+        if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === rec.key) {
           if (!cur.deleted) {
             const isLocalNonCloser = topStackItem.inserts.has(cur._client, cur._clock) && !metaClosers.has(cur._client, cur._clock)
             if (!isLocalNonCloser) {
               if (sawLiveLocalNonCloser && firstRestoredExternal !== null) {
-                rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+                rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal._content)).value
                 rec.openerClient = firstRestoredExternal._client
                 rec.openerClock = firstRestoredExternal._clock
               } else if (sawRemoteDeleteForKey || insertSet.has(cur._client, cur._clock)) {
-                rec.val = (/** @type {ContentFormat} */ (cur.content)).value
+                rec.val = (/** @type {ContentFormat} */ (curContent)).value
                 rec.openerClient = cur._client
                 rec.openerClock = cur._clock
               }
@@ -674,7 +677,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
               updated = true
               break
             } else if (firstRestoredExternal !== null) {
-              rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+              rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal._content)).value
               rec.openerClient = firstRestoredExternal._client
               rec.openerClock = firstRestoredExternal._clock
               updated = true
@@ -712,7 +715,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
       }
       if (!updated && sawRemoteDeleteForKey) {
         if (sawLiveLocalNonCloser && firstRestoredExternal !== null) {
-          rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal.content)).value
+          rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal._content)).value
           rec.openerClient = firstRestoredExternal._client
           rec.openerClock = firstRestoredExternal._clock
         } else {
@@ -767,7 +770,8 @@ const recordRemoteDeletedClosers = (um, transaction) => {
       return
     }
     const closer = /** @type {Item} */ (struct)
-    if (closer.content.constructor !== ContentFormat) {
+    const closerContent = closer._content
+    if (typeof closerContent === 'string' || closerContent.constructor !== ContentFormat) {
       return
     }
     const client = closer._client
@@ -775,7 +779,7 @@ const recordRemoteDeletedClosers = (um, transaction) => {
     if (topMeta.remoteDeletedCloserVals !== null && topMeta.remoteDeletedCloserVals.get(client)?.has(clock)) {
       return
     }
-    const key = (/** @type {ContentFormat} */ (closer.content)).key
+    const key = (/** @type {ContentFormat} */ (closerContent)).key
     const parent = /** @type {YNode} */ (closer.parent)
     /** @type {any} */
     let adoptedVal = null
@@ -783,11 +787,14 @@ const recordRemoteDeletedClosers = (um, transaction) => {
     let openerClock = -1
     let cur = closer.left
     while (cur !== null) {
-      if (!cur.deleted && cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
-        adoptedVal = (/** @type {ContentFormat} */ (cur.content)).value
-        openerClient = cur._client
-        openerClock = cur._clock
-        break
+      if (!cur.deleted) {
+        const curContent = cur._content
+        if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === key) {
+          adoptedVal = (/** @type {ContentFormat} */ (curContent)).value
+          openerClient = cur._client
+          openerClock = cur._clock
+          break
+        }
       }
       cur = cur.left
     }
@@ -801,11 +808,12 @@ const recordRemoteDeletedClosers = (um, transaction) => {
     let foundCoalescedOpener = false
     let r = closer.right
     while (r !== null && (r.deleted || !r.countable)) {
-      if (r.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (r.content)).key === key) {
+      const rContent = r._content
+      if (typeof rContent !== 'string' && rContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (rContent)).key === key) {
         if (
           topStackItem.inserts.has(r._client, r._clock) &&
           !metaClosers.has(r._client, r._clock) &&
-          (!r.deleted || (transaction.deleteSet.has(r._client, r._clock) && equalFormats((/** @type {ContentFormat} */ (r.content)).value, adoptedVal)))
+          (!r.deleted || (transaction.deleteSet.has(r._client, r._clock) && equalFormats((/** @type {ContentFormat} */ (rContent)).value, adoptedVal)))
         ) {
           foundCoalescedOpener = true
           break
@@ -930,9 +938,10 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       }
       if (opMeta.deletedClosers !== null) {
         forEachResolvedFormatItem(store, opMeta.deletedClosers, resolved => {
-          if (transaction.insertSet.has(resolved._client, resolved._clock) && resolved.content.constructor === ContentFormat) {
+          const rc = resolved._content
+          if (transaction.insertSet.has(resolved._client, resolved._clock) && typeof rc !== 'string' && rc.constructor === ContentFormat) {
             const m = ensureMeta()
-            addCloserToMeta(m, (/** @type {ContentFormat} */ (resolved.content)).key, resolved._client, resolved._clock)
+            addCloserToMeta(m, (/** @type {ContentFormat} */ (rc)).key, resolved._client, resolved._clock)
             m.hasFormats = true
           }
         })
@@ -951,15 +960,17 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       if (fastExternal) {
         for (let i = 0; i < closings.length; i++) {
           const closer = closings[i]
-          if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
+          const cc = closer._content
+          if (typeof cc === 'string' || cc.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
             continue
           }
-          addCloserToMeta(m, (/** @type {ContentFormat} */ (closer.content)).key, closer._client, closer._clock)
+          addCloserToMeta(m, (/** @type {ContentFormat} */ (cc)).key, closer._client, closer._clock)
         }
       } else if (closings.length === 1) {
         const closer = closings[0]
-        if (closer.content.constructor === ContentFormat && isItemInScope(doc, scope, closer)) {
-          const cf = /** @type {ContentFormat} */ (closer.content)
+        const cc = closer._content
+        if (typeof cc !== 'string' && cc.constructor === ContentFormat && isItemInScope(doc, scope, closer)) {
+          const cf = /** @type {ContentFormat} */ (cc)
           const key = cf.key
           const closersForKey = m.closersByKey !== null ? (m.closersByKey.get(key) || null) : null
           let hitRemoteDeletedCloser = false
@@ -967,10 +978,11 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           let extVal = null
           let cur = closer.left
           while (cur !== null) {
-            if (cur.content.constructor === ContentFormat && (/** @type {ContentFormat} */ (cur.content)).key === key) {
+            const curContent = cur._content
+            if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === key) {
               if (hitRemoteDeletedCloser) {
                 if (!transaction.insertSet.has(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.has(cur._client, cur._clock)))) {
-                  extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                  extVal = (/** @type {ContentFormat} */ (curContent)).value
                   break
                 }
               } else {
@@ -978,7 +990,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                 const isExternal = !targetStackItem.inserts.has(cur._client, cur._clock)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
-                    extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                    extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
                   } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
                     // A remote peer deleted this StackItem's earlier closer, adopting the exact
@@ -991,7 +1003,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                     }
                     hitRemoteDeletedCloser = true
                   } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
-                    extVal = (/** @type {ContentFormat} */ (cur.content)).value
+                    extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
                   }
                 }
@@ -1023,7 +1035,8 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
         const byParent = new Map()
         for (let i = 0; i < closings.length; i++) {
           const closer = closings[i]
-          if (closer.content.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
+          const cc = closer._content
+          if (typeof cc === 'string' || cc.constructor !== ContentFormat || !isItemInScope(doc, scope, closer)) {
             continue
           }
           const parent = /** @type {YNode} */ (closer.parent)
@@ -1032,7 +1045,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
             entry = { keys: new Set(), closers: new Set() }
             byParent.set(parent, entry)
           }
-          entry.keys.add((/** @type {ContentFormat} */ (closer.content)).key)
+          entry.keys.add((/** @type {ContentFormat} */ (cc)).key)
           entry.closers.add(closer)
         }
         byParent.forEach((entry, parent) => {
@@ -1044,8 +1057,9 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           let remaining = entry.closers.size
           let cur = parent._start
           while (cur !== null && remaining > 0) {
-            if (cur.content.constructor === ContentFormat) {
-              const cf = /** @type {ContentFormat} */ (cur.content)
+            const curContent = cur._content
+            if (typeof curContent !== 'string' && curContent.constructor === ContentFormat) {
+              const cf = /** @type {ContentFormat} */ (curContent)
               const st = keyState.get(cf.key)
               if (st !== undefined) {
                 if (entry.closers.has(cur)) {
@@ -1118,7 +1132,8 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
   /** @type {Set<Item>} */
   const closingItems = new Set()
   forEachResolvedFormatItem(transaction.doc.store, meta.closers, resolved => {
-    if (!resolved.deleted && resolved.content.constructor === ContentFormat) {
+    const rc = resolved._content
+    if (!resolved.deleted && typeof rc !== 'string' && rc.constructor === ContentFormat) {
       closingItems.add(resolved)
     }
   })
@@ -1132,7 +1147,11 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
   let byParent = null
   for (let i = 0; i < itemsToDelete.length; i++) {
     const item = itemsToDelete[i]
-    if (!item.deleted && item.content.constructor === ContentFormat && closingItems.has(item)) {
+    if (!item.deleted && closingItems.has(item)) {
+      const ic = item._content
+      if (typeof ic === 'string' || ic.constructor !== ContentFormat) {
+        continue
+      }
       const parent = /** @type {YNode} */ (item.parent)
       if (byParent === null) {
         byParent = new Map()
@@ -1142,7 +1161,7 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
         byKey = new Map()
         byParent.set(parent, byKey)
       }
-      const key = /** @type {ContentFormat} */ (item.content).key
+      const key = /** @type {ContentFormat} */ (ic).key
       let st = byKey.get(key)
       if (st === undefined) {
         st = { deleteSet: new Set(), postVal: null }
@@ -1156,32 +1175,35 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
   }
   for (let i = itemsToDelete.length - 1; i >= 0; i--) {
     const item = itemsToDelete[i]
-    if (!item.deleted && item.content.constructor === ContentFormat && !closingItems.has(item)) {
-      const byKey = byParent.get(/** @type {YNode} */ (item.parent))
-      if (byKey === undefined) {
-        continue
-      }
-      const st = byKey.get(/** @type {ContentFormat} */ (item.content).key)
-      if (st === undefined) {
-        continue
-      }
-      if (
-        (conflictedItems.set !== null && conflictedItems.set.has(item)) ||
-        (filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item))
-      ) {
-        continue
-      }
-      if (undoManager.deleteFilter(item)) {
-        if (approvedDeleteItems.set === null) {
-          approvedDeleteItems.set = new Set()
+    if (!item.deleted) {
+      const ic = item._content
+      if (typeof ic !== 'string' && ic.constructor === ContentFormat && !closingItems.has(item)) {
+        const byKey = byParent.get(/** @type {YNode} */ (item.parent))
+        if (byKey === undefined) {
+          continue
         }
-        approvedDeleteItems.set.add(item)
-        st.deleteSet.add(item)
-      } else {
-        if (filteredDeleteItems.set === null) {
-          filteredDeleteItems.set = new Set()
+        const st = byKey.get(/** @type {ContentFormat} */ (ic).key)
+        if (st === undefined) {
+          continue
         }
-        filteredDeleteItems.set.add(item)
+        if (
+          (conflictedItems.set !== null && conflictedItems.set.has(item)) ||
+          (filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item))
+        ) {
+          continue
+        }
+        if (undoManager.deleteFilter(item)) {
+          if (approvedDeleteItems.set === null) {
+            approvedDeleteItems.set = new Set()
+          }
+          approvedDeleteItems.set.add(item)
+          st.deleteSet.add(item)
+        } else {
+          if (filteredDeleteItems.set === null) {
+            filteredDeleteItems.set = new Set()
+          }
+          filteredDeleteItems.set.add(item)
+        }
       }
     }
   }
@@ -1190,20 +1212,23 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
   byParent.forEach((byKey, parent) => {
     let cur = parent._start
     while (cur !== null) {
-      if (!cur.deleted && cur.content.constructor === ContentFormat) {
-        const cf = /** @type {ContentFormat} */ (cur.content)
-        const st = byKey.get(cf.key)
-        if (st !== undefined) {
-          if (st.deleteSet.has(cur)) {
-            if (closingItems.has(cur) && !equalFormats(st.postVal, cf.value)) {
-              if (protectedSet === null) {
-                protectedSet = new Set()
+      if (!cur.deleted) {
+        const curContent = cur._content
+        if (typeof curContent !== 'string' && curContent.constructor === ContentFormat) {
+          const cf = /** @type {ContentFormat} */ (curContent)
+          const st = byKey.get(cf.key)
+          if (st !== undefined) {
+            if (st.deleteSet.has(cur)) {
+              if (closingItems.has(cur) && !equalFormats(st.postVal, cf.value)) {
+                if (protectedSet === null) {
+                  protectedSet = new Set()
+                }
+                protectedSet.add(cur)
+                st.postVal = cf.value
               }
-              protectedSet.add(cur)
+            } else {
               st.postVal = cf.value
             }
-          } else {
-            st.postVal = cf.value
           }
         }
       }
@@ -1325,7 +1350,8 @@ const popStackItem = (undoManager, stack, eventType) => {
               struct instanceof Item &&
               isItemInScope(doc, scope, struct)
             ) {
-              const isGcdUnredone = struct.redone === null && struct.content instanceof ContentDeleted
+              const sc = struct._content
+              const isGcdUnredone = struct.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
               // Merged deleted map items represent multiple sequential overwrites; only the
               // last clock holds the winning value. Split off the last clock so `redoItem`
               // never creates a live `length > 1` map head or leaks superseded values.
@@ -1398,9 +1424,12 @@ const popStackItem = (undoManager, stack, eventType) => {
              */
             const splitRedos = []
             iterateStructsByIdSet(transaction, redoIds, struct => {
-              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null && !(struct.content instanceof ContentDeleted)) {
-                itemsToRedo.add(struct)
-                splitRedos.push(struct)
+              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null) {
+                const sc = struct._content
+                if (typeof sc === 'string' || !(sc instanceof ContentDeleted)) {
+                  itemsToRedo.add(struct)
+                  splitRedos.push(struct)
+                }
               }
             })
             if (splitRedos.length === 0) {
@@ -1967,8 +1996,9 @@ const resolveParentRedone = (store, parent) => {
     }
     parentItem = next
     step++
-    if (parentItem.content instanceof ContentType) {
-      type = parentItem.content.type
+    const pc = parentItem._content
+    if (typeof pc !== 'string' && pc instanceof ContentType) {
+      type = pc.type
       hops = step
     }
   }
@@ -2235,7 +2265,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
   if (redone !== null) {
     return getRedoneItem(transaction, redone)
   }
-  if (item.content instanceof ContentDeleted) {
+  if (typeof item._content !== 'string' && item._content instanceof ContentDeleted) {
     return null
   }
   if (item.parentSub !== null && item.length > 1) {
@@ -2272,14 +2302,14 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
         parentItem = nextParent
       }
     }
-    if (parentItem.deleted || !(parentItem.content instanceof ContentType)) {
+    if (parentItem.deleted || typeof parentItem._content === 'string' || !(parentItem._content instanceof ContentType)) {
       return null
     }
   }
   /**
    * @type {YNode}
    */
-  const parentType = /** @type {YNode} */ (parentItem === null ? item.parent : /** @type {ContentType} */ (parentItem.content).type)
+  const parentType = /** @type {YNode} */ (parentItem === null ? item.parent : /** @type {ContentType} */ (parentItem._content).type)
 
   if (item.parentSub === null) {
     // Is an array item. Insert at the old position
@@ -2374,6 +2404,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
   }
   const nextClock = store.getClock(ownClientID)
+  const rawContent = item._content
   const redoneItem = createItemRaw(
     ownClientID,
     nextClock,
@@ -2387,7 +2418,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     right !== null,
     parentType,
     item.parentSub,
-    item.content.copy()
+    typeof rawContent === 'string' ? rawContent : rawContent.copy()
   )
   item.redone = createID(ownClientID, nextClock)
   redoneItem.integrate(transaction, 0)
