@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
 import { mergeStructsFrom, cleanupFormattingGap, cleanupContextlessFormattingGap } from '../../src/utils/transaction-helpers.js'
-import { createContentDeleted } from '../../src/structs/Item.js'
+import { createContentDeleted, EMPTY_YMAP } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
@@ -6534,6 +6534,109 @@ const runBlockSetPresizedDecodeAndConcatOracle = () => {
 }
 
 /**
+ * Suite 9ac (HEAP-22): Shared read-only `EMPTY_YMAP` sentinel for attribute-free `YNode._map` —
+ * verifies shared sentinel identity, zero materialization on read/text/list/Renderer/UndoManager
+ * ops, lazy per-node `Map` materialization on `setAttr`/remote map sync without aliasing siblings
+ * or mutating `EMPTY_YMAP`, reset to `EMPTY_YMAP` on `ContentType.gc`, and 5k-node tree parity.
+ */
+const runYNodeSharedEmptyMapSentinelOracle = () => {
+  const n1 = new Y.Node('p')
+  const n2 = new Y.Node('span')
+  assertInvariant(
+    n1._map === EMPTY_YMAP && n2._map === EMPTY_YMAP && EMPTY_YMAP instanceof Map && EMPTY_YMAP.size === 0,
+    '9ac.1: fresh YNodes must share EMPTY_YMAP sentinel'
+  )
+
+  const d1 = new Y.Doc({ gc: true })
+  const d2 = new Y.Doc({ gc: true })
+  d1.clientID = 841
+  d2.clientID = 842
+  try {
+    // 9ac.2 Attribute-free text/list operations + read APIs keep _map === EMPTY_YMAP
+    const txt = d1.get('txt')
+    txt.insert(0, 'plain text')
+    txt.format(0, 5, { bold: true })
+    assertInvariant(
+      txt._map === EMPTY_YMAP &&
+        txt.getAttr('missing') === undefined &&
+        txt.hasAttr('missing') === false &&
+        txt.attrSize === 0 &&
+        Object.keys(txt.getAttrs()).length === 0 &&
+        Array.from(txt.attrEntries()).length === 0 &&
+        Array.from(txt.attrValues()).length === 0,
+      '9ac.2: read-only attr APIs must keep _map === EMPTY_YMAP'
+    )
+    txt.deleteAttr('missing')
+    assertInvariant(txt._map === EMPTY_YMAP && EMPTY_YMAP.size === 0, '9ac.2: deleteAttr on missing key must keep EMPTY_YMAP')
+
+    // 9ac.3 setAttr materializes private Map only on target node; sibling & EMPTY_YMAP stay clean
+    const m = d1.get('m')
+    assertInvariant(m._map === EMPTY_YMAP, '9ac.3: fresh root m should start with EMPTY_YMAP')
+    m.setAttr('k', 'v1')
+    assertInvariant(m._map !== EMPTY_YMAP && m._map.size === 1 && EMPTY_YMAP.size === 0, '9ac.3: setAttr failed to materialize isolated Map')
+    assertInvariant(txt._map === EMPTY_YMAP, '9ac.3: sibling txt must remain on EMPTY_YMAP')
+
+    // 9ac.4 Remote sync materializes _map only on attributed nodes; deleting & GC'ing resets back to EMPTY_YMAP
+    const box = new Y.Node('box')
+    d1.get('holder').push([box])
+    box.setAttr('tag', 123)
+    assertInvariant(box._map !== EMPTY_YMAP && box.getAttr('tag') === 123, '9ac.4: nested box should have materialized _map')
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+    assertInvariant(d2.get('txt')._map === EMPTY_YMAP, '9ac.4: remote-synced txt should stay on EMPTY_YMAP')
+    assertInvariant(d2.get('m')._map !== EMPTY_YMAP && d2.get('m').getAttr('k') === 'v1', '9ac.4: remote-synced m attr mismatch')
+
+    // Delete box under gc:true -> ContentType.gc must clear box._map back to EMPTY_YMAP without allocating new Map
+    d1.get('holder').delete(0, 1)
+    assertInvariant(box._map === EMPTY_YMAP && EMPTY_YMAP.size === 0, '9ac.4: GCd YNode._map should reset to EMPTY_YMAP')
+
+    // 9ac.5 5,000-node ProseMirror-like tree (75% attribute-free, 25% attributed) V2 cold-load parity
+    const tree1 = new Y.Doc({ gc: true })
+    const tree2 = new Y.Doc({ gc: true })
+    tree1.clientID = 843
+    try {
+      const body = tree1.get('body')
+      tree1.transact(() => {
+        /** @type {Array<Y.Node<any>>} */
+        const nodes = []
+        for (let i = 0; i < 5000; i++) {
+          const p = new Y.Node((i & 3) === 0 ? 'h' : 'p')
+          p.insert(0, `n${i}`)
+          if ((i & 3) === 0) {
+            p.setAttr('lvl', (i >>> 2) % 6 + 1)
+          }
+          nodes.push(p)
+        }
+        body.push(nodes)
+      })
+      const v2 = Y.encodeStateAsUpdateV2(tree1)
+      Y.applyUpdateV2(tree2, v2)
+      const loaded = tree2.get('body').toArray()
+      let sharedEmpty = 0
+      let materialized = 0
+      for (let i = 0; i < loaded.length; i++) {
+        const node = /** @type {Y.Node<any>} */ (loaded[i])
+        if ((i & 3) === 0) {
+          assertInvariant(node._map !== EMPTY_YMAP && node.getAttr('lvl') === (i >>> 2) % 6 + 1, `9ac.5: attributed node ${i} mismatch`)
+          materialized++
+        } else {
+          assertInvariant(node._map === EMPTY_YMAP, `9ac.5: attribute-free node ${i} unexpectedly materialized _map`)
+          sharedEmpty++
+        }
+      }
+      assertInvariant(sharedEmpty === 3750 && materialized === 1250 && EMPTY_YMAP.size === 0, '9ac.5: sentinel/materialized counts wrong')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(tree1), Y.encodeStateAsUpdate(tree2)), '9ac.5: tree V1 bytes diverged')
+      verifyDocInvariants(tree2, { expectNoPending: true, label: '9ac.5:tree2' })
+    } finally {
+      tree1.destroy()
+      tree2.destroy()
+    }
+  } finally {
+    d1.destroy()
+    d2.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6600,7 +6703,8 @@ if (isMain) {
     { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() },
     { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() },
     { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() },
-    { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() }
+    { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() },
+    { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

@@ -18,6 +18,21 @@ import {
 const isDevMode = env.getVariable('node_env') === 'development'
 
 /**
+ * Shared read-only empty `Map` sentinel for attribute-free `YNode._map` instances,
+ * materialized lazily to a fresh mutable `Map` on first map-attribute integration.
+ * In `development` mode, mutators throw loudly to catch accidental direct writes while
+ * production keeps the exact stock `Map` V8 hidden class (zero polymorphic IC overhead).
+ *
+ * @type {Map<string, Item>}
+ */
+export const EMPTY_YMAP = new Map()
+if (isDevMode) {
+  EMPTY_YMAP.set = () => { throw error.unexpectedCase() }
+  EMPTY_YMAP.delete = () => { throw error.unexpectedCase() }
+  EMPTY_YMAP.clear = () => { throw error.unexpectedCase() }
+}
+
+/**
  * Sparse storage for `Item.redone` pointers, gated by `binary.BIT5` on `item.info`.
  * Avoids an own property slot on every `Item` (0 entries on documents without undo/redo).
  *
@@ -477,7 +492,11 @@ export class Item extends AbstractStruct {
         this.right.left = this
       } else if (this.parentSub !== null) {
         // set as current parent value if right === null and this is parentSub
-        /** @type {YNode} */ (this.parent)._map.set(this.parentSub, this)
+        const parentNode = /** @type {YNode} */ (this.parent)
+        if (parentNode._map === EMPTY_YMAP) {
+          parentNode._map = new Map()
+        }
+        parentNode._map.set(this.parentSub, this)
         if (this.left !== null) {
           // this is the current attribute value of parent. delete the previous value
           this.left.delete(transaction)
@@ -722,7 +741,11 @@ export class Item extends AbstractStruct {
       transaction._mergeStructs.push(rightItem)
       // update parent._map
       if (rightItem.parentSub !== null && rightItem.right === null) {
-        /** @type {YNode} */ (rightItem.parent)._map.set(rightItem.parentSub, rightItem)
+        const parentNode = /** @type {YNode} */ (rightItem.parent)
+        if (parentNode._map === EMPTY_YMAP) {
+          parentNode._map = new Map()
+        }
+        parentNode._map.set(rightItem.parentSub, rightItem)
       }
     } else {
       rightItem.left = null
@@ -2009,14 +2032,16 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
       inspectItem(item, type)
       item = item.right
     }
-    for (const mapHead of type._map.values()) {
-      /**
-       * @type {Item | null}
-       */
-      let mItem = mapHead
-      while (mItem !== null) {
-        inspectItem(mItem, type)
-        mItem = mItem.left
+    if (type._map.size > 0) {
+      for (const mapHead of type._map.values()) {
+        /**
+         * @type {Item | null}
+         */
+        let mItem = mapHead
+        while (mItem !== null) {
+          inspectItem(mItem, type)
+          mItem = mItem.left
+        }
       }
     }
   }
@@ -2182,13 +2207,15 @@ export class ContentType {
       }
       type._start = null
       clearParentSearchMarkers(type)
-      type._map.forEach(/** @param {Item | null} mItem */ mItem => {
-        while (mItem !== null) {
-          gcChild(mItem)
-          mItem = mItem.left
-        }
-      })
-      type._map = new Map()
+      if (type._map.size > 0) {
+        type._map.forEach(/** @param {Item | null} mItem */ mItem => {
+          while (mItem !== null) {
+            gcChild(mItem)
+            mItem = mItem.left
+          }
+        })
+        type._map = EMPTY_YMAP
+      }
     }
   }
 

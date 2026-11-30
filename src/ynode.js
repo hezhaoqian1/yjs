@@ -12,6 +12,7 @@ import * as s from 'lib0/schema'
 import * as traits from 'lib0/traits'
 import { ObservableV2 } from 'lib0/observable'
 import {
+  EMPTY_YMAP,
   Item,
   createItemRaw,
   splitStringLeft,
@@ -1005,7 +1006,7 @@ export class YNode extends ObservableV2 {
     /**
      * @type {Map<string,Item>}
      */
-    this._map = new Map()
+    this._map = EMPTY_YMAP
     /**
      * @type {Item|null}
      */
