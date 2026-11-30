@@ -12,7 +12,7 @@ import * as s from 'lib0/schema'
 
 import { iterateStructs, findIndexSS, iterateStructsWithoutSplits, tryGc } from './transaction-helpers.js'
 import { UpdateEncoderV2, IdSetEncoderV2 } from './UpdateEncoder.js'
-import { IdSetDecoderV2, readSafeAny } from './UpdateDecoder.js'
+import { IdSetDecoderV2, readSafeAny, readSafeVarUint, readFastVarString } from './UpdateDecoder.js'
 
 /**
  * @typedef {{ inserts: IdSet, deletes: IdSet }} ContentIds
@@ -1074,15 +1074,15 @@ export const writeIdSet = (encoder, idSet) => {
 export const readIdSet = decoder => {
   const ds = new IdSet()
   const restDecoder = decoder.restDecoder
-  const numClients = decoding.readVarUint(restDecoder)
+  const numClients = readSafeVarUint(restDecoder)
   if (numClients * 2 > restDecoder.arr.length - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
   for (let i = 0; i < numClients; i++) {
     decoder.resetDsCurVal()
-    const client = decoding.readVarUint(restDecoder)
-    const numberOfDeletes = decoding.readVarUint(restDecoder)
-    if (client > number.MAX_SAFE_INTEGER || ds.clients.has(client)) {
+    const client = readSafeVarUint(restDecoder)
+    const numberOfDeletes = readSafeVarUint(restDecoder)
+    if (ds.clients.has(client)) {
       throw error.unexpectedCase()
     }
     if (numberOfDeletes * 2 > restDecoder.arr.length - restDecoder.pos) {
@@ -1098,7 +1098,7 @@ export const readIdSet = decoder => {
       for (let j = 0; j < numberOfDeletes; j++) {
         const clock = decoder.readDsClock()
         const len = decoder.readDsLen()
-        if (clock < 0 || clock > number.MAX_SAFE_INTEGER || len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        if (!(clock >= 0 && clock <= number.MAX_SAFE_INTEGER && len > 0 && len <= number.MAX_SAFE_INTEGER - clock)) {
           throw error.unexpectedCase()
         }
         if (clock <= prevEnd) {
@@ -1916,7 +1916,7 @@ export const encodeIdMap = idmap => {
 export const readIdMap = decoder => {
   const idmap = new IdMap()
   const restDecoder = decoder.restDecoder
-  const numClients = decoding.readVarUint(restDecoder)
+  const numClients = readSafeVarUint(restDecoder)
   if (numClients * 2 > restDecoder.arr.length - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -1931,13 +1931,13 @@ export const readIdMap = decoder => {
   let lastClientId = 0
   for (let i = 0; i < numClients; i++) {
     decoder.resetDsCurVal()
-    const clientDiff = decoding.readVarUint(restDecoder)
+    const clientDiff = readSafeVarUint(restDecoder)
     if (clientDiff > number.MAX_SAFE_INTEGER - lastClientId || (i > 0 && clientDiff === 0)) {
       throw error.unexpectedCase()
     }
     const client = lastClientId + clientDiff
     lastClientId = client
-    const numberOfDeletes = decoding.readVarUint(restDecoder)
+    const numberOfDeletes = readSafeVarUint(restDecoder)
     if (numberOfDeletes * 3 > restDecoder.arr.length - restDecoder.pos) {
       throw error.create('Unexpected end of array')
     }
@@ -1949,14 +1949,14 @@ export const readIdMap = decoder => {
       for (let k = 0; k < numberOfDeletes; k++) {
         const rangeClock = decoder.readDsClock()
         const rangeLen = decoder.readDsLen()
-        if (rangeClock < 0 || rangeClock > number.MAX_SAFE_INTEGER || rangeLen <= 0 || rangeLen > number.MAX_SAFE_INTEGER - rangeClock) {
+        if (!(rangeClock >= 0 && rangeClock <= number.MAX_SAFE_INTEGER && rangeLen > 0 && rangeLen <= number.MAX_SAFE_INTEGER - rangeClock)) {
           throw error.unexpectedCase()
         }
         /**
          * @type {Array<ContentAttribute<any>>}
          */
         const attrs = []
-        const attrsLen = decoding.readVarUint(restDecoder)
+        const attrsLen = readSafeVarUint(restDecoder)
         if (attrsLen > restDecoder.arr.length - restDecoder.pos) {
           throw error.create('Unexpected end of array')
         }
@@ -1965,18 +1965,18 @@ export const readIdMap = decoder => {
          */
         const seenAttrs = attrsLen > 16 ? new Set() : null
         for (let j = 0; j < attrsLen; j++) {
-          const attrId = decoding.readVarUint(restDecoder)
+          const attrId = readSafeVarUint(restDecoder)
           if (attrId > visitedAttributions.length) {
             throw error.unexpectedCase()
           }
           if (attrId === visitedAttributions.length) {
             // attrId not known yet
-            const attrNameId = decoding.readVarUint(restDecoder)
+            const attrNameId = readSafeVarUint(restDecoder)
             if (attrNameId > visitedAttrNames.length) {
               throw error.unexpectedCase()
             }
             if (attrNameId === visitedAttrNames.length) {
-              visitedAttrNames.push(decoding.readVarString(restDecoder))
+              visitedAttrNames.push(readFastVarString(restDecoder))
             }
             const rawAttr = new ContentAttribute(visitedAttrNames[attrNameId], readSafeAny(restDecoder))
             const canonicalAttr = _ensureAttrs(idmap, [rawAttr])[0]

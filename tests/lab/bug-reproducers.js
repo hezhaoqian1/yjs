@@ -16316,6 +16316,45 @@ export const REPRODUCERS = [
       assertThrows('BUG-R10-STATE(B:sv-client)', () => Y.decodeStateVector(new Uint8Array([0x01, ...overlongNaN, 0x00])))
       assertThrows('BUG-R10-STATE(B:sv-clock)', () => Y.decodeStateVector(new Uint8Array([0x01, 0x01, ...overlongNaN])))
     }
+  },
+  {
+    id: 'BUG-AUDIT-R10-OVERLONG-VARUINT-IDS',
+    targetPr: 'Audit R10 IdSet & IdMap Hardening P1',
+    title: 'Overlong 148B zero varUint returns NaN in readIdSet (decodeIdSet) and readIdMap (decodeIdMap), corrupting client keys / attr lookups',
+    run: () => {
+      const overlongNaN = new Uint8Array(148).fill(0x80)
+      overlongNaN[147] = 0x00
+      /**
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        let threw = false
+        try {
+          fn()
+        } catch {
+          threw = true
+        }
+        assertInvariant(threw, `${label}: expected throw on overlong NaN varUint, but succeeded silently`)
+      }
+
+      // Part A: decodeIdSet (IdSetDecoderV2 -> readIdSet)
+      assertThrows('BUG-R10-IDS(A:idset-numClients)', () => Y.decodeIdSet(overlongNaN))
+      assertThrows('BUG-R10-IDS(A:idset-client)', () => Y.decodeIdSet(new Uint8Array([0x01, ...overlongNaN, 0x01, 0x00, 0x00])))
+      assertThrows('BUG-R10-IDS(A:idset-numDeletes)', () => Y.decodeIdSet(new Uint8Array([0x01, 0x01, ...overlongNaN])))
+
+      // Part B: decodeIdMap (IdSetDecoderV2 -> readIdMap)
+      assertThrows('BUG-R10-IDS(B:idmap-numClients)', () => Y.decodeIdMap(overlongNaN))
+      assertThrows('BUG-R10-IDS(B:idmap-clientDiff)', () => Y.decodeIdMap(new Uint8Array([0x01, ...overlongNaN, 0x01, 0x00, 0x00, 0x00])))
+      assertThrows('BUG-R10-IDS(B:idmap-numDeletes)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, ...overlongNaN])))
+      assertThrows('BUG-R10-IDS(B:idmap-attrsLen)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x00, ...overlongNaN])))
+      // attrId = NaN bypasses `attrId > visitedAttributions.length`, pushing `undefined` into `attrs`
+      assertThrows('BUG-R10-IDS(B:idmap-attrId)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x00, 0x01, ...overlongNaN])))
+      // attrNameId = NaN bypasses `attrNameId > visitedAttrNames.length` (tag 126 = null for readSafeAny)
+      assertThrows('BUG-R10-IDS(B:idmap-attrNameId)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, ...overlongNaN, 126])))
+      // attrName varString length = overlongNaN poisons decoder.pos = NaN in lib0 readVarString
+      assertThrows('BUG-R10-IDS(B:idmap-attrName-strLen)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, ...overlongNaN, 126])))
+    }
   }
 ]
 

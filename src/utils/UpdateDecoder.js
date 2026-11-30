@@ -344,8 +344,10 @@ const copyFlatStringSlice = (str, spos, len) => {
  *
  * @param {decoding.Decoder} decoder
  * @return {string}
+ *
+ * @private
  */
-const readFastVarString = decoder => {
+export const readFastVarString = decoder => {
   const startPos = decoder.pos
   const len = readSafeVarUint(decoder)
   if (len === 0) {
