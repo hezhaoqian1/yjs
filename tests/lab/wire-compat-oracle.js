@@ -9172,6 +9172,239 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       dMut.destroy()
     }
   }
+
+  // 9ah.10 FAST-UNDO-1: Zero-alloc UndoManager single-range typing capture, deferred
+  // changedParentTypes in callTypeObservers + isScopeChangedTransaction, mergeIdSets
+  // sorted-append fast path, and snapshot-safe Doc.prototype.emit.
+  {
+    // (A) Pure-insert typing with obs + update + two sibling UndoManagers:
+    // tr._insertSet, tr._deleteSet, tr._changedParentTypes stay unmaterialized on hot path;
+    // sibling UM is never aliased; external getIds() inspection triggers safe COW.
+    const d = new Y.Doc({ gc: true })
+    d.clientID = 750
+    const t = d.get('t')
+    const um1 = new Y.UndoManager(t, { captureTimeout: 10000 })
+    const um2 = new Y.UndoManager(t, { captureTimeout: 10000 })
+    try {
+      let obsCalls = 0
+      let fastTxHits = 0
+      t.observe(ev => {
+        obsCalls++
+        if (ev.delta.isEmpty()) throw new Error('9ah.10(A): empty delta')
+      })
+      d.on('update', (_u, _o, _doc, tr) => {
+        if (tr._insertSet === null && tr._deleteSet === null && tr._changedParentTypes === null) {
+          fastTxHits++
+        }
+      })
+      t.insert(0, 'a')
+      um2.stopCapturing() // um2 closes its StackItem while um1 stays open
+      t.insert(1, 'b')
+      t.insert(2, 'c')
+      assertInvariant(obsCalls === 3 && fastTxHits === 3, `9ah.10(A): expected 3 unmaterialized fast typing txs, got obs=${obsCalls} fast=${fastTxHits}`)
+      assertInvariant(um1.undoStack.length === 1 && um2.undoStack.length === 2, '9ah.10(A): sibling UM stack lengths wrong')
+      // um2.undoStack[0] MUST still only cover [0,1) ('a') — never mutated by um1!
+      const um2FirstRanges = um2.undoStack[0].inserts.clients.get(750)?.getIds()
+      assertInvariant(um2FirstRanges !== undefined && um2FirstRanges.length === 1 && um2FirstRanges[0].clock === 0 && um2FirstRanges[0].len === 1, '9ah.10(A): sibling UM StackItem.inserts aliased!')
+      // Inspecting um1.undoStack[0].inserts via getIds() sets _lastIsUsed=true -> next insert MUST COW!
+      const inspectedIns = um1.undoStack[0].inserts
+      const inspectedArr = inspectedIns.clients.get(750)?.getIds()
+      if (inspectedArr === undefined) throw new Error('9ah.10(A): missing inspectedArr')
+      assertInvariant(inspectedArr.length === 1 && inspectedArr[0].len === 3, '9ah.10(A): expected len=3 before COW')
+      t.insert(3, 'd')
+      assertInvariant(um1.undoStack[0].inserts !== inspectedIns, '9ah.10(A): expected COW fresh IdSet after external getIds() inspection')
+      assertInvariant(inspectedArr.length === 1 && inspectedArr[0].len === 3, '9ah.10(A): previously returned getIds() array was mutated!')
+      // Full undo/redo parity
+      um1.undo()
+      assertInvariant(t.toString() === '', `9ah.10(A): undo expected empty, got ${t.toString()}`)
+      um1.redo()
+      assertInvariant(t.toString() === 'abcd', `9ah.10(A): redo expected abcd, got ${t.toString()}`)
+    } finally {
+      um1.destroy()
+      um2.destroy()
+      d.destroy()
+    }
+
+    // (B) With 'stack-item-added' only (and with both added+updated): origInserts stays immutable
+    // and event.changedParentTypes is properly materialized.
+    for (const attachUpdated of [false, true]) {
+      const dS = new Y.Doc({ gc: true })
+      dS.clientID = attachUpdated ? 752 : 751
+      const tS = dS.get('t')
+      const umS = new Y.UndoManager(tS, { captureTimeout: 10000 })
+      try {
+        /** @type {Y.IdSet | null} */
+        let addedIns = null
+        let addedSawCpt = false
+        let updatedCount = 0
+        let updatedSawFreshIns = false
+        let updatedSawCpt = false
+        umS.on('stack-item-added', ev => {
+          addedIns = ev.stackItem.inserts
+          addedSawCpt = ev.changedParentTypes.has(tS)
+        })
+        if (attachUpdated) {
+          umS.on('stack-item-updated', ev => {
+            updatedCount++
+            updatedSawFreshIns = ev.stackItem.inserts !== addedIns
+            updatedSawCpt = ev.changedParentTypes.has(tS)
+          })
+        }
+        tS.insert(0, 'x')
+        tS.insert(1, 'y')
+        if (addedIns === null) throw new Error(`9ah.10(B,${attachUpdated}): stack-item-added did not fire`)
+        assertInvariant(addedSawCpt, `9ah.10(B,${attachUpdated}): stack-item-added missing cpt`)
+        const saved = /** @type {Y.IdSet} */ (addedIns)
+        assertInvariant(saved.has(dS.clientID, 0) && !saved.has(dS.clientID, 1), `9ah.10(B,${attachUpdated}): saved stack-item-added inserts mutated by merge!`)
+        assertInvariant(umS.undoStack[0].inserts !== saved && umS.undoStack[0].inserts.has(dS.clientID, 1), `9ah.10(B,${attachUpdated}): updated StackItem missing merged clock`)
+        if (attachUpdated) {
+          assertInvariant(updatedCount === 1 && updatedSawFreshIns && updatedSawCpt, '9ah.10(B,true): stack-item-updated checks failed')
+        }
+        umS.undo()
+        assertInvariant(tS.toString() === '', `9ah.10(B,${attachUpdated}): undo failed`)
+      } finally {
+        umS.destroy()
+        dS.destroy()
+      }
+    }
+
+    // (C) isScopeChangedTransaction: nested ancestor scope, unrelated sibling exclusion,
+    // doc-level scope, and restored parent YNode via _item.redone chain.
+    {
+      const dN = new Y.Doc({ gc: false })
+      dN.clientID = 753
+      const root = dN.get('root')
+      const sibling = dN.get('sibling')
+      const child = new Y.Node('child')
+      root.insert(0, [child])
+      const umRoot = new Y.UndoManager(root, { captureTimeout: 0 })
+      const umChild = new Y.UndoManager(child, { captureTimeout: 0 })
+      const umDoc = new Y.UndoManager(dN, { captureTimeout: 0 })
+      try {
+        sibling.insert(0, 'ignored')
+        assertInvariant(umRoot.undoStack.length === 0 && umChild.undoStack.length === 0 && umDoc.undoStack.length === 1, '9ah.10(C): sibling scope filtering failed')
+        child.insert(0, 'hi')
+        assertInvariant(umRoot.undoStack.length === 1 && umChild.undoStack.length === 1 && umDoc.undoStack.length === 2, '9ah.10(C): nested ancestor scope match failed')
+        // Delete child in root, undo via umRoot (creates restored child along child._item.redone),
+        // then edit restored child -> umChild (scoped to original `child`) MUST still capture via redone chain!
+        root.delete(0, 1)
+        umRoot.undo()
+        const restored = /** @type {Y.Node} */ (root.get(0))
+        assertInvariant(restored !== child, '9ah.10(C): expected restored child instance')
+        const prevChildLen = umChild.undoStack.length
+        restored.insert(restored.length, '!')
+        assertInvariant(umChild.undoStack.length === prevChildLen + 1, '9ah.10(C): redone parent chain scope match failed')
+        umChild.undo()
+        assertInvariant(restored.toString() === '<child>hi</child>', `9ah.10(C): undo on restored child failed: ${restored.toString()}`)
+      } finally {
+        umRoot.destroy()
+        umChild.destroy()
+        umDoc.destroy()
+        dN.destroy()
+      }
+    }
+
+    // (D) mergeIdSets sorted-append fast path parity & non-aliasing
+    {
+      const s1 = Y.createIdSet()
+      s1.add(1, 0, 3)
+      const s2 = Y.createIdSet()
+      s2.add(1, 3, 2)
+      const s3 = Y.createIdSet()
+      s3.add(1, 5, 4)
+      s3.add(1, 15, 2)
+      const s4 = Y.createIdSet()
+      s4.add(1, 20, 3)
+      const s1Before = s1.clients.get(1)?.getIds()[0]
+      const m123 = Y.mergeIdSets([s1, s2, s3])
+      const r123 = m123.clients.get(1)
+      if (r123 === undefined) throw new Error('9ah.10(D): missing r123')
+      assertInvariant(r123.sorted === true, '9ah.10(D): expected sorted=true after adjacent+multi merge')
+      const ids123 = r123.getIds()
+      assertInvariant(ids123.length === 2 && ids123[0].clock === 0 && ids123[0].len === 9 && ids123[1].clock === 15 && ids123[1].len === 2, '9ah.10(D): adjacent 3-way merge mismatch')
+      assertInvariant(s1Before !== undefined && s1Before.clock === 0 && s1Before.len === 3, '9ah.10(D): input s1 IdRange mutated!')
+      const mDisjoint = Y.mergeIdSets([m123, s4])
+      const rDisj = mDisjoint.clients.get(1)
+      assertInvariant(rDisj !== undefined && rDisj.sorted === true && rDisj.getIds().length === 3 && rDisj.getIds()[2].clock === 20 && rDisj.getIds()[2].len === 3, '9ah.10(D): disjoint sorted append mismatch')
+      // Out-of-order & overlapping fallback
+      const sRev = Y.createIdSet()
+      sRev.add(1, 4, 12)
+      const mOvl = Y.mergeIdSets([s4, sRev, s1])
+      const idsOvl = mOvl.clients.get(1)?.getIds()
+      assertInvariant(idsOvl !== undefined && idsOvl.length === 3 && idsOvl[0].clock === 0 && idsOvl[0].len === 3 && idsOvl[1].clock === 4 && idsOvl[1].len === 12 && idsOvl[2].clock === 20 && idsOvl[2].len === 3, '9ah.10(D): out-of-order merge mismatch')
+      // IdMap / AttrRanges input: adjacent ranges with distinct attrs must coalesce cleanly via mergeIdSets
+      const im = Y.createIdMap()
+      im.add(2, 0, 3, [Y.createContentAttribute('a', 1)])
+      im.add(2, 3, 4, [Y.createContentAttribute('a', 2)])
+      const imAsSet = /** @type {any} */ (im)
+      const mFromMap = Y.mergeIdSets([imAsSet])
+      const idsFromMap = mFromMap.clients.get(2)?.getIds()
+      assertInvariant(idsFromMap !== undefined && idsFromMap.length === 1 && idsFromMap[0].clock === 0 && idsFromMap[0].len === 7, '9ah.10(D): IdMap adjacent AttrRange merge mismatch')
+    }
+
+    // (E) Doc.prototype.emit snapshot safety (0, 1, and 2+ listeners, self-off, mid-emit on/off)
+    {
+      const dE = new Y.Doc()
+      try {
+        /** @type {Array<string>} */
+        const log = []
+        // 0 listeners: no-op
+        dE.emit('load', [dE])
+        // 1 listener adding a 2nd listener mid-emit MUST NOT fire the new listener in the same emit
+        const l2 = () => { log.push('l2') }
+        const l1 = () => {
+          log.push('l1')
+          dE.on('beforeAllTransactions', l2)
+        }
+        dE.on('beforeAllTransactions', l1)
+        dE.emit('beforeAllTransactions', [dE])
+        assertInvariant(log.length === 1 && log[0] === 'l1', `9ah.10(E1): mid-emit subscribe fired in same emit: ${log.join(',')}`)
+        // Next emit fires both l1 and l2 (2+ listener snapshot path)
+        log.length = 0
+        dE.off('beforeAllTransactions', l1)
+        dE.off('beforeAllTransactions', l2)
+        const m3 = () => { log.push('m3') }
+        const m2 = () => { log.push('m2') }
+        const m1 = () => {
+          log.push('m1')
+          dE.off('beforeAllTransactions', m2)
+          dE.on('beforeAllTransactions', m3)
+        }
+        dE.on('beforeAllTransactions', m1)
+        dE.on('beforeAllTransactions', m2)
+        dE.emit('beforeAllTransactions', [dE])
+        // Snapshot semantics: m2 was registered at emit start -> still fires; m3 added mid-emit -> does NOT fire
+        assertInvariant(log.join(',') === 'm1,m2', `9ah.10(E2): 2-listener snapshot mismatch: ${log.join(',')}`)
+        // once() self-unsubscribe on 1-listener path
+        log.length = 0
+        dE.off('beforeAllTransactions', m1)
+        dE.off('beforeAllTransactions', m3)
+        dE.once('beforeAllTransactions', () => { log.push('once') })
+        dE.emit('beforeAllTransactions', [dE])
+        dE.emit('beforeAllTransactions', [dE])
+        assertInvariant(log.join(',') === 'once', `9ah.10(E3): once() self-off failed: ${log.join(',')}`)
+        // Non-arrow function listeners must receive `this === undefined` (never the internal snapshot Array)
+        // on both 1-listener and 2+-listener paths.
+        /** @type {Array<unknown>} */
+        const seenThis = []
+        /** @this {unknown} */
+        const thisFn1 = function () { seenThis.push(this) }
+        /** @this {unknown} */
+        const thisFn2 = function () { seenThis.push(this) }
+        dE.on('beforeAllTransactions', thisFn1)
+        dE.emit('beforeAllTransactions', [dE])
+        assertInvariant(seenThis.length === 1 && seenThis[0] === undefined, '9ah.10(E4): 1-listener non-arrow fn did not receive this===undefined')
+        seenThis.length = 0
+        dE.on('beforeAllTransactions', thisFn2)
+        dE.emit('beforeAllTransactions', [dE])
+        assertInvariant(seenThis.length === 2 && seenThis[0] === undefined && seenThis[1] === undefined, '9ah.10(E4): 2-listener non-arrow fn leaked snapshot array as this')
+        dE.off('beforeAllTransactions', thisFn1)
+        dE.off('beforeAllTransactions', thisFn2)
+      } finally {
+        dE.destroy()
+      }
+    }
+  }
 }
 
 /**

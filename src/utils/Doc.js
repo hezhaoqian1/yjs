@@ -143,6 +143,35 @@ export class Doc extends ObservableV2 {
   }
 
   /**
+   * Emit a named event. All registered event listeners that listen to the
+   * specified name will receive the event.
+   *
+   * Overrides {@link ObservableV2#emit} to avoid allocating a throwaway `Map`, `Set` iterator,
+   * snapshot `Array`, and `forEach` closure on 0- and 1-listener hot paths while preserving exact
+   * snapshot semantics (listeners added during emit do not fire in the current emit).
+   *
+   * @template {keyof DocEvents & string} NAME
+   * @param {NAME} name The event name.
+   * @param {Parameters<DocEvents[NAME]>} args The arguments that are applied to the event listener.
+   */
+  emit (name, args) {
+    const observers = this._observers.get(name)
+    if (observers === undefined || observers.size === 0) {
+      return
+    }
+    if (observers.size === 1) {
+      const f = observers.values().next().value
+      f(...args)
+      return
+    }
+    const fns = array.from(observers)
+    for (let i = 0; i < fns.length; i++) {
+      const f = fns[i]
+      f(...args)
+    }
+  }
+
+  /**
    * Notify the parent document that you request to load data into this subdocument (if it is a subdocument).
    *
    * `load()` might be used in the future to request any provider to load the most current data.

@@ -2668,23 +2668,16 @@ export const getNodeChildren = t => {
 }
 
 /**
- * Whether `type`, any ancestor, or `doc` has a consumer that reads `transaction.changedParentTypes`
- * after shallow `observe` callbacks run.
+ * Whether `type` or any ancestor has an active `observeDeep`, `'delta'` channel listener,
+ * or live `YNode.delta` cache. Used by `callTypeObservers` to keep `transaction.changedParentTypes`
+ * deferred into `transaction._singleCptEvent` when no deep/delta consumer needs the ancestor map
+ * eagerly (any `afterTransaction*` listener reading `transaction.changedParentTypes` materializes
+ * it transparently via the lazy getter).
  *
  * @param {YNode<any>} type
- * @param {Doc} doc
  * @return {boolean}
  */
-const hasDeepOrDeltaOrDocAfter = (type, doc) => {
-  if (
-    doc._observers.size > 0 && (
-      doc._observers.has('afterTransaction') ||
-      doc._observers.has('afterTransactionCleanup') ||
-      doc._observers.has('afterAllTransactions')
-    )
-  ) {
-    return true
-  }
+const hasAncestorDeepOrDelta = type => {
   /** @type {YNode<any> | null} */
   let curr = type
   while (curr !== null) {
@@ -2715,7 +2708,7 @@ export const callTypeObservers = (type, transaction, event) => {
     transaction._singleCptEvent === null &&
     transaction._changed === null &&
     transaction._changedType === type &&
-    !hasDeepOrDeltaOrDocAfter(type, transaction.doc)
+    !hasAncestorDeepOrDelta(type)
   ) {
     transaction._singleCptEvent = event
   } else {

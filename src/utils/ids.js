@@ -187,13 +187,57 @@ export class IdRanges {
 
   /**
    * Append `IdRange`s from another `IdRanges` (used by `mergeIdSets`), preserving
-   * `_lastIsUsed = true` so input `IdRange` instances are never mutated in place.
+   * `_lastIsUsed` safety so input `IdRange` instances are never mutated in place.
+   * When `isPureSorted` is `true`, `srcIds` must come from a pure `IdRanges#getIds()`
+   * (strictly sorted, non-overlapping, non-adjacent, positive-length `IdRange`s).
    *
    * @param {Array<IdRange>} srcIds
+   * @param {boolean} [isPureSorted=false]
    */
-  appendIds (srcIds) {
-    if (srcIds.length === 0) return
-    array.appendTo(this._ids, srcIds)
+  appendIds (srcIds, isPureSorted = false) {
+    const srcLen = srcIds.length
+    if (srcLen === 0) return
+    const ids = this._ids
+    if (isPureSorted && this.sorted && !this._hasAttrs) {
+      if (ids.length === 0) {
+        if (srcLen === 1) {
+          ids.push(srcIds[0])
+        } else {
+          array.appendTo(ids, srcIds)
+        }
+        this._lastIsUsed = true
+        return
+      }
+      const lastIdx = ids.length - 1
+      const last = ids[lastIdx]
+      const lastEnd = last.clock + last.len
+      const first = srcIds[0]
+      if (lastEnd === first.clock) {
+        if (this._lastIsUsed) {
+          ids[lastIdx] = new IdRange(last.clock, last.len + first.len)
+          this._lastIsUsed = false
+        } else {
+          last.len += first.len
+        }
+        if (srcLen > 1) {
+          for (let i = 1; i < srcLen; i++) {
+            ids.push(srcIds[i])
+          }
+          this._lastIsUsed = true
+        }
+        return
+      }
+      if (lastEnd < first.clock) {
+        if (srcLen === 1) {
+          ids.push(first)
+        } else {
+          array.appendTo(ids, srcIds)
+        }
+        this._lastIsUsed = true
+        return
+      }
+    }
+    array.appendTo(ids, srcIds)
     this.sorted = false
     this._lastIsUsed = true
   }
@@ -678,20 +722,32 @@ export const findRangeStartInIdRanges = (dis, clock) => {
 export const mergeIdSets = idSets => {
   const merged = new IdSet()
   for (let dssI = 0; dssI < idSets.length; dssI++) {
-    idSets[dssI].clients.forEach((rangesLeft, client) => {
+    const clients = idSets[dssI].clients
+    if (clients.size === 0) continue
+    for (const [client, rangesLeft] of clients) {
       const srcIds = rangesLeft.getIds()
       const isPureIdRanges = rangesLeft instanceof IdRanges && !rangesLeft._hasAttrs
-      const cleanIds = isPureIdRanges ? srcIds : srcIds.map(r => new IdRange(r.clock, r.len))
+      /** @type {Array<IdRange>} */
+      let cleanIds
+      if (isPureIdRanges) {
+        cleanIds = srcIds
+      } else {
+        cleanIds = new Array(srcIds.length)
+        for (let i = 0; i < srcIds.length; i++) {
+          const r = srcIds[i]
+          cleanIds[i] = new IdRange(r.clock, r.len)
+        }
+      }
       const existing = merged.clients.get(client)
       if (existing === undefined) {
-        const mergedRanges = new IdRanges(isPureIdRanges ? cleanIds.slice() : cleanIds)
+        const mergedRanges = new IdRanges(isPureIdRanges ? (cleanIds.length === 1 ? [cleanIds[0]] : cleanIds.slice()) : cleanIds)
         mergedRanges.sorted = isPureIdRanges
         mergedRanges._lastIsUsed = true
         merged.clients.set(client, mergedRanges)
       } else {
-        existing.appendIds(cleanIds)
+        existing.appendIds(cleanIds, isPureIdRanges)
       }
-    })
+    }
   }
   return merged
 }
