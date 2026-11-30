@@ -1458,16 +1458,110 @@ export const resetUpdateDecoderV1 = (dec, update) => {
   dec.restDecoder.pos = 0
 }
 
+const SUBSTREAM_POOL_SLOTS = 9
+const SUBSTREAM_POOL_MAX_LEN = 64
+
+/**
+ * Reusable exact-length small sub-stream view pool for internally-owned streaming `UpdateDecoderV2`
+ * instances inside `mergeUpdatesV2`. Eliminates per-update `Uint8Array.subarray` wrapper
+ * allocations for sub-streams `<= 64` bytes while preserving exact `arr.length` bounds checking
+ * and V2 OOM budget accounting. Never exposed outside `mergeUpdatesV2`.
+ *
+ * @typedef {{ buf: Uint8Array, views: Array<Array<Uint8Array | null> | null> }} SubStreamPool
+ */
+
+/**
+ * @return {SubStreamPool}
+ * @private
+ */
+export const createSubStreamPool = () => ({
+  buf: new Uint8Array(SUBSTREAM_POOL_SLOTS * SUBSTREAM_POOL_MAX_LEN),
+  views: new Array(SUBSTREAM_POOL_SLOTS).fill(null)
+})
+
+/**
+ * Read a length-prefixed V2 sub-stream into a pooled exact-length view when `pool !== null` and
+ * `1 <= len <= SUBSTREAM_POOL_MAX_LEN`, falling back to `EMPTY_UINT8ARRAY` (`len === 0`) or
+ * `arr.subarray(start, start + len)` (`len > SUBSTREAM_POOL_MAX_LEN`).
+ *
+ * @param {decoding.Decoder} decoder
+ * @param {SubStreamPool | null} pool
+ * @param {number} slot
+ * @return {Uint8Array}
+ */
+const readPooledSubStream = (decoder, pool, slot) => {
+  const pos = decoder.pos
+  const arr = decoder.arr
+  let len = 0
+  let start = 0
+  if (pos < arr.length) {
+    const b0 = arr[pos]
+    if (b0 === 0) {
+      decoder.pos = pos + 1
+      return EMPTY_UINT8ARRAY
+    }
+    if (b0 < 128) {
+      start = pos + 1
+      if (b0 > arr.length - start) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos = start + b0
+      len = b0
+    } else {
+      len = readSafeVarUint(decoder)
+      start = decoder.pos
+      if (len > arr.length - start) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos = start + len
+      if (len === 0) {
+        return EMPTY_UINT8ARRAY
+      }
+    }
+  } else {
+    len = readSafeVarUint(decoder)
+    start = decoder.pos
+    if (len > arr.length - start) {
+      throw error.create('Unexpected end of array')
+    }
+    decoder.pos = start + len
+    if (len === 0) {
+      return EMPTY_UINT8ARRAY
+    }
+  }
+  if (pool !== null && len <= SUBSTREAM_POOL_MAX_LEN) {
+    let slotViews = pool.views[slot]
+    if (slotViews === null) {
+      slotViews = new Array(SUBSTREAM_POOL_MAX_LEN + 1).fill(null)
+      pool.views[slot] = slotViews
+    }
+    let dst = slotViews[len]
+    if (dst === null) {
+      const base = slot * SUBSTREAM_POOL_MAX_LEN
+      dst = pool.buf.subarray(base, base + len)
+      slotViews[len] = dst
+    }
+    for (let k = 0; k < len; k++) {
+      dst[k] = arr[start + k]
+    }
+    return dst
+  }
+  return arr.subarray(start, start + len)
+}
+
 /**
  * Reset an internally-owned `UpdateDecoderV2` instance in place to decode the next `Uint8Array`
  * in a streaming batch without reallocating its 9 sub-decoder objects or `keys` array.
  * Preserves `_keyCache` across updates (entries are content-verified before reuse).
+ * When `subPool` is provided (streaming `mergeUpdatesV2`), small sub-streams (`<= 64` bytes)
+ * reuse exact-length pooled views instead of allocating per-update `Uint8Array.subarray` wrappers.
  *
  * @param {UpdateDecoderV2} dec
  * @param {Uint8Array} update
+ * @param {SubStreamPool | null} [subPool=null]
  * @private
  */
-export const resetUpdateDecoderV2 = (dec, update) => {
+export const resetUpdateDecoderV2 = (dec, update, subPool = null) => {
   const rest = dec.restDecoder
   rest.arr = update
   rest.pos = 0
@@ -1477,15 +1571,15 @@ export const resetUpdateDecoderV2 = (dec, update) => {
   dec._discardKeys = false
   readSafeVarUint(rest) // feature flag - currently unused
   const kc = dec.keyClockDecoder
-  kc.arr = readSubStream(rest); kc.pos = 0; kc.s = 0; kc.count = 0; kc.diff = 0
+  kc.arr = readPooledSubStream(rest, subPool, 0); kc.pos = 0; kc.s = 0; kc.count = 0; kc.diff = 0
   const cl = dec.clientDecoder
-  cl.arr = readSubStream(rest); cl.pos = 0; cl.s = 0; cl.count = 0
+  cl.arr = readPooledSubStream(rest, subPool, 1); cl.pos = 0; cl.s = 0; cl.count = 0
   const lc = dec.leftClockDecoder
-  lc.arr = readSubStream(rest); lc.pos = 0; lc.s = 0; lc.count = 0; lc.diff = 0
+  lc.arr = readPooledSubStream(rest, subPool, 2); lc.pos = 0; lc.s = 0; lc.count = 0; lc.diff = 0
   const rc = dec.rightClockDecoder
-  rc.arr = readSubStream(rest); rc.pos = 0; rc.s = 0; rc.count = 0; rc.diff = 0
+  rc.arr = readPooledSubStream(rest, subPool, 3); rc.pos = 0; rc.s = 0; rc.count = 0; rc.diff = 0
   const inf = dec.infoDecoder
-  inf.arr = readSubStream(rest); inf.pos = 0; inf.s = null; inf.count = 0
+  inf.arr = readPooledSubStream(rest, subPool, 4); inf.pos = 0; inf.s = null; inf.count = 0
   const sd = dec.stringDecoder
   const sdec = sd.decoder
   const pos = rest.pos
@@ -1498,7 +1592,7 @@ export const resetUpdateDecoderV2 = (dec, update) => {
     sdec.count = 0
     sd.str = ''
   } else {
-    sdec.arr = readSubStream(rest)
+    sdec.arr = readPooledSubStream(rest, subPool, 5)
     sdec.pos = 0
     sdec.s = 0
     sdec.count = 0
@@ -1509,9 +1603,9 @@ export const resetUpdateDecoderV2 = (dec, update) => {
   }
   sd.spos = 0
   const pi = dec.parentInfoDecoder
-  pi.arr = readSubStream(rest); pi.pos = 0; pi.s = null; pi.count = 0
+  pi.arr = readPooledSubStream(rest, subPool, 6); pi.pos = 0; pi.s = null; pi.count = 0
   const tr = dec.typeRefDecoder
-  tr.arr = readSubStream(rest); tr.pos = 0; tr.s = 0; tr.count = 0
+  tr.arr = readPooledSubStream(rest, subPool, 7); tr.pos = 0; tr.s = 0; tr.count = 0
   const ln = dec.lenDecoder
-  ln.arr = readSubStream(rest); ln.pos = 0; ln.s = 0; ln.count = 0
+  ln.arr = readPooledSubStream(rest, subPool, 8); ln.pos = 0; ln.s = 0; ln.count = 0
 }

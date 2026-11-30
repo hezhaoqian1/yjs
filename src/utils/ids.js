@@ -1277,6 +1277,106 @@ export const readIdSet = decoder => {
 }
 
 /**
+ * Stream a wire-encoded `IdSet` directly into `targetDs` (lazily created on first non-empty
+ * client entry), avoiding throwaway per-update `IdSet`/`Map`/`IdRanges` allocations and
+ * `mergeIdSets` passes during `mergeUpdates` / `mergeUpdatesV2`. Preserves exact `readIdSet`
+ * validation semantics (including duplicate non-empty client rejection within a single update).
+ *
+ * @param {IdSetDecoderV1 | IdSetDecoderV2} decoder
+ * @param {IdSet | null} targetDs
+ * @param {Set<number>} seenClients Reusable caller-owned scratch set (only used when `numClients > 2`).
+ * @return {IdSet | null}
+ *
+ * @private
+ * @function
+ */
+export const readIdSetInto = (decoder, targetDs, seenClients) => {
+  const restDecoder = decoder.restDecoder
+  if (restDecoder.pos < restDecoder.arr.length && restDecoder.arr[restDecoder.pos] === 0) {
+    restDecoder.pos++
+    return targetDs
+  }
+  const numClients = readSafeVarUint(restDecoder)
+  if (numClients * 2 > restDecoder.arr.length - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (numClients === 0) {
+    return targetDs
+  }
+  const useSeenSet = numClients > 2
+  if (useSeenSet && seenClients.size > 0) {
+    seenClients.clear()
+  }
+  let hasFirstClient = false
+  let firstClient = 0
+  for (let i = 0; i < numClients; i++) {
+    decoder.resetDsCurVal()
+    const client = readSafeVarUint(restDecoder)
+    const numberOfDeletes = readSafeVarUint(restDecoder)
+    if (useSeenSet) {
+      if (seenClients.has(client)) {
+        seenClients.clear()
+        throw error.unexpectedCase()
+      }
+    } else if (hasFirstClient && client === firstClient) {
+      throw error.unexpectedCase()
+    }
+    if (numberOfDeletes * 2 > restDecoder.arr.length - restDecoder.pos) {
+      if (useSeenSet) seenClients.clear()
+      throw error.create('Unexpected end of array')
+    }
+    if (numberOfDeletes > 0) {
+      if (useSeenSet) {
+        seenClients.add(client)
+      } else if (!hasFirstClient) {
+        hasFirstClient = true
+        firstClient = client
+      }
+      if (targetDs === null) {
+        targetDs = new IdSet()
+      }
+      let ranges = targetDs.clients.get(client)
+      if (ranges === undefined) {
+        /** @type {Array<IdRange>} */
+        const dsRanges = []
+        let isSorted = true
+        let prevEnd = -1
+        for (let j = 0; j < numberOfDeletes; j++) {
+          const clock = decoder.readDsClock()
+          const len = decoder.readDsLen()
+          if (!(clock >= 0 && clock <= number.MAX_SAFE_INTEGER && len > 0 && len <= number.MAX_SAFE_INTEGER - clock)) {
+            if (useSeenSet) seenClients.clear()
+            throw error.unexpectedCase()
+          }
+          if (clock <= prevEnd) {
+            isSorted = false
+          }
+          prevEnd = clock + len
+          dsRanges.push(new IdRange(clock, len))
+        }
+        ranges = new IdRanges(dsRanges)
+        ranges.sorted = isSorted
+        targetDs.clients.set(client, ranges)
+      } else {
+        for (let j = 0; j < numberOfDeletes; j++) {
+          const clock = decoder.readDsClock()
+          const len = decoder.readDsLen()
+          if (!(clock >= 0 && clock <= number.MAX_SAFE_INTEGER && len > 0 && len <= number.MAX_SAFE_INTEGER - clock)) {
+            if (useSeenSet) seenClients.clear()
+            throw error.unexpectedCase()
+          }
+          ranges.add(clock, len)
+        }
+      }
+    }
+  }
+  if (useSeenSet && seenClients.size > 0) {
+    seenClients.clear()
+  }
+  return targetDs
+}
+
+/**
  * @param {IdSet} idSet
  * @return {Uint8Array<ArrayBuffer>}
  */

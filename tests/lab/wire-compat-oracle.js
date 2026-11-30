@@ -7,7 +7,7 @@ import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/ut
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
-import { IdRange, IdRanges } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, readIdSet, writeIdSet } from '../../src/utils/ids.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -10137,6 +10137,280 @@ const runV2SubStreamAndMergeReuseOracle = () => {
 }
 
 /**
+ * Suite 9aj (MERGE-STREAM): Verify zero-throwaway streaming `readBlockSetIntoRuns`,
+ * `readIdSetInto`, `writeMergedRuns`, and pooled V2 small sub-stream views produce bit-exact
+ * V1/V2 output and identical malformed-input rejection vs reference `readBlockSet` + `insertInto`.
+ */
+const runMergeStreamZeroThrowawayOracle = () => {
+  /**
+   * Reference V1/V2 merge via `readBlockSet` + `BlockSet#insertInto` + `readIdSet`/`mergeIdSets`.
+   *
+   * @param {Array<Uint8Array<ArrayBuffer>>} updates
+   * @param {typeof UpdateDecoderV1 | typeof UpdateDecoderV2} YDec
+   * @param {typeof UpdateEncoderV1 | typeof UpdateEncoderV2} YEnc
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const refMerge = (updates, YDec, YEnc) => {
+    const firstDec = new YDec(decoding.createDecoder(updates[0]))
+    const mergedBs = readBlockSet(firstDec)
+    const dss = [readIdSet(firstDec)]
+    for (let i = 1; i < updates.length; i++) {
+      const dec = new YDec(decoding.createDecoder(updates[i]))
+      mergedBs.insertInto(readBlockSet(dec))
+      dss.push(readIdSet(dec))
+    }
+    const enc = new YEnc()
+    writeBlockSet(enc, mergedBs)
+    writeIdSet(enc, Y.mergeIdSets(dss))
+    return enc.toUint8Array()
+  }
+
+  // 9aj.1 Bit-exact parity across forward-disjoint, gap-filling, reverse, shuffled & overlapping
+  // multi-client updates (V1 & V2) including large >0x3fffffff clientIDs (canonClientSlow).
+  {
+    const cids = [101, 2500000001, 3999999999, 7]
+    const docs = cids.map(id => {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = id
+      return d
+    })
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const v1 = []
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const v2 = []
+    try {
+      for (let c = 0; c < docs.length; c++) {
+        docs[c].on('update', (u, o) => { if (o !== 'sync') v1.push(u) })
+        docs[c].on('updateV2', (u, o) => { if (o !== 'sync') v2.push(u) })
+      }
+      for (let i = 0; i < 60; i++) {
+        const d = docs[i % docs.length]
+        const t = d.get('t')
+        const m = d.get('m')
+        if (i % 5 === 0 && t.length > 3) {
+          t.delete(0, 2)
+        } else if (i % 7 === 0) {
+          m.setAttr(`k${i % 4}`, { step: i })
+        } else {
+          t.insert(t.length, `s${i}_`)
+        }
+        if (i % 9 === 8) {
+          Y.applyUpdate(docs[(i + 1) % docs.length], Y.encodeStateAsUpdate(d), 'sync')
+        }
+      }
+      // Build orderings: forward, reverse, gap-fill (evens then odds), overlapping duplicates
+      const orders = /** @type {Array<[string, Array<number>]>} */ ([
+        ['forward', v1.map((_, i) => i)],
+        ['reverse', v1.map((_, i) => v1.length - 1 - i)],
+        ['gap-fill', [...v1.map((_, i) => i).filter(i => (i & 1) === 0), ...v1.map((_, i) => i).filter(i => (i & 1) === 1)]],
+        ['dup-overlap', [...v1.map((_, i) => i), 0, 5, 10, v1.length - 1, 3, 2, 1]]
+      ])
+      for (const [label, idxs] of orders) {
+        const u1 = idxs.map(i => v1[i])
+        const u2 = idxs.map(i => v2[i])
+        assertInvariant(
+          equalBytes(Y.mergeUpdates(u1), refMerge(u1, UpdateDecoderV1, UpdateEncoderV1)),
+          `9aj.1(${label}): V1 mergeUpdates bytes diverged from reference`
+        )
+        assertInvariant(
+          equalBytes(Y.mergeUpdatesV2(u2), refMerge(u2, UpdateDecoderV2, UpdateEncoderV2)),
+          `9aj.1(${label}): V2 mergeUpdatesV2 bytes diverged from reference`
+        )
+      }
+    } finally {
+      for (const d of docs) d.destroy()
+    }
+  }
+
+  // 9aj.2 Leading, internal, trailing & Skip-only updates + >=64-block pre-sized refs after Skip
+  {
+    const d = new Y.Doc({ gc: false })
+    d.clientID = 820
+    const t = d.get('t')
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const pieces = []
+    try {
+      for (let i = 0; i < 80; i++) {
+        const sv = Y.encodeStateVector(d)
+        t.insert(t.length, String.fromCharCode(65 + (i % 26)))
+        pieces.push(Y.encodeStateAsUpdate(d, sv))
+      }
+      // Build a Skip-only update, a leading+internal+trailing Skip update, and a >=64-block update with leading Skip
+      /** @param {Array<{ type: 'skip' | 'gc', len: number }>} blocks @param {number} client @param {number} clock */
+      const makeRawV1 = (client, clock, blocks) => {
+        const enc = encoding.createEncoder()
+        encoding.writeVarUint(enc, 1) // 1 client
+        encoding.writeVarUint(enc, blocks.length)
+        encoding.writeVarUint(enc, client)
+        encoding.writeVarUint(enc, clock)
+        for (const b of blocks) {
+          if (b.type === 'skip') {
+            encoding.writeUint8(enc, 10)
+            encoding.writeVarUint(enc, b.len)
+          } else {
+            encoding.writeUint8(enc, 0)
+            encoding.writeVarUint(enc, b.len)
+          }
+        }
+        encoding.writeVarUint(enc, 0) // empty DS
+        return encoding.toUint8Array(enc)
+      }
+
+      const skipOnly1 = makeRawV1(820, 0, [{ type: 'skip', len: 5 }])
+      const skipOnly2 = makeRawV1(820, 5, [{ type: 'skip', len: 3 }, { type: 'skip', len: 2 }])
+      const leadTrail = makeRawV1(820, 100, [
+        { type: 'skip', len: 5 },
+        { type: 'gc', len: 3 },
+        { type: 'skip', len: 2 },
+        { type: 'gc', len: 4 },
+        { type: 'skip', len: 6 }
+      ])
+      // 70 blocks starting with 2 leading Skips (exercises rem >= 64 preSized path + trailing Skip trim)
+      /** @type {Array<{ type: 'skip' | 'gc', len: number }>} */
+      const bigBlocks = [{ type: 'skip', len: 1 }, { type: 'skip', len: 1 }]
+      for (let k = 0; k < 66; k++) bigBlocks.push({ type: 'gc', len: 1 })
+      bigBlocks.push({ type: 'skip', len: 2 })
+      const bigLeadSkip = makeRawV1(821, 0, bigBlocks)
+
+      const batchV1 = [skipOnly1, pieces[0], skipOnly2, pieces[2], pieces[1], leadTrail, bigLeadSkip]
+      const batchV2 = batchV1.map(u => Y.convertUpdateFormatV1ToV2(u))
+      assertInvariant(
+        equalBytes(Y.mergeUpdates(batchV1), refMerge(batchV1, UpdateDecoderV1, UpdateEncoderV1)),
+        '9aj.2: V1 Skip/preSized batch diverged from reference'
+      )
+      assertInvariant(
+        equalBytes(Y.mergeUpdatesV2(batchV2), refMerge(batchV2, UpdateDecoderV2, UpdateEncoderV2)),
+        '9aj.2: V2 Skip/preSized batch diverged from reference'
+      )
+      // All-skip batch must produce empty update (matching reference)
+      assertInvariant(
+        equalBytes(Y.mergeUpdates([skipOnly1, skipOnly2]), refMerge([skipOnly1, skipOnly2], UpdateDecoderV1, UpdateEncoderV1)),
+        '9aj.2: V1 all-skip batch diverged'
+      )
+    } finally {
+      d.destroy()
+    }
+  }
+
+  // 9aj.3 readIdSetInto & readBlockSetIntoRuns duplicate-client & edge-case validation parity
+  {
+    const emptyV1 = Y.mergeUpdates([])
+    // (a) DS with numClients=1 and numberOfDeletes=0 must NOT create a client entry
+    const zeroDelEnc = encoding.createEncoder()
+    encoding.writeVarUint(zeroDelEnc, 0) // 0 structs
+    encoding.writeVarUint(zeroDelEnc, 1) // 1 DS client
+    encoding.writeVarUint(zeroDelEnc, 42)
+    encoding.writeVarUint(zeroDelEnc, 0) // 0 deletes
+    const zeroDelUpdate = encoding.toUint8Array(zeroDelEnc)
+    assertInvariant(
+      equalBytes(Y.mergeUpdates([emptyV1, zeroDelUpdate]), emptyV1),
+      '9aj.3(a): empty DS client entry must produce empty merged DS'
+    )
+
+    // (b) Duplicate non-empty DS client for numClients=2 and numClients=3 must throw
+    for (const numC of [2, 3]) {
+      const dupDs = encoding.createEncoder()
+      encoding.writeVarUint(dupDs, 0) // 0 structs
+      encoding.writeVarUint(dupDs, numC)
+      for (let i = 0; i < numC; i++) {
+        encoding.writeVarUint(dupDs, i === numC - 1 ? 55 : (i === 0 ? 55 : 56))
+        encoding.writeVarUint(dupDs, 1)
+        encoding.writeVarUint(dupDs, i)
+        encoding.writeVarUint(dupDs, 1)
+      }
+      const u = encoding.toUint8Array(dupDs)
+      let threw = false
+      try { Y.mergeUpdates([emptyV1, u]) } catch (_e) { threw = true }
+      assertInvariant(threw, `9aj.3(b): duplicate DS client (numClients=${numC}) must throw`)
+    }
+
+    // (c) Duplicate struct client (numOfStateUpdates=2 and 3, incl. Skip-only first entry) must throw;
+    // numberOfBlocks=0 followed by numberOfBlocks=1 for same client must SUCCEED (matching readBlockSet).
+    for (const numS of [2, 3]) {
+      const dupSt = encoding.createEncoder()
+      encoding.writeVarUint(dupSt, numS)
+      for (let i = 0; i < numS; i++) {
+        encoding.writeVarUint(dupSt, 1) // 1 block
+        encoding.writeVarUint(dupSt, i === numS - 1 ? 77 : (i === 0 ? 77 : 78))
+        encoding.writeVarUint(dupSt, i * 10)
+        encoding.writeUint8(dupSt, 10) // Skip (even Skip-only must reject duplicate client!)
+        encoding.writeVarUint(dupSt, 1)
+      }
+      encoding.writeVarUint(dupSt, 0)
+      const u = encoding.toUint8Array(dupSt)
+      let threw = false
+      try { Y.mergeUpdates([emptyV1, u]) } catch (_e) { threw = true }
+      assertInvariant(threw, `9aj.3(c): duplicate struct client (numOfStateUpdates=${numS}) must throw`)
+    }
+
+    // numberOfBlocks=0 then numberOfBlocks=1 for same client -> allowed (matching readBlockSet)
+    const zeroThenOne = encoding.createEncoder()
+    encoding.writeVarUint(zeroThenOne, 2)
+    encoding.writeVarUint(zeroThenOne, 0); encoding.writeVarUint(zeroThenOne, 88); encoding.writeVarUint(zeroThenOne, 0)
+    encoding.writeVarUint(zeroThenOne, 1); encoding.writeVarUint(zeroThenOne, 88); encoding.writeVarUint(zeroThenOne, 0)
+    encoding.writeUint8(zeroThenOne, 0); encoding.writeVarUint(zeroThenOne, 3) // GC(88, 0, 3)
+    encoding.writeVarUint(zeroThenOne, 0)
+    const zeroThenOneU = encoding.toUint8Array(zeroThenOne)
+    assertInvariant(
+      equalBytes(Y.mergeUpdates([emptyV1, zeroThenOneU]), refMerge([emptyV1, zeroThenOneU], UpdateDecoderV1, UpdateEncoderV1)),
+      '9aj.3(c): 0-block then 1-block for same client must match readBlockSet'
+    )
+  }
+
+  // 9aj.4 V2 SubStreamPool exact boundary sweep (len 0, 1, 2, 32, 63, 64, 65, 128), UTF-8 emoji,
+  // ContentBinary non-aliasing, and malformed truncated V2 sub-stream rejection.
+  {
+    const d = new Y.Doc({ gc: true })
+    d.clientID = 825
+    const t = d.get('t')
+    const m = d.get('m')
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const v2s = []
+    try {
+      d.on('updateV2', u => v2s.push(u))
+      const lengths = [1, 2, 15, 31, 32, 33, 62, 63, 64, 65, 128]
+      for (let i = 0; i < lengths.length; i++) {
+        t.insert(t.length, String.fromCharCode(97 + (i % 26)).repeat(lengths[i]))
+      }
+      // UTF-8 multi-byte + surrogate pairs across pooled (<=64B) and unpooled (>64B) sub-streams
+      t.insert(t.length, '你好😀🚀')
+      t.insert(t.length, '协作测试🌍'.repeat(12))
+      // ContentBinary payload must NOT alias caller buffers or pooled views
+      const bin1 = new Uint8Array([1, 2, 3, 4, 5])
+      const bin2 = new Uint8Array([9, 8, 7, 6])
+      m.setAttr('b1', bin1)
+      m.setAttr('b2', bin2)
+      t.delete(0, 5)
+      t.delete(10, 4)
+
+      const merged = Y.mergeUpdatesV2(v2s)
+      const ref = refMerge(v2s, UpdateDecoderV2, UpdateEncoderV2)
+      assertInvariant(equalBytes(merged, ref), '9aj.4: V2 SubStreamPool boundary merge diverged from reference')
+
+      // Mutate original input updates after merge to ensure zero aliasing into merged output
+      const checkDoc = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdateV2(checkDoc, merged)
+        assertInvariant(checkDoc.get('t').toString() === t.toString(), '9aj.4: text mismatch after V2 pooled merge')
+        assertInvariant(equalBytes(checkDoc.get('m').getAttr('b1'), bin1), '9aj.4: binary b1 mismatch')
+        assertInvariant(equalBytes(checkDoc.get('m').getAttr('b2'), bin2), '9aj.4: binary b2 mismatch')
+        verifyDocInvariants(checkDoc, { expectNoPending: true, label: '9aj.4' })
+      } finally {
+        checkDoc.destroy()
+      }
+
+      // Truncated V2 sub-stream mid-batch must throw
+      const badV2 = v2s[2].slice(0, 4)
+      let badThrew = false
+      try { Y.mergeUpdatesV2([v2s[0], badV2, v2s[1]]) } catch (_e) { badThrew = true }
+      assertInvariant(badThrew, '9aj.4: truncated V2 sub-stream mid-batch failed to throw')
+    } finally {
+      d.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -10210,7 +10484,8 @@ if (isMain) {
     { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() },
     { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() },
     { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() },
-    { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() }
+    { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() },
+    { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

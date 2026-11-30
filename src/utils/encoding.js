@@ -24,12 +24,12 @@ import * as array from 'lib0/array'
 
 import { getStateVector, StructStore } from './StructStore.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
-import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
+import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
-import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2 } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, createSubStreamPool } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
-import { createBlockSetFromRuns, readBlockSet, writeBlockSet } from './BlockSet.js'
+import { readBlockSet, readBlockSetIntoRuns, writeMergedRuns } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
@@ -764,21 +764,26 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
   }
   /** @type {Map<number, Array<Array<GC | Item | Skip>>>} */
   const runsByClient = new Map()
-  /** @type {Array<import('./ids.js').IdSet>} */
-  const dss = []
+  /** @type {Set<number>} */
+  const seenClients = new Set()
+  /** @type {Map<number, number> | null} */
+  let clientCache = null
+  /** @type {import('./ids.js').IdSet | null} */
+  let mergedDs = null
   const reuseV2 = YDecoder === UpdateDecoderV2
   const reuseV1 = YDecoder === UpdateDecoderV1
+  const subPool = reuseV2 ? createSubStreamPool() : null
   /** @type {UpdateDecoderV1 | UpdateDecoderV2 | null} */
   let reusedDec = null
-  // Stream each update decoder one by one so large multi-update merges never pin all K decoders
-  // simultaneously, reusing the internal decoder wrapper across updates for standard V1/V2 codecs.
+  // Stream each update directly into `runsByClient` and `mergedDs`, reusing the decoder wrapper
+  // and pooled small V2 sub-stream views across updates with zero throwaway BlockSet/IdSet/Map churn.
   for (let i = 0; i < n; i++) {
     let dec
     if (reuseV2) {
       if (reusedDec === null) {
         reusedDec = new UpdateDecoderV2(decoding.createDecoder(updates[i]))
       } else {
-        resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), updates[i])
+        resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), updates[i], subPool)
       }
       dec = reusedDec
     } else if (reuseV1) {
@@ -791,36 +796,15 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
     } else {
       dec = new YDecoder(decoding.createDecoder(updates[i]))
     }
-    const bs = readBlockSet(dec)
-    bs.clients.forEach((range, client) => {
-      if (range.refs.length === 0) return
-      const runs = runsByClient.get(client)
-      if (runs === undefined) {
-        runsByClient.set(client, [range.refs])
-      } else {
-        runs.push(range.refs)
-      }
-    })
-    const restDec = dec.restDecoder
-    if (restDec.pos < restDec.arr.length && restDec.arr[restDec.pos] === 0) {
-      restDec.pos++
-    } else {
-      const ds = readIdSet(dec)
-      if (ds.clients.size > 0) {
-        dss.push(ds)
-      }
-    }
+    clientCache = readBlockSetIntoRuns(dec, runsByClient, seenClients, clientCache)
+    mergedDs = readIdSetInto(dec, mergedDs, seenClients)
   }
-  const mergedBlockset = createBlockSetFromRuns(runsByClient)
   const updateEncoder = new YEncoder()
-  writeBlockSet(updateEncoder, mergedBlockset)
-  if (dss.length === 0) {
+  writeMergedRuns(updateEncoder, runsByClient)
+  if (mergedDs === null || mergedDs.clients.size === 0) {
     encoding.writeVarUint(updateEncoder.restEncoder, 0)
-  } else if (dss.length === 1) {
-    writeIdSet(updateEncoder, dss[0])
   } else {
-    const ds = mergeIdSets(dss)
-    writeIdSet(updateEncoder, ds)
+    writeIdSet(updateEncoder, mergedDs)
   }
   return updateEncoder.toUint8Array()
 }

@@ -231,6 +231,330 @@ export const readBlockSet = (decoder) => {
 }
 
 /**
+ * Read-only catch-all `IdRange` filter reused by `writeBlockSet` and `writeMergedRuns`
+ * (`writeStructs` only reads `idranges`, never mutates it).
+ *
+ * @type {Array<IdRange>}
+ */
+const ALL_IDS_FILTER = [new IdRange(0, number.MAX_SAFE_INTEGER)]
+
+/**
+ * Deduplicate HeapNumber client IDs (`> 0x3fffffff`) into a shared cache map without allocating
+ * per-update closures.
+ *
+ * @param {number} c
+ * @param {Map<number, number> | null} clientCache
+ * @return {{ client: number, cache: Map<number, number> | null }}
+ */
+const canonClientSlow = (c, clientCache) => {
+  if (clientCache === null) {
+    clientCache = new Map()
+  }
+  const cached = clientCache.get(c)
+  if (cached !== undefined) {
+    return { client: cached, cache: clientCache }
+  }
+  clientCache.set(c, c)
+  return { client: c, cache: clientCache }
+}
+
+/**
+ * Stream blocks from `decoder` directly into `runsByClient` (`Map<client, Array<run>>`) for
+ * `mergeUpdates` / `mergeUpdatesV2`, eliminating throwaway per-update `BlockSet`, `Map`,
+ * `BlockRange`, `forEach` closures, and single-run `refs[]` arrays when appending strictly
+ * forward-disjoint blocks onto `runs[0]`. Preserves exact `readBlockSet` validation, duplicate
+ * client rejection, V2 OOM block-budget accounting, and leading/trailing `Skip` trimming.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @param {Map<number, Array<Array<GC | Item | Skip>>>} runsByClient
+ * @param {Set<number>} seenClients Reusable caller-owned scratch set (only used when `numOfStateUpdates > 2`).
+ * @param {Map<number, number> | null} clientCache Reusable HeapNumber clientID deduplication cache.
+ * @return {Map<number, number> | null} Updated `clientCache`.
+ *
+ * @private
+ * @function
+ */
+export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientCache) => {
+  const restDecoder = decoder.restDecoder
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (numOfStateUpdates === 0) {
+    return clientCache
+  }
+  const isV1 = decoder instanceof UpdateDecoderV1
+  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
+  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
+  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+  const maxBlocks = enforceV2Limit
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    : 0
+  let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
+  let totalBlocks = 0
+  let decodedBlocks = 0
+  let v2Budget = maxV2BlocksBase
+  let v2WindowExtraCost = 0
+  const useSeenSet = numOfStateUpdates > 2
+  if (useSeenSet && seenClients.size > 0) {
+    seenClients.clear()
+  }
+  let hasFirstClient = false
+  let firstClient = 0
+  for (let i = 0; i < numOfStateUpdates; i++) {
+    const numberOfBlocks = readSafeVarUint(restDecoder)
+    let client = decoder.readClient()
+    if (client > 0x3fffffff) {
+      const res = canonClientSlow(client, clientCache)
+      client = res.client
+      clientCache = res.cache
+    }
+    let clock = readSafeVarUint(restDecoder)
+    if (
+      client > number.MAX_SAFE_INTEGER ||
+      clock > number.MAX_SAFE_INTEGER ||
+      (useSeenSet ? seenClients.has(client) : (hasFirstClient && client === firstClient))
+    ) {
+      if (useSeenSet) seenClients.clear()
+      throw error.unexpectedCase()
+    }
+    if (isV1) {
+      if (numberOfBlocks * 2 > restDecoder.arr.length - restDecoder.pos) {
+        if (useSeenSet) seenClients.clear()
+        throw error.create('Unexpected end of array')
+      }
+    } else if (enforceV2Limit) {
+      totalBlocks += numberOfBlocks
+      if (!(numberOfBlocks >= 0) || !(totalBlocks <= maxBlocks)) {
+        if (useSeenSet) seenClients.clear()
+        throw error.create('Update exceeds maximum block limit')
+      }
+    }
+    if (numberOfBlocks === 0) {
+      continue
+    }
+    if (useSeenSet) {
+      seenClients.add(client)
+    } else if (!hasFirstClient) {
+      hasFirstClient = true
+      firstClient = client
+    }
+    const existingRuns = runsByClient.get(client)
+    /** @type {Array<GC | Item | Skip> | null} */
+    const candidateTail = (existingRuns !== undefined && existingRuns.length === 1) ? existingRuns[0] : null
+    const tailPrevEnd = candidateTail !== null
+      ? candidateTail[candidateTail.length - 1]._clock + candidateTail[candidateTail.length - 1].length
+      : -1
+    /** @type {Array<GC | Item | Skip> | null} */
+    let targetArr = null
+    let appendToTail = false
+    let writeIdx = 0
+    let preSized = false
+    let lastNonSkipLen = 0
+    for (let j = 0; j < numberOfBlocks; j++) {
+      const info = decoder.readInfo()
+      const ref = binary.BITS5 & info
+      if (enforceV2Limit) {
+        decodedBlocks++
+        if (ref === 7) {
+          v2WindowExtraCost += v2ContentTypeExtraCost
+        }
+        if ((decodedBlocks & v2BlockBudgetCheckMask) === 0) {
+          const readPos = getDecoderReadPos(decoder)
+          const deltaConsumed = readPos - lastReadPos
+          lastReadPos = readPos
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + v2WindowExtraCost))
+          v2WindowExtraCost = 0
+          if (!(v2Budget >= 0)) {
+            if (useSeenSet) seenClients.clear()
+            throw error.create('Update exceeds maximum block limit')
+          }
+        }
+      }
+      /** @type {GC | Item | Skip} */
+      let block
+      let isSkip = false
+      switch (ref) {
+        case 0: { // GC
+          const len = decoder.readLen()
+          if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+            if (useSeenSet) seenClients.clear()
+            throw error.unexpectedCase()
+          }
+          block = createGCRaw(client, clock, len)
+          clock += len
+          break
+        }
+        case 10: { // Skip Block (nothing to apply)
+          const len = readSafeVarUint(restDecoder)
+          if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+            if (useSeenSet) seenClients.clear()
+            throw error.unexpectedCase()
+          }
+          isSkip = true
+          if (targetArr === null) {
+            // Leading Skip: validate clock advancement without allocating a Skip struct
+            clock += len
+            continue
+          }
+          block = createSkipRaw(client, clock, len)
+          clock += len
+          break
+        }
+        default: { // Item with content
+          const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+          const hasOrigin = (info & binary.BIT8) === binary.BIT8
+          let originClient = 0
+          let originClock = 0
+          if (hasOrigin) {
+            if (fastLeftV1) {
+              originClient = readSafeVarUint(restDecoder)
+              originClock = readSafeVarUint(restDecoder)
+            } else if (fastLeftV2) {
+              const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+              originClient = readUintOptRle(d2.clientDecoder)
+              originClock = readIntDiffOptRle(d2.leftClockDecoder)
+            } else {
+              const oid = decoder.readLeftID()
+              originClient = oid.client
+              originClock = oid.clock
+            }
+            if (originClient > 0x3fffffff) {
+              const res = canonClientSlow(originClient, clientCache)
+              originClient = res.client
+              clientCache = res.cache
+            }
+          }
+          const hasRightOrigin = (info & binary.BIT7) === binary.BIT7
+          let rightOriginClient = 0
+          let rightOriginClock = 0
+          if (hasRightOrigin) {
+            if (fastRightV1) {
+              rightOriginClient = readSafeVarUint(restDecoder)
+              rightOriginClock = readSafeVarUint(restDecoder)
+            } else if (fastRightV2) {
+              const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+              rightOriginClient = readUintOptRle(d2.clientDecoder)
+              rightOriginClock = readIntDiffOptRle(d2.rightClockDecoder)
+            } else {
+              const roid = decoder.readRightID()
+              rightOriginClient = roid.client
+              rightOriginClock = roid.clock
+            }
+            if (rightOriginClient > 0x3fffffff) {
+              const res = canonClientSlow(rightOriginClient, clientCache)
+              rightOriginClient = res.client
+              clientCache = res.cache
+            }
+          }
+          block = createItemRaw(
+            client,
+            clock,
+            null, // left
+            originClient,
+            originClock,
+            hasOrigin,
+            null, // right
+            rightOriginClient,
+            rightOriginClock,
+            hasRightOrigin,
+            cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
+            cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
+            readItemContentRaw(decoder, info) // item content
+          )
+          if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
+            if (useSeenSet) seenClients.clear()
+            throw error.unexpectedCase()
+          }
+          clock += block.length
+        }
+      }
+      if (targetArr === null) {
+        if (candidateTail !== null && block._clock >= tailPrevEnd) {
+          targetArr = candidateTail
+          appendToTail = true
+          if (block._clock > tailPrevEnd) {
+            targetArr.push(createSkipRaw(client, tailPrevEnd, block._clock - tailPrevEnd))
+          }
+          targetArr.push(block)
+          lastNonSkipLen = targetArr.length
+        } else {
+          const rem = numberOfBlocks - j
+          if (rem >= 64 && rem <= (isV1 ? 262144 : 65536)) {
+            targetArr = new Array(rem).fill(null)
+            preSized = true
+            targetArr[0] = block
+            writeIdx = 1
+            lastNonSkipLen = 1
+          } else {
+            targetArr = [block]
+            lastNonSkipLen = 1
+          }
+        }
+      } else if (preSized) {
+        targetArr[writeIdx++] = block
+        if (!isSkip) {
+          lastNonSkipLen = writeIdx
+        }
+      } else {
+        targetArr.push(block)
+        if (!isSkip) {
+          lastNonSkipLen = targetArr.length
+        }
+      }
+    }
+    if (targetArr !== null) {
+      if (targetArr.length > lastNonSkipLen) {
+        targetArr.length = lastNonSkipLen
+      }
+      if (!appendToTail) {
+        if (existingRuns === undefined) {
+          runsByClient.set(client, [targetArr])
+        } else {
+          existingRuns.push(targetArr)
+        }
+      }
+    }
+  }
+  if (useSeenSet && seenClients.size > 0) {
+    seenClients.clear()
+  }
+  return clientCache
+}
+
+/**
+ * Merge and encode per-client ordered block runs directly to `encoder` without allocating an
+ * intermediate `BlockSet`, `BlockRange`, or per-client `IdRange` wrapper.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {Map<number, Array<Array<GC | Item | Skip>>>} runsByClient
+ *
+ * @private
+ * @function
+ */
+export const writeMergedRuns = (encoder, runsByClient) => {
+  /** @type {Array<{ client: number, refs: Array<GC | Item | Skip> }>} */
+  const entries = []
+  for (const [client, runs] of runsByClient) {
+    const refs = mergeBlockRangeRuns(client, runs)
+    if (refs.length > 0) {
+      entries.push({ client, refs })
+    }
+  }
+  encoding.writeVarUint(encoder.restEncoder, entries.length)
+  if (entries.length > 1) {
+    entries.sort((a, b) => b.client - a.client)
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    writeStructs(encoder, e.refs, e.client, ALL_IDS_FILTER)
+  }
+}
+
+/**
  * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
  * @param {BlockSet} blocks
  */
@@ -241,7 +565,7 @@ export const writeBlockSet = (encoder, blocks) => {
   // Write items with higher client ids first
   // This heavily improves the conflict algorithm.
   entries.sort((a, b) => b[0] - a[0]).forEach(([client, blockrange]) => {
-    writeStructs(encoder, blockrange.refs, client, [new IdRange(0, number.MAX_SAFE_INTEGER)])
+    writeStructs(encoder, blockrange.refs, client, ALL_IDS_FILTER)
   })
 }
 
