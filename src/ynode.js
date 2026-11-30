@@ -1259,6 +1259,36 @@ export class YNode extends ObservableV2 {
   }
 
   /**
+   * Internal bridge for `RelativePosition` to query/populate `ArraySearchMarker`s without
+   * creating a circular import between `RelativePosition.js` and `ynode.js`.
+   *
+   * @param {number} index
+   * @return {ArraySearchMarker | null}
+   */
+  _findMarker (index) {
+    return findMarker(this, index)
+  }
+
+  /**
+   * Seed a single unformatted `ArraySearchMarker` at an already-verified `(item, index)` pair.
+   * Caller guarantees `!this._hasFormatting` and `index` is the exact countable offset of `item`.
+   *
+   * @param {Item} item
+   * @param {number} index
+   */
+  _seedSearchMarker (item, index) {
+    const searchMarker = this._searchMarker
+    if (this._hasFormatting || searchMarker === null || item.deleted || !item.countable || item.marker) {
+      return
+    }
+    if (searchMarker === EMPTY_SEARCH_MARKERS) {
+      this._searchMarker = [new ArraySearchMarker(item, index, null)]
+    } else if (searchMarker.length < maxSearchMarker) {
+      searchMarker.push(new ArraySearchMarker(item, index, null))
+    }
+  }
+
+  /**
    * Creates YEvent and calls all type observers.
    * Must be implemented by each type.
    *

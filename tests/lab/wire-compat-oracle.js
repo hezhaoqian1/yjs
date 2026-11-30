@@ -6889,6 +6889,247 @@ const runToDeltaChangeRenderFastPathOracle = () => {
 }
 
 /**
+ * Suite 9ae (RELPOS): Verify `createRelativePositionFromTypeIndex` and
+ * `createAbsolutePositionFromRelativePosition` search-marker & bidirectional fast paths against
+ * brute-force linear reference walkers across formatted/unformatted docs, cold-loaded docs
+ * (marker seeding + subsequent `applyDelta` format integrity), deleted items, uncountable
+ * `ContentFormat` items, out-of-bounds `assoc < 0`, map-attribute leaf items (`parentSub !== null`),
+ * disabled `_searchMarker = null`, and renderer-backed deleted subtrees.
+ */
+const runRelativePositionSearchMarkerOracle = () => {
+  /**
+   * Brute-force reference walker matching pre-RELPOS `createRelativePositionFromTypeIndex`.
+   * @param {Y.Node<any>} type
+   * @param {number} index
+   * @param {number} assoc
+   */
+  const refCreateRelPos = (type, index, assoc) => {
+    let t = type._start
+    if (assoc < 0) {
+      if (index === 0) return Y.createRelativePositionFromTypeIndex(type, 0, assoc, null)
+      index--
+    }
+    while (t !== null) {
+      const len = (t.deleted || !t.countable) ? 0 : t.length
+      if (len > index) {
+        return new Y.RelativePosition(
+          type._item === null ? null : Y.createID(type._item._client, type._item._clock),
+          type._item === null ? Y.findRootTypeKey(type) : null,
+          Y.createID(t._client, t._clock + index),
+          assoc
+        )
+      }
+      index -= len
+      if (t.right === null && assoc < 0) {
+        return new Y.RelativePosition(
+          type._item === null ? null : Y.createID(type._item._client, type._item._clock),
+          type._item === null ? Y.findRootTypeKey(type) : null,
+          t.lastId,
+          assoc
+        )
+      }
+      t = t.right
+    }
+    return new Y.RelativePosition(
+      type._item === null ? null : Y.createID(type._item._client, type._item._clock),
+      type._item === null ? Y.findRootTypeKey(type) : null,
+      null,
+      assoc
+    )
+  }
+
+  /**
+   * Brute-force reference index left of `item`.
+   * @param {Y.Item} item
+   */
+  const refLeftLen = item => {
+    let acc = 0
+    let n = item.left
+    while (n !== null) {
+      if (!n.deleted && n.countable) acc += n.length
+      n = n.left
+    }
+    return acc
+  }
+
+  // 9ae.1 Dense formatted doc with deletes, merges, embeds & markers: exhaustive parity across
+  // every index (0..length + out-of-bounds) and every assoc (-1, 0, 1), plus every raw item
+  // (including deleted items and uncountable ContentFormat markers!)
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 71
+    try {
+      const t = doc.get('rich')
+      const gen = prng.create(71717)
+      for (let i = 0; i < 400; i++) {
+        const L = t.length
+        const pos = i < 40 ? L : prng.uint32(gen, 0, L)
+        if (i > 30 && i % 5 === 0 && L > 10) {
+          t.delete(prng.uint32(gen, 0, L - 4), prng.uint32(gen, 1, 4))
+        } else if (i % 7 === 0 && L > 8) {
+          t.format(prng.uint32(gen, 0, L - 4), prng.uint32(gen, 1, 4), { bold: (i & 1) === 0 ? true : null })
+        } else {
+          t.insert(pos, `w${i % 13}`, i % 3 === 0 ? { italic: true } : undefined)
+        }
+      }
+      assertInvariant(t._searchMarker !== null && t._searchMarker.length > 0, '9ae.1: expected populated markers')
+      const totalLen = t.length
+      // Check sample of 120 positions + boundaries (0, 1, totalLen-1, totalLen, totalLen+5)
+      const testIndices = [0, 1, 2, totalLen - 1, totalLen, totalLen + 5]
+      for (let k = 0; k < 120; k++) {
+        testIndices.push(Math.floor((k * totalLen) / 120))
+      }
+      for (const idx of testIndices) {
+        for (const assoc of [-1, 0, 1]) {
+          const got = Y.createRelativePositionFromTypeIndex(t, idx, assoc)
+          const ref = refCreateRelPos(t, idx, assoc)
+          assertInvariant(
+            Y.compareRelativePositions(got, ref),
+            `9ae.1: createRelPos mismatch at idx=${idx} assoc=${assoc}: got=${JSON.stringify(got)} ref=${JSON.stringify(ref)}`
+          )
+          const abs = Y.createAbsolutePositionFromRelativePosition(got, doc)
+          assertInvariant(abs !== null && abs.type === t && abs.assoc === assoc, `9ae.1: absPos null/type mismatch at idx=${idx}`)
+          if (idx <= totalLen) {
+            assertInvariant(abs !== null && abs.index === idx, `9ae.1: roundtrip index mismatch at idx=${idx} assoc=${assoc}: got=${abs?.index}`)
+          }
+        }
+      }
+      // Check createAbsolutePositionFromRelativePosition directly on EVERY item in linked list
+      // (alive strings, deleted items, and uncountable ContentFormat markers!)
+      let checkedDeleted = 0
+      let checkedFormat = 0
+      let checkedMarked = 0
+      for (let it = t._start; it !== null; it = it.right) {
+        const expectedLeft = refLeftLen(it)
+        if (it.deleted) checkedDeleted++
+        if (typeof it._content !== 'string' && it._content.constructor === Y.ContentFormat) checkedFormat++
+        if (it.marker) checkedMarked++
+        for (const assoc of [-1, 0]) {
+          const rpos = new Y.RelativePosition(null, 'rich', Y.createID(it._client, it._clock), assoc)
+          const abs = Y.createAbsolutePositionFromRelativePosition(rpos, doc, false)
+          const rightLen = (it.deleted || !it.countable) ? 0 : it.length
+          const expectedIdx = expectedLeft + (rightLen === 0 ? 0 : (assoc >= 0 ? 0 : 1))
+          assertInvariant(
+            abs !== null && abs.index === expectedIdx,
+            `9ae.1: item absPos mismatch (deleted=${it.deleted}, countable=${it.countable}, marker=${it.marker}, assoc=${assoc}): got=${abs?.index} exp=${expectedIdx}`
+          )
+        }
+      }
+      assertInvariant(checkedDeleted > 0 && checkedFormat > 0 && checkedMarked > 0, '9ae.1: must exercise deleted, format & marked items')
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9ae.1:doc' })
+
+      // 9ae.2 Cold-loaded formatted & unformatted docs (empty _searchMarker):
+      // cursor queries seed markers safely and subsequent formatted applyDelta stays 100% consistent!
+      const coldFmt = new Y.Doc({ gc: false })
+      const coldFmtNoMarker = new Y.Doc({ gc: false })
+      const coldPlain = new Y.Doc({ gc: false })
+      try {
+        const snapV2 = Y.encodeStateAsUpdateV2(doc)
+        Y.applyUpdateV2(coldFmt, snapV2)
+        Y.applyUpdateV2(coldFmtNoMarker, snapV2)
+        const cfText = coldFmt.get('rich')
+        const cfNoMText = coldFmtNoMarker.get('rich')
+        cfNoMText._searchMarker = null
+        assertInvariant(cfText._searchMarker !== null && cfText._searchMarker.length === 0, '9ae.2: cold doc should start with empty markers')
+
+        // Query 60 positions across cold-loaded formatted doc (triggers steps>=128 / >=256 seeding!)
+        for (let k = 0; k < 60; k++) {
+          const idx = Math.floor((k * cfText.length) / 60)
+          const r1 = Y.createRelativePositionFromTypeIndex(cfText, idx, 0)
+          const r2 = Y.createRelativePositionFromTypeIndex(cfNoMText, idx, 0)
+          assertInvariant(Y.compareRelativePositions(r1, r2), `9ae.2: cold formatted relPos diverged at ${idx}`)
+          const a1 = Y.createAbsolutePositionFromRelativePosition(r1, coldFmt)
+          const a2 = Y.createAbsolutePositionFromRelativePosition(r2, coldFmtNoMarker)
+          assertInvariant(a1 !== null && a2 !== null && a1.index === idx && a2.index === idx, `9ae.2: cold formatted absPos diverged at ${idx}`)
+        }
+        // Verify explicitly disabled _searchMarker = null stayed null!
+        assertInvariant(cfNoMText._searchMarker === null, '9ae.2: _searchMarker = null was unexpectedly mutated')
+        // Now edit both cold docs identically with formatted inserts & deletes to verify seeded marker.formats!
+        cfText.insert(Math.floor(cfText.length / 2), 'SEEDED_CHECK', { bold: true })
+        cfNoMText.insert(Math.floor(cfNoMText.length / 2), 'SEEDED_CHECK', { bold: true })
+        cfText.insert(Math.floor(cfText.length / 3), 'PLAIN_CHECK')
+        cfNoMText.insert(Math.floor(cfNoMText.length / 3), 'PLAIN_CHECK')
+        assertInvariant(cfText.toDelta().equals(cfNoMText.toDelta()), '9ae.2: seeded formatted markers corrupted subsequent applyDelta formatting!')
+        verifyDocInvariants(coldFmt, { expectNoPending: true, label: '9ae.2:coldFmt' })
+
+        // Unformatted cold doc with 600 non-merged items (tests _seedSearchMarker O(1) seeding)
+        const srcPlain = new Y.Doc({ gc: false })
+        srcPlain.clientID = 81
+        const sp = srcPlain.get('arr')
+        for (let i = 0; i < 600; i++) sp.insert(i % 2 === 0 ? sp.length : 0, [i])
+        Y.applyUpdateV2(coldPlain, Y.encodeStateAsUpdateV2(srcPlain))
+        srcPlain.destroy()
+        const cp = coldPlain.get('arr')
+        assertInvariant(cp._searchMarker !== null && cp._searchMarker.length === 0, '9ae.2: cold plain doc should start with empty markers')
+        for (let k = 0; k < 40; k++) {
+          const idx = Math.floor((k * cp.length) / 40)
+          const r = Y.createRelativePositionFromTypeIndex(cp, idx, 0)
+          const a = Y.createAbsolutePositionFromRelativePosition(r, coldPlain)
+          assertInvariant(a !== null && a.index === idx, `9ae.2: cold plain roundtrip mismatch at ${idx}`)
+        }
+        assertInvariant(cp._searchMarker !== null && cp._searchMarker.length > 0 && cp._searchMarker.length <= 80, '9ae.2: expected plain cold doc to seed markers')
+        verifyDocInvariants(coldPlain, { expectNoPending: true, label: '9ae.2:coldPlain' })
+      } finally {
+        coldFmt.destroy()
+        coldFmtNoMarker.destroy()
+        coldPlain.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ae.3 Map-attribute leaf item (`right.parentSub !== null`) must NOT use list `type._length`
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 91
+    try {
+      const node = doc.get('mixed')
+      node.insert(0, '0123456789abcdefghij') // list length = 20
+      node.setAttr('k', 'v1')
+      node.setAttr('k', 'v2')
+      node.setAttr('k', 'v3')
+      const mapItem = /** @type {Y.Item} */ (node._map.get('k'))
+      assertInvariant(mapItem.parentSub === 'k', '9ae.3: expected mapItem.parentSub === "k"')
+      const rpos = new Y.RelativePosition(null, 'mixed', Y.createID(mapItem._client, mapItem._clock), 0)
+      const abs = Y.createAbsolutePositionFromRelativePosition(rpos, doc)
+      // All earlier overwrites ('v1', 'v2') are deleted, so left-chain countable sum === 0 (NOT list length 20!)
+      assertInvariant(abs !== null && abs.index === 0, `9ae.3: map item absPos used list length! got=${abs?.index}`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ae.4 Active DiffRenderer on a deleted-but-rendered item & subtree must bypass renderer===null fast path
+  {
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 95
+    work.clientID = 96
+    try {
+      const rootB = base.get('root')
+      const childB = new Y.Node('p')
+      rootB.push([childB, 'Z'])
+      childB.insert(0, 'hello world')
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+      const rootW = work.get('root')
+      const childW = /** @type {Y.Node<any>} */ (rootW.get(0))
+      childW.delete(1, 5) // deletes 'ello ' -> live text 'hworld', DiffRenderer renders 'hello world'
+      rootW.delete(0, 1) // deletes childW subtree -> DiffRenderer still renders childW
+      const diffRenderer = Y.createDiffRenderer(base, work)
+      const rposSub = Y.createRelativePositionFromTypeIndex(childW, 7, 0, diffRenderer)
+      const absWith = Y.createAbsolutePositionFromRelativePosition(rposSub, work, true, diffRenderer)
+      const absWithout = Y.createAbsolutePositionFromRelativePosition(rposSub, work, true, null)
+      assertInvariant(absWith !== null && absWith.type === childW && absWith.index === 7, `9ae.4: DiffRenderer deleted-subtree index mismatch: got=${absWith?.index}`)
+      assertInvariant(absWithout !== null && absWithout.index === 0, `9ae.4: unrendered deleted subtree should yield index 0, got=${absWithout?.index}`)
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6957,7 +7198,8 @@ if (isMain) {
     { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() },
     { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() },
     { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() },
-    { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() }
+    { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() },
+    { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

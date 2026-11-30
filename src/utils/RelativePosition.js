@@ -142,6 +142,23 @@ export const createRelativePosition = (type, item, assoc) => {
 }
 
 /**
+ * Look up an existing `ArraySearchMarker`'s exact countable index for an `Item` whose
+ * `item.marker === true` flag is set. Returns `-1` if no marker matches.
+ *
+ * @param {Array<import('../ynode.js').ArraySearchMarker>} searchMarker
+ * @param {Item} item
+ * @return {number}
+ */
+const findMarkerIndexForItem = (searchMarker, item) => {
+  for (let i = 0; i < searchMarker.length; i++) {
+    if (searchMarker[i].p === item) {
+      return searchMarker[i].index
+    }
+  }
+  return -1
+}
+
+/**
  * Create a relativePosition based on a absolute position.
  *
  * @param {YNode} type The base type (e.g. YText or YArray).
@@ -160,6 +177,73 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
       return createRelativePosition(type, null, assoc)
     }
     index--
+  }
+  if (renderer === null && !type._updatingMarkers && index >= 0) {
+    if (index >= type._length) {
+      if (assoc >= 0 || t === null) {
+        return createRelativePosition(type, null, assoc)
+      }
+      // Out-of-bounds left-associated position: return last item's `lastId` (start from rightmost marker)
+      const searchMarker = type._searchMarker
+      if (searchMarker !== null && searchMarker.length > 0) {
+        let rightmost = searchMarker[0]
+        for (let i = 1; i < searchMarker.length; i++) {
+          if (searchMarker[i].index > rightmost.index) {
+            rightmost = searchMarker[i]
+          }
+        }
+        t = rightmost.p
+      }
+      while (t.right !== null) {
+        t = t.right
+      }
+      return createRelativePosition(type, t.lastId, assoc)
+    }
+    const searchMarker = type._searchMarker
+    let pindex = 0
+    if (searchMarker !== null && searchMarker.length > 0 && t !== null) {
+      let bestDist = index
+      let best = null
+      for (let i = 0; i < searchMarker.length; i++) {
+        const m = searchMarker[i]
+        const dist = index >= m.index ? index - m.index : m.index - index
+        if (dist < bestDist) {
+          bestDist = dist
+          best = m
+        }
+      }
+      if (best !== null) {
+        t = best.p
+        pindex = best.index
+      }
+    }
+    let steps = 0
+    if (t !== null && pindex > index) {
+      while (t.left !== null && pindex > index) {
+        t = t.left
+        steps++
+        if (!t.deleted && t.countable) {
+          pindex -= t.length
+        }
+      }
+    }
+    while (t !== null) {
+      const len = (t.deleted || !t.countable) ? 0 : t.length
+      if (pindex + len > index) {
+        if (steps >= 128 && searchMarker !== null && searchMarker.length < 80) {
+          if (!type._hasFormatting) {
+            type._seedSearchMarker(t, pindex)
+          } else if (pindex > 0) {
+            type._findMarker(pindex)
+          }
+        }
+        return createRelativePosition(type, createID(t._client, t._clock + (index - pindex)), assoc)
+      }
+      pindex += len
+      t = t.right
+      steps++
+    }
+    return createRelativePosition(type, null, assoc)
   }
   while (t !== null) {
     const len = rendererContentLength(renderer, t)
@@ -302,11 +386,70 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
     // an index into a deleted type is meaningless - unless a renderer still renders the type
     // (e.g. a deleted-but-rendered suggestion-mode subtree)
     if (type._item === null || !type._item.deleted || rendererContentLength(renderer, type._item) > 0) {
-      index = rendererContentLength(renderer, right) === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1)) // adjust position based on left association if necessary
-      let n = right.left
-      while (n !== null) {
-        index += rendererContentLength(renderer, n)
-        n = n.left
+      if (renderer === null && right.parentSub === null && !type._updatingMarkers) {
+        const rightLen = (right.deleted || !right.countable) ? 0 : right.length
+        const baseOffset = rightLen === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1))
+        const searchMarker = type._searchMarker
+        const hasMarkers = searchMarker !== null && searchMarker.length > 0
+        let leftLen = -1
+        if (hasMarkers && right.marker) {
+          leftLen = findMarkerIndexForItem(searchMarker, right)
+        }
+        if (leftLen === -1) {
+          let leftPtr = right.left
+          let rightPtr = right.right
+          let leftAcc = 0
+          let rightAcc = rightLen
+          let steps = 0
+          while (true) {
+            if (leftPtr === null) {
+              leftLen = leftAcc
+              break
+            }
+            if (!leftPtr.deleted && leftPtr.countable) {
+              leftAcc += leftPtr.length
+            }
+            if (hasMarkers && leftPtr.marker) {
+              const mIdx = findMarkerIndexForItem(searchMarker, leftPtr)
+              if (mIdx !== -1) {
+                leftLen = mIdx + leftAcc
+                break
+              }
+            }
+            leftPtr = leftPtr.left
+            if (rightPtr === null) {
+              leftLen = type._length - rightAcc
+              break
+            }
+            if (hasMarkers && rightPtr.marker) {
+              const mIdx = findMarkerIndexForItem(searchMarker, rightPtr)
+              if (mIdx !== -1) {
+                leftLen = mIdx - rightAcc
+                break
+              }
+            }
+            if (!rightPtr.deleted && rightPtr.countable) {
+              rightAcc += rightPtr.length
+            }
+            rightPtr = rightPtr.right
+            steps++
+          }
+          if (searchMarker !== null && searchMarker.length < 80) {
+            if (!type._hasFormatting && steps >= 128) {
+              type._seedSearchMarker(right, leftLen)
+            } else if (type._hasFormatting && steps >= 256 && leftLen > 0 && leftLen < type._length) {
+              type._findMarker(leftLen)
+            }
+          }
+        }
+        index = baseOffset + leftLen
+      } else {
+        index = rendererContentLength(renderer, right) === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1)) // adjust position based on left association if necessary
+        let n = right.left
+        while (n !== null) {
+          index += rendererContentLength(renderer, n)
+          n = n.left
+        }
       }
     }
   } else {
