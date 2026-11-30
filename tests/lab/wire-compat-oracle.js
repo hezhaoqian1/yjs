@@ -7471,6 +7471,182 @@ const runFastReadToStringToArrayOracle = () => {
 }
 
 /**
+ * Suite 9ah (FAST-TX): Verify guarded `doc.emit` lifecycle checks, zero-YEvent unobserved
+ * transaction cleanup (including remote marker clearing & `cleanupYTextAfterTransaction`),
+ * dynamic listener registration across lifecycle hooks, multi-type `changedParentTypes`
+ * completeness when only one type is observed, `afterAllTransactions` snapshot preservation,
+ * and observer exception isolation.
+ */
+const runFastTxGuardedEmitAndCleanupOracle = () => {
+  // 9ah.1 Unobserved remote update on formatted doc with search markers:
+  // must clear markers (and reset Item.marker bits!) AND trigger cleanupYTextAfterTransaction
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 701
+    d2.clientID = 702
+    try {
+      const t1 = d1.get('t')
+      for (let i = 0; i < 60; i++) {
+        t1.insert(t1.length, `w${i}_`, i % 2 === 0 ? { bold: true } : undefined)
+      }
+      // Populate markers on t1
+      t1.insert(30, 'mid')
+      assertInvariant(t1._searchMarker !== null && t1._searchMarker.length > 0, '9ah.1: expected populated markers')
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      // Remote formatted edit from d2 onto completely unobserved d1
+      d2.get('t').insert(10, 'REM', { bold: true })
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2, Y.encodeStateVector(d1)))
+      assertInvariant(t1._searchMarker !== null && t1._searchMarker.length === 0, '9ah.1: remote update failed to clear search markers')
+      for (let it = t1._start; it !== null; it = it.right) {
+        assertInvariant(it.marker === false, '9ah.1: stale Item.marker=true after unobserved remote clear')
+      }
+      assertInvariant(d1._transactionCleanups.length === 0, '9ah.1: _transactionCleanups not cleared')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9ah.1:d1' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9ah.2 Full lifecycle hook chain with dynamic registration & afterAllTransactions snapshot integrity
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 703
+    try {
+      /** @type {Array<string>} */
+      const order = []
+      let afterAllCount = 0
+      const t = doc.get('t')
+      doc.once('beforeAllTransactions', () => {
+        order.push('beforeAllTransactions')
+        doc.once('beforeTransaction', () => {
+          order.push('beforeTransaction')
+          doc.once('beforeObserverCalls', () => {
+            order.push('beforeObserverCalls')
+            const onObs = () => {
+              order.push('observe')
+              t.unobserve(onObs)
+            }
+            t.observe(onObs)
+            doc.once('afterTransaction', tr => {
+              order.push('afterTransaction')
+              assertInvariant(tr.changedParentTypes.has(t), '9ah.2: afterTransaction missing changedParentTypes')
+            })
+            doc.once('afterTransactionCleanup', () => {
+              order.push('afterTransactionCleanup')
+              doc.once('update', () => { order.push('update') })
+              doc.once('updateV2', () => { order.push('updateV2') })
+              doc.once('afterAllTransactions', (_d, trs) => {
+                order.push('afterAllTransactions')
+                afterAllCount = trs.length
+                // Starting a nested tx inside afterAllTransactions must NOT mutate `trs`
+                t.insert(t.length, '!')
+                assertInvariant(trs.length === afterAllCount, '9ah.2: afterAllTransactions trs array mutated by nested tx')
+              })
+            })
+          })
+        })
+      })
+      t.insert(0, 'hi')
+      assertInvariant(
+        order.join(',') === 'beforeAllTransactions,beforeTransaction,beforeObserverCalls,observe,afterTransaction,afterTransactionCleanup,update,updateV2,afterAllTransactions',
+        `9ah.2: lifecycle order mismatch: ${order.join(',')}`
+      )
+      assertInvariant(afterAllCount === 1 && t.toString() === 'hi!', '9ah.2: final state mismatch')
+      assertInvariant(doc._transactionCleanups.length === 0, '9ah.2: _transactionCleanups leaked')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ah.3 Multi-type transaction where typeA is unobserved and typeB is observed:
+  // typeB's observer MUST still see typeA in transaction.changedParentTypes
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 704
+    try {
+      const typeA = doc.get('a')
+      const typeB = doc.get('b')
+      let sawTypeAInChangedParentTypes = false
+      typeB.observe((_ev, tr) => {
+        sawTypeAInChangedParentTypes = tr.changedParentTypes.has(typeA) && tr.changedParentTypes.has(typeB)
+      })
+      doc.transact(() => {
+        typeA.insert(0, 'A')
+        typeB.insert(0, 'B')
+      })
+      assertInvariant(sawTypeAInChangedParentTypes, '9ah.3: typeB observer missed unobserved typeA in changedParentTypes')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ah.4 Ancestor observeDeep / live YNode.delta cache / 'delta' listener on unobserved child
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 705
+    try {
+      const root = doc.get('root')
+      const child = new Y.Node('p')
+      root.push([child])
+      // Only attach live `.delta` cache and `'delta'` listener on ancestor `root` (child itself unobserved!)
+      const cache = root.delta
+      let deltaEvents = 0
+      root.on('delta', () => { deltaEvents++ })
+      child.insert(0, 'hello')
+      assertInvariant(deltaEvents === 1 && cache.equals(root.toDeltaDeep()), '9ah.4: ancestor delta/cache missed unobserved child edit')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ah.5 Observer exception isolation: throwing in typeA observer must STILL run typeB observer,
+  // afterTransaction, afterTransactionCleanup, update, and afterAllTransactions, then rethrow
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 706
+    try {
+      const a = doc.get('a')
+      const b = doc.get('b')
+      /** @type {Array<string>} */
+      const ran = []
+      a.observe(() => {
+        ran.push('a')
+        throw new Error('err-a')
+      })
+      b.observe(() => {
+        ran.push('b')
+        throw new Error('err-b')
+      })
+      doc.on('afterTransaction', () => { ran.push('afterTx') })
+      doc.on('afterTransactionCleanup', () => { ran.push('afterCleanup') })
+      doc.on('update', () => { ran.push('update') })
+      doc.on('afterAllTransactions', () => { ran.push('afterAll') })
+
+      /** @type {unknown} */
+      let caught = null
+      try {
+        doc.transact(() => {
+          a.insert(0, '1')
+          b.insert(0, '2')
+        })
+      } catch (err) {
+        caught = err
+      }
+      assertInvariant(
+        ran.join(',') === 'a,b,afterTx,afterCleanup,update,afterAll',
+        `9ah.5: error isolation sequence mismatch: ${ran.join(',')}`
+      )
+      assertInvariant(caught instanceof Error && caught.message === 'err-b', `9ah.5: unexpected thrown error: ${String(caught)}`)
+      assertInvariant(doc._transactionCleanups.length === 0, '9ah.5: _transactionCleanups leaked after throw')
+    } finally {
+      doc.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -7542,7 +7718,8 @@ if (isMain) {
     { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() },
     { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() },
     { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() },
-    { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() }
+    { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() },
+    { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
