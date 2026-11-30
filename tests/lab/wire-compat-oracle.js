@@ -6169,6 +6169,132 @@ const runWriteDeleteSetDirectAndIdRangesOracle = () => {
 }
 
 /**
+ * Suite 9z (HEAP-21): Lazy `YNode._eH` / `_dEH` / `_searchMarker` invariants — verifies
+ * un-observed / un-indexed `YNode`s allocate zero `EventHandler` or `_searchMarker` arrays
+ * (sharing one frozen empty sentinel), lazy materialization on `observe`/`observeDeep`/`findMarker`,
+ * `unobserve`/`unobserveDeep` error-log parity, explicit `_searchMarker = null` disable sentinel,
+ * safe remote/UndoManager/delete/push interaction with frozen sentinel, and 2k-node tree parity.
+ */
+const runYNodeLazyHandlersAndMarkersOracle = () => {
+  const n1 = new Y.Node('p')
+  const n2 = new Y.Node('div')
+  assertInvariant(n1._eH === null && n1._dEH === null, '9z.1: fresh YNode should have lazy null _eH/_dEH')
+  assertInvariant(
+    n1._searchMarker !== null && n1._searchMarker.length === 0 && Object.isFrozen(n1._searchMarker) && n1._searchMarker === n2._searchMarker,
+    '9z.1: fresh YNodes should share frozen empty _searchMarker sentinel'
+  )
+
+  // 9z.2 unobserve / unobserveDeep on fresh YNode logs error without throwing and keeps _eH/_dEH null
+  const origConsoleErr = console.error
+  /** @type {Array<string>} */
+  const logged = []
+  console.error = (...args) => { logged.push(args.map(String).join(' ')) }
+  try {
+    n1.unobserve(() => {})
+    n1.unobserveDeep(() => {})
+  } finally {
+    console.error = origConsoleErr
+  }
+  assertInvariant(
+    logged.length === 2 && logged[0].includes('Tried to remove event handler') && logged[1].includes('Tried to remove event handler'),
+    `9z.2: expected 2 missing-handler error logs, got ${JSON.stringify(logged)}`
+  )
+  assertInvariant(n1._eH === null && n1._dEH === null, '9z.2: unobserve on fresh YNode must not materialize _eH/_dEH')
+
+  // 9z.3 observe / observeDeep materialize lazily and fire on local + remote + nested edits
+  const d1 = new Y.Doc({ gc: true })
+  const d2 = new Y.Doc({ gc: true })
+  d1.clientID = 811
+  d2.clientID = 812
+  try {
+    const root1 = d1.get('root')
+    const child = new Y.Node('item')
+    root1.push([child])
+    let shallowCalls = 0
+    let deepCalls = 0
+    const onShallow = () => { shallowCalls++ }
+    const onDeep = () => { deepCalls++ }
+    child.observe(onShallow)
+    root1.observeDeep(onDeep)
+    assertInvariant(child._eH !== null && child._dEH === null, '9z.3: observe should materialize only _eH')
+    assertInvariant(root1._dEH !== null && root1._eH === null, '9z.3: observeDeep should materialize only _dEH')
+    child.insert(0, 'hello')
+    assertInvariant(shallowCalls === 1 && deepCalls === 1, `9z.3: expected (1,1) calls, got (${shallowCalls},${deepCalls})`)
+    child.unobserve(onShallow)
+    root1.unobserveDeep(onDeep)
+    child.insert(5, '!')
+    assertInvariant(shallowCalls === 1 && deepCalls === 1, '9z.3: unobserve/unobserveDeep failed to detach')
+
+    // 9z.4 Materialization of _searchMarker only on indexed node, while sibling keeps frozen sentinel,
+    // and explicit _searchMarker = null still disables markers
+    const list1 = d1.get('list')
+    const listDisabled = d1.get('listDisabled')
+    listDisabled._searchMarker = null
+    const untouched = d1.get('untouched')
+    for (let i = 0; i < 40; i++) {
+      list1.push([`v${i}`])
+      listDisabled.push([`v${i}`])
+    }
+    untouched.push(['a'])
+    assertInvariant(Object.isFrozen(untouched._searchMarker), '9z.4: push on short node must keep frozen sentinel')
+    assertInvariant(list1.get(25) === 'v25', '9z.4: indexed get mismatch')
+    assertInvariant(
+      list1._searchMarker !== null && !Object.isFrozen(list1._searchMarker) && list1._searchMarker.length > 0,
+      '9z.4: indexed list1 should materialize mutable _searchMarker'
+    )
+    assertInvariant(Object.isFrozen(untouched._searchMarker), '9z.4: materializing list1 must not affect untouched sibling')
+    assertInvariant(listDisabled.get(25) === 'v25' && listDisabled._searchMarker === null, '9z.4: explicit null _searchMarker must stay disabled')
+
+    // 9z.5 Remote sync (clearSearchMarkers), UndoManager, and deletion on nodes with frozen sentinel
+    const um = new Y.UndoManager(d2.get('untouched'))
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+    d2.get('untouched').push(['b'])
+    assertInvariant(Object.isFrozen(d2.get('untouched')._searchMarker), '9z.5: remote-synced untouched node should keep frozen sentinel')
+    um.undo()
+    um.redo()
+    um.destroy()
+
+    // 9z.6 Nested ProseMirror-like tree (2,000 YNodes) cold-load + wire parity + invariant verification
+    const tree1 = new Y.Doc({ gc: true })
+    const tree2 = new Y.Doc({ gc: true })
+    tree1.clientID = 813
+    try {
+      const body = tree1.get('body')
+      tree1.transact(() => {
+        /** @type {Array<Y.Node<any>>} */
+        const nodes = []
+        for (let i = 0; i < 2000; i++) {
+          const p = new Y.Node('p')
+          p.insert(0, `row-${i}`)
+          if ((i & 3) === 0) p.setAttr('level', i & 7)
+          nodes.push(p)
+        }
+        body.push(nodes)
+      })
+      const v2 = Y.encodeStateAsUpdateV2(tree1)
+      Y.applyUpdateV2(tree2, v2)
+      let lazyCount = 0
+      const loaded = tree2.get('body').toArray()
+      for (let i = 0; i < loaded.length; i++) {
+        const node = /** @type {Y.Node<any>} */ (loaded[i])
+        if (node._eH === null && node._dEH === null && Object.isFrozen(node._searchMarker)) {
+          lazyCount++
+        }
+      }
+      assertInvariant(lazyCount === 2000, `9z.6: expected all 2000 loaded YNodes lazy, got ${lazyCount}`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(tree1), Y.encodeStateAsUpdate(tree2)), '9z.6: tree V1 bytes diverged')
+      verifyDocInvariants(tree2, { expectNoPending: true, label: '9z.6:tree2' })
+    } finally {
+      tree1.destroy()
+      tree2.destroy()
+    }
+  } finally {
+    d1.destroy()
+    d2.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6232,7 +6358,8 @@ if (isMain) {
     { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() },
     { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() },
     { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() },
-    { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() }
+    { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() },
+    { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

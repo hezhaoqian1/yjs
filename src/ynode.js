@@ -619,6 +619,15 @@ export const deleteText = (transaction, currPos, length) => {
   return currPos
 }
 
+/**
+ * Shared frozen empty sentinel for `YNode._searchMarker` so un-indexed `YNode`s avoid
+ * allocating an empty `Array` per node while preserving `node._searchMarker = null` as the
+ * explicit marker-disable sentinel and `node._searchMarker.length === 0` for read guards.
+ *
+ * @type {Array<ArraySearchMarker>}
+ */
+const EMPTY_SEARCH_MARKERS = /** @type {any} */ (Object.freeze([]))
+
 export class ArraySearchMarker {
   /**
    * @param {Item} p
@@ -826,7 +835,12 @@ export const findMarker = (yarray, index) => {
     overwriteMarker(marker, p, pindex, storeFormats)
     return marker
   } else {
-    // create new marker
+    // create new marker (materialize mutable array lazily from shared empty sentinel)
+    if (searchMarker === EMPTY_SEARCH_MARKERS) {
+      const pm = new ArraySearchMarker(p, pindex, storeFormats)
+      yarray._searchMarker = [pm]
+      return pm
+    }
     return markPosition(searchMarker, p, pindex, storeFormats)
   }
 }
@@ -901,6 +915,7 @@ export const updateMarkerChanges = (searchMarker, index, len) => {
  * @param {Array<ArraySearchMarker>} searchMarker
  */
 export const clearSearchMarkers = searchMarker => {
+  if (searchMarker.length === 0) return
   for (let i = 0; i < searchMarker.length; i++) {
     searchMarker[i].p.marker = false
   }
@@ -949,7 +964,11 @@ export const callTypeObservers = (type, transaction, event) => {
   // a deleted type's own observers stay silent (deleted content is invisible) — unless a
   // renderer is attached to it, which may still render the type (mirrors the fire-time rule for
   // `changedParentTypes` targets in `cleanupTransactions`).
-  if (changedType._item === null || !changedType._item.deleted || changedType._renderer !== null) {
+  if (
+    changedType._eH !== null &&
+    changedType._eH.l.length > 0 &&
+    (changedType._item === null || !changedType._item.deleted || changedType._renderer !== null)
+  ) {
     callEventHandlerListeners(/** @type {any} */ (changedType._eH), event, transaction)
   }
 }
@@ -997,15 +1016,15 @@ export class YNode extends ObservableV2 {
     this.doc = null
     this._length = 0
     /**
-     * Event handlers
-     * @type {EventHandler<YEvent<DeltaToYNode<DConf>>,Transaction>}
+     * Event handlers (lazily allocated on first `observe()`)
+     * @type {EventHandler<YEvent<DeltaToYNode<DConf>>,Transaction> | null}
      */
-    this._eH = createEventHandler()
+    this._eH = null
     /**
-     * Deep event handlers
-     * @type {EventHandler<YEvent<DConf>,Transaction>}
+     * Deep event handlers (lazily allocated on first `observeDeep()`)
+     * @type {EventHandler<YEvent<DConf>,Transaction> | null}
      */
-    this._dEH = createEventHandler()
+    this._dEH = null
     /**
      * Maintained deep-delta cache backing {@link YNode#delta}. `null` until `delta` is first
      * accessed; thereafter kept current on every event of this type (incrementally, by applying the
@@ -1025,7 +1044,7 @@ export class YNode extends ObservableV2 {
     /**
      * @type {Array<ArraySearchMarker>|null}
      */
-    this._searchMarker = []
+    this._searchMarker = EMPTY_SEARCH_MARKERS
     /**
      * True while `applyDelta` is actively maintaining `_searchMarker` in-place (suppresses full
      * marker invalidation in `Item.integrate`/`Item.delete` for local list edits).
@@ -1268,6 +1287,9 @@ export class YNode extends ObservableV2 {
    * @return {F}
    */
   observe (f) {
+    if (this._eH === null) {
+      this._eH = createEventHandler()
+    }
     addEventHandlerListener(this._eH, f)
     return f
   }
@@ -1280,6 +1302,9 @@ export class YNode extends ObservableV2 {
    * @return {F}
    */
   observeDeep (f) {
+    if (this._dEH === null) {
+      this._dEH = createEventHandler()
+    }
     addEventHandlerListener(this._dEH, f)
     return f
   }
@@ -1290,7 +1315,11 @@ export class YNode extends ObservableV2 {
    * @param {(type:YEvent<DeltaToYNode<DConf>>,tr:Transaction)=>void} f Observer function
    */
   unobserve (f) {
-    removeEventHandlerListener(this._eH, f)
+    if (this._eH === null) {
+      console.error('[yjs] Tried to remove event handler that doesn\'t exist.')
+    } else {
+      removeEventHandlerListener(this._eH, f)
+    }
   }
 
   /**
@@ -1299,7 +1328,11 @@ export class YNode extends ObservableV2 {
    * @param {function(YEvent<DConf>,Transaction):void} f Observer function
    */
   unobserveDeep (f) {
-    removeEventHandlerListener(this._dEH, f)
+    if (this._dEH === null) {
+      console.error('[yjs] Tried to remove event handler that doesn\'t exist.')
+    } else {
+      removeEventHandlerListener(this._dEH, f)
+    }
   }
 
   /**
@@ -2781,8 +2814,18 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
  */
 export const typeListPushGenerics = (transaction, parent, content) => {
   // Use the marker with the highest index and iterate to the right.
-  const marker = (parent._searchMarker || []).reduce((maxMarker, currMarker) => currMarker.index > maxMarker.index ? currMarker : maxMarker, { index: 0, p: parent._start })
-  let n = marker.p
+  const markers = parent._searchMarker
+  let n = parent._start
+  if (markers !== null && markers.length > 0) {
+    let maxIdx = 0
+    for (let i = 0; i < markers.length; i++) {
+      const m = markers[i]
+      if (m.index > maxIdx) {
+        maxIdx = m.index
+        n = m.p
+      }
+    }
+  }
   if (n) {
     while (n.right) {
       n = n.right
