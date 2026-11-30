@@ -4996,6 +4996,85 @@ export const runRendererZeroContentWrapperOracle = () => {
 }
 
 /**
+ * Suite 9s (`UPDATES-06`): Zero-copy chunk-splicing `LazyStructWriter` (mixed small/large/empty
+ * client fragments) and two-pointer `intersectUpdateWithContentIds(V2)` parity & bijection.
+ */
+export const runLazyStructWriterAndIntersectOracle = () => {
+  // 9s.1 Mixed small (<256B), large (>4KB multi-chunk), and small clients across V1<->V2 & diffUpdate
+  const d1 = new Y.Doc()
+  d1.clientID = 1
+  d1.get('t').insert(0, 'small-1')
+  const d2 = new Y.Doc()
+  d2.clientID = 2
+  for (let i = 0; i < 60; i++) {
+    d2.get('t').insert(i * 100, `chunk_${i}_` + 'x'.repeat(92))
+  }
+  const d3 = new Y.Doc()
+  d3.clientID = 3
+  d3.get('t').insert(0, 'small-3')
+  const mergedV1 = Y.mergeUpdates([Y.encodeStateAsUpdate(d1), Y.encodeStateAsUpdate(d2), Y.encodeStateAsUpdate(d3)])
+  const mergedV2 = Y.mergeUpdatesV2([Y.encodeStateAsUpdateV2(d1), Y.encodeStateAsUpdateV2(d2), Y.encodeStateAsUpdateV2(d3)])
+  const convV2 = Y.convertUpdateFormatV1ToV2(mergedV1)
+  const convV1 = Y.convertUpdateFormatV2ToV1(mergedV2)
+  assertInvariant(equalBytes(convV2, mergedV2), '9s.1: V1->V2 chunk-splice diverged from canonical V2')
+  assertInvariant(equalBytes(convV1, mergedV1), '9s.1: V2->V1 chunk-splice diverged from canonical V1')
+
+  // Partial diffUpdate V1/V2 across small + large + small clients
+  const sv = new Map([[1, 2], [2, 1500], [3, 1]])
+  const svEnc = Y.encodeStateVectorFromUpdate(Y.encodeStateAsUpdate(d1))
+  const diffV1 = Y.diffUpdate(mergedV1, svEnc)
+  const diffV2 = Y.diffUpdateV2(mergedV2, svEnc)
+  assertInvariant(
+    equalBytes(Y.convertUpdateFormatV1ToV2(diffV1), diffV2),
+    '9s.1(diff): V1/V2 diffUpdate bijection diverged'
+  )
+  const svMapEnc = encoding.createEncoder()
+  encoding.writeVarUint(svMapEnc, sv.size)
+  sv.forEach((c, id) => { encoding.writeVarUint(svMapEnc, id); encoding.writeVarUint(svMapEnc, c) })
+  const svBytes = encoding.toUint8Array(svMapEnc)
+  assertInvariant(
+    equalBytes(Y.convertUpdateFormatV1ToV2(Y.diffUpdate(mergedV1, svBytes)), Y.diffUpdateV2(mergedV2, svBytes)),
+    '9s.1(diff-partial): partial multi-client diffUpdate bijection diverged'
+  )
+
+  // 9s.2 Two-pointer intersectUpdateWithContentIds(V2): excluded client, multi-slice single struct, cross-struct range, skips
+  const cids = Y.createContentIds()
+  // Client 1 completely omitted; Client 3 has empty range via add+delete; Client 2 has disjoint + cross-struct ranges
+  cids.inserts.add(2, 10, 20)
+  cids.inserts.add(2, 50, 15) // 2nd disjoint range inside same 100-char struct (emits middle Skip)
+  cids.inserts.add(2, 180, 250) // spans across structs 1, 2, 3, 4
+  cids.inserts.add(3, 0, 2)
+  cids.inserts.delete(3, 0, 2)
+  const iv1 = Y.intersectUpdateWithContentIds(mergedV1, cids)
+  const iv2 = Y.intersectUpdateWithContentIdsV2(mergedV2, cids)
+  assertInvariant(equalBytes(Y.convertUpdateFormatV1ToV2(iv1), iv2), '9s.2: intersectUpdate V1/V2 bijection diverged')
+  const dec = Y.decodeUpdate(iv1)
+  const items = dec.structs.filter(s => s instanceof Y.Item)
+  const skips = dec.structs.filter(s => s instanceof Y.Skip)
+  assertInvariant(
+    items.every(s => s._client === 2) &&
+    items[0]._clock === 10 && items[0].length === 20 &&
+    skips.length >= 2 &&
+    skips[0]._clock === 30 && skips[0].length === 20 &&
+    items[1]._clock === 50 && items[1].length === 15,
+    `9s.2: unexpected intersect struct layout (items=${items.length}, skips=${skips.length})`
+  )
+
+  // Empty intersection -> valid empty update
+  const emptyCids = Y.createContentIds()
+  const e1 = Y.intersectUpdateWithContentIds(mergedV1, emptyCids)
+  const e2 = Y.intersectUpdateWithContentIdsV2(mergedV2, emptyCids)
+  assertInvariant(
+    Y.decodeUpdate(e1).structs.length === 0 && Y.decodeUpdateV2(e2).structs.length === 0,
+    '9s.2(empty): expected 0 structs for empty ContentIds'
+  )
+
+  d1.destroy()
+  d2.destroy()
+  d3.destroy()
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5052,7 +5131,8 @@ if (isMain) {
     { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() },
     { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() },
     { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() },
-    { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() }
+    { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() },
+    { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

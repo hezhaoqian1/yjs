@@ -417,10 +417,10 @@ export class LazyStructWriter {
      *
      * This kind of meta-information (#clients, #structs-per-client-written) is written to the restEncoder.
      *
-     * We fragment the restEncoder and store a slice of it per-client until we know how many clients there are.
-     * When we flush (toUint8Array) we write the restEncoder using the fragments and the meta-information.
+     * We fragment the restEncoder and store each per-client `encoding.Encoder` until we know how many clients there are.
+     * When we flush (`finishLazyStructWriting`) we splice the chunk buffers directly into the target restEncoder without flattening.
      *
-     * @type {Array<{ written: number, restEncoder: Uint8Array }>}
+     * @type {Array<{ written: number, restEncoder: encoding.Encoder }>}
      */
     this.clientStructs = []
   }
@@ -1096,7 +1096,7 @@ export const sliceStruct = (left, diff) => {
  */
 const flushLazyStructWriter = lazyWriter => {
   if (lazyWriter.written > 0) {
-    lazyWriter.clientStructs.push({ written: lazyWriter.written, restEncoder: encoding.toUint8Array(lazyWriter.encoder.restEncoder) })
+    lazyWriter.clientStructs.push({ written: lazyWriter.written, restEncoder: lazyWriter.encoder.restEncoder })
     lazyWriter.encoder.restEncoder = encoding.createEncoder()
     lazyWriter.written = 0
   }
@@ -1151,8 +1151,28 @@ export const finishLazyStructWriting = (lazyWriter) => {
      */
     // write # encoded structs
     encoding.writeVarUint(restEncoder, partStructs.written)
-    // write the rest of the fragment
-    encoding.writeUint8Array(restEncoder, partStructs.restEncoder)
+    // splice fragment chunks directly without intermediate flatten copy on large clients
+    const frag = partStructs.restEncoder
+    const fragBufs = frag.bufs
+    if (fragBufs.length === 0 && frag.cpos <= 256) {
+      if (frag.cpos > 0) {
+        encoding.verifyLen(restEncoder, frag.cpos)
+        restEncoder.cbuf.set(frag.cbuf.subarray(0, frag.cpos), restEncoder.cpos)
+        restEncoder.cpos += frag.cpos
+      }
+    } else {
+      if (restEncoder.cpos > 0) {
+        restEncoder.bufs.push(new Uint8Array(restEncoder.cbuf.buffer, restEncoder.cbuf.byteOffset, restEncoder.cpos))
+        restEncoder.cbuf = new Uint8Array(100)
+        restEncoder.cpos = 0
+      }
+      for (let bi = 0; bi < fragBufs.length; bi++) {
+        restEncoder.bufs.push(fragBufs[bi])
+      }
+      if (frag.cpos > 0) {
+        restEncoder.bufs.push(new Uint8Array(frag.cbuf.buffer, frag.cbuf.byteOffset, frag.cpos))
+      }
+    }
   }
 }
 
@@ -1330,22 +1350,53 @@ export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = U
 
   while (reader.curr) {
     const currClientId = reader.curr._client
+    const clientRanges = inserts.clients.get(currClientId)
+    if (clientRanges === undefined) {
+      while (reader.curr != null && reader.curr._client === currClientId) {
+        reader.next()
+      }
+      continue
+    }
+    const ranges = clientRanges.getIds()
+    const rLen = ranges.length
+    if (rLen === 0) {
+      while (reader.curr != null && reader.curr._client === currClientId) {
+        reader.next()
+      }
+      continue
+    }
+    let ri = 0
     let nextClock = reader.curr._clock
     let firstWrite = false
     while (reader.curr != null && reader.curr._client === currClientId) {
       const curr = reader.curr
-      for (const slice of inserts.slice(currClientId, curr._clock, curr.length)) {
-        if (slice.exists) {
-          const skipLen = slice.clock - nextClock
-          if (skipLen > 0 && firstWrite) {
-            // write missing skip
-            writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(currClientId, nextClock, skipLen), 0, 0)
-          }
-          // write sliced content
-          writeStructToLazyStructWriter(lazyStructWriter, curr, slice.clock - curr._clock, (curr._clock + curr.length) - (slice.clock + slice.len))
-          nextClock = slice.clock + slice.len
-          firstWrite = true
+      const cStart = curr._clock
+      const cEnd = cStart + curr.length
+      while (ri < rLen && ranges[ri].clock + ranges[ri].len <= cStart) {
+        ri++
+      }
+      while (ri < rLen) {
+        const r = ranges[ri]
+        const rStart = r.clock
+        if (rStart >= cEnd) {
+          break
         }
+        const rEnd = rStart + r.len
+        const ovStart = rStart > cStart ? rStart : cStart
+        const ovEnd = rEnd < cEnd ? rEnd : cEnd
+        const skipLen = ovStart - nextClock
+        if (skipLen > 0 && firstWrite) {
+          // write missing skip
+          writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(currClientId, nextClock, skipLen), 0, 0)
+        }
+        // write sliced content
+        writeStructToLazyStructWriter(lazyStructWriter, curr, ovStart - cStart, cEnd - ovEnd)
+        nextClock = ovEnd
+        firstWrite = true
+        if (rEnd > cEnd) {
+          break
+        }
+        ri++
       }
       reader.next()
     }
