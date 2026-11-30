@@ -3,8 +3,27 @@ import * as error from 'lib0/error'
 import * as fun from 'lib0/function'
 import * as map from 'lib0/map'
 import * as set from 'lib0/set'
+import * as env from 'lib0/environment'
 
 import { createID } from './ID.js'
+
+const isDevMode = env.getVariable('node_env') === 'development'
+
+/**
+ * Shared read-only 1-element `Set([null])` passed internally to `YNode._callObserver` / `YEvent`
+ * for single-type child-list transactions so `Transaction.changed` does not allocate a throwaway
+ * `Map` + `Set` on every keystroke. Never exposed through `Transaction#changed` (which always
+ * materializes fresh mutable sets). In `development` mode, mutators throw loudly; production keeps
+ * the pristine stock `Set` V8 hidden class.
+ *
+ * @type {Set<null | string>}
+ */
+export const NULL_SUB_SET = new Set([null])
+if (isDevMode) {
+  NULL_SUB_SET.add = () => { throw error.unexpectedCase() }
+  NULL_SUB_SET.delete = () => { throw error.unexpectedCase() }
+  NULL_SUB_SET.clear = () => { throw error.unexpectedCase() }
+}
 
 /**
  * These modules don't require any imports.
@@ -280,7 +299,27 @@ export const nextID = transaction => {
  */
 export const addChangedTypeToTransaction = (transaction, type, parentSub) => {
   if (type._item === null || transaction._insertedTypes === null || !transaction._insertedTypes.has(type)) {
-    map.setIfUndefined(transaction.changed, type, set.create).add(parentSub)
+    const ch = transaction._changed
+    if (ch !== null) {
+      map.setIfUndefined(ch, type, set.create).add(parentSub)
+    } else {
+      const ct = transaction._changedType
+      if (ct === null) {
+        transaction._changedType = type
+        transaction._changedSub = parentSub
+      } else if (ct !== type || transaction._changedSub !== parentSub) {
+        /** @type {Map<YNode, Set<string | null>>} */
+        const m = new Map()
+        /** @type {Set<string | null>} */
+        const s0 = new Set()
+        s0.add(transaction._changedSub)
+        m.set(ct, s0)
+        map.setIfUndefined(m, type, set.create).add(parentSub)
+        transaction._changed = m
+        transaction._changedType = null
+        transaction._changedSub = null
+      }
+    }
   }
 }
 

@@ -1,4 +1,4 @@
-import { AbstractStruct, addStructToIdSet, _rawStructId } from './AbstractStruct.js'
+import { AbstractStruct, _rawStructId } from './AbstractStruct.js'
 
 export const structGCRefNumber = 0
 
@@ -34,7 +34,7 @@ export class GC extends AbstractStruct {
       this.length -= offset
     }
     transaction.deleteSet.add(this._client, this._clock, this.length)
-    addStructToIdSet(transaction.insertSet, this)
+    transaction._addInsert(this._client, this._clock, this.length)
     transaction.doc.store.add(this)
   }
 

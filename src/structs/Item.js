@@ -3,7 +3,7 @@ import * as binary from 'lib0/binary'
 import * as env from 'lib0/environment'
 import * as object from 'lib0/object'
 
-import { AbstractStruct, addStructToIdSet, _rawStructId } from '../structs/AbstractStruct.js'
+import { AbstractStruct, _rawStructId } from '../structs/AbstractStruct.js'
 
 import { ID, createID, findRootTypeKey } from '../utils/ID.js'
 import { createGCRaw } from '../structs/GC.js'
@@ -512,7 +512,7 @@ export class Item extends AbstractStruct {
           clearParentSearchMarkers(parent)
         }
       }
-      addStructToIdSet(transaction.insertSet, this)
+      transaction._addInsert(this._client, this._clock, this.length)
       transaction.doc.store.add(this)
       if (typeof this._content !== 'string') {
         this._content.integrate(transaction, this)
@@ -2144,7 +2144,7 @@ export class ContentType {
         } else {
           item.delete(transaction)
         }
-      } else if (transaction.doc.store._batchActive || !transaction.insertSet.has(item._client, item._clock)) {
+      } else if (transaction.doc.store._batchActive || !transaction._hasInsert(item._client, item._clock)) {
         // This will be gc'd later and we want to merge it if possible
         // We try to merge all deleted items after each transaction,
         // but we have no knowledge about that this needs to be merged

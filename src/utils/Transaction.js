@@ -9,7 +9,7 @@ import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
-import { findIndexSS, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
+import { NULL_SUB_SET, findIndexSS, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
 export const generateNewClientId = random.uint53
@@ -62,9 +62,20 @@ export class Transaction {
      */
     this._cleanUps = null
     /**
-     * Describes the set of inserted items by ids
+     * Backing field for {@link Transaction#insertSet} (lazily materialized from single-range fast
+     * slots `_insClient`/`_insClock`/`_insLen` on multi-range/multi-client inserts or direct read).
+     * @type {IdSet | null}
      */
-    this.insertSet = createIdSet()
+    this._insertSet = null
+    /**
+     * Single-client contiguous insert fast slot (`-1` when empty or materialized into `_insertSet`).
+     * @type {number}
+     */
+    this._insClient = -1
+    /** @type {number} */
+    this._insClock = 0
+    /** @type {number} */
+    this._insLen = 0
     /**
      * Holds the state before the transaction started.
      * @type {Map<Number,Number>?}
@@ -76,21 +87,28 @@ export class Transaction {
      */
     this._afterState = null
     /**
-     * All types that were directly modified (property added or child
-     * inserted/deleted). New types are not included in this Set.
-     * Maps from type to parentSubs (`item.parentSub = null` for YArray)
-     * @type {Map<YNode,Set<String|null>>}
+     * Backing field for {@link Transaction#changed} (lazily materialized from single-entry fast
+     * slots `_changedType`/`_changedSub` when a second distinct `(type, sub)` changes or on read).
+     * @type {Map<YNode,Set<String|null>> | null}
      */
-    this.changed = new Map()
+    this._changed = null
+    /**
+     * Single-entry changed type fast slot (`null` when empty or materialized into `_changed`).
+     * @type {YNode | null}
+     */
+    this._changedType = null
+    /** @type {string | null} */
+    this._changedSub = null
     /**
      * Backing field for {@link Transaction#changedParentTypes} (lazily allocated on observer calls).
      * @type {Map<YNode,Array<YEvent<any>>> | null}
      */
     this._changedParentTypes = null
     /**
-     * @type {Array<AbstractStruct>}
+     * Backing field for {@link Transaction#_mergeStructs} (lazily allocated on first push).
+     * @type {Array<AbstractStruct> | null}
      */
-    this._mergeStructs = []
+    this._mergeStructsArr = null
     /**
      * @type {any}
      */
@@ -179,6 +197,125 @@ export class Transaction {
   }
 
   /**
+   * Record an inserted struct range `[clock, clock + len)` for `client` without allocating an
+   * `IdSet` + `Map` + `IdRanges` + `IdRange` on single-client contiguous transactions.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @param {number} len
+   */
+  _addInsert (client, clock, len) {
+    if (len <= 0) return
+    const is = this._insertSet
+    if (is !== null) {
+      is.add(client, clock, len)
+      return
+    }
+    const ic = this._insClient
+    if (ic === -1) {
+      this._insClient = client
+      this._insClock = clock
+      this._insLen = len
+    } else if (ic === client && this._insClock + this._insLen === clock) {
+      this._insLen += len
+    } else {
+      const idSet = createIdSet()
+      idSet.add(ic, this._insClock, this._insLen)
+      idSet.add(client, clock, len)
+      this._insClient = -1
+      this._insertSet = idSet
+    }
+  }
+
+  /**
+   * Check whether `(client, clock)` was inserted during this transaction without materializing
+   * `this._insertSet` on single-range transactions.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @return {boolean}
+   */
+  _hasInsert (client, clock) {
+    const is = this._insertSet
+    if (is !== null) return is.has(client, clock)
+    return this._insClient === client && clock >= this._insClock && clock < this._insClock + this._insLen
+  }
+
+  /**
+   * Describes the set of inserted items by ids.
+   *
+   * @type {IdSet}
+   */
+  get insertSet () {
+    let is = this._insertSet
+    if (is === null) {
+      is = createIdSet()
+      if (this._insClient !== -1) {
+        is.add(this._insClient, this._insClock, this._insLen)
+        this._insClient = -1
+      }
+      this._insertSet = is
+    }
+    return is
+  }
+
+  /**
+   * @param {IdSet} v
+   */
+  set insertSet (v) {
+    this._insClient = -1
+    this._insertSet = v
+  }
+
+  /**
+   * All types that were directly modified (property added or child
+   * inserted/deleted). New types are not included in this Set.
+   * Maps from type to parentSubs (`item.parentSub = null` for YArray)
+   *
+   * @type {Map<YNode,Set<String|null>>}
+   */
+  get changed () {
+    let ch = this._changed
+    if (ch === null) {
+      /** @type {Map<YNode, Set<string | null>>} */
+      ch = new Map()
+      if (this._changedType !== null) {
+        /** @type {Set<string | null>} */
+        const s = new Set()
+        s.add(this._changedSub)
+        ch.set(this._changedType, s)
+        this._changedType = null
+        this._changedSub = null
+      }
+      this._changed = ch
+    }
+    return ch
+  }
+
+  /**
+   * @param {Map<YNode,Set<String|null>>} v
+   */
+  set changed (v) {
+    this._changedType = null
+    this._changedSub = null
+    this._changed = v
+  }
+
+  /**
+   * @type {Array<AbstractStruct>}
+   */
+  get _mergeStructs () {
+    return this._mergeStructsArr ?? (this._mergeStructsArr = [])
+  }
+
+  /**
+   * @param {Array<AbstractStruct>} v
+   */
+  set _mergeStructs (v) {
+    this._mergeStructsArr = v
+  }
+
+  /**
    * Describes the set of deleted items by ids.
    *
    * @type {IdSet}
@@ -222,16 +359,41 @@ export class Transaction {
       /** @type {Map<YNode, Array<YEvent<any>>>} */
       const cpt = new Map()
       this._changedParentTypes = cpt
-      if (this._observersSkipped && this.changed.size > 0) {
+      if (this._observersSkipped) {
         this._observersSkipped = false
-        for (const [type, subs] of this.changed) {
-          const event = new YEvent(type, this, subs)
-          /** @type {YNode} */
-          let curr = type
-          while (true) {
-            map.setIfUndefined(cpt, curr, () => /** @type {Array<YEvent<any>>} */ ([])).push(event)
-            if (curr._item === null) break
-            curr = /** @type {YNode} */ (curr._item.parent)
+        if (this._changed === null) {
+          if (this._changedType !== null) {
+            const type = this._changedType
+            const sub = this._changedSub
+            const event = new YEvent(type, this, sub === null ? NULL_SUB_SET : new Set([sub]))
+            /** @type {YNode} */
+            let curr = type
+            while (true) {
+              let arr = cpt.get(curr)
+              if (arr === undefined) {
+                arr = []
+                cpt.set(curr, arr)
+              }
+              arr.push(event)
+              if (curr._item === null) break
+              curr = /** @type {YNode} */ (curr._item.parent)
+            }
+          }
+        } else if (this._changed.size > 0) {
+          for (const [type, subs] of this._changed) {
+            const event = new YEvent(type, this, subs)
+            /** @type {YNode} */
+            let curr = type
+            while (true) {
+              let arr = cpt.get(curr)
+              if (arr === undefined) {
+                arr = []
+                cpt.set(curr, arr)
+              }
+              arr.push(event)
+              if (curr._item === null) break
+              curr = /** @type {YNode} */ (curr._item.parent)
+            }
           }
         }
       }
@@ -314,9 +476,19 @@ export class Transaction {
   get beforeState () {
     if (this._beforeState == null) {
       const sv = getStateVector(this.doc.store)
-      this.insertSet.clients.forEach((ranges, client) => {
-        sv.set(client, ranges.getIds()[0].clock)
-      })
+      const insSet = this._insertSet
+      if (insSet === null) {
+        if (this._insClient !== -1) {
+          sv.set(this._insClient, this._insClock)
+        }
+      } else {
+        insSet.clients.forEach((ranges, client) => {
+          const ids = ranges.getIds()
+          if (ids.length > 0) {
+            sv.set(client, ids[0].clock)
+          }
+        })
+      }
       this._beforeState = sv
     }
     return this._beforeState
@@ -332,11 +504,20 @@ export class Transaction {
     if (!this._done) error.unexpectedCase()
     if (this._afterState == null) {
       const sv = getStateVector(this.doc.store)
-      this.insertSet.clients.forEach((_ranges, client) => {
-        const ranges = _ranges.getIds()
-        const d = ranges[ranges.length - 1]
-        sv.set(client, d.clock + d.len)
-      })
+      const insSet = this._insertSet
+      if (insSet === null) {
+        if (this._insClient !== -1) {
+          sv.set(this._insClient, this._insClock + this._insLen)
+        }
+      } else {
+        insSet.clients.forEach((_ranges, client) => {
+          const ranges = _ranges.getIds()
+          if (ranges.length > 0) {
+            const d = ranges[ranges.length - 1]
+            sv.set(client, d.clock + d.len)
+          }
+        })
+      }
       this._afterState = sv
     }
     return this._afterState
@@ -437,6 +618,25 @@ const hasDocAfterListeners = doc =>
   )
 
 /**
+ * Smallest inserted clock for `client` in `transaction`, or `Infinity` if none.
+ * Avoids materializing `transaction._insertSet` on single-range transactions.
+ *
+ * @param {Transaction} transaction
+ * @param {number} client
+ * @return {number}
+ */
+const getFirstInsertedClock = (transaction, client) => {
+  const insSet = transaction._insertSet
+  if (insSet === null) {
+    return transaction._insClient === client ? transaction._insClock : Infinity
+  }
+  const insIds = insSet.clients.get(client)
+  if (insIds === undefined) return Infinity
+  const ranges = insIds.getIds()
+  return ranges.length > 0 ? ranges[0].clock : Infinity
+}
+
+/**
  * @param {Array<Transaction>} transactionCleanups
  * @param {number} startIndex
  */
@@ -456,7 +656,6 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       const transaction = transactionCleanups[i]
       transaction._done = true
       const store = doc.store
-      const mergeStructs = transaction._mergeStructs
       // insertIntoIdSet(store.ds, ds)
       try {
         if (doc._observers.size > 0 && doc._observers.has('beforeObserverCalls')) {
@@ -469,16 +668,10 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         // the event in `changedParentTypes` unconditionally (so changes inside a deleted type — e.g.
         // a suggestion-deleted tombstone that a custom renderer still renders — bubble to live
         // ancestors) and decides itself whether the type's own observers fire.
-        if (transaction.changed.size > 0) {
-          let anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc)
-          if (!anyObserved) {
-            for (const itemtype of transaction.changed.keys()) {
-              if (hasNodeOrAncestorObservers(itemtype)) {
-                anyObserved = true
-                break
-              }
-            }
-          }
+        const ch = transaction._changed
+        const singleType = ch === null ? transaction._changedType : null
+        if (singleType !== null) {
+          const anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc) || hasNodeOrAncestorObservers(singleType)
           if (!anyObserved) {
             // No observer, deep observer, delta listener, live delta cache, or doc after-tx
             // listener can observe any changed type's YEvent eagerly; mark skipped so any later
@@ -486,7 +679,41 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
             // it on demand, and run only the two non-observer side effects of YNode._callObserver.
             transaction._observersSkipped = true
             if (!transaction.local) {
-              for (const itemtype of transaction.changed.keys()) {
+              const sm = singleType._searchMarker
+              if (sm !== null && sm.length > 0) {
+                for (let k = 0; k < sm.length; k++) {
+                  sm[k].p.marker = false
+                }
+                sm.length = 0
+              }
+              if (singleType._hasFormatting) {
+                transaction._needFormattingCleanup = true
+              }
+            }
+          } else {
+            const sub = transaction._changedSub
+            const subs = sub === null ? NULL_SUB_SET : new Set([sub])
+            try {
+              singleType._callObserver(transaction, subs)
+            } catch (err) {
+              obsErr = err
+              hasObsErr = true
+            }
+          }
+        } else if (ch !== null && ch.size > 0) {
+          let anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc)
+          if (!anyObserved) {
+            for (const itemtype of ch.keys()) {
+              if (hasNodeOrAncestorObservers(itemtype)) {
+                anyObserved = true
+                break
+              }
+            }
+          }
+          if (!anyObserved) {
+            transaction._observersSkipped = true
+            if (!transaction.local) {
+              for (const itemtype of ch.keys()) {
                 const sm = itemtype._searchMarker
                 if (sm !== null && sm.length > 0) {
                   for (let k = 0; k < sm.length; k++) {
@@ -500,7 +727,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               }
             }
           } else {
-            for (const [itemtype, subs] of transaction.changed) {
+            for (const [itemtype, subs] of ch) {
               try {
                 itemtype._callObserver(transaction, subs)
               } catch (err) {
@@ -514,20 +741,29 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         // type AND all of its ancestors, so both `observeDeep` and `'delta'` bubble identically.
         if (transaction._changedParentTypes !== null) {
           try {
-            transaction._changedParentTypes.forEach((events, type) => {
+            for (const [type, events] of transaction._changedParentTypes) {
               // We need to think about the possibility that the user transforms the
               // Y.Doc in the event.
               // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire
               // only while something still renders them — i.e. they have a renderer attached.
-              if (type._item !== null && type._item.deleted && type._renderer === null) return
+              if (type._item !== null && type._item.deleted && type._renderer === null) continue
               const hasDeep = type._dEH !== null && type._dEH.l.length > 0
               const hasDeltaListeners = type._observers.size > 0 && type._observers.has('delta')
               const maintaining = type._delta !== null
-              if (!hasDeep && !hasDeltaListeners && !maintaining) return
+              if (!hasDeep && !hasDeltaListeners && !maintaining) continue
               /**
-               * @type {YEvent<any>}
+               * @type {YEvent<any> | null}
                */
-              const deepEventHandler = events.find(event => event.target === type) || new YEvent(type, transaction, new Set(null))
+              let deepEventHandler = null
+              for (let ei = 0; ei < events.length; ei++) {
+                if (events[ei].target === type) {
+                  deepEventHandler = events[ei]
+                  break
+                }
+              }
+              if (deepEventHandler === null) {
+                deepEventHandler = new YEvent(type, transaction, null)
+              }
               if (hasDeep) {
                 callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (type._dEH), deepEventHandler, transaction)
               }
@@ -541,7 +777,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                   if (hasDeltaListeners) type.emit('delta', [change, transaction.origin])
                 }
               }
-            })
+            }
           } catch (err) {
             obsErr = err
             hasObsErr = true
@@ -588,22 +824,37 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
 
         // on all affected store.clients props, try to merge
-        transaction.insertSet.clients.forEach((ids, client) => {
-          const firstClock = ids.getIds()[0].clock
-          const structs = store.clients.get(client)
-          if (structs == null || structs.length <= 1) return
-          const firstChangePos = findIndexSS(structs, firstClock)
-          if (mergeStructsFrom(structs, firstChangePos)) {
-            store.clients.set(client, structs.slice())
+        const insSet = transaction._insertSet
+        if (insSet === null) {
+          const insClient = transaction._insClient
+          if (insClient !== -1) {
+            const structs = store.clients.get(insClient)
+            if (structs != null && structs.length > 1) {
+              const firstChangePos = findIndexSS(structs, transaction._insClock)
+              if (mergeStructsFrom(structs, firstChangePos)) {
+                store.clients.set(insClient, structs.slice())
+              }
+            }
           }
-        })
+        } else if (insSet.clients.size > 0) {
+          for (const [client, ids] of insSet.clients) {
+            const idArr = ids.getIds()
+            if (idArr.length === 0) continue
+            const structs = store.clients.get(client)
+            if (structs == null || structs.length <= 1) continue
+            const firstChangePos = findIndexSS(structs, idArr[0].clock)
+            if (mergeStructsFrom(structs, firstChangePos)) {
+              store.clients.set(client, structs.slice())
+            }
+          }
+        }
         // try to merge mergeStructs
-        if (mergeStructs.length > 0) {
+        const mergeStructs = transaction._mergeStructsArr
+        if (mergeStructs !== null && mergeStructs.length > 0) {
           if (mergeStructs.length <= 8) {
             for (let j = mergeStructs.length - 1; j >= 0; j--) {
               const mergeStruct = mergeStructs[j]
-              const insIds = transaction.insertSet.clients.get(mergeStruct._client)
-              if (insIds !== undefined && insIds.getIds()[0].clock <= mergeStruct._clock) {
+              if (getFirstInsertedClock(transaction, mergeStruct._client) <= mergeStruct._clock) {
                 continue
               }
               const structs = store.clients.get(mergeStruct._client)
@@ -628,18 +879,17 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                 minClockByClient.set(ms._client, ms._clock)
               }
             }
-            minClockByClient.forEach((minClock, client) => {
-              const insIds = transaction.insertSet.clients.get(client)
-              if (insIds !== undefined && insIds.getIds()[0].clock <= minClock) {
-                return
+            for (const [client, minClock] of minClockByClient) {
+              if (getFirstInsertedClock(transaction, client) <= minClock) {
+                continue
               }
               const structs = store.clients.get(client)
-              if (structs == null || structs.length <= 1) return
+              if (structs == null || structs.length <= 1) continue
               const firstPos = findIndexSS(structs, minClock)
               if (mergeStructsFrom(structs, firstPos)) {
                 store.clients.set(client, structs.slice())
               }
-            })
+            }
           }
         }
         if (transaction._clientIdCollision) {
@@ -704,14 +954,16 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         const added = transaction.subdocsAdded
         const removed = transaction.subdocsRemoved
         const loaded = transaction.subdocsLoaded
-        added.forEach(subdoc => {
+        for (const subdoc of added) {
           subdoc.clientID = doc.clientID
           if (subdoc.collectionid == null) {
             subdoc.collectionid = doc.collectionid
           }
           doc.subdocs.add(subdoc)
-        })
-        removed.forEach(subdoc => doc.subdocs.delete(subdoc))
+        }
+        for (const subdoc of removed) {
+          doc.subdocs.delete(subdoc)
+        }
         if (doc._observers.size > 0 && doc._observers.has('subdocs')) {
           try {
             doc.emit('subdocs', [{ loaded, added, removed }, doc, transaction])

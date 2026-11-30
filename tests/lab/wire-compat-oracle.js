@@ -8534,6 +8534,155 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       docPre.destroy()
     }
   }
+
+  // 9ah.7 FAST-TX-2a: Lazy single-entry Transaction.insertSet, Transaction.changed,
+  // Transaction._mergeStructs, and closure-free cleanupTransactions invariants.
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 710
+    try {
+      const t = doc.get('t')
+      const t2 = doc.get('t2')
+      // (A) Single-keystroke & contiguous multi-insert stay unmaterialized during tx
+      doc.transact(tr => {
+        t.insert(0, 'a')
+        assertInvariant(
+          tr._insertSet === null && tr._insClient === 710 && tr._insClock === 0 && tr._insLen === 1 &&
+          tr._hasInsert(710, 0) && !tr._hasInsert(710, 1) && !tr._hasInsert(711, 0),
+          '9ah.7(A1): single insert must stay in _insClient/_insClock/_insLen fast slots'
+        )
+        assertInvariant(
+          tr._changed === null && tr._changedType === t && tr._changedSub === null &&
+          tr._mergeStructsArr === null,
+          '9ah.7(A2): single changed type & empty mergeStructs must stay unmaterialized'
+        )
+        // Second contiguous insert on same type & same client coalesces without materializing
+        t.insert(1, 'bc')
+        assertInvariant(
+          tr._insertSet === null && tr._insClient === 710 && tr._insClock === 0 && tr._insLen === 3 &&
+          tr._hasInsert(710, 2) && !tr._hasInsert(710, 3) &&
+          tr._changed === null && tr._changedType === t && tr._changedSub === null,
+          '9ah.7(A3): contiguous same-client/same-type inserts must coalesce without materializing'
+        )
+        // beforeState works without materializing _insertSet
+        const bs = tr.beforeState
+        assertInvariant(bs.get(710) === 0 && tr._insertSet === null, '9ah.7(A4): beforeState must read fast slot without materializing _insertSet')
+      })
+
+      // (B) Second distinct (type, sub) materializes _changed and preserves both entries;
+      // mutating tr.changed.get(t) must never touch shared NULL_SUB_SET
+      doc.transact(tr => {
+        t.insert(3, 'd')
+        assertInvariant(tr._changed === null && tr._changedType === t && tr._changedSub === null, '9ah.7(B1): expected unmaterialized _changed')
+        const ch = tr.changed
+        assertInvariant(tr._changed === ch && tr._changedType === null, '9ah.7(B2): getter must materialize and clear _changedType')
+        const subs = ch.get(t)
+        if (subs === undefined || !subs.has(null) || subs.size !== 1) throw new Error('9ah.7(B3): materialized subs mismatch')
+        // Mutating materialized set must succeed (proving it is not the read-only NULL_SUB_SET)
+        subs.add('custom-probe')
+        subs.delete('custom-probe')
+        t.setAttr('k', 1)
+        t2.insert(0, 'x')
+        assertInvariant(
+          Boolean(ch.get(t)?.has(null) && ch.get(t)?.has('k') && ch.get(t2)?.has(null)),
+          '9ah.7(B4): subsequent edits must update materialized _changed'
+        )
+      })
+
+      // (C) Transition from single-entry _changedType -> materialized on second distinct sub/type
+      doc.transact(tr => {
+        t.setAttr('k', 2)
+        assertInvariant(tr._changed === null && tr._changedType === t && tr._changedSub === 'k', '9ah.7(C1): expected single map-key slot')
+        t.setAttr('k2', 3)
+        assertInvariant(
+          Boolean(tr._changed !== null && tr._changedType === null && tr._changed.get(t)?.has('k') && tr._changed.get(t)?.has('k2')),
+          '9ah.7(C2): second attr key must materialize _changed with both keys'
+        )
+      })
+
+      // (D) beforeTransaction capturing tr.insertSet & tr.changed sees subsequent edits
+      /** @type {any} */
+      let capIns = null
+      /** @type {any} */
+      let capCh = null
+      doc.once('beforeTransaction', tr => {
+        capIns = tr.insertSet
+        capCh = tr.changed
+      })
+      t.insert(t.length, 'z')
+      assertInvariant(
+        Boolean(capIns !== null && !capIns.isEmpty() && capCh !== null && capCh.get(t)?.has(null)),
+        '9ah.7(D): beforeTransaction captured insertSet/changed missed subsequent edits'
+      )
+
+      // (E) Single-entry unobserved tx with lazy changedParentTypes inside 'update' (both null sub & string sub)
+      /** @type {Array<{ childList: boolean, keys: Array<string> }>} */
+      const lazyCptLog = []
+      const updHandler = (/** @type {Uint8Array} */ _u, /** @type {any} */ _o, /** @type {Y.Doc} */ _d, /** @type {Y.Transaction} */ tr) => {
+        assertInvariant(tr._changed === null && tr._changedType !== null, '9ah.7(E): expected unmaterialized _changed in update')
+        const evs = tr.changedParentTypes.get(t)
+        if (evs === undefined || evs.length !== 1) throw new Error('9ah.7(E): lazy changedParentTypes missing event')
+        lazyCptLog.push({ childList: evs[0].delta.children.len > 0, keys: Array.from(evs[0].keysChanged) })
+      }
+      doc.on('update', updHandler)
+      t.insert(t.length, '!')
+      t.setAttr('lazyKey', 99)
+      doc.off('update', updHandler)
+      assertInvariant(
+        lazyCptLog.length === 2 &&
+        lazyCptLog[0].childList === true && lazyCptLog[0].keys.length === 0 &&
+        lazyCptLog[1].childList === false && lazyCptLog[1].keys.length === 1 && lazyCptLog[1].keys[0] === 'lazyKey',
+        `9ah.7(E): lazy changedParentTypes mismatch: ${JSON.stringify(lazyCptLog)}`
+      )
+
+      // (F) Remote single-type unobserved tx clears _searchMarker & triggers _needFormattingCleanup
+      const dRemote = new Y.Doc({ gc: false })
+      dRemote.clientID = 711
+      try {
+        Y.applyUpdate(dRemote, Y.encodeStateAsUpdate(doc))
+        const rt = dRemote.get('t')
+        // Seed markers on doc.get('t')
+        for (let i = 0; i < 40; i++) t.insert(t.length, `chunk_${i}_`)
+        t.insert(Math.floor(t.length / 2), 'M')
+        assertInvariant(t._searchMarker !== null && t._searchMarker.length > 0, '9ah.7(F): expected populated _searchMarker')
+        const sv = Y.encodeStateVector(dRemote)
+        rt.insert(0, 'R')
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(dRemote, sv))
+        assertInvariant(t._searchMarker !== null && t._searchMarker.length === 0, '9ah.7(F): remote single-type unobserved tx failed to clear _searchMarker')
+      } finally {
+        dRemote.destroy()
+      }
+
+      // (G) Non-contiguous multi-client remote update materializes _insertSet cleanly & afterState agrees
+      const dA = new Y.Doc({ gc: false })
+      const dB = new Y.Doc({ gc: false })
+      const dC = new Y.Doc({ gc: false })
+      dA.clientID = 720
+      dB.clientID = 721
+      try {
+        dA.get('x').insert(0, 'aaa')
+        dB.get('x').insert(0, 'bbb')
+        const merged = Y.mergeUpdates([Y.encodeStateAsUpdate(dA), Y.encodeStateAsUpdate(dB)])
+        /** @type {Map<number, number> | null} */
+        let afterSt = null
+        dC.once('afterTransaction', tr => {
+          assertInvariant(tr._insertSet !== null && tr._insClient === -1, '9ah.7(G): multi-client update must materialize _insertSet and clear _insClient')
+          afterSt = tr.afterState
+        })
+        Y.applyUpdate(dC, merged)
+        const st = /** @type {Map<number, number> | null} */ (afterSt)
+        assertInvariant(st !== null && st.get(720) === 3 && st.get(721) === 3, '9ah.7(G): afterState mismatch on multi-client update')
+      } finally {
+        dA.destroy()
+        dB.destroy()
+        dC.destroy()
+      }
+
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9ah.7:doc' })
+    } finally {
+      doc.destroy()
+    }
+  }
 }
 
 /**
