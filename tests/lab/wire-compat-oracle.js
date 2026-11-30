@@ -9855,6 +9855,84 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
         d.destroy()
       }
     }
+
+    // (I) Audit R18 Bug 1: default captureTimeout insert+delete (didAdd=false) and non-adjacent
+    // delete+delete must still stamp BIT9 against prior StackItems while consecutive intra-StackItem
+    // deletes compact cleanly.
+    {
+      // I1: insert (didAdd=true) + delete (didAdd=false) + stopCapturing under default captureTimeout=500
+      const d1 = new Y.Doc({ gc: true })
+      d1.clientID = 775
+      const t1 = d1.get('t')
+      t1.insert(0, 'a'.repeat(500))
+      const um1 = new Y.UndoManager(t1, { maxStackSize: 100 })
+      try {
+        for (let i = 0; i < 300; i++) {
+          t1.insert(t1.length, 'b')
+          t1.delete(0, 1)
+          um1.stopCapturing()
+        }
+        assertInvariant(um1.undoStack.length === 100, `9ah.11(I1): expected 100 stack items, got ${um1.undoStack.length}`)
+        const structs1 = d1.store.clients.get(775) || []
+        const keptDeleted1 = structs1.filter(s => s instanceof Y.Item && s.deleted && s.keep && typeof s._content === 'string')
+        assertInvariant(keptDeleted1.length === 100, `9ah.11(I1): expected 100 isolated kept tombstones (no cross-StackItem merge), got ${keptDeleted1.length}`)
+        assertInvariant(countDeletedChars(d1) === 100, `9ah.11(I1): expected 100 deleted chars, got ${countDeletedChars(d1)}`)
+      } finally {
+        um1.destroy()
+        d1.destroy()
+      }
+
+      // I2: Non-adjacent delete (clock 50) followed by adjacent delete (clock 1 next to S0 clock 0)
+      // within captureTimeout must NOT merge clock 1 into S0's clock 0; consecutive intra-StackItem
+      // deletes (clock 1, 2, 3 in S1) MUST compact into 1 kept Item!
+      const d2 = new Y.Doc({ gc: true })
+      d2.clientID = 776
+      const t2 = d2.get('t')
+      t2.insert(0, 'x'.repeat(100))
+      const um2 = new Y.UndoManager(t2, { captureTimeout: 500, maxStackSize: 10 })
+      try {
+        t2.delete(0, 1) // S0: clock 0
+        um2.stopCapturing()
+        t2.delete(49, 1) // S1: didAdd=true, clock 50
+        t2.delete(0, 1) // S1: didAdd=false, clock 1 (must NOT merge into S0's clock 0!)
+        t2.delete(0, 1) // S1: didAdd=false, clock 2 (MUST compact into S1's clock 1!)
+        t2.delete(0, 1) // S1: didAdd=false, clock 3 (MUST compact into S1's clock 1..2!)
+        const s0 = /** @type {Y.Item} */ (d2.store.getRaw(776, 0))
+        const s1 = /** @type {Y.Item} */ (d2.store.getRaw(776, 1))
+        assertInvariant(s0._clock === 0 && s0.length === 1, `9ah.11(I2): S0 clock 0 merged across StackItem boundary (len=${s0.length})`)
+        assertInvariant(s1._clock === 1 && s1.length === 3, `9ah.11(I2): intra-StackItem deletes failed to compact (clock=${s1._clock}, len=${s1.length})`)
+      } finally {
+        um2.destroy()
+        d2.destroy()
+      }
+    }
+
+    // (J) Audit R18 Bug 2: sibling um1.destroy() / clear() must preserve BIT9 boundaries on a
+    // surviving bounded um2 (no collapse into a single merged Item), while um2.clear() still
+    // strips BIT9 and collapses all tombstones into 1 ContentDeleted.
+    {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 777
+      const t = d.get('t')
+      t.insert(0, 'a'.repeat(500))
+      const um1 = new Y.UndoManager(t, { captureTimeout: 0, maxStackSize: 200 })
+      const um2 = new Y.UndoManager(t, { captureTimeout: 0, maxStackSize: 200 })
+      try {
+        for (let i = 0; i < 200; i++) {
+          t.delete(0, 1)
+        }
+        um1.destroy()
+        const keptAfterDestroy = (d.store.clients.get(777) || []).filter(s => s instanceof Y.Item && s.deleted && s.keep)
+        assertInvariant(keptAfterDestroy.length === 200, `9ah.11(J): um1.destroy() collapsed um2 BIT9 boundaries (got ${keptAfterDestroy.length}, expected 200)`)
+        um2.clear()
+        const afterClear = d.store.clients.get(777) || []
+        assertInvariant(countDeletedChars(d) === 0 && afterClear.length === 2 && afterClear[0].length === 200, `9ah.11(J): um2.clear() failed to collapse GC'd prefix (structs=${afterClear.length})`)
+      } finally {
+        um1.destroy()
+        um2.destroy()
+        d.destroy()
+      }
+    }
   }
 }
 

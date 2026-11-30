@@ -361,22 +361,28 @@ const isScopeChangedTransaction = (doc, scope, transaction) => {
 /**
  * Mark every deleted in-scope `Item` in `deleteSet` as `keep = true` so GC does not reclaim it
  * while referenced by an undo/redo stack item. When `markBoundary` is true (bounded `maxStackSize`
- * under `doc.gc === true` starting a new `StackItem`), stamps `binary.BIT9` on the leading item of
- * each contiguous kept range so adjacent `StackItem`s do not merge across rolling eviction
- * boundaries (eliminating O(K*C) `ConsString` flatten/copy storms and self-scans).
+ * under `doc.gc === true`), stamps `binary.BIT9` on the leading item of each contiguous kept range
+ * unless the immediately preceding clock `(client, clock - 1)` was already deleted by the same
+ * `StackItem` (`sameOpDeletes`), preventing cross-`StackItem` tombstone merges across both new and
+ * `captureTimeout`-merged transactions while preserving intra-`StackItem` compaction.
  *
  * @param {Transaction} transaction
  * @param {Array<YNode | Doc>} scope
  * @param {IdSet} deleteSet
  * @param {boolean} [markBoundary=false]
+ * @param {IdSet | null} [sameOpDeletes=null]
  */
-const keepDeletedItemsInScope = (transaction, scope, deleteSet, markBoundary = false) => {
+const keepDeletedItemsInScope = (transaction, scope, deleteSet, markBoundary = false, sameOpDeletes = null) => {
   let lastClient = -1
   let lastEnd = -1
   iterateStructsByIdSet(transaction, deleteSet, /** @param {Item|GC} item */ item => {
     if (item instanceof Item && isItemInScope(transaction.doc, scope, item)) {
       keepItem(item, true)
-      if (markBoundary && (item._client !== lastClient || item._clock !== lastEnd)) {
+      if (
+        markBoundary &&
+        (item._client !== lastClient || item._clock !== lastEnd) &&
+        (sameOpDeletes === null || item._clock === 0 || !sameOpDeletes.has(item._client, item._clock - 1))
+      ) {
         item.info |= binary.BIT9
       }
       lastClient = item._client
@@ -543,16 +549,12 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
     const scope = otherUm.scope
     if (gcEnabled) {
       const markBoundary = normalizeMaxStackSize(otherUm.maxStackSize) < Infinity
-      let lastClient = -1
-      let lastEnd = -1
       iterateStructsByIdSet(tr, rekeepSet, item => {
         if (item instanceof Item && isItemInScope(doc, scope, item)) {
           keepItem(item, true)
-          if (markBoundary && (item._client !== lastClient || item._clock !== lastEnd)) {
+          if (markBoundary) {
             item.info |= binary.BIT9
           }
-          lastClient = item._client
-          lastEnd = item._clock + item.length
         }
       })
     } else {
@@ -2293,15 +2295,20 @@ export class UndoManager extends ObservableV2 {
               const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
               const now = time.getUnixTime()
               let didAdd = false
+              /** @type {IdSet | null} */
+              let prevOpDeletes = null
               if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
                 // append change to last stack op
                 const lastOp = stack[stack.length - 1]
                 if (hasTxDeletes) {
                   const prevDel = lastOp._deletes
                   const delSet = /** @type {IdSet} */ (txDs)
-                  lastOp.deletes = prevDel === null || prevDel.clients.size === 0
-                    ? mergeIdSets([delSet])
-                    : mergeIdSets([prevDel, delSet])
+                  if (prevDel !== null && prevDel.clients.size > 0) {
+                    prevOpDeletes = prevDel
+                    lastOp.deletes = mergeIdSets([prevDel, delSet])
+                  } else {
+                    lastOp.deletes = mergeIdSets([delSet])
+                  }
                 } else if (hasStackObs) {
                   const prevDel = lastOp._deletes
                   lastOp.deletes = prevDel === null || prevDel.clients.size === 0
@@ -2352,7 +2359,7 @@ export class UndoManager extends ObservableV2 {
               }
               // make sure that deleted structs are not gc'd
               if (hasTxDeletes) {
-                keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs), didAdd && this.doc.gc && maxSize < Infinity)
+                keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs), this.doc.gc && maxSize < Infinity, prevOpDeletes)
               }
               // Evict oldest StackItems exceeding maxStackSize directly on the active transaction
               // so released deleted structs are reclaimed in cleanupTransactions with zero extra tx.
