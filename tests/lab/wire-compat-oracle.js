@@ -6,6 +6,8 @@ import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
+import { writeStateAsUpdate } from '../../src/utils/encoding.js'
+import { IdRange, IdRanges } from '../../src/utils/ids.js'
 import { readContentJSON } from '../../src/ynode.js'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -6006,6 +6008,167 @@ const runUpdateEncoderV2SingleBufferOracle = () => {
 }
 
 /**
+ * Suite 9y (HEAP-18b): `writeDeleteSetFromStructStore` direct encoder parity vs
+ * `writeIdSet(enc, createDeleteSetFromStructStore(store))` (empty, live-only, multi-client
+ * uint53 + Skips + GCs + adjacent deletes, reentrant custom encoder), `sorted = true` fast path
+ * in `createDeleteSetFromStructStore` / `createInsertSetFromStructStore`, and single-alloc run
+ * merging in `IdRanges.getIds()` (immutability + zero-length filtering + large contiguous merges).
+ */
+const runWriteDeleteSetDirectAndIdRangesOracle = () => {
+  // 9y.1 Direct writeDeleteSetFromStructStore parity across V1 & V2 + empty/live-only/multi-client/uint53/Skip/GC
+  const dEmpty = new Y.Doc({ gc: true })
+  const dLive = new Y.Doc({ gc: false })
+  const dRich = new Y.Doc({ gc: true })
+  const dPeer = new Y.Doc({ gc: true })
+  dLive.clientID = 101
+  dRich.clientID = 9007199254740900 // uint53 client ID!
+  dPeer.clientID = 55
+  try {
+    dLive.get('t').insert(0, 'never-deleted')
+
+    // Build dRich with multiple clients, adjacent deletes, GC'd deletes, live gaps, and a Skip
+    const tRich = dRich.get('t')
+    tRich.insert(0, 'abcdefghij0123456789')
+    tRich.delete(0, 3)
+    tRich.delete(2, 4)
+    tRich.delete(4, 2) // merges adjacent runs across structs
+    dPeer.get('t').insert(0, 'peer-content-xyz')
+    dPeer.get('t').delete(0, 5)
+    dPeer.get('t').delete(3, 4)
+    Y.applyUpdate(dRich, Y.encodeStateAsUpdate(dPeer))
+    // Add a 3rd client with a genuine integrated Skip gap [0, 5) before a deleted item on root 't2'
+    const dGap = new Y.Doc({ gc: false })
+    dGap.clientID = 777
+    try {
+      dGap.get('t').insert(0, 'first')
+      const sv1 = Y.encodeStateVector(dGap)
+      dGap.get('t2').insert(0, 'second')
+      dGap.get('t2').delete(0, 3)
+      const deltaAfterGap = Y.encodeStateAsUpdate(dGap, sv1)
+      Y.applyUpdate(dRich, deltaAfterGap)
+      assertInvariant(
+        dRich.store.skips.clients.has(777) && dRich.store.pendingStructs === null,
+        '9y.1: expected integrated Skip for client 777 with no pendingStructs'
+      )
+    } finally {
+      dGap.destroy()
+    }
+
+    for (const [label, doc] of /** @type {Array<[string, Y.Doc]>} */ ([
+      ['empty', dEmpty],
+      ['live-only', dLive],
+      ['rich-uint53-gc-skip', dRich]
+    ])) {
+      const ds = Y.createDeleteSetFromStructStore(doc.store)
+      ds.clients.forEach((ranges, client) => {
+        assertInvariant(ranges.sorted === true, `9y.1(${label},c=${client}): expected sorted=true from createDeleteSetFromStructStore`)
+      })
+      const insAll = Y.createInsertSetFromStructStore(doc.store, false)
+      const insVis = Y.createInsertSetFromStructStore(doc.store, true)
+      insAll.clients.forEach(r => assertInvariant(r.sorted === true, `9y.1(${label}): expected sorted=true on insAll`))
+      insVis.clients.forEach(r => assertInvariant(r.sorted === true, `9y.1(${label}): expected sorted=true on insVis`))
+
+      for (const isV2 of [false, true]) {
+        const encDirect = isV2 ? new UpdateEncoderV2() : new UpdateEncoderV1()
+        writeStateAsUpdate(encDirect, doc)
+        const directBytes = encDirect.toUint8Array()
+        const dsDirect = isV2 ? Y.decodeUpdateV2(directBytes).ds : Y.decodeUpdate(directBytes).ds
+        assertInvariant(
+          Y.equalIdSets(dsDirect, ds),
+          `9y.1(${label},v2=${isV2}): decoded direct DS did not match createDeleteSetFromStructStore`
+        )
+        // Verify exact byte parity of IdSet section via IdSetEncoderV1/V2
+        const idEncRef = isV2 ? new IdSetEncoderV2() : new IdSetEncoderV1()
+        Y.writeIdSet(idEncRef, ds)
+        const refDsBytes = idEncRef.toUint8Array()
+        const decDirect = isV2
+          ? new UpdateDecoderV2(decoding.createDecoder(directBytes))
+          : new UpdateDecoderV1(decoding.createDecoder(directBytes))
+        readBlockSet(decDirect)
+        const tailStart = decDirect.restDecoder.pos
+        const directDsBytes = decDirect.restDecoder.arr.subarray(tailStart)
+        assertInvariant(
+          equalBytes(directDsBytes, refDsBytes),
+          `9y.1(${label},v2=${isV2}): direct deleteSet wire bytes diverged from writeIdSet`
+        )
+      }
+    }
+
+    // 9y.2 Reentrant custom IdSetEncoder triggering nested writeStateAsUpdate must not corrupt scratch
+    {
+      let reentered = false
+      const outer = new UpdateEncoderV1()
+      const origWriteClock = outer.writeIdSetClock.bind(outer)
+      outer.writeIdSetClock = clock => {
+        if (!reentered) {
+          reentered = true
+          const innerBytes = Y.encodeStateAsUpdate(dPeer)
+          assertInvariant(innerBytes.length > 0, '9y.2: reentrant encode produced empty bytes')
+        }
+        origWriteClock(clock)
+      }
+      writeStateAsUpdate(outer, dRich)
+      assertInvariant(reentered, '9y.2: reentrant hook did not run')
+      assertInvariant(
+        equalBytes(outer.toUint8Array(), Y.encodeStateAsUpdate(dRich)),
+        '9y.2: reentrant writeStateAsUpdate corrupted outer wire bytes'
+      )
+    }
+  } finally {
+    dEmpty.destroy()
+    dLive.destroy()
+    dRich.destroy()
+    dPeer.destroy()
+  }
+
+  // 9y.3 IdRanges.getIds() single-alloc run merging edge cases (including direct zero-len ranges) & immutability
+  {
+    const rEmpty = new IdRanges([new IdRange(0, 0)]).getIds()
+    assertInvariant(rEmpty.length === 0, `9y.3: single zero-len range must compact to [], got ${JSON.stringify(rEmpty)}`)
+
+    const rLeadZero = new IdRanges([new IdRange(0, 0), new IdRange(5, 0), new IdRange(10, 3)]).getIds()
+    assertInvariant(
+      rLeadZero.length === 1 && rLeadZero[0].clock === 10 && rLeadZero[0].len === 3,
+      `9y.3: leading zero-len ranges compacted incorrectly: ${JSON.stringify(rLeadZero)}`
+    )
+
+    const rSame = new IdRanges([new IdRange(0, 0), new IdRange(0, 4)]).getIds()
+    assertInvariant(
+      rSame.length === 1 && rSame[0].clock === 0 && rSame[0].len === 4,
+      `9y.3: same-clock zero+positive range failed: ${JSON.stringify(rSame)}`
+    )
+
+    const rMergedTrailZero = new IdRanges([new IdRange(10, 3), new IdRange(12, 4), new IdRange(20, 0)]).getIds()
+    assertInvariant(
+      rMergedTrailZero.length === 1 && rMergedTrailZero[0].clock === 10 && rMergedTrailZero[0].len === 6,
+      `9y.3: merged run + trailing zero-len failed: ${JSON.stringify(rMergedTrailZero)}`
+    )
+
+    // 500 contiguous/overlapping shuffled ranges + interior zero-len merging into 2 disjoint runs + immutability check
+    const origRangeRef = new IdRange(10, 5)
+    /** @type {Array<IdRange>} */
+    const rawRanges = [origRangeRef]
+    for (let i = 499; i >= 0; i--) {
+      rawRanges.push(new IdRange(i * 2, 3)) // overlaps [0, 1001)
+    }
+    rawRanges.push(new IdRange(2000, 0)) // interior zero-len
+    rawRanges.push(new IdRange(3000, 7))
+    rawRanges.push(new IdRange(3007, 3)) // adjacent -> [3000, 3010)
+    const mIds = new IdRanges(rawRanges).getIds()
+    assertInvariant(
+      mIds.length === 2 &&
+        mIds[0].clock === 0 && mIds[0].len === 1001 &&
+        mIds[1].clock === 3000 && mIds[1].len === 10,
+      `9y.3: 500-range single-alloc merge mismatch: ${JSON.stringify(mIds)}`
+    )
+    assertInvariant(
+      origRangeRef.clock === 10 && origRangeRef.len === 5,
+      '9y.3: source IdRange was mutated during merge!'
+    )
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6068,7 +6231,8 @@ if (isMain) {
     { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() },
     { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() },
     { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() },
-    { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() }
+    { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() },
+    { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

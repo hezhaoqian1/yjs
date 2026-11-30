@@ -210,29 +210,45 @@ export class IdRanges {
         sortAndMergeAttrRanges(ids)
       } else {
         ids.sort((a, b) => a.clock - b.clock)
-        // merge items without filtering or splicing the array
-        // i is the current pointer
-        // j refers to the current insert position for the pointed item
-        // try to merge dels[i] into dels[j-1] or set dels[j]=dels[i]
-        let i, j
-        for (i = 1, j = 1; i < ids.length; i++) {
-          const left = ids[j - 1]
-          const right = ids[i]
-          if (left.clock + left.len >= right.clock) {
-            const r = right.clock + right.len - left.clock
-            if (left.len < r) {
-              ids[j - 1] = new IdRange(left.clock, r)
+        // merge items without filtering or splicing the array; defer IdRange allocation
+        // until a merged run closes (at most 1 IdRange per merged run, never mutating input IdRanges)
+        const len = ids.length
+        if (len > 0) {
+          let j = 1
+          let curClock = ids[0].clock
+          let curLen = ids[0].len
+          let dirty = false
+          for (let i = 1; i < len; i++) {
+            const right = ids[i]
+            if (curClock + curLen >= right.clock) {
+              const r = right.clock + right.len - curClock
+              if (curLen < r) {
+                curLen = r
+                dirty = true
+              }
+            } else if (curLen === 0) {
+              ids[j - 1] = right
+              curClock = right.clock
+              curLen = right.len
+              dirty = false
+            } else {
+              if (dirty) {
+                ids[j - 1] = new IdRange(curClock, curLen)
+                dirty = false
+              }
+              if (j < i) {
+                ids[j] = right
+              }
+              curClock = right.clock
+              curLen = right.len
+              j++
             }
-          } else if (left.len === 0) {
-            ids[j - 1] = right
-          } else {
-            if (j < i) {
-              ids[j] = right
-            }
-            j++
           }
+          if (dirty) {
+            ids[j - 1] = new IdRange(curClock, curLen)
+          }
+          ids.length = curLen === 0 ? j - 1 : j
         }
-        ids.length = ids.length === 0 ? 0 : (ids[j - 1].len === 0 ? j - 1 : j)
       }
     }
     return ids
@@ -853,6 +869,9 @@ export const _diffSet = (set, exclude) => {
       if (isSet) {
         const ranges = new IdRanges(/** @type {Array<IdRange>} */ (resRanges))
         ranges._lastIsUsed = true
+        if (!(/** @type {IdRanges} */ (_setRanges)._hasAttrs)) {
+          ranges.sorted = true
+        }
         const resSet = /** @type {IdSet} */ (res)
         resSet.clients.set(client, ranges)
       } else {
@@ -988,10 +1007,94 @@ export const createDeleteSetFromStructStore = ss => {
       }
     }
     if (dsitems.length > 0) {
-      ds.clients.set(client, new IdRanges(dsitems))
+      const ranges = new IdRanges(dsitems)
+      ranges.sorted = true
+      ds.clients.set(client, ranges)
     }
   })
   return ds
+}
+
+/**
+ * Reusable recursion-safe flat `[clock, len, ...]` scratch buffer for
+ * `writeDeleteSetFromStructStore` (avoids per-encode `IdSet`/`IdRanges`/`IdRange` allocations).
+ *
+ * @type {Array<number>}
+ */
+let _dsRunScratch = []
+
+/**
+ * Encode a `StructStore`'s delete set directly to `encoder`, byte-for-byte identical to
+ * `writeIdSet(encoder, createDeleteSetFromStructStore(store))` without allocating an
+ * intermediate `IdSet`, `IdRanges`, or per-run `IdRange` objects.
+ *
+ * @param {IdSetEncoderV1 | IdSetEncoderV2} encoder
+ * @param {StructStore} store
+ *
+ * @private
+ * @function
+ */
+export const writeDeleteSetFromStructStore = (encoder, store) => {
+  const clientsMap = store.clients
+  const restEncoder = encoder.restEncoder
+  if (clientsMap.size === 0) {
+    encoding.writeVarUint(restEncoder, 0)
+    return
+  }
+  /** @type {Array<number>} */
+  const clients = []
+  clientsMap.forEach((_, client) => {
+    clients.push(client)
+  })
+  if (clients.length > 1) {
+    clients.sort((a, b) => b - a)
+  }
+  const base = _dsRunScratch.length
+  /** @type {Array<number>} */
+  const clientMeta = [] // flat triples: [client, startRunIdx, rangeCount]
+  try {
+    for (let c = 0; c < clients.length; c++) {
+      const client = clients[c]
+      const structs = /** @type {Array<GC | Item | Skip>} */ (clientsMap.get(client))
+      const len = structs.length
+      const startIdx = _dsRunScratch.length
+      for (let i = 0; i < len; i++) {
+        const struct = structs[i]
+        if (struct.deleted) {
+          const clock = struct._clock
+          let runLen = struct.length
+          while (i + 1 < len && structs[i + 1].deleted) {
+            runLen += structs[++i].length
+          }
+          _dsRunScratch.push(clock, runLen)
+        }
+      }
+      const rangeCount = (_dsRunScratch.length - startIdx) >>> 1
+      if (rangeCount > 0) {
+        clientMeta.push(client, startIdx, rangeCount)
+      }
+    }
+    encoding.writeVarUint(restEncoder, clientMeta.length / 3)
+    for (let m = 0; m < clientMeta.length; m += 3) {
+      const client = clientMeta[m]
+      const startIdx = clientMeta[m + 1]
+      const rangeCount = clientMeta[m + 2]
+      encoder.resetIdSetCurVal()
+      encoding.writeVarUint(restEncoder, client)
+      encoding.writeVarUint(restEncoder, rangeCount)
+      const endIdx = startIdx + rangeCount * 2
+      for (let r = startIdx; r < endIdx; r += 2) {
+        encoder.writeIdSetClock(_dsRunScratch[r])
+        encoder.writeIdSetLen(_dsRunScratch[r + 1])
+      }
+    }
+  } finally {
+    if (base === 0 && _dsRunScratch.length > 4096) {
+      _dsRunScratch = []
+    } else {
+      _dsRunScratch.length = base
+    }
+  }
 }
 
 /**
@@ -1030,7 +1133,9 @@ export const createInsertSetFromStructStore = (ss, filterDeleted) => {
   ss.clients.forEach((structs, client) => {
     const iditems = _createInsertSliceFromStructs(structs, filterDeleted)
     if (iditems.length !== 0) {
-      idset.clients.set(client, new IdRanges(iditems))
+      const ranges = new IdRanges(iditems)
+      ranges.sorted = true
+      idset.clients.set(client, ranges)
     }
   })
   // `Skip` structs sit in the store as placeholders for ranges the store has not received

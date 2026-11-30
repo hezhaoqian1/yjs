@@ -24,7 +24,7 @@ import * as array from 'lib0/array'
 
 import { getStateVector, StructStore } from './StructStore.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
-import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeIdSet } from './ids.js'
+import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
@@ -666,7 +666,7 @@ export const applyUpdate = (ydoc, update, transactionOrigin) => applyUpdateV2(yd
  */
 export const writeStateAsUpdate = (encoder, doc, targetStateVector = new Map()) => {
   writeClientsStructs(encoder, doc.store, targetStateVector)
-  writeIdSet(encoder, doc.store.ds)
+  writeDeleteSetFromStructStore(encoder, doc.store)
 }
 
 /**
