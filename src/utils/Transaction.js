@@ -1,5 +1,6 @@
 import * as error from 'lib0/error'
 import * as map from 'lib0/map'
+import * as binary from 'lib0/binary'
 import * as logging from 'lib0/logging'
 
 import { ContentFormat } from '../structs/Item.js'
@@ -201,6 +202,18 @@ export class Transaction {
      * @type {YEvent<any> | null}
      */
     this._singleCptEvent = null
+    /**
+     * Pre-merge tail-string hint captured right before `mergeStructsFrom` when `'update'` or
+     * `'updateV2'` listeners are attached so `writeUpdateMessageFromTransaction` can emit the
+     * newly-appended string slice in O(1) without forcing V8 to flatten a growing `ConsString`.
+     *
+     * @type {import('../structs/Item.js').Item | null}
+     */
+    this._tailItem = null
+    /** @type {number} */
+    this._tailOffset = 0
+    /** @type {string | null} */
+    this._tailStr = null
     this._done = false
   }
 
@@ -641,6 +654,70 @@ const hasDocAfterListeners = doc =>
   )
 
 /**
+ * Prepare a pre-merge tail-string hint on `transaction` for a single contiguous inserted range
+ * `[rClock, rClock + rLen)` about to merge onto the end of a non-deleted, non-high-surrogate-ending
+ * string `Item` at `structs[firstChangePos - 1]`. Returns `true` iff candidate fields were stored
+ * on `transaction._tailItem/_tailOffset/_tailStr` (caller must verify post-merge length and clear
+ * on mismatch).
+ *
+ * @param {Transaction} transaction
+ * @param {Array<Item | GC | Skip>} structs
+ * @param {number} firstChangePos
+ * @param {number} rClock
+ * @param {number} rLen
+ * @return {boolean}
+ */
+const prepareTailMergeHint = (transaction, structs, firstChangePos, rClock, rLen) => {
+  if (firstChangePos <= 0 || rLen <= 0) return false
+  const prev = structs[firstChangePos - 1]
+  if (
+    !prev.isItem ||
+    prev.deleted ||
+    typeof /** @type {Item} */ (prev)._content !== 'string' ||
+    prev._clock + prev.length !== rClock ||
+    (/** @type {Item} */ (prev).info & binary.BIT6) !== 0
+  ) {
+    return false
+  }
+  const first = structs[firstChangePos]
+  if (
+    first.isItem &&
+    !first.deleted &&
+    typeof /** @type {Item} */ (first)._content === 'string' &&
+    first._clock === rClock &&
+    first.length === rLen
+  ) {
+    transaction._tailItem = /** @type {Item} */ (prev)
+    transaction._tailOffset = prev.length
+    transaction._tailStr = /** @type {string} */ (/** @type {Item} */ (first)._content)
+    return true
+  }
+  // Multi-struct contiguous same-tx string inserts
+  const rEnd = rClock + rLen
+  let expectedClock = rClock
+  let acc = ''
+  for (let idx = firstChangePos; idx < structs.length && expectedClock < rEnd; idx++) {
+    const cur = structs[idx]
+    if (
+      !cur.isItem ||
+      cur.deleted ||
+      typeof /** @type {Item} */ (cur)._content !== 'string' ||
+      cur._clock !== expectedClock ||
+      cur._clock + cur.length > rEnd
+    ) {
+      return false
+    }
+    acc += /** @type {string} */ (/** @type {Item} */ (cur)._content)
+    expectedClock += cur.length
+  }
+  if (expectedClock !== rEnd) return false
+  transaction._tailItem = /** @type {Item} */ (prev)
+  transaction._tailOffset = prev.length
+  transaction._tailStr = acc
+  return true
+}
+
+/**
  * Smallest inserted clock for `client` in `transaction`, or `Infinity` if none.
  * Avoids materializing `transaction._insertSet` on single-range transactions.
  *
@@ -852,27 +929,42 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
 
         // on all affected store.clients props, try to merge
+        const hasUpdateListener = doc._observers.size > 0 && (doc._observers.has('update') || doc._observers.has('updateV2'))
         const insSet = transaction._insertSet
         if (insSet === null) {
           const insClient = transaction._insClient
           if (insClient !== -1) {
             const structs = store.clients.get(insClient)
             if (structs != null && structs.length > 1) {
-              const firstChangePos = findIndexSS(structs, transaction._insClock)
+              const insClock = transaction._insClock
+              const insLen = transaction._insLen
+              const firstChangePos = findIndexSS(structs, insClock)
+              const hasTailHint = hasUpdateListener && prepareTailMergeHint(transaction, structs, firstChangePos, insClock, insLen)
               if (mergeStructsFrom(structs, firstChangePos)) {
                 store.clients.set(insClient, structs.slice())
+              }
+              if (hasTailHint && (/** @type {Item} */ (transaction._tailItem).length !== transaction._tailOffset + insLen || typeof /** @type {Item} */ (transaction._tailItem)._content !== 'string')) {
+                transaction._tailItem = null
+                transaction._tailStr = null
               }
             }
           }
         } else if (insSet.clients.size > 0) {
+          const singleClientIns = hasUpdateListener && insSet.clients.size === 1
           for (const [client, ids] of insSet.clients) {
             const idArr = ids.getIds()
             if (idArr.length === 0) continue
             const structs = store.clients.get(client)
             if (structs == null || structs.length <= 1) continue
-            const firstChangePos = findIndexSS(structs, idArr[0].clock)
+            const r0 = idArr[0]
+            const firstChangePos = findIndexSS(structs, r0.clock)
+            const hasTailHint = singleClientIns && idArr.length === 1 && prepareTailMergeHint(transaction, structs, firstChangePos, r0.clock, r0.len)
             if (mergeStructsFrom(structs, firstChangePos)) {
               store.clients.set(client, structs.slice())
+            }
+            if (hasTailHint && (/** @type {Item} */ (transaction._tailItem).length !== transaction._tailOffset + r0.len || typeof /** @type {Item} */ (transaction._tailItem)._content !== 'string')) {
+              transaction._tailItem = null
+              transaction._tailStr = null
             }
           }
         }

@@ -9002,6 +9002,176 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       doc.destroy()
     }
   }
+
+  // 9ah.9 FAST-TYPING-TAIL: O(1) zero-flatten tail-string hint (`_tailItem/_tailOffset/_tailStr`),
+  // `Item.info & BIT6` trailing high-surrogate guard, periodic power-of-2 ConsString flattening,
+  // and `writeItemWithStringOverride` V1/V2 byte-for-byte parity.
+  // (A) Sequential typing across power-of-2 boundaries (256, 512, 1024), emoji (low-surrogate tail
+  // has BIT6 === 0 -> still takes fast path!), multi-insert contiguous tx, and UndoManager-materialized
+  // _insertSet: verify V1 & V2 bytes match independent state-vector diffs bit-for-bit!
+  for (const withUndo of [false, true]) {
+    const d = new Y.Doc({ gc: false })
+    const dV1 = new Y.Doc({ gc: false })
+    const dV2 = new Y.Doc({ gc: false })
+    d.clientID = withUndo ? 741 : 740
+    const t = d.get('t')
+    const um = withUndo ? new Y.UndoManager(t) : null
+    try {
+      /** @type {Array<Uint8Array>} */
+      const v1Updates = []
+      /** @type {Array<Uint8Array>} */
+      const v2Updates = []
+      let hintHits = 0
+      d.on('update', (u, _o, _doc, tr) => {
+        v1Updates.push(u)
+        if (tr._tailItem !== null && tr._tailStr !== null) hintHits++
+      })
+      d.on('updateV2', u => { v2Updates.push(u) })
+
+      t.insert(0, 'A')
+      // Type 1100 chars crossing 256, 512, 1024 power-of-2 flatten boundaries + emoji pairs
+      for (let i = 0; i < 1100; i++) {
+        const sv = Y.encodeStateVector(d)
+        const ch = i === 300 ? '\uD83D\uDE00' : String.fromCharCode(97 + (i % 26))
+        t.insert(t.length, ch)
+        // Check spot wire parity against full Item.write path on key boundaries
+        if (i === 0 || i === 254 || i === 255 || i === 300 || i === 301 || i === 510 || i === 511 || i === 1022 || i === 1023 || i === 1099) {
+          const refV1 = Y.encodeStateAsUpdate(d, sv)
+          const refV2 = Y.encodeStateAsUpdateV2(d, sv)
+          assertInvariant(equalBytes(v1Updates[v1Updates.length - 1], refV1), `9ah.9(A,undo=${withUndo},i=${i}): V1 update diverged`)
+          assertInvariant(equalBytes(v2Updates[v2Updates.length - 1], refV2), `9ah.9(A,undo=${withUndo},i=${i}): V2 update diverged`)
+        }
+      }
+      // Multi-insert contiguous same-tx string merge
+      {
+        const sv = Y.encodeStateVector(d)
+        d.transact(() => {
+          t.insert(t.length, 'XY')
+          t.insert(t.length, 'ZW')
+        })
+        assertInvariant(equalBytes(v1Updates[v1Updates.length - 1], Y.encodeStateAsUpdate(d, sv)), `9ah.9(A-multi,undo=${withUndo}): V1 diverged`)
+        assertInvariant(equalBytes(v2Updates[v2Updates.length - 1], Y.encodeStateAsUpdateV2(d, sv)), `9ah.9(A-multi,undo=${withUndo}): V2 diverged`)
+      }
+      assertInvariant(hintHits >= 1100, `9ah.9(A,undo=${withUndo}): expected >=1100 tail-hint hits, got ${hintHits}`)
+      for (let i = 0; i < v1Updates.length; i++) {
+        Y.applyUpdate(dV1, v1Updates[i])
+        Y.applyUpdateV2(dV2, v2Updates[i])
+      }
+      assertInvariant(dV1.get('t').toString() === t.toString() && dV2.get('t').toString() === t.toString(), `9ah.9(A,undo=${withUndo}): replay text mismatch`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dV1), Y.encodeStateAsUpdate(d)), `9ah.9(A,undo=${withUndo}): final V1 state diverged`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dV2), Y.encodeStateAsUpdateV2(d)), `9ah.9(A,undo=${withUndo}): final V2 state diverged`)
+    } finally {
+      if (um !== null) um.destroy()
+      d.destroy()
+      dV1.destroy()
+      dV2.destroy()
+    }
+  }
+
+  // (B) Lone high surrogate at prev end (BIT6 === 1): hint MUST NOT be used, and V1/V2 wire
+  // bytes MUST match sliceStringSafe ('\uFFFD' replacement semantics) identically!
+  {
+    const dSur = new Y.Doc({ gc: false })
+    dSur.clientID = 742
+    try {
+      const ts = dSur.get('t')
+      /** @type {Array<{ u1: Uint8Array, u2: Uint8Array, usedHint: boolean }>} */
+      const cap = []
+      /** @type {Uint8Array | null} */
+      let curU1 = null
+      let curHint = false
+      dSur.on('update', (u, _o, _d, tr) => {
+        curU1 = u
+        curHint = tr._tailItem !== null
+      })
+      dSur.on('updateV2', u2 => {
+        if (curU1 !== null) cap.push({ u1: curU1, u2, usedHint: curHint })
+      })
+      // 1) Insert lone high surrogate '\uD83D' -> BIT6 must be set
+      ts.insert(0, 'A\uD83D')
+      if (ts._start === null) throw new Error('9ah.9(B): expected ts._start')
+      assertInvariant((ts._start.info & binary.BIT6) !== 0, '9ah.9(B): expected BIT6 set on trailing high surrogate')
+      // 2) Append low surrogate '\uDE00' -> BIT6 === 1 must suppress hint and match encodeStateAsUpdate diff!
+      const sv1 = Y.encodeStateVector(dSur)
+      ts.insert(ts.length, '\uDE00')
+      assertInvariant(!cap[cap.length - 1].usedHint, '9ah.9(B): hint must be suppressed when prev ends with high surrogate')
+      assertInvariant(equalBytes(cap[cap.length - 1].u1, Y.encodeStateAsUpdate(dSur, sv1)), '9ah.9(B1): V1 surrogate-boundary update diverged')
+      assertInvariant(equalBytes(cap[cap.length - 1].u2, Y.encodeStateAsUpdateV2(dSur, sv1)), '9ah.9(B1): V2 surrogate-boundary update diverged')
+      assertInvariant((ts._start.info & binary.BIT6) === 0, '9ah.9(B1): BIT6 must clear after merging low surrogate')
+      // 3) Append another lone high surrogate then plain 'x'
+      ts.insert(ts.length, '\uD83D')
+      assertInvariant((ts._start.info & binary.BIT6) !== 0, '9ah.9(B2): BIT6 must set after merging trailing high surrogate')
+      const sv2 = Y.encodeStateVector(dSur)
+      ts.insert(ts.length, 'x')
+      assertInvariant(!cap[cap.length - 1].usedHint, '9ah.9(B2): hint must be suppressed when prev ends with lone high surrogate before ASCII')
+      assertInvariant(equalBytes(cap[cap.length - 1].u1, Y.encodeStateAsUpdate(dSur, sv2)), '9ah.9(B2): V1 diverged')
+      assertInvariant(equalBytes(cap[cap.length - 1].u2, Y.encodeStateAsUpdateV2(dSur, sv2)), '9ah.9(B2): V2 diverged')
+      // 4) Item.split clears BIT6 on left half; set content updates BIT6 accurately
+      const probe = new Y.Item(Y.createID(743, 0), null, null, null, null, null, null, 'a\uD83Db')
+      assertInvariant((probe.info & binary.BIT6) === 0, '9ah.9(B4): expected BIT6=0')
+      const rightHalf = probe.split(null, 2)
+      assertInvariant((probe.info & binary.BIT6) === 0 && (rightHalf.info & binary.BIT6) === 0, '9ah.9(B4): split BIT6 mismatch')
+      probe.content = 'z\uD83D'
+      assertInvariant((probe.info & binary.BIT6) !== 0, '9ah.9(B4): set content(high surrogate) must set BIT6')
+      probe.content = 'z'
+      assertInvariant((probe.info & binary.BIT6) === 0, '9ah.9(B4): set content(ASCII) must clear BIT6')
+    } finally {
+      dSur.destroy()
+    }
+  }
+
+  // (C) afterTransactionCleanup mutating prev (splitting or appending) & same-tx insert+delete
+  // under gc:true must cleanly bypass the tail hint and emit bit-exact V1/V2 updates.
+  {
+    const dMut = new Y.Doc({ gc: true })
+    dMut.clientID = 744
+    try {
+      const tm = dMut.get('t')
+      /** @type {Array<Uint8Array>} */
+      const u1s = []
+      /** @type {Array<Uint8Array>} */
+      const u2s = []
+      dMut.on('update', u => { u1s.push(u) })
+      dMut.on('updateV2', u => { u2s.push(u) })
+      tm.insert(0, 'hello')
+      // Trigger a split of `prev` inside afterTransactionCleanup before 'update' encodes!
+      let splitOnce = false
+      dMut.on('afterTransactionCleanup', () => {
+        if (!splitOnce) {
+          splitOnce = true
+          tm.insert(2, '!') // splits 'helloW' into 'he', '!', 'lloW' -> invalidates tail length guard
+        }
+      })
+      const svBefore = Y.encodeStateVector(dMut)
+      tm.insert(5, 'W')
+      // Replaying emitted V1/V2 updates on a fresh doc starting at svBefore must converge identically
+      const dReplay1 = new Y.Doc({ gc: true })
+      const dReplay2 = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdate(dReplay1, u1s[0])
+        Y.applyUpdateV2(dReplay2, u2s[0])
+        for (let i = 1; i < u1s.length; i++) {
+          Y.applyUpdate(dReplay1, u1s[i])
+          Y.applyUpdateV2(dReplay2, u2s[i])
+        }
+        assertInvariant(dReplay1.get('t').toString() === 'he!lloW' && dReplay2.get('t').toString() === 'he!lloW', '9ah.9(C): replay after afterTransactionCleanup split diverged')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dReplay1, svBefore), Y.encodeStateAsUpdate(dMut, svBefore)), '9ah.9(C): V1 state diverged')
+      } finally {
+        dReplay1.destroy()
+        dReplay2.destroy()
+      }
+      // Same-tx insert + delete under gc:true
+      const svDel = Y.encodeStateVector(dMut)
+      dMut.transact(() => {
+        tm.insert(tm.length, 'Q')
+        tm.delete(tm.length - 1, 1)
+      })
+      assertInvariant(equalBytes(u1s[u1s.length - 1], Y.encodeStateAsUpdate(dMut, svDel)), '9ah.9(C-gc): V1 insert+delete diverged')
+      assertInvariant(equalBytes(u2s[u2s.length - 1], Y.encodeStateAsUpdateV2(dMut, svDel)), '9ah.9(C-gc): V2 insert+delete diverged')
+    } finally {
+      dMut.destroy()
+    }
+  }
 }
 
 /**

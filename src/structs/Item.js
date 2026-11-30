@@ -96,6 +96,22 @@ export const followRedone = (store, id) => {
 }
 
 /**
+ * Whether `str` ends with a UTF-16 high surrogate (`0xD800..0xDBFF`).
+ * Cached in `Item.info & binary.BIT6` on creation/update so `Transaction` can verify
+ * surrogate-safe merge boundaries in O(1) without calling `charCodeAt` on a `ConsString`
+ * (which would force V8 to flatten the entire string).
+ *
+ * @param {string} str
+ * @return {boolean}
+ */
+const endsWithHighSurrogate = str => {
+  const n = str.length
+  if (n === 0) return false
+  const c = str.charCodeAt(n - 1)
+  return c >= 0xD800 && c <= 0xDBFF
+}
+
+/**
  * Surrogate-safe left half of splitting a string at UTF-16 `offset` (mirrors `ContentString#splice`).
  *
  * @param {string} str
@@ -211,11 +227,13 @@ export class Item extends AbstractStruct {
      * bit3: deleted
      * bit4: mark - mark node as fast-search-marker
      * bit5: hasRedone - item has an entry in `_redoneMap`
+     * bit6: endsWithHighSurrogate - inlined string `_content` ends with UTF-16 `0xD800..0xDBFF`
      * bit7: hasRightOrigin - `_rightOriginClient`/`_rightOriginClock` are valid
      * bit8: hasOrigin - `_originClient`/`_originClock` are valid
      * @type {number} byte
      */
     this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
+      ((isStr && endsWithHighSurrogate(rawContent)) ? binary.BIT6 : 0) |
       (origin !== null ? binary.BIT8 : 0) |
       (rightOrigin !== null ? binary.BIT7 : 0)
   }
@@ -233,9 +251,15 @@ export class Item extends AbstractStruct {
    * @param {AbstractContent | string} c
    */
   set content (c) {
-    this._content = typeof c === 'string'
+    const raw = typeof c === 'string'
       ? c
       : (c.constructor === ContentString ? /** @type {ContentString} */ (c).str : c)
+    this._content = raw
+    if (typeof raw === 'string' && endsWithHighSurrogate(raw)) {
+      this.info |= binary.BIT6
+    } else {
+      this.info &= ~binary.BIT6
+    }
   }
 
   /**
@@ -373,11 +397,19 @@ export class Item extends AbstractStruct {
       this._originClock = this._clock - 1
       this.info |= binary.BIT8
       const c = this._content
-      this._content = typeof c === 'string'
-        ? splitStringRight(c, offset)
-        : (c.constructor === ContentDeleted
-            ? createContentDeleted(this.length - offset)
-            : c.splice(offset))
+      if (typeof c === 'string') {
+        const sliced = splitStringRight(c, offset)
+        this._content = sliced
+        if (endsWithHighSurrogate(sliced)) {
+          this.info |= binary.BIT6
+        } else {
+          this.info &= ~binary.BIT6
+        }
+      } else {
+        this._content = c.constructor === ContentDeleted
+          ? createContentDeleted(this.length - offset)
+          : c.splice(offset)
+      }
       this.length -= offset
     }
 
@@ -585,7 +617,21 @@ export class Item extends AbstractStruct {
         : (typeof rc !== 'string' && lc.constructor === rc.constructor && (isDeletedContent || lc.mergeWith(rc))))
     ) {
       if (isStringContent) {
-        this._content = lc + /** @type {string} */ (rc)
+        const oldLen = lc.length
+        const rcStr = /** @type {string} */ (rc)
+        const newLen = oldLen + rcStr.length
+        this._content = lc + rcStr
+        if (oldLen >= 256 && ((oldLen ^ newLen) >= oldLen)) {
+          // Periodic power-of-2 flatten caps ConsString tree depth while amortizing to ~1.3 B/key;
+          // using the charCodeAt result to refresh BIT6 prevents TurboFan DCE.
+          if (endsWithHighSurrogate(this._content)) {
+            this.info |= binary.BIT6
+          } else {
+            this.info &= ~binary.BIT6
+          }
+        } else {
+          this.info = (this.info & ~binary.BIT6) | (right.info & binary.BIT6)
+        }
       }
       const searchMarker = /** @type {YNode} */ (this.parent)._searchMarker
       if (searchMarker && right.marker) {
@@ -678,6 +724,7 @@ export class Item extends AbstractStruct {
       replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
       this._content = createContentDeleted(this.length)
+      this.info &= ~binary.BIT6
     }
   }
 
@@ -697,6 +744,8 @@ export class Item extends AbstractStruct {
     if (typeof c === 'string') {
       rightContent = splitStringRight(c, diff)
       this._content = splitStringLeft(c, diff)
+      // `splitStringLeft` replaces any trailing high surrogate with '\uFFFD', so BIT6 is always 0.
+      this.info &= ~binary.BIT6
     } else if (c.constructor === ContentDeleted) {
       rightContent = createContentDeleted(this.length - diff)
       this._content = createContentDeleted(diff)
@@ -766,53 +815,9 @@ export class Item extends AbstractStruct {
    * @param {number} offsetEnd
    */
   write (encoder, offset, offsetEnd) {
-    const hasOrigin = offset > 0 || (this.info & binary.BIT8) !== 0
-    const hasRightOrigin = (this.info & binary.BIT7) !== 0
-    const parentSub = this.parentSub
     const c = this._content
     const isStr = typeof c === 'string'
-    const info = ((isStr ? 4 : c.getRef()) & binary.BITS5) |
-      (hasOrigin ? binary.BIT8 : 0) | // origin is defined
-      (hasRightOrigin ? binary.BIT7 : 0) | // right origin is defined
-      (parentSub === null ? 0 : binary.BIT6) // parentSub is non-null
-    encoder.writeInfo(info)
-    if (hasOrigin) {
-      if (offset > 0) {
-        writeLeftIDRaw(encoder, this._client, this._clock + offset - 1)
-      } else {
-        writeLeftIDRaw(encoder, this._originClient, this._originClock)
-      }
-    }
-    if (hasRightOrigin) {
-      writeRightIDRaw(encoder, this._rightOriginClient, this._rightOriginClock)
-    }
-    if (!hasOrigin && !hasRightOrigin) {
-      const parent = /** @type {YNode} */ (this.parent)
-      if (parent._item !== undefined) {
-        const parentItem = parent._item
-        if (parentItem === null) {
-          // parent type on y._map
-          // find the correct key
-          const ykey = findRootTypeKey(parent)
-          encoder.writeParentInfo(true) // write parentYKey
-          encoder.writeString(ykey)
-        } else {
-          encoder.writeParentInfo(false) // write parent id
-          writeLeftIDRaw(encoder, parentItem._client, parentItem._clock)
-        }
-      } else if (parent.constructor === String) { // this edge case was added by differential updates
-        encoder.writeParentInfo(true) // write parentYKey
-        encoder.writeString(parent)
-      } else if (parent.constructor === ID) {
-        encoder.writeParentInfo(false) // write parent id
-        encoder.writeLeftID(parent)
-      } else {
-        error.unexpectedCase()
-      }
-      if (parentSub !== null) {
-        encoder.writeString(parentSub)
-      }
-    }
+    writeItemHeader(this, encoder, offset, isStr ? 4 : c.getRef())
     if (isStr) {
       encoder.writeString((offset === 0 && offsetEnd === 0) ? c : sliceStringSafe(c, offset, offsetEnd))
     } else {
@@ -823,6 +828,79 @@ export class Item extends AbstractStruct {
   get ref () {
     return typeof this._content === 'string' ? 4 : this._content.getRef()
   }
+}
+
+/**
+ * Shared Item header writer used by `Item#write` and `writeItemWithStringOverride`.
+ *
+ * @param {Item} item
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {number} offset
+ * @param {number} ref
+ */
+const writeItemHeader = (item, encoder, offset, ref) => {
+  const hasOrigin = offset > 0 || (item.info & binary.BIT8) !== 0
+  const hasRightOrigin = (item.info & binary.BIT7) !== 0
+  const parentSub = item.parentSub
+  const info = (ref & binary.BITS5) |
+    (hasOrigin ? binary.BIT8 : 0) | // origin is defined
+    (hasRightOrigin ? binary.BIT7 : 0) | // right origin is defined
+    (parentSub === null ? 0 : binary.BIT6) // parentSub is non-null
+  encoder.writeInfo(info)
+  if (hasOrigin) {
+    if (offset > 0) {
+      writeLeftIDRaw(encoder, item._client, item._clock + offset - 1)
+    } else {
+      writeLeftIDRaw(encoder, item._originClient, item._originClock)
+    }
+  }
+  if (hasRightOrigin) {
+    writeRightIDRaw(encoder, item._rightOriginClient, item._rightOriginClock)
+  }
+  if (!hasOrigin && !hasRightOrigin) {
+    const parent = /** @type {YNode} */ (item.parent)
+    if (parent._item !== undefined) {
+      const parentItem = parent._item
+      if (parentItem === null) {
+        // parent type on y._map
+        // find the correct key
+        const ykey = findRootTypeKey(parent)
+        encoder.writeParentInfo(true) // write parentYKey
+        encoder.writeString(ykey)
+      } else {
+        encoder.writeParentInfo(false) // write parent id
+        writeLeftIDRaw(encoder, parentItem._client, parentItem._clock)
+      }
+    } else if (parent.constructor === String) { // this edge case was added by differential updates
+      encoder.writeParentInfo(true) // write parentYKey
+      encoder.writeString(parent)
+    } else if (parent.constructor === ID) {
+      encoder.writeParentInfo(false) // write parent id
+      encoder.writeLeftID(parent)
+    } else {
+      error.unexpectedCase()
+    }
+    if (parentSub !== null) {
+      encoder.writeString(parentSub)
+    }
+  }
+}
+
+/**
+ * Write a string `Item` tail slice using a pre-captured `strOverride` instead of calling
+ * `sliceStringSafe(item._content, offset, 0)` (which would force V8 to flatten a growing
+ * `ConsString` on every keystroke). Wire-identical to `item.write(encoder, offset, 0)`.
+ *
+ * @param {Item} item
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {number} offset
+ * @param {string} strOverride
+ *
+ * @private
+ */
+export const writeItemWithStringOverride = (item, encoder, offset, strOverride) => {
+  writeItemHeader(item, encoder, offset, 4)
+  encoder.writeString(strOverride)
 }
 
 /**
@@ -2011,6 +2089,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
             clearParentSearchMarkers(type)
           }
           item._content = createContentDeleted(item.length)
+          item.info &= ~binary.BIT6
         }
       }
       itemProtected = true
