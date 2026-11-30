@@ -37,7 +37,7 @@ import {
 import { AttributedContent, rendererContentLength, rendererMode } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
 import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits } from './utils/ids.js'
-import { getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
+import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
@@ -1161,6 +1161,102 @@ export const clearSearchMarkers = searchMarker => {
 }
 
 /**
+ * For a `renderer === null` change render (`canEarlyExit`), scan the `Item`s in `doc.store`
+ * covered by `itemsToRender` (within a tight item/step budget) to find:
+ * - `localIds`: exact count of `itemsToRender` IDs belonging to `node`'s child list
+ *   (`parent === node && parentSub === null`)
+ * - `marker`: the leftmost valid `ArraySearchMarker` at or strictly before every changed child
+ *   item (or `null` if any changed child item has no marker before it).
+ * Returns `null` when markers are unavailable or the scan budget is exceeded (caller falls back
+ * to scanning from `node._start`).
+ *
+ * @param {YNode<any>} node
+ * @param {IdSet} itemsToRender
+ * @return {{ marker: ArraySearchMarker | null, localIds: number } | null}
+ */
+const findChangeRenderStart = (node, itemsToRender) => {
+  const doc = node.doc
+  const searchMarker = node._searchMarker
+  if (
+    doc === null ||
+    node._updatingMarkers ||
+    searchMarker === null ||
+    searchMarker.length === 0 ||
+    itemsToRender.clients.size > 4
+  ) {
+    return null
+  }
+  const storeClients = doc.store.clients
+  /** @type {ArraySearchMarker | null} */
+  let earliest = null
+  let hitStart = false
+  let localIds = 0
+  let visited = 0
+  let walkSteps = 0
+  /** @type {Item | null} */
+  let prevItem = null
+
+  for (const [client, dr] of itemsToRender.clients) {
+    const structs = storeClients.get(client)
+    if (structs === undefined || structs.length === 0) continue
+    const lastSt = structs[structs.length - 1]
+    const storeEnd = lastSt._clock + lastSt.length
+    const firstClock = structs[0]._clock
+    const ranges = dr.getIds()
+    for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+      const r = ranges[rIdx]
+      const rClock = r.clock
+      const rEnd = rClock + r.len
+      if (rClock >= storeEnd) break
+      if (rEnd <= firstClock) continue
+      let sIdx = rClock < firstClock ? 0 : findIndexSS(structs, rClock)
+      while (sIdx < structs.length) {
+        const st = structs[sIdx++]
+        if (st._clock >= rEnd) break
+        if (++visited > 32) return null
+        if (!st.isItem) continue
+        const it = /** @type {Item} */ (st)
+        if (it.parent !== node || it.parentSub !== null) continue
+        const ovStart = it._clock > rClock ? it._clock : rClock
+        const ovEnd = it._clock + it.length < rEnd ? it._clock + it.length : rEnd
+        localIds += ovEnd - ovStart
+        if (!hitStart) {
+          if (prevItem === null || it.left !== prevItem) {
+            let p = it.marker ? it : it.left
+            while (p !== null && !p.marker) {
+              p = p.left
+              if (++walkSteps > 512) return null
+            }
+            if (p === null) {
+              hitStart = true
+              earliest = null
+            } else {
+              /** @type {ArraySearchMarker | null} */
+              let found = null
+              for (let mIdx = 0; mIdx < searchMarker.length; mIdx++) {
+                const m = searchMarker[mIdx]
+                if (m.p === p) {
+                  found = m
+                  break
+                }
+              }
+              if (found === null || found.p.deleted || !found.p.countable) {
+                hitStart = true
+                earliest = null
+              } else if (earliest === null || found.index < earliest.index) {
+                earliest = found
+              }
+            }
+          }
+          prevItem = it
+        }
+      }
+    }
+  }
+  return { marker: earliest, localIds }
+}
+
+/**
  * Accumulate all (list) children of a type and return them as an Array.
  *
  * @param {YNode} t
@@ -2194,7 +2290,31 @@ export class YNode extends ObservableV2 {
           }
         }
       }
-      for (let item = this._start; item !== null; item = item.right) {
+      let startItem = this._start
+      if (canEarlyExit && startItem !== null) {
+        const startInfo = findChangeRenderStart(this, /** @type {IdSet} */ (itemsToRender))
+        if (startInfo !== null) {
+          if (startInfo.localIds === 0) {
+            return /** @type {any} */ (d.done(false))
+          }
+          remainingRenderIds = startInfo.localIds
+          const sm = startInfo.marker
+          if (sm !== null) {
+            refreshMarkerTimestamp(sm)
+            startItem = sm.p
+            pendingRetain = sm.index
+            if (this._hasFormatting && sm.formats !== null && sm.formats.size > 0) {
+              sm.formats.forEach((v, k) => {
+                if (v != null) {
+                  setOwnProp(currentFormats, k, v)
+                  previousFormats[k] = v
+                }
+              })
+            }
+          }
+        }
+      }
+      for (let item = startItem; item !== null; item = item.right) {
         const mode = rendererMode(renderer, item)
         // ignored: not part of the rendered state in any render — no ops, no format state
         if (mode === 2) continue

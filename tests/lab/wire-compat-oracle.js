@@ -7067,6 +7067,199 @@ const runToDeltaChangeRenderFastPathOracle = () => {
       }
     }
   }
+
+  // 9ad.6 LIVE-DELTA-2a: ArraySearchMarker start-jump in YNode.prototype.toDelta change renders
+  // Exhaustive parity between marker-accelerated doc and _searchMarker=null full-walk reference
+  // across 600 randomized rich-text ops (insert/format/delete/multi-op tx/multi-type tx/map attrs/
+  // prototype keys/remote sync/UndoManager undo+redo) plus post-merge partial-overlap toDelta!
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    const dPeer = new Y.Doc({ gc: false })
+    dFast.clientID = 411
+    dRef.clientID = 411
+    dPeer.clientID = 412
+    try {
+      const tFast = dFast.get('rich')
+      const tRef = dRef.get('rich')
+      const oFast = dFast.get('other')
+      const oRef = dRef.get('other')
+      tRef._searchMarker = null // forces full scan from _start on every change render
+
+      // Materialize maintained live delta caches on both docs
+      const cacheFast = tFast.delta
+      const cacheRef = tRef.delta
+
+      /** @type {Array<any>} */
+      const fastDeltas = []
+      /** @type {Array<any>} */
+      const refDeltas = []
+      tFast.observe(ev => { fastDeltas.push(ev.delta) })
+      tRef.observe(ev => { refDeltas.push(ev.delta) })
+
+      const assertParity = (/** @type {string} */ label) => {
+        assertInvariant(fastDeltas.length === refDeltas.length, `9ad.6(${label}): event count mismatch (${fastDeltas.length} vs ${refDeltas.length})`)
+        for (let i = 0; i < fastDeltas.length; i++) {
+          assertInvariant(
+            fastDeltas[i].equals(refDeltas[i]),
+            `9ad.6(${label}): ev.delta[${i}] diverged!\nfast=${JSON.stringify(fastDeltas[i].toJSON())}\nref =${JSON.stringify(refDeltas[i].toJSON())}`
+          )
+        }
+        fastDeltas.length = 0
+        refDeltas.length = 0
+        assertInvariant(cacheFast.equals(tFast.toDelta()), `9ad.6(${label}): maintained cacheFast diverged from full toDelta`)
+        assertInvariant(cacheFast.equals(cacheRef), `9ad.6(${label}): cacheFast diverged from cacheRef`)
+      }
+
+      // Seed 250 formatted segments so _searchMarker is densely populated across the doc
+      const gen = prng.create(411411)
+      const words = ['a', 'bc ', 'defg', 'hi ', 'jklmn']
+      /** @type {Array<Record<string, any> | undefined>} */
+      const fmts = [
+        undefined,
+        { bold: true },
+        { italic: true },
+        { bold: true, italic: true },
+        { toString: 's', bold: true },
+        { code: 'c' }
+      ]
+      /** @type {Array<Record<string, any>>} */
+      const retFmts = [
+        { bold: true },
+        { bold: null },
+        { italic: true },
+        { italic: null },
+        { toString: 'x' },
+        { toString: null },
+        { code: null, bold: true }
+      ]
+      for (let i = 0; i < 250; i++) {
+        const w = words[i % words.length]
+        const f = fmts[i % fmts.length]
+        tFast.insert(tFast.length, w, f)
+        tRef.insert(tRef.length, w, f)
+      }
+      assertParity('seed')
+      assertInvariant(tFast._searchMarker !== null && tFast._searchMarker.length > 0, '9ad.6: expected populated _searchMarker after seed')
+      assertInvariant(tRef._searchMarker === null, '9ad.6: expected null _searchMarker on reference')
+
+      // Explicit index-0 (node._start, it.left === null) + far-right multi-op transactions:
+      // ensures first-visited node._start never bypasses hitStart=true via (null !== null)
+      dFast.transact(() => {
+        tFast.insert(0, 'HEAD_')
+        tFast.insert(tFast.length - 5, '_TAIL')
+      })
+      dRef.transact(() => {
+        tRef.insert(0, 'HEAD_')
+        tRef.insert(tRef.length - 5, '_TAIL')
+      })
+      assertParity('index0-plus-far-insert')
+
+      dFast.transact(() => {
+        tFast.delete(0, 1)
+        tFast.delete(tFast.length - 6, 1)
+      })
+      dRef.transact(() => {
+        tRef.delete(0, 1)
+        tRef.delete(tRef.length - 6, 1)
+      })
+      assertParity('index0-plus-far-delete')
+
+      dFast.transact(() => {
+        tFast.format(0, 2, { italic: true })
+        tFast.insert(tFast.length - 3, 'Z')
+      })
+      dRef.transact(() => {
+        tRef.format(0, 2, { italic: true })
+        tRef.insert(tRef.length - 3, 'Z')
+      })
+      assertParity('index0-plus-far-format')
+
+      const umFast = new Y.UndoManager(tFast, { captureTimeout: 0 })
+      const umRef = new Y.UndoManager(tRef, { captureTimeout: 0 })
+      try {
+        for (let step = 0; step < 350; step++) {
+          const kind = prng.uint32(gen, 0, 99)
+          const L = tFast.length
+          if (kind < 22 && L > 0) {
+            const p = prng.uint32(gen, 0, L - 1)
+            const len = math.min(prng.uint32(gen, 1, 12), L - p)
+            tFast.delete(p, len)
+            tRef.delete(p, len)
+          } else if (kind < 44 && L > 4) {
+            const p = prng.uint32(gen, 0, L - 2)
+            const len = math.min(prng.uint32(gen, 1, 15), L - p)
+            const rf = retFmts[prng.uint32(gen, 0, retFmts.length - 1)]
+            tFast.format(p, len, rf)
+            tRef.format(p, len, rf)
+          } else if (kind < 54 && L > 10) {
+            // Multi-op transaction touching two far-apart positions + another YNode + map attr!
+            const p1 = prng.uint32(gen, 0, Math.floor(L / 3))
+            const p2 = prng.uint32(gen, Math.floor((2 * L) / 3), L)
+            const w = words[prng.uint32(gen, 0, words.length - 1)]
+            const f = fmts[prng.uint32(gen, 0, fmts.length - 1)]
+            dFast.transact(() => {
+              tFast.insert(p2, w, f)
+              tFast.delete(p1, 2)
+              tFast.setAttr('k', step)
+              oFast.insert(oFast.length, 'o')
+            })
+            dRef.transact(() => {
+              tRef.insert(p2, w, f)
+              tRef.delete(p1, 2)
+              tRef.setAttr('k', step)
+              oRef.insert(oRef.length, 'o')
+            })
+          } else if (kind < 60) {
+            // Map-only edit on tFast (localIds === 0 in child list!)
+            tFast.setAttr('m', step)
+            tRef.setAttr('m', step)
+          } else if (kind < 65 && umFast.undoStack.length > 0) {
+            umFast.undo()
+            umRef.undo()
+          } else if (kind < 68 && umFast.redoStack.length > 0) {
+            umFast.redo()
+            umRef.redo()
+          } else {
+            const p = prng.uint32(gen, 0, L)
+            const w = words[prng.uint32(gen, 0, words.length - 1)]
+            const f = fmts[prng.uint32(gen, 0, fmts.length - 1)]
+            tFast.insert(p, w, f)
+            tRef.insert(p, w, f)
+          }
+          assertParity(`step-${step}`)
+        }
+
+        // Sync remote formatted edit from dPeer onto both docs
+        Y.applyUpdate(dPeer, Y.encodeStateAsUpdate(dFast))
+        dPeer.get('rich').insert(Math.floor(dPeer.get('rich').length / 2), 'REMOTE', { italic: true })
+        const remUpd = Y.encodeStateAsUpdate(dPeer, Y.encodeStateVector(dFast))
+        Y.applyUpdate(dFast, remUpd)
+        Y.applyUpdate(dRef, remUpd)
+        assertParity('remote-sync')
+
+        // Post-merge direct toDelta({ itemsToRender }) covering a partial tail slice of a marked item
+        const lastStart = tFast._searchMarker !== null && tFast._searchMarker.length > 0
+          ? tFast._searchMarker[tFast._searchMarker.length - 1].p
+          : tFast._start
+        if (lastStart !== null && lastStart.length >= 2) {
+          const partialSet = Y.createIdSet()
+          partialSet.add(lastStart._client, lastStart._clock + lastStart.length - 1, 1)
+          const dPartialFast = tFast.toDelta({ itemsToRender: partialSet })
+          const dPartialRef = tRef.toDelta({ itemsToRender: partialSet })
+          assertInvariant(dPartialFast.equals(dPartialRef), '9ad.6: post-merge partial-overlap toDelta diverged!')
+        }
+        verifyDocInvariants(dFast, { expectNoPending: true, label: '9ad.6:dFast' })
+      } finally {
+        umFast.destroy()
+        umRef.destroy()
+      }
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+      dPeer.destroy()
+    }
+  }
 }
 
 /**
