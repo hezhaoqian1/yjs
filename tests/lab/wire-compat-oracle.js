@@ -7260,6 +7260,283 @@ const runToDeltaChangeRenderFastPathOracle = () => {
       dPeer.destroy()
     }
   }
+
+  // 9ad.7 LIVE-DELTA-2b: Zero-closure `renderUnformattedChildren` + closure-free
+  // `findChangeRenderStart` + `renderFormattedChildren` (`processContent === false` when
+  // `renderer === null`) differential parity against forced `renderFormattedChildren` reference.
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    const dPeer1 = new Y.Doc({ gc: false })
+    const dPeer2 = new Y.Doc({ gc: false })
+    const dPeer3 = new Y.Doc({ gc: false })
+    const dPeer4 = new Y.Doc({ gc: false })
+    const dPeer5 = new Y.Doc({ gc: false })
+    dFast.clientID = 7701
+    dRef.clientID = 7701
+    dPeer1.clientID = 7702
+    dPeer2.clientID = 7703
+    dPeer3.clientID = 7704
+    dPeer4.clientID = 7705
+    dPeer5.clientID = 7706
+    try {
+      const rootFast = dFast.get('root')
+      const rootRef = dRef.get('root')
+      const sibFast = dFast.get('sib')
+      const sibRef = dRef.get('sib')
+      // Force dRef's root (and nested children) through `renderFormattedChildren` without adding
+      // any ContentFormat items so every branch of `renderUnformattedChildren` is diff-tested
+      // against the general formatted walker on identical item lists & clocks.
+      rootRef._hasFormatting = true
+
+      /**
+       * @param {string} label
+       * @param {any} [opts]
+       */
+      const assertDeltaParity = (label, opts) => {
+        const a = opts === undefined ? rootFast.toDelta() : rootFast.toDelta(opts)
+        const b = opts === undefined ? rootRef.toDelta() : rootRef.toDelta(opts)
+        assertInvariant(
+          a.equals(b),
+          `9ad.7(${label}): toDelta diverged!\nfast=${JSON.stringify(a.toJSON())}\nref =${JSON.stringify(b.toJSON())}`
+        )
+      }
+
+      // (A0) ContentDoc parity (same Y.Doc reference checked with strict `.equals()` across fast vs formatted)
+      {
+        const dSubHost = new Y.Doc({ gc: false })
+        const subDoc = new Y.Doc({ guid: '9ad7-subdoc' })
+        try {
+          const r = dSubHost.get('sub')
+          r.insert(0, [subDoc])
+          const fastFull = r.toDelta()
+          const sId = Y.createIdSet()
+          if (r._start === null) throw new Error('9ad.7(A0): expected r._start')
+          sId.add(r._start._client, r._start._clock, 1)
+          const fastChange = r.toDelta({ itemsToRender: sId })
+          r._hasFormatting = true
+          const refFull = r.toDelta()
+          const refChange = r.toDelta({ itemsToRender: sId })
+          assertInvariant(fastFull.equals(refFull), '9ad.7(A0): ContentDoc full toDelta diverged')
+          assertInvariant(fastChange.equals(refChange), '9ad.7(A0): ContentDoc change toDelta diverged')
+        } finally {
+          subDoc.destroy()
+          dSubHost.destroy()
+        }
+      }
+
+      // (A) Full render (deep: false & deep: true) covering strings (with surrogate pairs),
+      // deleted strings, ContentAny, ContentBinary, nested ContentType with attrs
+      // & deleted grandchildren, and deleted non-string items.
+      const childFast = new Y.Node('p')
+      const childRef = new Y.Node('p')
+      childRef._hasFormatting = true
+      const applyBoth = (/** @type {(r: Y.Node<any>, c: Y.Node<any>) => void} */ fn) => {
+        fn(rootFast, childFast)
+        fn(rootRef, childRef)
+      }
+      applyBoth((r, c) => {
+        r.setAttr('title', 'doc-with-attrs')
+        r.insert(0, 'Hello A\uD83D\uDE00B ')
+        r.insert(r.length, [10, { nested: [1, 2] }, null, true])
+        r.insert(r.length, [new Uint8Array([7, 8, 9])])
+        r.insert(r.length, [c])
+        c.setAttr('role', 'para')
+        c.insert(0, 'child-hello-world')
+        c.delete(5, 6) // deleted grandchild string
+        r.insert(r.length, ['delA', 'delB', 'delC'])
+        r.delete(r.length - 3, 3) // deleted multi-element ContentAny
+        r.insert(r.length, 'to-delete-str')
+        r.delete(r.length - 13, 13) // deleted string
+      })
+      assertInvariant(!rootFast._hasFormatting, '9ad.7(A): rootFast must stay unformatted')
+      assertDeltaParity('A:full-shallow')
+      assertDeltaParity('A:full-deep', { deep: true })
+      assertInvariant(rootFast.toDeltaDeep().equals(rootRef.toDeltaDeep()), '9ad.7(A): toDeltaDeep diverged')
+      // retainInserts: true MUST bypass renderUnformattedChildren and match reference
+      assertDeltaParity('A:retainInserts-full', { retainInserts: true })
+
+      // (B) Change renders: single-client single-range, single-client multi-range,
+      // partial overlap (cov === 2) on alive string (surrogate split), deleted string,
+      // alive multi-element ContentAny (also check non-mutation of backing array!), and deleted ContentAny.
+      // Find clocks of each item on rootFast
+      /** @type {Y.Item | null} */
+      let aliveStrItem = null
+      /** @type {Y.Item | null} */
+      let aliveAnyItem = null
+      /** @type {Y.Item | null} */
+      let delAnyItem = null
+      /** @type {Y.Item | null} */
+      let delStrItem = null
+      for (let it = rootFast._start; it !== null; it = it.right) {
+        if (typeof it._content === 'string') {
+          if (it.deleted) delStrItem = it
+          else if (aliveStrItem === null) aliveStrItem = it
+        } else if (it._content instanceof Y.ContentAny) {
+          if (it.deleted) delAnyItem = it
+          else if (aliveAnyItem === null) aliveAnyItem = it
+        }
+      }
+      if (aliveStrItem === null || aliveAnyItem === null || delAnyItem === null || delStrItem === null) {
+        throw new Error('9ad.7(B): expected alive/deleted string and ContentAny items')
+      }
+      const origAnySnapshot = JSON.stringify(/** @type {Y.ContentAny} */ (aliveAnyItem._content).arr)
+
+      // B1: partial string (splits surrogate pair at offset 8 inside 'Hello A😀B ')
+      const sPartStr = Y.createIdSet()
+      sPartStr.add(aliveStrItem._client, aliveStrItem._clock + 2, 6) // ends right between high & low surrogate
+      assertDeltaParity('B1:partial-alive-str', { itemsToRender: sPartStr })
+      assertDeltaParity('B1:partial-alive-str-retainInserts', { itemsToRender: sPartStr, retainInserts: true })
+
+      // B2: partial alive ContentAny (middle 2 of 4 elements)
+      const sPartAny = Y.createIdSet()
+      sPartAny.add(aliveAnyItem._client, aliveAnyItem._clock + 1, 2)
+      assertDeltaParity('B2:partial-alive-any', { itemsToRender: sPartAny })
+      assertInvariant(
+        JSON.stringify(/** @type {Y.ContentAny} */ (aliveAnyItem._content).arr) === origAnySnapshot,
+        '9ad.7(B2): partial ContentAny render mutated underlying item array!'
+      )
+
+      // B3: partial deleted ContentAny + partial deleted string (single-client multi-range sr.length === 2)
+      const sMultiRange = Y.createIdSet()
+      sMultiRange.add(delAnyItem._client, delAnyItem._clock + 1, 1)
+      sMultiRange.add(delStrItem._client, delStrItem._clock + 3, 4)
+      assertDeltaParity('B3:single-client-multi-range-deletes', { itemsToRender: sMultiRange })
+
+      // B4: full deleted items (cov === 1) + full alive ContentType (deep: false & deep: true)
+      const sFullMixed = Y.createIdSet()
+      sFullMixed.add(delAnyItem._client, delAnyItem._clock, delAnyItem.length)
+      sFullMixed.add(delStrItem._client, delStrItem._clock, delStrItem.length)
+      if (childFast._item === null) throw new Error('9ad.7(B4): expected childFast._item')
+      sFullMixed.add(childFast._item._client, childFast._item._clock, 1)
+      assertDeltaParity('B4:full-mixed-shallow', { itemsToRender: sFullMixed })
+      assertDeltaParity('B4:full-mixed-deep', { itemsToRender: sFullMixed, deep: true })
+
+      // (C) Empty itemsToRender, map-only localIds === 0, sibling-type localIds === 0,
+      // and hasModifiedChild === true (with BOTH empty and non-empty itemsToRender, plus optsAll reuse).
+      const emptySet = Y.createIdSet()
+      assertDeltaParity('C1:empty-itemsToRender', { itemsToRender: emptySet })
+
+      // Sibling-only edit (localIds === 0 on rootFast even with populated search markers!)
+      sibFast.insert(0, 'sibling-only')
+      sibRef.insert(0, 'sibling-only')
+      const sibItem = sibFast._start
+      if (sibItem === null) throw new Error('9ad.7(C2): expected sibItem')
+      const sSibOnly = Y.createIdSet()
+      sSibOnly.add(sibItem._client, sibItem._clock, sibItem.length)
+      assertDeltaParity('C2:sibling-only-localIds-0', { itemsToRender: sSibOnly })
+
+      // Map-only edit on root + modified child edit (tests hasModifiedChildNode & optsAll sharing)
+      /** @type {Array<any>} */
+      const childEvFast = []
+      /** @type {Array<any>} */
+      const childEvRef = []
+      rootFast.observeDeep(ev => { childEvFast.push(ev.delta) })
+      rootRef.observeDeep(ev => { childEvRef.push(ev.delta) })
+      childFast.insert(childFast.length, '!')
+      childRef.insert(childRef.length, '!')
+      assertInvariant(childEvFast.length === childEvRef.length && childEvFast.length >= 1, '9ad.7(C3): observeDeep count mismatch')
+      for (let i = 0; i < childEvFast.length; i++) {
+        assertInvariant(childEvFast[i].equals(childEvRef[i]), `9ad.7(C3): observeDeep delta[${i}] diverged`)
+      }
+      // Direct toDelta({ itemsToRender: emptySet, modified }) where childFast is in `modified`
+      // ensures `canEarlyExit = false` does NOT short-circuit when itemsToRender is empty!
+      const modFast = new Map([[rootFast, new Set([null])], [childFast, new Set([null])]])
+      const modRef = new Map([[rootRef, new Set([null])], [childRef, new Set([null])]])
+      const dModEmptyFast = rootFast.toDelta({ itemsToRender: emptySet, modified: modFast })
+      const dModEmptyRef = rootRef.toDelta({ itemsToRender: emptySet, modified: modRef })
+      assertInvariant(dModEmptyFast.equals(dModEmptyRef), '9ad.7(C4): empty itemsToRender + modified child diverged')
+
+      // (D) Search-marker jump + multi-client (>1 and >4 clients bypassing findChangeRenderStart)
+      // on large unformatted document with live observer ev.delta parity!
+      for (let i = 0; i < 40; i++) {
+        const s = `seg${i}_abcdefghij_`
+        rootFast.insert(rootFast.length, s)
+        rootRef.insert(rootRef.length, s)
+      }
+      // Seed search markers via mid-doc access
+      rootFast.insert(Math.floor(rootFast.length / 2), 'MID')
+      rootRef.insert(Math.floor(rootRef.length / 2), 'MID')
+      assertInvariant(rootFast._searchMarker !== null && rootFast._searchMarker.length > 0, '9ad.7(D): expected populated _searchMarker')
+
+      /** @type {Array<any>} */
+      const obsFast = []
+      /** @type {Array<any>} */
+      const obsRef = []
+      const hFast = (/** @type {any} */ ev) => { obsFast.push(ev.delta) }
+      const hRef = (/** @type {any} */ ev) => { obsRef.push(ev.delta) }
+      rootFast.observe(hFast)
+      rootRef.observe(hRef)
+
+      // Sequential tail typing + mid-doc deletes + map attr change (localIds === 0 with markers!)
+      for (let i = 0; i < 15; i++) {
+        rootFast.insert(rootFast.length, String.fromCharCode(97 + (i % 26)))
+        rootRef.insert(rootRef.length, String.fromCharCode(97 + (i % 26)))
+      }
+      rootFast.delete(Math.floor(rootFast.length / 2), 5)
+      rootRef.delete(Math.floor(rootRef.length / 2), 5)
+      rootFast.setAttr('attrOnly', 42)
+      rootRef.setAttr('attrOnly', 42)
+
+      // Sync 5 peers (>4 clients exceeds findChangeRenderStart.clients.size > 4 cap) in one merged update!
+      const baseUpd = Y.encodeStateAsUpdate(dFast)
+      const peers = [dPeer1, dPeer2, dPeer3, dPeer4, dPeer5]
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const peerDeltas = []
+      for (let p = 0; p < peers.length; p++) {
+        Y.applyUpdate(peers[p], baseUpd)
+        const pr = peers[p].get('root')
+        const svBefore = Y.encodeStateVector(peers[p])
+        pr.insert(Math.min(pr.length, 20 + p * 80), `[P${p}]`)
+        if (p % 2 === 0 && pr.length > 10) pr.delete(5 + p * 10, 2)
+        peerDeltas.push(Y.encodeStateAsUpdate(peers[p], svBefore))
+      }
+      // Apply 2-peer merged update (2 <= 4 -> multi-client findChangeRenderStart path)
+      const upd2 = Y.mergeUpdates([peerDeltas[0], peerDeltas[1]])
+      Y.applyUpdate(dFast, upd2)
+      Y.applyUpdate(dRef, upd2)
+      // Apply 5-peer merged update (5 > 4 -> fallback from findChangeRenderStart + multi-client sum)
+      const upd5 = Y.mergeUpdates(peerDeltas)
+      Y.applyUpdate(dFast, upd5)
+      Y.applyUpdate(dRef, upd5)
+
+      rootFast.unobserve(hFast)
+      rootRef.unobserve(hRef)
+      assertInvariant(obsFast.length === obsRef.length && obsFast.length >= 18, `9ad.7(D): event count mismatch (${obsFast.length} vs ${obsRef.length})`)
+      for (let i = 0; i < obsFast.length; i++) {
+        assertInvariant(
+          obsFast[i].equals(obsRef[i]),
+          `9ad.7(D): observer ev.delta[${i}] diverged!\nfast=${JSON.stringify(obsFast[i].toJSON())}\nref =${JSON.stringify(obsRef[i].toJSON())}`
+        )
+      }
+      assertDeltaParity('D:final-full')
+      assertDeltaParity('D:final-deep', { deep: true })
+
+      // (E) Custom renderer (`DiffRenderer`) still allocates `processContent` & `cs` cleanly on
+      // both formatted and unformatted docs (no null-deref regression in `renderFormattedChildren`).
+      const dPrev = new Y.Doc({ gc: false })
+      Y.applyUpdate(dPrev, baseUpd)
+      const diffRenderer = Y.createDiffRenderer(dPrev, dFast)
+      try {
+        const diffFull = rootFast.toDelta({ renderer: diffRenderer })
+        const diffRef = rootRef.toDelta({ renderer: diffRenderer })
+        assertInvariant(diffFull.equals(diffRef), '9ad.7(E): DiffRenderer full delta diverged')
+      } finally {
+        diffRenderer.destroy()
+        dPrev.destroy()
+      }
+
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9ad.7:dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+      dPeer1.destroy()
+      dPeer2.destroy()
+      dPeer3.destroy()
+      dPeer4.destroy()
+      dPeer5.destroy()
+    }
+  }
 }
 
 /**
