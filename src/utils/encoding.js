@@ -20,14 +20,13 @@ import * as binary from 'lib0/binary'
 import * as error from 'lib0/error'
 import * as map from 'lib0/map'
 import * as math from 'lib0/math'
-import * as number from 'lib0/number'
 import * as array from 'lib0/array'
 
 import { getStateVector, StructStore } from './StructStore.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, mergeIdSets, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
-import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { createBlockSetFromRuns, readBlockSet, writeBlockSet } from './BlockSet.js'
@@ -577,7 +576,7 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder) =>
     if (store.pendingDs) {
       // @todo we could make a lower-bound state-vector check as we do above
       const pendingDSUpdate = new UpdateDecoderV2(decoding.createDecoder(store.pendingDs))
-      decoding.readVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
+      readSafeVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
       const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store)
       if (dsRest && dsRest2) {
         // case 1: ds1 != null && ds2 != null
@@ -729,14 +728,14 @@ export const encodeStateAsUpdate = (doc, encodedTargetStateVector) => encodeStat
 export const readStateVector = decoder => {
   const ss = new Map()
   const restDecoder = decoder.restDecoder
-  const ssLength = decoding.readVarUint(restDecoder)
+  const ssLength = readSafeVarUint(restDecoder)
   if (ssLength * 2 > restDecoder.arr.length - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
   for (let i = 0; i < ssLength; i++) {
-    const client = decoding.readVarUint(restDecoder)
-    const clock = decoding.readVarUint(restDecoder)
-    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || ss.has(client)) {
+    const client = readSafeVarUint(restDecoder)
+    const clock = readSafeVarUint(restDecoder)
+    if (ss.has(client)) {
       throw error.unexpectedCase()
     }
     ss.set(client, clock)

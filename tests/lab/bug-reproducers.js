@@ -16269,6 +16269,53 @@ export const REPRODUCERS = [
         assertThrows('BUG-R10-DEC(D:v2-stringDecoder-NaN:sv)', () => Y.encodeStateVectorFromUpdateV2(v2StrNaN))
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R10-OVERLONG-VARUINT-STATE',
+    targetPr: 'Audit R10 BlockSet & StateVector Hardening P1',
+    title: 'Overlong 148B zero varUint returns NaN in readBlockSet (applyUpdate/mergeUpdates) and readStateVector (decodeStateVector)',
+    run: () => {
+      const overlongNaN = new Uint8Array(148).fill(0x80)
+      overlongNaN[147] = 0x00
+      /**
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        let threw = false
+        try {
+          fn()
+        } catch {
+          threw = true
+        }
+        assertInvariant(threw, `${label}: expected throw on overlong NaN varUint, but succeeded silently`)
+      }
+
+      // Part A: readBlockSet via applyUpdate & mergeUpdates (numOfStateUpdates, numberOfBlocks, clock, Skip.len)
+      {
+        const emptyV1 = new Uint8Array([0, 0])
+        const u1NumClients = new Uint8Array([...overlongNaN, 0x00])
+        const u1NumBlocks = new Uint8Array([0x01, ...overlongNaN, 0x01, 0x00, 0x00])
+        const u1Clock = new Uint8Array([0x01, 0x01, 0x01, ...overlongNaN, 0x00, 0x01, 0x00])
+        const u1Skip = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x0a, ...overlongNaN, 0x00])
+        for (const [name, payload] of /** @type {Array<[string, Uint8Array<ArrayBuffer>]>} */ ([
+          ['numClients', u1NumClients],
+          ['numBlocks', u1NumBlocks],
+          ['clock', u1Clock],
+          ['skipLen', u1Skip]
+        ])) {
+          const doc = new Y.Doc()
+          assertThrows(`BUG-R10-STATE(A:applyV1-${name})`, () => Y.applyUpdate(doc, payload))
+          doc.destroy()
+          assertThrows(`BUG-R10-STATE(A:mergeV1-${name})`, () => Y.mergeUpdates([payload, emptyV1]))
+        }
+      }
+
+      // Part B: readStateVector via decodeStateVector (ssLength, client, clock)
+      assertThrows('BUG-R10-STATE(B:sv-ssLength)', () => Y.decodeStateVector(overlongNaN))
+      assertThrows('BUG-R10-STATE(B:sv-client)', () => Y.decodeStateVector(new Uint8Array([0x01, ...overlongNaN, 0x00])))
+      assertThrows('BUG-R10-STATE(B:sv-clock)', () => Y.decodeStateVector(new Uint8Array([0x01, 0x01, ...overlongNaN])))
+    }
   }
 ]
 

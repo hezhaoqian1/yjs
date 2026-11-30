@@ -1,4 +1,3 @@
-import * as decoding from 'lib0/decoding'
 import * as binary from 'lib0/binary'
 import * as map from 'lib0/map'
 import * as array from 'lib0/array'
@@ -64,7 +63,7 @@ const trimBlockRangeSkips = (clients, client, blockRange) => {
 export const readBlockSet = (decoder) => {
   const clientRefs = new BlockSet()
   const restDecoder = decoder.restDecoder
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -95,9 +94,9 @@ export const readBlockSet = (decoder) => {
   let v2Budget = maxV2BlocksBase
   let v2WindowExtraCost = 0
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfBlocks = decoding.readVarUint(restDecoder)
+    const numberOfBlocks = readSafeVarUint(restDecoder)
     const client = canonClient(decoder.readClient())
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || clientRefs.clients.has(client)) {
       throw error.unexpectedCase()
     }
@@ -150,7 +149,7 @@ export const readBlockSet = (decoder) => {
         }
         case 10: { // Skip Block (nothing to apply)
           // @todo we could reduce the amount of checks by adding Skip block to clientRefs so we know that something is missing.
-          const len = decoding.readVarUint(restDecoder)
+          const len = readSafeVarUint(restDecoder)
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
