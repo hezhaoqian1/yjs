@@ -1,6 +1,7 @@
 import * as error from 'lib0/error'
 import * as encoding from 'lib0/encoding'
 import * as number from 'lib0/number'
+import * as string from 'lib0/string'
 import { createID } from './ID.js'
 
 const hasOwn = Object.prototype.hasOwnProperty
@@ -232,6 +233,148 @@ const writeFastAny = (encoder, data) => {
   }
 }
 
+/**
+ * Compute the varUint encoded byte length for a non-negative integer `num`.
+ *
+ * @param {number} num
+ * @return {number}
+ */
+const varUintByteLen = num => {
+  if (num <= 0x7f) return 1
+  if (num <= 0x3fff) return 2
+  if (num <= 0x1fffff) return 3
+  if (num <= 0xfffffff) return 4
+  let n = 1
+  while (num > 0x7f) {
+    n++
+    num = Math.floor(num / 128)
+  }
+  return n
+}
+
+/**
+ * Write a varUint directly into `out` at `pos` and return the new position.
+ *
+ * @param {Uint8Array} out
+ * @param {number} pos
+ * @param {number} num
+ * @return {number}
+ */
+const writeVarUintToBuf = (out, pos, num) => {
+  while (num > 0x7f) {
+    out[pos++] = 0x80 | (num & 0x7f)
+    num = Math.floor(num / 128)
+  }
+  out[pos++] = num & 0x7f
+  return pos
+}
+
+/**
+ * Flush `UintOptRleEncoder` in place (mirrors `lib0/encoding` `flushUintOptRleEncoder`,
+ * preserving `-0` sign encoding when `s === 0 && count > 1`).
+ *
+ * @param {encoding.UintOptRleEncoder} enc
+ */
+const flushUintOptRle = enc => {
+  if (enc.count > 0) {
+    encoding.writeVarInt(enc.encoder, enc.count === 1 ? enc.s : -enc.s)
+    if (enc.count > 1) {
+      encoding.writeVarUint(enc.encoder, enc.count - 2)
+    }
+  }
+}
+
+/**
+ * Flush `IntDiffOptRleEncoder` in place (mirrors `lib0/encoding` `flushIntDiffOptRleEncoder`).
+ *
+ * @param {encoding.IntDiffOptRleEncoder} enc
+ */
+const flushIntDiffOptRle = enc => {
+  if (enc.count > 0) {
+    const encodedDiff = enc.diff * 2 + (enc.count === 1 ? 0 : 1)
+    encoding.writeVarInt(enc.encoder, encodedDiff)
+    if (enc.count > 1) {
+      encoding.writeVarUint(enc.encoder, enc.count - 2)
+    }
+  }
+}
+
+/**
+ * Copy all encoded bytes from `enc` (`bufs` + `cbuf[0..cpos]`) into `out` at `pos`.
+ *
+ * @param {Uint8Array} out
+ * @param {number} pos
+ * @param {encoding.Encoder} enc
+ * @return {number}
+ */
+const copyEncoderToBuf = (out, pos, enc) => {
+  const bufs = enc.bufs
+  for (let i = 0; i < bufs.length; i++) {
+    const b = bufs[i]
+    out.set(b, pos)
+    pos += b.length
+  }
+  const cpos = enc.cpos
+  if (cpos > 0) {
+    const cbuf = enc.cbuf
+    if (cpos === cbuf.length) {
+      out.set(cbuf, pos)
+    } else if (cpos <= 16) {
+      for (let i = 0; i < cpos; i++) {
+        out[pos + i] = cbuf[i]
+      }
+    } else {
+      out.set(cbuf.subarray(0, cpos), pos)
+    }
+    pos += cpos
+  }
+  return pos
+}
+
+/**
+ * Write a varUint-length-prefixed `Encoder` directly into `out` at `pos`.
+ *
+ * @param {Uint8Array} out
+ * @param {number} pos
+ * @param {encoding.Encoder} enc
+ * @param {number} len
+ * @return {number}
+ */
+const writeVarEncoderToBuf = (out, pos, enc, len) => {
+  pos = writeVarUintToBuf(out, pos, len)
+  return len > 0 ? copyEncoderToBuf(out, pos, enc) : pos
+}
+
+/**
+ * Compute exact WHATWG `TextEncoder` UTF-8 byte length of a JS string (lone surrogates -> U+FFFD = 3 bytes).
+ *
+ * @param {string} str
+ * @return {number}
+ */
+const utf8ByteLengthNative = str => {
+  let byteLen = 0
+  const len = str.length
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(i)
+    if (c < 0x80) {
+      byteLen += 1
+    } else if (c < 0x800) {
+      byteLen += 2
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+      const c2 = str.charCodeAt(i + 1)
+      if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+        byteLen += 4
+        i++
+      } else {
+        byteLen += 3
+      }
+    } else {
+      byteLen += 3
+    }
+  }
+  return byteLen
+}
+
 export class IdSetEncoderV1 {
   constructor () {
     this.restEncoder = encoding.createEncoder()
@@ -412,19 +555,163 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
   }
 
   toUint8Array () {
+    const keyClockEnc = this.keyClockEncoder
+    const clientEnc = this.clientEncoder
+    const leftClockEnc = this.leftClockEncoder
+    const rightClockEnc = this.rightClockEncoder
+    const infoEnc = this.infoEncoder
+    const strEnc = this.stringEncoder
+    const parentInfoEnc = this.parentInfoEncoder
+    const typeRefEnc = this.typeRefEncoder
+    const lenEnc = this.lenEncoder
+    const restEnc = this.restEncoder
+
+    // Fast single-buffer assembly for standard lib0 sub-encoders (eliminates 10 intermediate
+    // sub-encoder Uint8Arrays, StringEncoder temp encoder + sarr.join('') on ASCII, and
+    // outer doubling Encoder copies -> single exact-sized allocation & 1x copy).
+    if (
+      keyClockEnc.constructor === encoding.IntDiffOptRleEncoder &&
+      clientEnc.constructor === encoding.UintOptRleEncoder &&
+      leftClockEnc.constructor === encoding.IntDiffOptRleEncoder &&
+      rightClockEnc.constructor === encoding.IntDiffOptRleEncoder &&
+      infoEnc.constructor === encoding.RleEncoder &&
+      strEnc.constructor === encoding.StringEncoder &&
+      strEnc.lensE.constructor === encoding.UintOptRleEncoder &&
+      parentInfoEnc.constructor === encoding.RleEncoder &&
+      typeRefEnc.constructor === encoding.UintOptRleEncoder &&
+      lenEnc.constructor === encoding.UintOptRleEncoder &&
+      restEnc.constructor === encoding.Encoder &&
+      keyClockEnc.toUint8Array === encoding.IntDiffOptRleEncoder.prototype.toUint8Array &&
+      clientEnc.toUint8Array === encoding.UintOptRleEncoder.prototype.toUint8Array &&
+      leftClockEnc.toUint8Array === encoding.IntDiffOptRleEncoder.prototype.toUint8Array &&
+      rightClockEnc.toUint8Array === encoding.IntDiffOptRleEncoder.prototype.toUint8Array &&
+      strEnc.toUint8Array === encoding.StringEncoder.prototype.toUint8Array &&
+      strEnc.lensE.toUint8Array === encoding.UintOptRleEncoder.prototype.toUint8Array &&
+      typeRefEnc.toUint8Array === encoding.UintOptRleEncoder.prototype.toUint8Array &&
+      lenEnc.toUint8Array === encoding.UintOptRleEncoder.prototype.toUint8Array
+    ) {
+      flushIntDiffOptRle(keyClockEnc)
+      flushUintOptRle(clientEnc)
+      flushIntDiffOptRle(leftClockEnc)
+      flushIntDiffOptRle(rightClockEnc)
+      flushUintOptRle(typeRefEnc)
+      flushUintOptRle(lenEnc)
+      flushUintOptRle(strEnc.lensE)
+      if (strEnc.s.length > 0) {
+        strEnc.sarr.push(strEnc.s)
+        strEnc.s = ''
+      }
+
+      const keyClockLen = encoding.length(keyClockEnc.encoder)
+      const clientLen = encoding.length(clientEnc.encoder)
+      const leftClockLen = encoding.length(leftClockEnc.encoder)
+      const rightClockLen = encoding.length(rightClockEnc.encoder)
+      const infoLen = encoding.length(infoEnc)
+      const parentInfoLen = encoding.length(parentInfoEnc)
+      const typeRefLen = encoding.length(typeRefEnc.encoder)
+      const lenLen = encoding.length(lenEnc.encoder)
+      const restLen = encoding.length(restEnc)
+      const strLensLen = encoding.length(strEnc.lensE.encoder)
+
+      const sarr = strEnc.sarr
+      let isAscii = true
+      let strByteLen = 0
+      /** @type {string | null} */
+      let joinedNonAscii = null
+      /** @type {Uint8Array | null} */
+      let encodedNonAscii = null
+      if (sarr.length > 0) {
+        for (let i = 0; i < sarr.length; i++) {
+          const chunk = sarr[i]
+          const clen = chunk.length
+          strByteLen += clen
+          for (let j = 0; j < clen; j++) {
+            if (chunk.charCodeAt(j) >= 0x80) {
+              isAscii = false
+              break
+            }
+          }
+          if (!isAscii) break
+        }
+        if (!isAscii) {
+          joinedNonAscii = sarr.length === 1 ? sarr[0] : sarr.join('')
+          if (string.utf8TextEncoder && /** @type {any} */ (string.utf8TextEncoder).encodeInto) {
+            strByteLen = utf8ByteLengthNative(joinedNonAscii)
+          } else {
+            encodedNonAscii = string.encodeUtf8(joinedNonAscii)
+            strByteLen = encodedNonAscii.length
+          }
+        }
+      }
+
+      const strSubLen = varUintByteLen(strByteLen) + strByteLen + strLensLen
+      const totalLen = (
+        1 + // feature flag 0
+        varUintByteLen(keyClockLen) + keyClockLen +
+        varUintByteLen(clientLen) + clientLen +
+        varUintByteLen(leftClockLen) + leftClockLen +
+        varUintByteLen(rightClockLen) + rightClockLen +
+        varUintByteLen(infoLen) + infoLen +
+        varUintByteLen(strSubLen) + strSubLen +
+        varUintByteLen(parentInfoLen) + parentInfoLen +
+        varUintByteLen(typeRefLen) + typeRefLen +
+        varUintByteLen(lenLen) + lenLen +
+        restLen
+      )
+
+      const out = new Uint8Array(totalLen)
+      let pos = 0
+      out[pos++] = 0 // feature flag 0
+      pos = writeVarEncoderToBuf(out, pos, keyClockEnc.encoder, keyClockLen)
+      pos = writeVarEncoderToBuf(out, pos, clientEnc.encoder, clientLen)
+      pos = writeVarEncoderToBuf(out, pos, leftClockEnc.encoder, leftClockLen)
+      pos = writeVarEncoderToBuf(out, pos, rightClockEnc.encoder, rightClockLen)
+      pos = writeVarEncoderToBuf(out, pos, infoEnc, infoLen)
+      // StringEncoder substream: varUint(strSubLen) + varUint(strByteLen) + utf8 bytes + lensE bytes
+      pos = writeVarUintToBuf(out, pos, strSubLen)
+      pos = writeVarUintToBuf(out, pos, strByteLen)
+      if (strByteLen > 0) {
+        if (isAscii) {
+          for (let i = 0; i < sarr.length; i++) {
+            const chunk = sarr[i]
+            const clen = chunk.length
+            for (let j = 0; j < clen; j++) {
+              out[pos++] = chunk.charCodeAt(j)
+            }
+          }
+        } else if (encodedNonAscii !== null) {
+          out.set(encodedNonAscii, pos)
+          pos += strByteLen
+        } else {
+          string.utf8TextEncoder.encodeInto(/** @type {string} */ (joinedNonAscii), out.subarray(pos, pos + strByteLen))
+          pos += strByteLen
+        }
+      }
+      if (strLensLen > 0) {
+        pos = copyEncoderToBuf(out, pos, strEnc.lensE.encoder)
+      }
+      pos = writeVarEncoderToBuf(out, pos, parentInfoEnc, parentInfoLen)
+      pos = writeVarEncoderToBuf(out, pos, typeRefEnc.encoder, typeRefLen)
+      pos = writeVarEncoderToBuf(out, pos, lenEnc.encoder, lenLen)
+      if (restLen > 0) {
+        copyEncoderToBuf(out, pos, restEnc)
+      }
+      return out
+    }
+
     const encoder = encoding.createEncoder()
     encoding.writeVarUint(encoder, 0) // this is a feature flag that we might use in the future
-    encoding.writeVarUint8Array(encoder, this.keyClockEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, this.clientEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, this.leftClockEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, this.rightClockEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, encoding.toUint8Array(this.infoEncoder))
-    encoding.writeVarUint8Array(encoder, this.stringEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, encoding.toUint8Array(this.parentInfoEncoder))
-    encoding.writeVarUint8Array(encoder, this.typeRefEncoder.toUint8Array())
-    encoding.writeVarUint8Array(encoder, this.lenEncoder.toUint8Array())
+    encoding.writeVarUint8Array(encoder, keyClockEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, clientEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, leftClockEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, rightClockEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, encoding.toUint8Array(infoEnc))
+    encoding.writeVarUint8Array(encoder, strEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, encoding.toUint8Array(parentInfoEnc))
+    encoding.writeVarUint8Array(encoder, typeRefEnc.toUint8Array())
+    encoding.writeVarUint8Array(encoder, lenEnc.toUint8Array())
     // @note The rest encoder is appended! (note the missing var)
-    encoding.writeUint8Array(encoder, encoding.toUint8Array(this.restEncoder))
+    encoding.writeUint8Array(encoder, encoding.toUint8Array(restEnc))
     return encoding.toUint8Array(encoder)
   }
 

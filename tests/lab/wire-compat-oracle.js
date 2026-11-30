@@ -5856,6 +5856,156 @@ const runFormattingGapZeroAllocOracle = () => {
 }
 
 /**
+ * Suite 9x (HEAP-18): `UpdateEncoderV2.toUint8Array()` single-buffer assembly bit-exact parity
+ * against the reference lib0 multi-buffer assembly across empty encoders, large pure-ASCII
+ * StringEncoder chunks (`> 10k` chars), non-ASCII / 2-3-4B UTF-8, surrogate pairs split across
+ * `StringEncoder.sarr` 20-char chunk boundaries, lone high/low surrogates, BOM/NUL, `UintOptRle`
+ * `-0` repeated-zero runs, `uint53` clients, negative `IntDiffOptRle` diffs, non-zero `byteOffset`
+ * `restEncoder.bufs` chunks, full V2 doc round-trips, and custom sub-encoder fallback.
+ */
+const runUpdateEncoderV2SingleBufferOracle = () => {
+  /**
+   * Reference pre-HEAP-18 lib0 assembly for an identically populated `UpdateEncoderV2`.
+   *
+   * @param {Y.UpdateEncoderV2} enc
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const refToUint8Array = enc => {
+    const out = encoding.createEncoder()
+    encoding.writeVarUint(out, 0)
+    encoding.writeVarUint8Array(out, enc.keyClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.clientEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.leftClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.rightClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, encoding.toUint8Array(enc.infoEncoder))
+    encoding.writeVarUint8Array(out, enc.stringEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, encoding.toUint8Array(enc.parentInfoEncoder))
+    encoding.writeVarUint8Array(out, enc.typeRefEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.lenEncoder.toUint8Array())
+    encoding.writeUint8Array(out, encoding.toUint8Array(enc.restEncoder))
+    return encoding.toUint8Array(out)
+  }
+
+  /**
+   * Populate two fresh `UpdateEncoderV2` instances identically and assert bit-exact output.
+   *
+   * @param {string} label
+   * @param {(enc: Y.UpdateEncoderV2) => void} populate
+   */
+  const assertBitExact = (label, populate) => {
+    const fast = new Y.UpdateEncoderV2()
+    const ref = new Y.UpdateEncoderV2()
+    populate(fast)
+    populate(ref)
+    const fastBytes = fast.toUint8Array()
+    const refBytes = refToUint8Array(ref)
+    assertInvariant(
+      fastBytes.byteOffset === 0 && fastBytes.byteLength === fastBytes.buffer.byteLength,
+      `9x(${label}): expected tight ArrayBuffer-backed Uint8Array`
+    )
+    assertInvariant(
+      equalBytes(fastBytes, refBytes),
+      `9x(${label}): single-buffer output diverged from lib0 reference (len ${fastBytes.length} vs ${refBytes.length})`
+    )
+  }
+
+  // 9x.1 Empty encoder & empty-string-only encoder
+  assertBitExact('empty', () => {})
+  assertBitExact('empty-string', enc => {
+    enc.writeString('')
+    enc.writeString('')
+    enc.writeClient(0)
+    enc.writeClient(0) // triggers UintOptRle -0 sign bit!
+    enc.writeClient(0)
+    enc.writeLen(0)
+    enc.writeLen(0)
+    encoding.writeVarUint(enc.restEncoder, 0)
+  })
+
+  // 9x.2 Large pure-ASCII (> 20,000 chars across > 1,000 sarr chunks) + all sub-encoders populated
+  assertBitExact('large-ascii-all-streams', enc => {
+    for (let i = 0; i < 1100; i++) {
+      enc.writeString('abcdefghij0123456789!')
+      enc.writeKey(i % 2 === 0 ? 'bold' : `k_${i % 17}`)
+      enc.writeLeftID(Y.createID(i % 5 === 0 ? 0 : 9007199254740991 - (i % 7), i * 3))
+      enc.writeRightID(Y.createID(i % 3, 10000 - i * 2)) // negative IntDiffOptRle diffs
+      enc.writeInfo(i % 2 === 0 ? 4 : 6)
+      enc.writeParentInfo(i % 4 === 0)
+      enc.writeTypeRef(i % 5)
+      enc.writeLen((i % 8) + 1)
+      enc.writeAny(i % 3 === 0 ? { a: i, s: 'ok' } : i)
+    }
+    // Splice a non-zero byteOffset subarray chunk into restEncoder.bufs (as LazyStructWriter does)
+    const backing = new Uint8Array([99, 98, 1, 2, 3, 4, 5, 97])
+    enc.restEncoder.bufs.push(backing.subarray(2, 7))
+  })
+
+  // 9x.3 Non-ASCII UTF-8: 2B, 3B CJK, 4B emoji, split surrogate across sarr 20-char chunk boundary,
+  // lone high surrogate before ASCII, lone high surrogate at EOF, lone low surrogate, BOM, NUL
+  assertBitExact('utf8-and-split-surrogates', enc => {
+    enc.writeString('a'.repeat(19) + '\uD83D') // s.length === 20 -> flushed to sarr[0] ending in high surrogate
+    enc.writeString('\uDE00' + 'b') // low surrogate at start of next chunk -> pairs with sarr[0] on join!
+    enc.writeString('café 你好世界 🚀🎉 \uFEFF\u0000')
+    enc.writeString('loneHigh:\uD83Dx')
+    enc.writeString('loneLow:\uDE00y')
+    enc.writeString('eofHigh:\uD83D')
+    enc.writeClient(42)
+    enc.writeInfo(4)
+  })
+
+  // 9x.4 Non-ASCII large (> 16,384 bytes -> multi-byte strByteLen & strSubLen varUints)
+  assertBitExact('large-utf8-multibyte-varuint', enc => {
+    for (let i = 0; i < 1500; i++) {
+      enc.writeString('测试🚀é')
+    }
+  })
+
+  // 9x.5 Full multi-client rich-text/map/binary/GC doc V2 encode, merge, diff & V1<->V2 round-trip
+  const d1 = new Y.Doc({ gc: true })
+  const d2 = new Y.Doc({ gc: false })
+  d1.clientID = 701
+  d2.clientID = 702
+  try {
+    const t1 = d1.get('t')
+    t1.insert(0, 'Hello 🌍 世界! ' + 'x'.repeat(250))
+    t1.format(0, 12, { bold: true, color: '#09f' })
+    t1.delete(6, 4)
+    d1.get('m').setAttr('bin', new Uint8Array([1, 2, 3, 255]))
+    d1.get('m').setAttr('obj', { nested: [1, 'é', null, true, false] })
+    const v2 = Y.encodeStateAsUpdateV2(d1)
+    Y.applyUpdateV2(d2, v2)
+    const v1FromD1 = Y.encodeStateAsUpdate(d1)
+    const v1FromD2 = Y.encodeStateAsUpdate(d2)
+    assertInvariant(equalBytes(v1FromD1, v1FromD2), '9x.5: V2 encode/apply round-trip V1 bytes diverged')
+    const v2ViaTranscode = Y.convertUpdateFormatV1ToV2(v1FromD1)
+    const d3 = new Y.Doc({ gc: false })
+    try {
+      Y.applyUpdateV2(d3, v2ViaTranscode)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d3), v1FromD1), '9x.5: transcoded V2 round-trip diverged')
+    } finally {
+      d3.destroy()
+    }
+  } finally {
+    d1.destroy()
+    d2.destroy()
+  }
+
+  // 9x.6 Custom sub-encoder subclass must seamlessly take fallback path
+  {
+    let customCalled = false
+    const customEnc = new Y.UpdateEncoderV2()
+    const origToU8 = customEnc.stringEncoder.toUint8Array.bind(customEnc.stringEncoder)
+    customEnc.stringEncoder.toUint8Array = () => {
+      customCalled = true
+      return origToU8()
+    }
+    customEnc.writeString('custom-path')
+    const out = customEnc.toUint8Array()
+    assertInvariant(customCalled && out.length > 0, '9x.6: custom sub-encoder toUint8Array override was bypassed')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5917,7 +6067,8 @@ if (isMain) {
     { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() },
     { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() },
     { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() },
-    { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() }
+    { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() },
+    { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
