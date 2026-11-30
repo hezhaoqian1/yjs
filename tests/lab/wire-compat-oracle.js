@@ -7956,6 +7956,206 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
 }
 
 /**
+ * Suite 9ai (V2-MERGE-1): Verify `UpdateDecoderV2` fast sub-stream & ASCII `StringDecoder`
+ * construction (`instanceof decoding.StringDecoder`, empty `[0x01, 0x00]`, ASCII, UTF-8 /
+ * surrogate pairs, malformed truncation & overlong varUint rejection) and `mergeUpdates` /
+ * `mergeUpdatesV2` reusable streaming decoder parity (non-zero `byteOffset` views, 0/1/N DS,
+ * unsorted wire DS, custom `YDecoder` subclass fallback, and mid-batch malformed errors).
+ */
+const runV2SubStreamAndMergeReuseOracle = () => {
+  // 9ai.1 UpdateDecoderV2 stringDecoder API & edge-case parity
+  {
+    // Empty V2 update (string table = [0x01, 0x00])
+    const emptyDoc = new Y.Doc()
+    const emptyV2 = Y.encodeStateAsUpdateV2(emptyDoc)
+    emptyDoc.destroy()
+    const decEmpty = new UpdateDecoderV2(decoding.createDecoder(emptyV2))
+    assertInvariant(decEmpty.stringDecoder instanceof decoding.StringDecoder, '9ai.1: stringDecoder failed instanceof decoding.StringDecoder on empty update')
+    assertInvariant(decEmpty.stringDecoder.str === '' && decEmpty.stringDecoder.spos === 0, '9ai.1: unexpected empty stringDecoder state')
+    let emptyReadThrew = false
+    try {
+      decEmpty.readString()
+    } catch (_e) {
+      emptyReadThrew = true
+    }
+    assertInvariant(emptyReadThrew, '9ai.1: UpdateDecoderV2.readString() past empty stringDecoder must throw')
+
+    // Mixed ASCII (<= 64), long ASCII (> 64), multibyte UTF-8 & emoji surrogate pairs via direct .read()
+    const cases = [
+      ['a', 'bc', 'def'],
+      ['x'.repeat(80), 'tail'],
+      ['你好', '🚀🎉', 'café', '']
+    ]
+    for (let c = 0; c < cases.length; c++) {
+      const strs = cases[c]
+      const enc = new UpdateEncoderV2()
+      for (let i = 0; i < strs.length; i++) enc.writeString(strs[i])
+      encoding.writeVarUint(enc.restEncoder, 0)
+      encoding.writeVarUint(enc.restEncoder, 0)
+      const bytes = enc.toUint8Array()
+      const dec = new UpdateDecoderV2(decoding.createDecoder(bytes))
+      assertInvariant(dec.stringDecoder instanceof decoding.StringDecoder, `9ai.1(case ${c}): instanceof decoding.StringDecoder failed`)
+      for (let i = 0; i < strs.length; i++) {
+        const got = dec.stringDecoder.read()
+        assertInvariant(got === strs[i], `9ai.1(case ${c}, i=${i}): stringDecoder.read() mismatch: ${got} vs ${strs[i]}`)
+      }
+    }
+
+    // Malformed V2 updates: 0-byte string sub-stream, truncated sub-stream, 148-byte overlong varUint
+    const malformedPayloads = [
+      // featureFlag=0, 5 empty sub-streams, then 0-byte string sub-stream (invalid: missing string len!)
+      new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      // featureFlag=0, sub-stream claims length 50 with only 2 bytes remaining
+      new Uint8Array([0, 50, 1, 2]),
+      // featureFlag=0, 148-byte overlong varUint sub-stream length (IEEE-754 overflow NaN)
+      (() => {
+        const b = new Uint8Array(155)
+        b[0] = 0
+        for (let i = 1; i <= 148; i++) b[i] = 0x80
+        b[149] = 0
+        return b
+      })()
+    ]
+    for (let m = 0; m < malformedPayloads.length; m++) {
+      let threw = false
+      try {
+        // eslint-disable-next-line no-new
+        new UpdateDecoderV2(decoding.createDecoder(malformedPayloads[m]))
+      } catch (_e) {
+        threw = true
+      }
+      assertInvariant(threw, `9ai.1: malformed payload #${m} failed to throw`)
+    }
+  }
+
+  // 9ai.2 mergeUpdates / mergeUpdatesV2 streaming decoder reuse: 0-DS, 1-DS, N-DS,
+  // non-zero byteOffset sub-views, UTF-8 + map keys + array + text, and custom YDecoder fallback
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    d1.clientID = 801
+    d2.clientID = 802
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const u1NoDs = []
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const u2NoDs = []
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const u1All = []
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const u2All = []
+    try {
+      d1.on('update', u => { u1All.push(u) })
+      d1.on('updateV2', u => { u2All.push(u) })
+      d2.on('update', u => { u1All.push(u) })
+      d2.on('updateV2', u => { u2All.push(u) })
+
+      // Phase 1: Pure inserts (0 deletes -> exercises dss.length === 0 fast path)
+      const t1 = d1.get('text')
+      const m1 = d1.get('map')
+      const a1 = d1.get('arr')
+      for (let i = 0; i < 40; i++) {
+        t1.insert(t1.length, i % 5 === 0 ? '🚀中' : `a${i}`)
+        m1.setAttr(`k${i % 8}`, i)
+        a1.push([i, { tag: `v${i % 4}` }])
+      }
+      u1NoDs.push(...u1All)
+      u2NoDs.push(...u2All)
+
+      // Sync d1 -> d2, then 1 delete (exercises dss.length === 1), then multiple deletes (dss.length > 1)
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const u1Before1Del = u1All.length
+      d2.get('text').delete(0, 2)
+      const u1OneDs = u1NoDs.concat([u1All[u1Before1Del]])
+      const u2OneDs = u2NoDs.concat([u2All[u1Before1Del]])
+
+      for (let i = 0; i < 15; i++) {
+        d1.get('text').delete(0, 1)
+        d2.get('map').setAttr(`k${i % 8}`, `updated_${i}`)
+        d2.get('arr').delete(0, 1)
+      }
+
+      // Pack all updates into a SINGLE shared ArrayBuffer with non-zero byteOffsets!
+      const packWithOffsets = (/** @type {Array<Uint8Array<ArrayBuffer>>} */ list) => {
+        let total = 7 // leading sentinel padding so even index 0 has byteOffset > 0
+        for (let i = 0; i < list.length; i++) total += list[i].byteLength + 3
+        const backing = new Uint8Array(new ArrayBuffer(total))
+        backing.fill(0xfe)
+        /** @type {Array<Uint8Array<ArrayBuffer>>} */
+        const views = []
+        let off = 7
+        for (let i = 0; i < list.length; i++) {
+          const u = list[i]
+          backing.set(u, off)
+          views.push(backing.subarray(off, off + u.byteLength))
+          off += u.byteLength + 3
+        }
+        return views
+      }
+
+      for (const [label, v1List, v2List] of /** @type {Array<[string, Array<Uint8Array<ArrayBuffer>>, Array<Uint8Array<ArrayBuffer>>]>} */ ([
+        ['zero-DS', u1NoDs, u2NoDs],
+        ['one-DS', u1OneDs, u2OneDs],
+        ['multi-DS', u1All, u2All]
+      ])) {
+        const refV1Doc = new Y.Doc({ gc: true })
+        const refV2Doc = new Y.Doc({ gc: true })
+        const mergedV1Doc = new Y.Doc({ gc: true })
+        const mergedV2Doc = new Y.Doc({ gc: true })
+        try {
+          for (let i = 0; i < v1List.length; i++) Y.applyUpdate(refV1Doc, v1List[i])
+          for (let i = 0; i < v2List.length; i++) Y.applyUpdateV2(refV2Doc, v2List[i])
+          const mV1 = Y.mergeUpdates(packWithOffsets(v1List))
+          const mV2 = Y.mergeUpdatesV2(packWithOffsets(v2List))
+          Y.applyUpdate(mergedV1Doc, mV1)
+          Y.applyUpdateV2(mergedV2Doc, mV2)
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(mergedV1Doc), Y.encodeStateAsUpdate(refV1Doc)),
+            `9ai.2(${label}): merged V1 state diverged from sequential apply`
+          )
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdateV2(mergedV2Doc), Y.encodeStateAsUpdateV2(refV2Doc)),
+            `9ai.2(${label}): merged V2 state diverged from sequential apply`
+          )
+          verifyDocInvariants(mergedV1Doc, { expectNoPending: true, label: `9ai.2(${label}):v1` })
+          verifyDocInvariants(mergedV2Doc, { expectNoPending: true, label: `9ai.2(${label}):v2` })
+        } finally {
+          refV1Doc.destroy()
+          refV2Doc.destroy()
+          mergedV1Doc.destroy()
+          mergedV2Doc.destroy()
+        }
+      }
+
+      // Custom YDecoder subclass must still be instantiated (never bypassed by reuse fast path!)
+      let customCount = 0
+      class CountingDecoderV2 extends UpdateDecoderV2 {
+        /** @param {decoding.Decoder} dec */
+        constructor (dec) {
+          super(dec)
+          customCount++
+        }
+      }
+      const mCustom = Y.mergeUpdatesV2(u2All.slice(0, 5), CountingDecoderV2)
+      const mStd = Y.mergeUpdatesV2(u2All.slice(0, 5))
+      assertInvariant(customCount === 5, `9ai.2: custom YDecoder subclass constructed ${customCount}x (expected 5)`)
+      assertInvariant(equalBytes(mCustom, mStd), '9ai.2: custom YDecoder merge bytes diverged')
+
+      // 9ai.3 Malformed update mid-batch (truncated DS byte) must throw identically in V1 and V2
+      const truncV1 = u1NoDs[1].slice(0, u1NoDs[1].byteLength - 1)
+      const truncV2 = u2NoDs[1].slice(0, u2NoDs[1].byteLength - 1)
+      let v1Threw = false
+      try { Y.mergeUpdates([u1NoDs[0], truncV1, u1NoDs[2]]) } catch (_e) { v1Threw = true }
+      let v2Threw = false
+      try { Y.mergeUpdatesV2([u2NoDs[0], truncV2, u2NoDs[2]]) } catch (_e) { v2Threw = true }
+      assertInvariant(v1Threw && v2Threw, `9ai.3: truncated mid-batch update failed to throw (v1=${v1Threw}, v2=${v2Threw})`)
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -8028,7 +8228,8 @@ if (isMain) {
     { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() },
     { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() },
     { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() },
-    { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() }
+    { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() },
+    { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

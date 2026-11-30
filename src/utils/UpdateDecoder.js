@@ -1145,6 +1145,78 @@ export class IdSetDecoderV2 {
   }
 }
 
+/**
+ * Shared zero-length `Uint8Array` for empty V2 sub-streams (length 0 cannot be mutated,
+ * and V2 sub-decoders only read from `.arr`).
+ */
+const EMPTY_UINT8ARRAY = new Uint8Array(0)
+
+/**
+ * Read a length-prefixed internal V2 sub-stream slice with an inline single-byte length fast
+ * path and zero-allocation singleton return for empty sub-streams (`len === 0`).
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {Uint8Array}
+ */
+const readSubStream = decoder => {
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (pos < arr.length) {
+    const b0 = arr[pos]
+    if (b0 === 0) {
+      decoder.pos = pos + 1
+      return EMPTY_UINT8ARRAY
+    }
+    if (b0 < 128) {
+      const start = pos + 1
+      if (b0 > arr.length - start) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder.pos = start + b0
+      return arr.subarray(start, start + b0)
+    }
+  }
+  const len = readSafeVarUint(decoder)
+  const start = decoder.pos
+  if (len > arr.length - start) {
+    throw error.create('Unexpected end of array')
+  }
+  decoder.pos = start + len
+  return len === 0 ? EMPTY_UINT8ARRAY : arr.subarray(start, start + len)
+}
+
+/**
+ * Read a V2 `StringDecoder` sub-stream using `readFastVarString`, preserving
+ * `instanceof decoding.StringDecoder === true` and exact `{ decoder, str, spos }` shape
+ * while avoiding view allocation on empty string tables (`[0x01, 0x00]`) and native C++
+ * `TextDecoder.decode` boundary overhead on short pure-ASCII string tables (`<= 64` bytes).
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {decoding.StringDecoder}
+ */
+const readFastStringDecoder = decoder => {
+  const pos = decoder.pos
+  const arr = decoder.arr
+  /** @type {decoding.UintOptRleDecoder} */
+  let dec
+  /** @type {string} */
+  let str
+  if (pos + 1 < arr.length && arr[pos] === 1 && arr[pos + 1] === 0) {
+    decoder.pos = pos + 2
+    dec = new decoding.UintOptRleDecoder(EMPTY_UINT8ARRAY)
+    str = ''
+  } else {
+    dec = new decoding.UintOptRleDecoder(readSubStream(decoder))
+    str = readFastVarString(dec)
+  }
+  /** @type {decoding.StringDecoder} */
+  const strDec = Object.create(decoding.StringDecoder.prototype)
+  strDec.decoder = dec
+  strDec.str = str
+  strDec.spos = 0
+  return strDec
+}
+
 export class UpdateDecoderV2 extends IdSetDecoderV2 {
   /**
    * @param {decoding.Decoder} decoder
@@ -1177,18 +1249,18 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
      */
     this._discardKeys = false
     readSafeVarUint(decoder) // read feature flag - currently unused
-    this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
-    this.clientDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
-    this.leftClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
-    this.rightClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
-    this.infoDecoder = new decoding.RleDecoder(readSafeVarUint8Array(decoder), decoding.readUint8)
-    this.stringDecoder = new decoding.StringDecoder(readSafeVarUint8Array(decoder))
+    this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
+    this.clientDecoder = new decoding.UintOptRleDecoder(readSubStream(decoder))
+    this.leftClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
+    this.rightClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
+    this.infoDecoder = new decoding.RleDecoder(readSubStream(decoder), decoding.readUint8)
+    this.stringDecoder = readFastStringDecoder(decoder)
     if (!(this.stringDecoder.decoder.pos >= 0)) {
       throw error.unexpectedCase()
     }
-    this.parentInfoDecoder = new decoding.RleDecoder(readSafeVarUint8Array(decoder), decoding.readUint8)
-    this.typeRefDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
-    this.lenDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.parentInfoDecoder = new decoding.RleDecoder(readSubStream(decoder), decoding.readUint8)
+    this.typeRefDecoder = new decoding.UintOptRleDecoder(readSubStream(decoder))
+    this.lenDecoder = new decoding.UintOptRleDecoder(readSubStream(decoder))
   }
 
   /**
@@ -1370,4 +1442,76 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
 export const enableV2KeyDiscard = decoder => {
   decoder._keyCount = decoder.keys.length
   decoder._discardKeys = true
+}
+
+/**
+ * Reset an internally-owned `UpdateDecoderV1` instance in place to decode the next `Uint8Array`
+ * in a streaming batch without reallocating `Decoder` / `UpdateDecoderV1` wrappers. Preserves
+ * `_keyCache` across updates (entries are content-verified before reuse).
+ *
+ * @param {UpdateDecoderV1} dec
+ * @param {Uint8Array} update
+ * @private
+ */
+export const resetUpdateDecoderV1 = (dec, update) => {
+  dec.restDecoder.arr = update
+  dec.restDecoder.pos = 0
+}
+
+/**
+ * Reset an internally-owned `UpdateDecoderV2` instance in place to decode the next `Uint8Array`
+ * in a streaming batch without reallocating its 9 sub-decoder objects or `keys` array.
+ * Preserves `_keyCache` across updates (entries are content-verified before reuse).
+ *
+ * @param {UpdateDecoderV2} dec
+ * @param {Uint8Array} update
+ * @private
+ */
+export const resetUpdateDecoderV2 = (dec, update) => {
+  const rest = dec.restDecoder
+  rest.arr = update
+  rest.pos = 0
+  dec.resetDsCurVal()
+  dec.keys.length = 0
+  dec._keyCount = 0
+  dec._discardKeys = false
+  readSafeVarUint(rest) // feature flag - currently unused
+  const kc = dec.keyClockDecoder
+  kc.arr = readSubStream(rest); kc.pos = 0; kc.s = 0; kc.count = 0; kc.diff = 0
+  const cl = dec.clientDecoder
+  cl.arr = readSubStream(rest); cl.pos = 0; cl.s = 0; cl.count = 0
+  const lc = dec.leftClockDecoder
+  lc.arr = readSubStream(rest); lc.pos = 0; lc.s = 0; lc.count = 0; lc.diff = 0
+  const rc = dec.rightClockDecoder
+  rc.arr = readSubStream(rest); rc.pos = 0; rc.s = 0; rc.count = 0; rc.diff = 0
+  const inf = dec.infoDecoder
+  inf.arr = readSubStream(rest); inf.pos = 0; inf.s = null; inf.count = 0
+  const sd = dec.stringDecoder
+  const sdec = sd.decoder
+  const pos = rest.pos
+  const arr = rest.arr
+  if (pos + 1 < arr.length && arr[pos] === 1 && arr[pos + 1] === 0) {
+    rest.pos = pos + 2
+    sdec.arr = EMPTY_UINT8ARRAY
+    sdec.pos = 0
+    sdec.s = 0
+    sdec.count = 0
+    sd.str = ''
+  } else {
+    sdec.arr = readSubStream(rest)
+    sdec.pos = 0
+    sdec.s = 0
+    sdec.count = 0
+    sd.str = readFastVarString(sdec)
+    if (!(sdec.pos >= 0)) {
+      throw error.unexpectedCase()
+    }
+  }
+  sd.spos = 0
+  const pi = dec.parentInfoDecoder
+  pi.arr = readSubStream(rest); pi.pos = 0; pi.s = null; pi.count = 0
+  const tr = dec.typeRefDecoder
+  tr.arr = readSubStream(rest); tr.pos = 0; tr.s = 0; tr.count = 0
+  const ln = dec.lenDecoder
+  ln.arr = readSubStream(rest); ln.pos = 0; ln.s = 0; ln.count = 0
 }
