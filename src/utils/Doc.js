@@ -77,6 +77,13 @@ export class Doc extends ObservableV2 {
      */
     this._transactionCleanups = []
     /**
+     * Monotonic per-Doc transaction sequence counter stamped onto each `Transaction._seq`
+     * so `YNode#delta` live caches never double-apply a transaction whose CRDT state was
+     * already rendered on first access inside a transaction or observer.
+     * @type {number}
+     */
+    this._txSeq = 0
+    /**
      * @type {Set<Doc>}
      */
     this.subdocs = new Set()

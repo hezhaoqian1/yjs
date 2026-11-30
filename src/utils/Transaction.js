@@ -53,6 +53,11 @@ export class Transaction {
      */
     this.doc = doc
     /**
+     * Monotonic per-Doc sequence number for this transaction.
+     * @type {number}
+     */
+    this._seq = ++doc._txSeq
+    /**
      * Backing field for {@link Transaction#deleteSet} (lazily allocated on first access/delete).
      * @type {IdSet | null}
      */
@@ -854,7 +859,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               if (type._item !== null && type._item.deleted && type._renderer === null) continue
               const hasDeep = type._dEH !== null && type._dEH.l.length > 0
               const hasDeltaListeners = type._observers.size > 0 && type._observers.has('delta')
-              const maintaining = type._delta !== null
+              const maintaining = type._delta !== null && transaction._seq > type._deltaSeq
               if (!hasDeep && !hasDeltaListeners && !maintaining) continue
               /**
                * @type {YEvent<any> | null}
@@ -872,14 +877,23 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               if (hasDeep) {
                 callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (type._dEH), deepEventHandler, transaction)
               }
-              if (hasDeltaListeners || maintaining) {
+              if (type._delta !== null && type._deltaSeq < 0) {
+                type._syncDeltaCache(doc._txSeq)
+              }
+              const needDeltaApply = type._delta !== null && transaction._seq > type._deltaSeq
+              if (hasDeltaListeners || needDeltaApply) {
                 // the type-rooted deep delta of this transaction (a nested `modify` chain for ancestors)
                 const change = /** @type {any} */ (deepEventHandler.getDelta({ renderer: type._renderer, deep: true }).done())
                 // a base-renderer type doesn't render deleted content, so a change that happened
                 // entirely inside a deleted subtree renders to an empty delta — don't emit those no-ops
                 if (!change.isEmpty()) {
-                  type._delta?.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
+                  if (type._delta !== null && transaction._seq > type._deltaSeq) {
+                    type._delta.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
+                    type._deltaSeq = transaction._seq
+                  }
                   if (hasDeltaListeners) type.emit('delta', [change, transaction.origin])
+                } else if (type._delta !== null && transaction._seq > type._deltaSeq) {
+                  type._deltaSeq = transaction._seq
                 }
               }
             }

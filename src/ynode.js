@@ -2808,6 +2808,13 @@ export class YNode extends ObservableV2 {
      * @type {delta.DeltaBuilderAny | null}
      */
     this._delta = null
+    /**
+     * `Doc._txSeq` watermark through which `this._delta` is already synchronized (negative
+     * `-tr._seq` when first materialized mid-transaction so `cleanupTransactions` or post-tx
+     * readers resync in place via `_syncDeltaCache`).
+     * @type {number}
+     */
+    this._deltaSeq = 0
     this._legacyTypeRef = this.name == null ? YXmlFragmentRefID : YXmlElementRefID
     /**
      * @type {Array<ArraySearchMarker>|null}
@@ -2870,8 +2877,30 @@ export class YNode extends ObservableV2 {
   get delta () {
     if (this._delta === null) {
       this._delta = this._renderDelta()
+      this._deltaSeq = this.doc !== null
+        ? (this.doc._transaction !== null ? -this.doc._transaction._seq : this.doc._txSeq)
+        : 0
+    } else if (this._deltaSeq < 0 && this.doc !== null && this.doc._transaction === null) {
+      this._syncDeltaCache(this.doc._txSeq)
     }
     return /** @type {any} */ (this._delta)
+  }
+
+  /**
+   * Re-synchronize an existing live `_delta` cache in place via `delta.diff` + `apply` so held
+   * references remain live and fingerprint memos remain valid after a mid-transaction read.
+   *
+   * @param {number} seq
+   */
+  _syncDeltaCache (seq) {
+    if (this._delta !== null) {
+      const fresh = this._renderDelta()
+      const patch = /** @type {any} */ (delta.diff(/** @type {any} */ (this._delta), /** @type {any} */ (fresh)))
+      if (!patch.isEmpty()) {
+        this._delta.apply(patch)
+      }
+      this._deltaSeq = seq
+    }
   }
 
   /**
@@ -2897,6 +2926,7 @@ export class YNode extends ObservableV2 {
    */
   clearCache () {
     this._delta = null
+    this._deltaSeq = 0
   }
 
   /**
@@ -2934,7 +2964,12 @@ export class YNode extends ObservableV2 {
       const oldState = this._delta ?? this._renderDelta()
       this._renderer = renderer
       const newState = this._renderDelta()
-      if (this._delta !== null) this._delta = newState
+      if (this._delta !== null) {
+        this._delta = newState
+        this._deltaSeq = this.doc !== null
+          ? (this.doc._transaction !== null ? -this.doc._transaction._seq : this.doc._txSeq)
+          : 0
+      }
       if (hasDeltaListeners) {
         const d = /** @type {any} */ (delta.diff(/** @type {any} */ (oldState), /** @type {any} */ (newState)))
         if (!d.isEmpty()) this.emit('delta', [d, null])
@@ -2962,6 +2997,7 @@ export class YNode extends ObservableV2 {
     }
     this._renderer = null
     this._delta = null
+    this._deltaSeq = 0
     this.emit('destroy', [this])
     super.destroy()
   }

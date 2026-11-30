@@ -16388,6 +16388,230 @@ export const REPRODUCERS = [
       // trailing assoc (readVarInt = overlongNaN -> assoc = NaN)
       assertThrows('BUG-R10-RPOS(assoc-varInt-NaN)', () => Y.decodeRelativePosition(new Uint8Array([0x00, 0x01, 0x00, ...overlongNaN])))
     }
+  },
+  {
+    id: 'BUG-LIVE-DELTA-DOUBLE-APPLY',
+    targetPr: 'Audit R16 Live Delta Cache Sync',
+    title: 'First reading YNode#delta inside transact/observe/observeDeep causes cleanupTransactions to double-apply delta (duplicate inserts / illegal DeleteOp)',
+    run: () => {
+      // Variant A: first reading t.delta inside doc.transact after insert
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          /** @type {any} */
+          let liveRef = null
+          doc.transact(() => {
+            t.insert(0, 'hello')
+            liveRef = t.delta
+          })
+          assertInvariant(
+            t.delta.equals(t.toDeltaDeep()) && liveRef === t.delta,
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(A): expected 'hello', got ${JSON.stringify(t.delta.toJSON())}`
+          )
+          t.insert(5, '!')
+          assertInvariant(
+            liveRef.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(A-live): held ref drifted after follow-up edit: ${JSON.stringify(liveRef.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant B: first reading t.delta inside observe on insert (FAST-TX-2b deferred cpt promotion)
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          t.insert(0, 'hello')
+          t.observe(() => {
+            const cur = t.delta
+            if (cur.isEmpty()) throw new Error('unexpected empty')
+          })
+          t.insert(5, ' world')
+          assertInvariant(
+            t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(B): observe insert double-applied -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant C: first reading t.delta inside observe on delete (must not leave illegal DeleteOp)
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          t.insert(0, 'hello')
+          t.observe(() => {
+            const cur = t.delta
+            if (cur === null) throw new Error('unexpected null')
+          })
+          t.delete(0, 5)
+          assertInvariant(
+            t.delta.equals(t.toDeltaDeep()) && t.delta.isEmpty(),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(C): observe delete corrupted cache -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant D: observeDeep initializes t.delta while 'delta' listener is also attached
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          let emitted = 0
+          t.on('delta', () => { emitted++ })
+          t.observeDeep(() => {
+            const cur = t.delta
+            if (cur === null) throw new Error('unexpected null')
+          })
+          t.insert(0, 'abc')
+          assertInvariant(
+            emitted === 1 && t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(D): observeDeep + delta listener double-applied -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant E: mid-transact t.delta followed by more mutations (both insert and net-empty insert+delete)
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          /** @type {any} */
+          let ref1 = null
+          doc.transact(() => {
+            t.insert(0, 'a')
+            ref1 = t.delta
+            t.insert(1, 'b')
+          })
+          assertInvariant(
+            ref1 === t.delta && t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(E1): mid-tx insert->delta->insert drifted -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+          t.clearCache()
+          /** @type {any} */
+          let ref2 = null
+          doc.transact(() => {
+            t.insert(2, 'X')
+            ref2 = t.delta
+            t.delete(2, 1) // net change is empty while ref2 captured 'abX' mid-tx!
+          })
+          assertInvariant(
+            ref2 === t.delta && t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(E2): mid-tx insert->delta->delete left stale cache -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant F: nested transaction inside observe both before and after reading t.delta
+      for (const readBeforeNested of [false, true]) {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          let didNested = false
+          t.observe(() => {
+            if (!didNested) {
+              didNested = true
+              if (readBeforeNested) {
+                if (t.delta.isEmpty()) throw new Error('unexpected empty')
+                t.insert(t.length, '!')
+              } else {
+                t.insert(t.length, '!')
+                if (t.delta.isEmpty()) throw new Error('unexpected empty')
+              }
+            }
+          })
+          t.insert(0, 'hi')
+          assertInvariant(
+            t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(F,before=${readBeforeNested}): nested observe tx diverged -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant G: mid-transact t.delta + observe queuing a nested insert (must not double-apply nested tx)
+      {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          let didNested = false
+          t.observe(() => {
+            if (!didNested) {
+              didNested = true
+              t.insert(t.length, 'c')
+            }
+          })
+          /** @type {any} */
+          let ref = null
+          doc.transact(() => {
+            t.insert(0, 'a')
+            ref = t.delta
+            t.insert(1, 'b')
+          })
+          assertInvariant(
+            ref === t.delta && t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(G): mid-tx delta + nested observe insert drifted -> ${JSON.stringify(t.delta.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Variant H (DiffReviewer P0 catch): first reading t.delta inside a nested doc.transact(...)
+      // spawned from observe or observeDeep (both mutating and read-only nested transact)
+      for (const mode of ['observe-mutating', 'observe-readonly', 'observeDeep-mutating']) {
+        const doc = new Y.Doc()
+        const t = doc.get('text')
+        try {
+          let ran = false
+          /** @type {any} */
+          let ref = null
+          const handler = () => {
+            if (ran) return
+            ran = true
+            doc.transact(() => {
+              if (mode !== 'observe-readonly') {
+                t.insert(t.length, 'b')
+                ref = t.delta
+                t.insert(t.length, 'c')
+              } else {
+                ref = t.delta
+              }
+            })
+          }
+          if (mode === 'observeDeep-mutating') {
+            t.observeDeep(handler)
+          } else {
+            t.observe(handler)
+          }
+          t.insert(0, 'a')
+          assertInvariant(
+            ref === t.delta && t.delta.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(H:${mode}): nested transact delta double-applied -> ${JSON.stringify(t.delta.toJSON())} vs ${JSON.stringify(t.toDeltaDeep().toJSON())}`
+          )
+          // Follow-up edit must continue updating held live ref incrementally
+          t.insert(t.length, '!')
+          assertInvariant(
+            ref === t.delta && ref.equals(t.toDeltaDeep()),
+            `BUG-LIVE-DELTA-DOUBLE-APPLY(H:${mode}:followup): held ref drifted -> ${JSON.stringify(ref.toJSON())}`
+          )
+        } finally {
+          doc.destroy()
+        }
+      }
+    }
   }
 ]
 
