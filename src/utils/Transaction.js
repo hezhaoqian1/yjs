@@ -225,6 +225,8 @@ export const cleanupYTextFormatting = type => {
     let end = type._start
     const startFormats = map.create()
     const currentFormats = map.create()
+    /** @type {Map<string, Item>} */
+    const scratchEndFormats = map.create()
     /**
      * @param {any} val
      * @param {string} key
@@ -240,7 +242,7 @@ export const cleanupYTextFormatting = type => {
           formatDirty = true
         } else {
           if (formatDirty || !end.countable) {
-            res += cleanupFormattingGap(transaction, start, end, startFormats, currentFormats)
+            res += cleanupFormattingGap(transaction, start, end, startFormats, currentFormats, scratchEndFormats)
             if (startFormats.size > 0) {
               startFormats.clear()
             }
@@ -538,6 +540,8 @@ export const cleanupYTextAfterTransaction = transaction => {
   })
   // cleanup in a new transaction
   transact(doc, (t) => {
+    /** @type {Set<string> | null} */
+    let scratchAttrs = null
     iterateStructsByIdSet(transaction, transaction.deleteSet, item => {
       if (!item.isItem) {
         return
@@ -553,7 +557,7 @@ export const cleanupYTextAfterTransaction = transaction => {
         // If no format was inserted or deleted, we can make due with contextless
         // formatting cleanups.
         // Contextless: it is not necessary to compute currentFormats for the affected position.
-        cleanupContextlessFormattingGap(t, it)
+        cleanupContextlessFormattingGap(t, it, scratchAttrs ?? (scratchAttrs = new Set()))
       }
     })
     // If a formatting item was inserted, we simply clean the whole type.

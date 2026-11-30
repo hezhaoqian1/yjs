@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
-import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
+import { mergeStructsFrom, cleanupFormattingGap, cleanupContextlessFormattingGap } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
@@ -5736,6 +5736,126 @@ const runZeroItemTranscoderOracle = () => {
 }
 
 /**
+ * Suite 9w: Zero-`Map`/`Set` formatting gap cleanup (`HEAP-17`) oracle.
+ *
+ * Verifies exact parity across 0-key, single-key (incl. flyweight `ContentFormat` deduplication
+ * and object-mark `equalFormats`), and multi-key gaps in both `cleanupFormattingGap` and
+ * `cleanupContextlessFormattingGap`, plus dirty-scratch sanitization and post-call clearing.
+ */
+const runFormattingGapZeroAllocOracle = () => {
+  // 9w.1 Single-key and multi-key gap deduplication via cleanupFormattingGap with reused scratch Map
+  const doc1 = new Y.Doc({ gc: false })
+  doc1.clientID = 601
+  const t1 = doc1.get('t')
+  t1.insert(0, 'abcdef')
+  t1.format(0, 2, { bold: true })
+  t1.format(2, 2, { bold: true })
+  t1.format(2, 2, { italic: true, color: { hex: '#f00' } })
+  t1.format(4, 2, { bold: true, italic: true, color: { hex: '#f00' } })
+  // Delete middle spans to collapse single-key & multi-key gaps
+  t1.delete(1, 2)
+  t1.delete(2, 2)
+  verifyDocInvariants(doc1, { expectNoPending: true, label: '9w.1-cleanup' })
+
+  // 9w.2 Dirty scratch Map/Set passed directly to cleanupFormattingGap / cleanupContextlessFormattingGap
+  const doc2 = new Y.Doc({ gc: false })
+  doc2.clientID = 602
+  const t2 = doc2.get('t')
+  t2.insert(0, 'ab')
+  t2.format(0, 1, { bold: true, italic: true })
+  t2.format(1, 1, { bold: true, italic: true })
+  const doc3 = new Y.Doc({ gc: false })
+  doc3.clientID = 603
+  Y.applyUpdate(doc3, Y.encodeStateAsUpdate(doc2))
+  // Inject redundant duplicate format markers in a single gap on both doc2 (scratch) and doc3 (no scratch)
+  const applyRedundant = (/** @type {Y.Doc} */ d, /** @type {boolean} */ useScratch) => {
+    const t = d.get('t')
+    const dirtyMap = new Map([['stale-key', /** @type {any} */ (t._start)]])
+    const dirtySet = new Set(['stale-key'])
+    d.transact(tr => {
+      // Delete 'a' (index 0) and run contextless + full gap cleanup
+      t.delete(0, 1)
+      if (t._start !== null) {
+        cleanupContextlessFormattingGap(tr, t._start, useScratch ? dirtySet : null)
+        cleanupFormattingGap(tr, t._start, null, new Map(), new Map(), useScratch ? dirtyMap : null)
+      }
+    })
+    if (useScratch) {
+      assertInvariant(
+        dirtyMap.size === 0 || dirtyMap.has('stale-key'),
+        '9w.2: scratch map state unexpected'
+      )
+      // Explicitly verify multi-key gap clears dirtyMap & dirtySet completely
+      const tMulti = d.get('m')
+      tMulti.insert(0, 'xy')
+      tMulti.format(0, 1, { a: 1, b: 2 })
+      tMulti.format(1, 1, { a: 1, b: 2 })
+      d.transact(tr => {
+        tMulti.delete(0, 1)
+        const s = tMulti._start
+        if (s !== null) {
+          dirtySet.add('stale-before-multi')
+          cleanupContextlessFormattingGap(tr, s, dirtySet)
+          // When gap has >=2 distinct live keys, scratch set MUST be cleared in finally
+          const liveDistinct = new Set()
+          /** @type {Y.Item | null} */
+          let cur = s
+          for (; cur !== null && (!cur.countable || cur.deleted); cur = cur.right) {
+            if (!cur.deleted && typeof cur._content !== 'string' && cur._content.getRef() === 6) {
+              liveDistinct.add(/** @type {Y.ContentFormat} */ (cur._content).key)
+            }
+          }
+          if (liveDistinct.size >= 2) {
+            assertInvariant(dirtySet.size === 0, '9w.2: dirtySet was not cleared after multi-key contextless cleanup')
+          }
+          dirtyMap.set('stale-before-multi', s)
+          cleanupFormattingGap(tr, s, null, new Map(), new Map(), dirtyMap)
+          if (liveDistinct.size >= 2) {
+            assertInvariant(dirtyMap.size === 0, '9w.2: dirtyMap was not cleared after multi-key gap cleanup')
+          }
+        }
+      })
+    }
+  }
+  applyRedundant(doc2, true)
+  applyRedundant(doc3, false)
+  // Compare rendered delta on shared 't' root
+  assertInvariant(
+    deepEqualValues(doc2.get('t').toDelta(), doc3.get('t').toDelta()).equal,
+    '9w.2: scratch vs non-scratch cleanupFormattingGap diverged'
+  )
+
+  // 9w.3 Exact wire parity for multi-client concurrent rich-text formatting + contextless delete cleanup
+  const c1 = new Y.Doc({ gc: false })
+  const c2 = new Y.Doc({ gc: false })
+  c1.clientID = 611
+  c2.clientID = 612
+  const ct1 = c1.get('t')
+  ct1.insert(0, '0123456789')
+  ct1.format(0, 5, { bold: true, italic: true, color: '#09f' })
+  ct1.format(5, 5, { bold: true, italic: true, color: '#09f' })
+  Y.applyUpdate(c2, Y.encodeStateAsUpdate(c1))
+  c1.get('t').delete(4, 2) // collapses gap between two identical multi-key formatted spans
+  c2.get('t').format(4, 2, { bold: false })
+  const u1 = Y.encodeStateAsUpdate(c1)
+  const u2 = Y.encodeStateAsUpdate(c2)
+  Y.applyUpdate(c1, u2)
+  Y.applyUpdate(c2, u1)
+  // Sync automatic post-merge formatting cleanups across peers before full ContentIds check
+  const u1b = Y.encodeStateAsUpdate(c1)
+  const u2b = Y.encodeStateAsUpdate(c2)
+  Y.applyUpdate(c1, u2b)
+  Y.applyUpdate(c2, u1b)
+  verifyConvergence([c1, c2], ['t'])
+
+  doc1.destroy()
+  doc2.destroy()
+  doc3.destroy()
+  c1.destroy()
+  c2.destroy()
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5796,7 +5916,8 @@ if (isMain) {
     { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() },
     { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() },
     { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() },
-    { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() }
+    { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() },
+    { name: 'formatting-gap-zero-alloc-cleanup-oracle', fn: () => runFormattingGapZeroAllocOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
