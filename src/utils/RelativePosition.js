@@ -142,20 +142,20 @@ export const createRelativePosition = (type, item, assoc) => {
 }
 
 /**
- * Look up an existing `ArraySearchMarker`'s exact countable index for an `Item` whose
- * `item.marker === true` flag is set. Returns `-1` if no marker matches.
+ * Look up the existing `ArraySearchMarker` for an `Item` whose `item.marker === true` flag
+ * is set. Returns `null` if no marker matches.
  *
  * @param {Array<import('../ynode.js').ArraySearchMarker>} searchMarker
  * @param {Item} item
- * @return {number}
+ * @return {import('../ynode.js').ArraySearchMarker | null}
  */
-const findMarkerIndexForItem = (searchMarker, item) => {
+const findMarkerForItem = (searchMarker, item) => {
   for (let i = 0; i < searchMarker.length; i++) {
     if (searchMarker[i].p === item) {
-      return searchMarker[i].index
+      return searchMarker[i]
     }
   }
-  return -1
+  return null
 }
 
 /**
@@ -192,6 +192,7 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
             rightmost = searchMarker[i]
           }
         }
+        type._refreshMarker(rightmost)
         t = rightmost.p
       }
       while (t.right !== null) {
@@ -201,9 +202,10 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
     }
     const searchMarker = type._searchMarker
     let pindex = 0
+    /** @type {import('../ynode.js').ArraySearchMarker | null} */
+    let best = null
     if (searchMarker !== null && searchMarker.length > 0 && t !== null) {
       let bestDist = index
-      let best = null
       for (let i = 0; i < searchMarker.length; i++) {
         const m = searchMarker[i]
         const dist = index >= m.index ? index - m.index : m.index - index
@@ -213,8 +215,28 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
         }
       }
       if (best !== null) {
+        type._refreshMarker(best)
         t = best.p
         pindex = best.index
+      }
+    }
+    const walkedForward = pindex <= index
+    if (t !== null && walkedForward) {
+      const firstLen = (t.deleted || !t.countable) ? 0 : t.length
+      if (pindex + firstLen > index) {
+        return createRelativePosition(type, createID(t._client, t._clock + (index - pindex)), assoc)
+      }
+      if (
+        type._hasFormatting &&
+        searchMarker !== null &&
+        index > 0 &&
+        (index - pindex) >= 128 &&
+        (best === null || (index - pindex) >= type._length / 80)
+      ) {
+        const m = type._findMarker(index)
+        if (m !== null && !m.p.deleted && m.p.countable && m.index <= index && index < m.index + m.p.length) {
+          return createRelativePosition(type, createID(m.p._client, m.p._clock + (index - m.index)), assoc)
+        }
       }
     }
     let steps = 0
@@ -230,10 +252,10 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
     while (t !== null) {
       const len = (t.deleted || !t.countable) ? 0 : t.length
       if (pindex + len > index) {
-        if (steps >= 128 && searchMarker !== null && searchMarker.length < 80) {
+        if (steps >= 128 && searchMarker !== null) {
           if (!type._hasFormatting) {
             type._seedSearchMarker(t, pindex)
-          } else if (pindex > 0) {
+          } else if (walkedForward && steps >= 256 && pindex > 0 && (best === null || (pindex - best.index) >= type._length / 80)) {
             type._findMarker(pindex)
           }
         }
@@ -393,7 +415,11 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
         const hasMarkers = searchMarker !== null && searchMarker.length > 0
         let leftLen = -1
         if (hasMarkers && right.marker) {
-          leftLen = findMarkerIndexForItem(searchMarker, right)
+          const rm = findMarkerForItem(searchMarker, right)
+          if (rm !== null) {
+            type._refreshMarker(rm)
+            leftLen = rm.index
+          }
         }
         if (leftLen === -1) {
           let leftPtr = right.left
@@ -401,18 +427,25 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
           let leftAcc = 0
           let rightAcc = rightLen
           let steps = 0
+          let hitLeft = false
+          /** @type {import('../ynode.js').ArraySearchMarker | null} */
+          let hitLeftMarker = null
           while (true) {
             if (leftPtr === null) {
               leftLen = leftAcc
+              hitLeft = true
               break
             }
             if (!leftPtr.deleted && leftPtr.countable) {
               leftAcc += leftPtr.length
             }
             if (hasMarkers && leftPtr.marker) {
-              const mIdx = findMarkerIndexForItem(searchMarker, leftPtr)
-              if (mIdx !== -1) {
-                leftLen = mIdx + leftAcc
+              const lm = findMarkerForItem(searchMarker, leftPtr)
+              if (lm !== null) {
+                type._refreshMarker(lm)
+                leftLen = lm.index + leftAcc
+                hitLeft = true
+                hitLeftMarker = lm
                 break
               }
             }
@@ -422,9 +455,10 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
               break
             }
             if (hasMarkers && rightPtr.marker) {
-              const mIdx = findMarkerIndexForItem(searchMarker, rightPtr)
-              if (mIdx !== -1) {
-                leftLen = mIdx - rightAcc
+              const rm = findMarkerForItem(searchMarker, rightPtr)
+              if (rm !== null) {
+                type._refreshMarker(rm)
+                leftLen = rm.index - rightAcc
                 break
               }
             }
@@ -434,10 +468,18 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
             rightPtr = rightPtr.right
             steps++
           }
-          if (searchMarker !== null && searchMarker.length < 80) {
-            if (!type._hasFormatting && steps >= 128) {
-              type._seedSearchMarker(right, leftLen)
-            } else if (type._hasFormatting && steps >= 256 && leftLen > 0 && leftLen < type._length) {
+          if (searchMarker !== null) {
+            if (!type._hasFormatting) {
+              if (steps >= 128) {
+                type._seedSearchMarker(right, leftLen)
+              }
+            } else if (
+              hitLeft &&
+              steps >= 256 &&
+              leftLen > 0 &&
+              leftLen < type._length &&
+              (hitLeftMarker === null || (leftLen - hitLeftMarker.index) >= type._length / 80)
+            ) {
               type._findMarker(leftLen)
             }
           }

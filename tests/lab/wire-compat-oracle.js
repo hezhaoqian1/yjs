@@ -7127,6 +7127,176 @@ const runRelativePositionSearchMarkerOracle = () => {
       work.destroy()
     }
   }
+
+  // 9ae.5 Audit R13 Finding 1: Formatted YNode backward walks, EOF absPos resolutions, and
+  // near-marker lookups MUST NOT trigger O(N) _findMarker scans from 0 or overwrite-thrash markers
+  {
+    const doc = new Y.Doc({ gc: false })
+    const peer = new Y.Doc({ gc: false })
+    doc.clientID = 97
+    peer.clientID = 98
+    try {
+      const t = doc.get('fmtLarge')
+      doc.transact(() => {
+        // Prepend at index 0 so clocks decrease left-to-right (never merge -> 24,000 distinct items, L/80 = 300)
+        t.insert(0, 'a', { bold: true })
+        for (let i = 1; i < 24000; i++) {
+          t.insert(0, 'x')
+        }
+      })
+      let itemCount5 = 0
+      for (let it = t._start; it !== null; it = it.right) itemCount5++
+      assertInvariant(t._hasFormatting && t.length === 24000 && itemCount5 >= 24000, `9ae.5: unexpected fixture length=${t.length} items=${itemCount5}`)
+      Y.applyUpdate(peer, Y.encodeStateAsUpdate(doc))
+
+      // Wrap t._findMarker to count invocations deterministically
+      const origFind = t._findMarker.bind(t)
+      let findCalls = 0
+      t._findMarker = idx => {
+        findCalls++
+        return origFind(idx)
+      }
+
+      // (A) Remote update clears markers; EOF absPos lookup (300 items from end) resolves via
+      // rightPtr === null and MUST NOT call _findMarker(23700) to scan from index 0
+      const rEnd = Y.createRelativePositionFromTypeIndex(t, 23700)
+      peer.get('fmtLarge').insert(24000, 'z')
+      Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer, Y.encodeStateVector(doc)))
+      assertInvariant(t._searchMarker !== null && t._searchMarker.length === 0, '9ae.5(A): remote update should clear markers')
+
+      findCalls = 0
+      const absEnd = Y.createAbsolutePositionFromRelativePosition(rEnd, doc)
+      assertInvariant(absEnd !== null && absEnd.index === 23700, `9ae.5(A): EOF absPos mismatch: got=${absEnd?.index}`)
+      assertInvariant(findCalls === 0, `9ae.5(A): EOF rightPtr===null absPos unexpectedly called _findMarker (${findCalls}x)!`)
+
+      // (B) Cold forward createRelPos at 23800 does ONE single up-front _findMarker call (no 2x scan),
+      // then descending queries (23600, 23400) walk backward from 23800 with ZERO _findMarker calls
+      findCalls = 0
+      const r23800 = Y.createRelativePositionFromTypeIndex(t, 23800)
+      assertInvariant(findCalls === 1, `9ae.5(B): cold forward createRelPos should call _findMarker once, got ${findCalls}`)
+      assertInvariant(r23800.item !== null, '9ae.5(B): expected item on r23800')
+
+      findCalls = 0
+      const r23600 = Y.createRelativePositionFromTypeIndex(t, 23600) // 200 steps backward (>= 128)
+      const r23400 = Y.createRelativePositionFromTypeIndex(t, 23400) // 400 steps backward (>= 128)
+      const a23400 = Y.createAbsolutePositionFromRelativePosition(r23400, doc) // 400 steps hitting rightPtr.marker at 23800
+      const a23600 = Y.createAbsolutePositionFromRelativePosition(r23600, doc)
+      assertInvariant(a23400 !== null && a23400.index === 23400 && a23600 !== null && a23600.index === 23600, '9ae.5(B): descending roundtrip mismatch')
+      assertInvariant(findCalls === 0, `9ae.5(B): backward walk / rightPtr.marker hit called _findMarker (${findCalls}x)!`)
+
+      // (C) No overwrite-thrashing near a marker (L=24001 -> L/80=300.01):
+      // Seed marker at 12000; querying 12200 (createRelPos, dist=200 < 300) and resolving 12280
+      // (absPos hitting leftPtr.marker, dist=280 < 300) MUST NOT overwrite the marker at 12000!
+      const tMarkersC = /** @type {Array<any>} */ (t._searchMarker)
+      tMarkersC.length = 0
+      for (let it = t._start; it !== null; it = it.right) it.marker = false
+      origFind(12000)
+      const tMarkersAfterSeed = /** @type {Array<any>} */ (t._searchMarker)
+      assertInvariant(tMarkersAfterSeed.length === 1 && tMarkersAfterSeed[0].index === 12000, '9ae.5(C): failed to seed marker at 12000')
+      const r12280 = refCreateRelPos(t, 12280, 0)
+      findCalls = 0
+      const r12200 = Y.createRelativePositionFromTypeIndex(t, 12200)
+      const a12280 = Y.createAbsolutePositionFromRelativePosition(r12280, doc)
+      assertInvariant(r12200.item !== null && a12280 !== null && a12280.index === 12280, '9ae.5(C): near-marker lookup mismatch')
+      assertInvariant(findCalls === 0, `9ae.5(C): near-marker lookup (< L/80) thrash-called _findMarker (${findCalls}x)!`)
+      assertInvariant(tMarkersAfterSeed.length === 1 && tMarkersAfterSeed[0].index === 12000, '9ae.5(C): marker at 12000 was unexpectedly overwritten')
+
+      // Forward lookup >= L/80 away (12500, dist=500 >= 300) DOES seed a second marker without clobbering 12000
+      findCalls = 0
+      const r12500 = Y.createRelativePositionFromTypeIndex(t, 12500)
+      assertInvariant(r12500.item !== null && findCalls === 1 && tMarkersAfterSeed.length === 2, `9ae.5(C): expected new marker at 12500 (findCalls=${findCalls}, len=${tMarkersAfterSeed.length})`)
+      // Valid left-hit absPos seeding >= L/80 away (13000, dist=500 from 12500) also seeds cleanly
+      const r13000 = refCreateRelPos(t, 13000, 0)
+      findCalls = 0
+      const a13000 = Y.createAbsolutePositionFromRelativePosition(r13000, doc)
+      assertInvariant(a13000 !== null && a13000.index === 13000 && findCalls === 1 && tMarkersAfterSeed.length === 3, `9ae.5(C): expected left-hit absPos seed at 13000 (findCalls=${findCalls}, len=${tMarkersAfterSeed.length})`)
+
+      t._findMarker = origFind
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9ae.5:doc' })
+    } finally {
+      doc.destroy()
+      peer.destroy()
+    }
+  }
+
+  // 9ae.6 Audit R13 Finding 2: Unformatted _seedSearchMarker spacing guard, LRU eviction,
+  // and timestamp refresh prevent 80 clustered lookups from locking out the rest of the doc
+  {
+    const src = new Y.Doc({ gc: false })
+    const cold = new Y.Doc({ gc: false })
+    src.clientID = 99
+    try {
+      const sArr = src.get('plainLarge')
+      src.transact(() => {
+        for (let i = 0; i < 20000; i++) sArr.insert(0, 'x')
+      })
+      Y.applyUpdateV2(cold, Y.encodeStateAsUpdateV2(src))
+      const arr = cold.get('plainLarge')
+      let itemCount6 = 0
+      for (let it = arr._start; it !== null; it = it.right) itemCount6++
+      assertInvariant(!arr._hasFormatting && arr.length === 20000 && itemCount6 === 20000 && arr._searchMarker !== null && arr._searchMarker.length === 0, `9ae.6: unexpected cold fixture items=${itemCount6}`)
+
+      // (A) 80 clustered lookups spaced 128 apart in [128..10240] MUST NOT consume all 80 slots
+      // (L/80 = 250, so closely-spaced lookups overwrite nearest marker instead of burning slots)
+      for (let i = 1; i <= 80; i++) {
+        const idx = i * 128
+        const r = Y.createRelativePositionFromTypeIndex(arr, idx)
+        assertInvariant(r.item !== null, `9ae.6(A): null relPos at ${idx}`)
+      }
+      const arrMarkersA = /** @type {Array<any>} */ (arr._searchMarker)
+      assertInvariant(
+        arrMarkersA.length < 50,
+        `9ae.6(A): clustered lookups burned ${arrMarkersA.length} marker slots (missing spacing guard)!`
+      )
+
+      // (B) Fill all 80 slots well-spaced across [0..19999], refresh slot 0, then append 5000 items
+      // and query 24000: LRU eviction must seed a marker at 24000 without evicting hot slot 0!
+      arrMarkersA.length = 0
+      for (let it = arr._start; it !== null; it = it.right) it.marker = false
+      for (let k = 0; k < 80; k++) {
+        Y.createRelativePositionFromTypeIndex(arr, k * 250 + 128)
+      }
+      const arrMarkersB = /** @type {Array<any>} */ (arr._searchMarker)
+      assertInvariant(arrMarkersB.length === 80, `9ae.6(B): expected 80 full markers, got ${arrMarkersB.length}`)
+      const hotMarker = arrMarkersB[0]
+      const tsBefore = hotMarker.timestamp
+      const rHot = Y.createRelativePositionFromTypeIndex(arr, hotMarker.index)
+      const tsAfterRel = hotMarker.timestamp
+      assertInvariant(tsAfterRel > tsBefore, '9ae.6(B): createRelativePositionFromTypeIndex did not refresh marker timestamp')
+      const aHot = Y.createAbsolutePositionFromRelativePosition(rHot, cold)
+      assertInvariant(aHot !== null && aHot.index === hotMarker.index && hotMarker.timestamp > tsAfterRel, '9ae.6(B): createAbsolutePositionFromRelativePosition did not refresh marker timestamp')
+
+      // Grow doc at the tail with 5,000 distinct non-merging items (prepend from tail via alternating indices)
+      // and resolve an un-marked item far in the tail -> must LRU-evict an older marker (NOT hotMarker!)
+      const tailStart = arr.length
+      cold.transact(() => {
+        for (let i = 0; i < 5000; i++) arr.insert(tailStart, 'y')
+      })
+      const rTail = Y.createRelativePositionFromTypeIndex(arr, 24000)
+      const aTail = Y.createAbsolutePositionFromRelativePosition(rTail, cold)
+      assertInvariant(aTail !== null && aTail.index === 24000, `9ae.6(B): tail roundtrip mismatch: got=${aTail?.index}`)
+      assertInvariant(arrMarkersB.length === 80, `9ae.6(B): marker count drifted: ${arrMarkersB.length}`)
+      assertInvariant(
+        arrMarkersB.some(m => m.index === 24000),
+        '9ae.6(B): LRU eviction failed to seed marker at 24000 when searchMarker was full (80)!'
+      )
+      assertInvariant(
+        arrMarkersB.includes(hotMarker) && hotMarker.p.marker === true,
+        '9ae.6(B): hot refreshed marker was erroneously evicted!'
+      )
+
+      // Verify exact 1-to-1 bijection between Item.marker and _searchMarker
+      let flaggedItems = 0
+      for (let it = arr._start; it !== null; it = it.right) {
+        if (it.marker) flaggedItems++
+      }
+      assertInvariant(flaggedItems === arrMarkersB.length, `9ae.6(B): Item.marker bijection broken (${flaggedItems} vs ${arrMarkersB.length})`)
+      verifyDocInvariants(cold, { expectNoPending: true, label: '9ae.6:cold' })
+    } finally {
+      src.destroy()
+      cold.destroy()
+    }
+  }
 }
 
 /**

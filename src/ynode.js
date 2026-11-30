@@ -1460,8 +1460,19 @@ export class YNode extends ObservableV2 {
   }
 
   /**
-   * Seed a single unformatted `ArraySearchMarker` at an already-verified `(item, index)` pair.
-   * Caller guarantees `!this._hasFormatting` and `index` is the exact countable offset of `item`.
+   * Refresh an existing `ArraySearchMarker`'s LRU timestamp.
+   *
+   * @param {ArraySearchMarker} marker
+   */
+  _refreshMarker (marker) {
+    refreshMarkerTimestamp(marker)
+  }
+
+  /**
+   * Seed a single unformatted `ArraySearchMarker` at an already-verified `(item, index)` pair,
+   * enforcing the same `this._length / maxSearchMarker` spacing guard and LRU eviction policy
+   * as `findMarker`. Caller guarantees `!this._hasFormatting` and `index` is the exact
+   * countable offset of `item`.
    *
    * @param {Item} item
    * @param {number} index
@@ -1473,8 +1484,23 @@ export class YNode extends ObservableV2 {
     }
     if (searchMarker === EMPTY_SEARCH_MARKERS) {
       this._searchMarker = [new ArraySearchMarker(item, index, null)]
-    } else if (searchMarker.length < maxSearchMarker) {
-      searchMarker.push(new ArraySearchMarker(item, index, null))
+      return
+    }
+    /** @type {ArraySearchMarker | null} */
+    let nearest = null
+    let nearestDist = this._length / maxSearchMarker
+    for (let i = 0; i < searchMarker.length; i++) {
+      const m = searchMarker[i]
+      const dist = math.abs(m.index - index)
+      if (dist < nearestDist) {
+        nearestDist = dist
+        nearest = m
+      }
+    }
+    if (nearest !== null) {
+      overwriteMarker(nearest, item, index, null)
+    } else {
+      markPosition(searchMarker, item, index, null)
     }
   }
 
