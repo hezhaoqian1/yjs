@@ -3,6 +3,7 @@ import * as set from 'lib0/set'
 
 import { diffIdSet, intersectSets, mergeIdSets } from './ids.js'
 import { createAbsolutePositionFromRelativePosition, createRelativePosition } from './RelativePosition.js'
+import { NULL_SUB_SET } from './transaction-helpers.js'
 
 /**
  * @template {DeltaConf} DConf
@@ -45,17 +46,37 @@ export class YEvent {
      */
     this.childListChanged = false
     /**
-     * Set of all changed attributes.
-     * @type {Set<string>}
+     * Backing field for {@link YEvent#keysChanged} (lazily allocated on attribute change or read).
+     * @type {Set<string> | null}
      */
-    this.keysChanged = new Set()
-    subs?.forEach((sub) => {
-      if (sub === null) {
-        this.childListChanged = true
-      } else {
-        this.keysChanged.add(sub)
+    this._keysChanged = null
+    if (subs === NULL_SUB_SET) {
+      this.childListChanged = true
+    } else if (subs != null && subs.size > 0) {
+      for (const sub of subs) {
+        if (sub === null) {
+          this.childListChanged = true
+        } else {
+          (this._keysChanged ?? (this._keysChanged = new Set())).add(sub)
+        }
       }
-    })
+    }
+  }
+
+  /**
+   * Set of all changed attributes.
+   *
+   * @type {Set<string>}
+   */
+  get keysChanged () {
+    return this._keysChanged ?? (this._keysChanged = new Set())
+  }
+
+  /**
+   * @param {Set<string>} v
+   */
+  set keysChanged (v) {
+    this._keysChanged = v
   }
 
   /**
@@ -80,7 +101,7 @@ export class YEvent {
    * @return {boolean}
    */
   adds (struct) {
-    return this.transaction.insertSet.has(struct._client, struct._clock)
+    return this.transaction._hasInsert(struct._client, struct._clock)
   }
 
   /**
@@ -93,8 +114,22 @@ export class YEvent {
    * @public
    */
   getDelta ({ renderer = this.target._renderer, deep } = {}) {
-    const insertSet = this.transaction.insertSet
-    const deleteSet = this.transaction._deleteSet
+    const tr = this.transaction
+    const deleteSet = tr._deleteSet
+    if (
+      renderer === null &&
+      (deleteSet === null || deleteSet.isEmpty()) &&
+      tr._insertSet === null &&
+      tr._insClient !== -1 &&
+      tr._changed === null &&
+      tr._changedType === this.target &&
+      tr._changedSub === null &&
+      !this.target._hasFormatting &&
+      this.target._map.size === 0
+    ) {
+      return /** @type {any} */ (this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep)))
+    }
+    const insertSet = tr.insertSet
     // content that was both inserted AND deleted by this transaction is normally invisible — but a
     // renderer may still render it (e.g. remote content integrated under a suggestion-deleted
     // parent is auto-deleted yet rendered with a delete attribution). Render

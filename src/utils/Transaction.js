@@ -193,6 +193,14 @@ export class Transaction {
      * @type {boolean}
      */
     this._observersSkipped = false
+    /**
+     * Deferred single-event slot for `changedParentTypes` when a single observed node has no
+     * deep/delta/after-transaction consumers; lazily materialized if `changedParentTypes` is read
+     * or if a shallow observer dynamically attaches a deep/delta consumer.
+     *
+     * @type {YEvent<any> | null}
+     */
+    this._singleCptEvent = null
     this._done = false
   }
 
@@ -359,7 +367,17 @@ export class Transaction {
       /** @type {Map<YNode, Array<YEvent<any>>>} */
       const cpt = new Map()
       this._changedParentTypes = cpt
-      if (this._observersSkipped) {
+      if (this._singleCptEvent !== null) {
+        const event = this._singleCptEvent
+        this._singleCptEvent = null
+        /** @type {YNode} */
+        let curr = event.target
+        while (true) {
+          cpt.set(curr, [event])
+          if (curr._item === null) break
+          curr = /** @type {YNode} */ (curr._item.parent)
+        }
+      } else if (this._observersSkipped) {
         this._observersSkipped = false
         if (this._changed === null) {
           if (this._changedType !== null) {
@@ -369,12 +387,7 @@ export class Transaction {
             /** @type {YNode} */
             let curr = type
             while (true) {
-              let arr = cpt.get(curr)
-              if (arr === undefined) {
-                arr = []
-                cpt.set(curr, arr)
-              }
-              arr.push(event)
+              cpt.set(curr, [event])
               if (curr._item === null) break
               curr = /** @type {YNode} */ (curr._item.parent)
             }
@@ -406,6 +419,7 @@ export class Transaction {
    */
   set changedParentTypes (v) {
     this._observersSkipped = false
+    this._singleCptEvent = null
     this._changedParentTypes = v
   }
 
@@ -580,14 +594,13 @@ export const cleanupYTextFormatting = type => {
 }
 
 /**
- * Whether `type` or any of its ancestor `YNode`s has an active `observe`, `observeDeep`,
- * `'delta'` channel listener, or live `YNode.delta` cache.
+ * Whether `type` or any ancestor has an active `observeDeep`, `'delta'` channel listener,
+ * or live `YNode.delta` cache.
  *
  * @param {YNode<any>} type
  * @return {boolean}
  */
-const hasNodeOrAncestorObservers = type => {
-  if (type._eH !== null && type._eH.l.length > 0) return true
+const hasAncestorDeepOrDelta = type => {
   /** @type {YNode<any> | null} */
   let curr = type
   while (curr !== null) {
@@ -602,6 +615,16 @@ const hasNodeOrAncestorObservers = type => {
   }
   return false
 }
+
+/**
+ * Whether `type` or any of its ancestor `YNode`s has an active `observe`, `observeDeep`,
+ * `'delta'` channel listener, or live `YNode.delta` cache.
+ *
+ * @param {YNode<any>} type
+ * @return {boolean}
+ */
+const hasNodeOrAncestorObservers = type =>
+  (type._eH !== null && type._eH.l.length > 0) || hasAncestorDeepOrDelta(type)
 
 /**
  * Whether `doc` has any listener that may inspect `transaction.changedParentTypes` after
@@ -739,9 +762,14 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
         // deep observe events + the RDT `'delta'` channel. `changedParentTypes` holds the changed
         // type AND all of its ancestors, so both `observeDeep` and `'delta'` bubble identically.
-        if (transaction._changedParentTypes !== null) {
+        const cpt = transaction._changedParentTypes ?? (
+          transaction._singleCptEvent !== null && hasAncestorDeepOrDelta(transaction._singleCptEvent.target)
+            ? transaction.changedParentTypes
+            : null
+        )
+        if (cpt !== null) {
           try {
-            for (const [type, events] of transaction._changedParentTypes) {
+            for (const [type, events] of cpt) {
               // We need to think about the possibility that the user transforms the
               // Y.Doc in the event.
               // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire

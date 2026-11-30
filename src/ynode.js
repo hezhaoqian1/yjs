@@ -1345,6 +1345,92 @@ const findChangeRenderStart = (node, itemsToRender, singleClient, singleRanges) 
 }
 
 /**
+ * Single-range counterpart to `findChangeRenderStart` for `YNode#_toDeltaSingleInsert`,
+ * avoiding `IdSet`/`IdRange` materialization on single-client contiguous insert transactions.
+ *
+ * @param {YNode<any>} node
+ * @param {number} client
+ * @param {number} rClock
+ * @param {number} rLen
+ * @return {boolean}
+ */
+const findChangeRenderStartSingle = (node, client, rClock, rLen) => {
+  const doc = node.doc
+  const searchMarker = node._searchMarker
+  if (doc === null || node._updatingMarkers || searchMarker === null || searchMarker.length === 0) {
+    return false
+  }
+  const structs = doc.store.clients.get(client)
+  if (structs === undefined || structs.length === 0) {
+    _crsMarker = null
+    _crsLocalIds = 0
+    return true
+  }
+  const lastSt = structs[structs.length - 1]
+  const storeEnd = lastSt._clock + lastSt.length
+  const firstClock = structs[0]._clock
+  const rEnd = rClock + rLen
+  if (rClock >= storeEnd || rEnd <= firstClock) {
+    _crsMarker = null
+    _crsLocalIds = 0
+    return true
+  }
+  /** @type {ArraySearchMarker | null} */
+  let earliest = null
+  let hitStart = false
+  let localIds = 0
+  let visited = 0
+  let walkSteps = 0
+  /** @type {Item | null} */
+  let prevItem = null
+  let sIdx = rClock < firstClock ? 0 : findIndexSS(structs, rClock)
+  while (sIdx < structs.length) {
+    const st = structs[sIdx++]
+    if (st._clock >= rEnd) break
+    if (++visited > 32) return false
+    if (!st.isItem) continue
+    const it = /** @type {Item} */ (st)
+    if (it.parent !== node || it.parentSub !== null) continue
+    const ovStart = it._clock > rClock ? it._clock : rClock
+    const ovEnd = it._clock + it.length < rEnd ? it._clock + it.length : rEnd
+    localIds += ovEnd - ovStart
+    if (!hitStart) {
+      if (prevItem === null || it.left !== prevItem) {
+        let p = it.marker ? it : it.left
+        while (p !== null && !p.marker) {
+          p = p.left
+          if (++walkSteps > 512) return false
+        }
+        if (p === null) {
+          hitStart = true
+          earliest = null
+        } else {
+          /** @type {ArraySearchMarker | null} */
+          let found = null
+          for (let mIdx = 0; mIdx < searchMarker.length; mIdx++) {
+            const m = searchMarker[mIdx]
+            if (m.p === p) {
+              found = m
+              break
+            }
+          }
+          if (found === null || found.p.deleted || !found.p.countable) {
+            hitStart = true
+            earliest = null
+          } else if (earliest === null || found.index < earliest.index) {
+            earliest = found
+          }
+        }
+      }
+      prevItem = it
+    }
+  }
+  _crsMarker = earliest
+  _crsLocalIds = localIds
+  return true
+}
+
+/**
  * Non-closure `itemsToRender` overlap classifier for `renderUnformattedChildren`:
  * `singleClient === -2` encodes an empty `itemsToRender`; `singleClient >= 0` uses pre-extracted
  * single-client bounds; `singleClient === -1` queries `itemsToRender.clients`.
@@ -2582,26 +2668,73 @@ export const getNodeChildren = t => {
 }
 
 /**
+ * Whether `type`, any ancestor, or `doc` has a consumer that reads `transaction.changedParentTypes`
+ * after shallow `observe` callbacks run.
+ *
+ * @param {YNode<any>} type
+ * @param {Doc} doc
+ * @return {boolean}
+ */
+const hasDeepOrDeltaOrDocAfter = (type, doc) => {
+  if (
+    doc._observers.size > 0 && (
+      doc._observers.has('afterTransaction') ||
+      doc._observers.has('afterTransactionCleanup') ||
+      doc._observers.has('afterAllTransactions')
+    )
+  ) {
+    return true
+  }
+  /** @type {YNode<any> | null} */
+  let curr = type
+  while (curr !== null) {
+    if (
+      (curr._dEH !== null && curr._dEH.l.length > 0) ||
+      curr._delta !== null ||
+      (curr._observers.size > 0 && curr._observers.has('delta'))
+    ) {
+      return true
+    }
+    curr = curr._item !== null ? /** @type {YNode<any>} */ (curr._item.parent) : null
+  }
+  return false
+}
+
+/**
  * Call event listeners with an event. This will also add an event to all
  * parents (for `.observeDeep` handlers).
  *
  * @param {YNode} type
  * @param {Transaction} transaction
-  * @param {YEvent<any>} event
+ * @param {YEvent<any>} event
  */
 export const callTypeObservers = (type, transaction, event) => {
   const changedType = type
-  const changedParentTypes = transaction.changedParentTypes
-  // track the event unconditionally — also for deleted types: the walk carries changes inside a
-  // deleted type (e.g. a suggestion-deleted tombstone that a custom renderer still renders) up to
-  // the deep-event / 'delta' / cache consumers on live ancestors.
-  while (true) {
-    // @ts-ignore
-    map.setIfUndefined(changedParentTypes, type, () => []).push(event)
-    if (type._item === null) {
-      break
+  if (
+    transaction._changedParentTypes === null &&
+    transaction._singleCptEvent === null &&
+    transaction._changed === null &&
+    transaction._changedType === type &&
+    !hasDeepOrDeltaOrDocAfter(type, transaction.doc)
+  ) {
+    transaction._singleCptEvent = event
+  } else {
+    const changedParentTypes = transaction.changedParentTypes
+    // track the event unconditionally — also for deleted types: the walk carries changes inside a
+    // deleted type (e.g. a suggestion-deleted tombstone that a custom renderer still renders) up to
+    // the deep-event / 'delta' / cache consumers on live ancestors.
+    while (true) {
+      let arr = changedParentTypes.get(type)
+      if (arr === undefined) {
+        arr = []
+        changedParentTypes.set(type, arr)
+      }
+      arr.push(event)
+      if (type._item === null) {
+        break
+      }
+      type = /** @type {YNode} */ (type._item.parent)
     }
-    type = /** @type {YNode} */ (type._item.parent)
   }
   // a deleted type's own observers stay silent (deleted content is invisible) — unless a
   // renderer is attached to it, which may still render the type (mirrors the fire-time rule for
@@ -3080,6 +3213,112 @@ export class YNode extends ObservableV2 {
         renderUnformattedChildren(this, d, itemsToRender, deep, modified, opts, optsAll)
       } else {
         renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified)
+      }
+    }
+    return /** @type {any} */ (d.done(false))
+  }
+
+  /**
+   * Zero-`IdSet`, zero-`Map` change delta fast path invoked by `YEvent#getDelta` when a transaction
+   * only inserted a single contiguous range `[clock, clock + len)` for `client` into this
+   * unformatted, attribute-free `YNode` with `renderer === null` and no deletes.
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @param {number} len
+   * @param {boolean} deep
+   * @return {delta.Delta<any>}
+   */
+  _toDeltaSingleInsert (client, clock, len, deep) {
+    /** @type {delta.DeltaBuilderAny} */
+    const d = /** @type {any} */ (delta.create(this.name))
+    let startItem = this._start
+    if (startItem === null || len <= 0) {
+      return /** @type {any} */ (d.done(false))
+    }
+    let remainingRenderIds = len
+    let pendingRetain = 0
+    if (findChangeRenderStartSingle(this, client, clock, len)) {
+      const localIds = _crsLocalIds
+      const sm = _crsMarker
+      _crsMarker = null
+      if (localIds === 0) {
+        return /** @type {any} */ (d.done(false))
+      }
+      remainingRenderIds = localIds
+      if (sm !== null) {
+        refreshMarkerTimestamp(sm)
+        startItem = sm.p
+        pendingRetain = sm.index
+      }
+    }
+    const singleEnd = clock + len
+    for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
+      if (item.deleted) {
+        if (item._client === client && item._clock < singleEnd && item._clock + item.length > clock) {
+          const ovStart = item._clock > clock ? item._clock : clock
+          const ovEnd = item._clock + item.length < singleEnd ? item._clock + item.length : singleEnd
+          const delLen = ovEnd - ovStart
+          if (pendingRetain > 0) {
+            d.retain(pendingRetain)
+            pendingRetain = 0
+          }
+          d.delete(delLen)
+          remainingRenderIds -= delLen
+          if (remainingRenderIds <= 0) break
+        }
+        continue
+      }
+      const rawContent = item._content
+      const itemEnd = item._clock + item.length
+      if (item._client !== client || item._clock >= singleEnd || itemEnd <= clock) {
+        pendingRetain += typeof rawContent === 'string' ? rawContent.length : item.length
+        continue
+      }
+      if (item._clock >= clock && itemEnd <= singleEnd) {
+        if (pendingRetain > 0) {
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        if (typeof rawContent === 'string') {
+          d.insert(rawContent)
+        } else if (deep && rawContent.constructor === ContentType) {
+          d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
+        } else {
+          d.insert(rawContent.getContent())
+        }
+        remainingRenderIds -= item.length
+        if (remainingRenderIds <= 0) break
+      } else {
+        const ovStart = item._clock > clock ? item._clock : clock
+        const ovEnd = itemEnd < singleEnd ? itemEnd : singleEnd
+        const preLen = ovStart - item._clock
+        const midLen = ovEnd - ovStart
+        const postLen = itemEnd - ovEnd
+        if (preLen > 0) {
+          pendingRetain += preLen
+        }
+        if (pendingRetain > 0) {
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        if (typeof rawContent === 'string') {
+          let str = preLen > 0 ? splitStringRight(rawContent, preLen) : rawContent
+          if (postLen > 0) str = splitStringLeft(str, midLen)
+          d.insert(str)
+        } else if (deep && rawContent.constructor === ContentType) {
+          d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
+        } else {
+          let c = rawContent.copy()
+          if (preLen > 0) c = c.splice(preLen)
+          if (postLen > 0) c.splice(midLen)
+          d.insert(c.getContent())
+        }
+        remainingRenderIds -= midLen
+        if (remainingRenderIds <= 0) break
+        if (postLen > 0) {
+          pendingRetain += postLen
+        }
       }
     }
     return /** @type {any} */ (d.done(false))

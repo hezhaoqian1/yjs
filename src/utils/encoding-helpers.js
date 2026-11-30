@@ -104,13 +104,66 @@ export const writeStructsFromIdSet = (encoder, store, idset) => {
 }
 
 /**
+ * Zero-allocation fast path for encoding a single-client contiguous range `[rClock, rClock + rLen)`
+ * directly from `store` without materializing `Transaction#insertSet`, `clientEntries`, `indexRanges`,
+ * or sort/forEach closures. Emits exact V1/V2 wire bytes matching `writeStructsFromIdSet`.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {StructStore} store
+ * @param {number} client
+ * @param {number} rClock
+ * @param {number} rLen
+ */
+const writeSingleRangeStructs = (encoder, store, client, rClock, rLen) => {
+  const structs = store.clients.get(client)
+  if (structs == null || structs.length === 0) {
+    encoding.writeVarUint(encoder.restEncoder, 0)
+    return
+  }
+  const firstPossibleClock = structs[0]._clock
+  const lastStruct = structs[structs.length - 1]
+  const lastPossibleClock = lastStruct._clock + lastStruct.length
+  const startClock = math.max(rClock, firstPossibleClock)
+  const endClock = math.min(rClock + rLen, lastPossibleClock)
+  if (startClock >= endClock) {
+    encoding.writeVarUint(encoder.restEncoder, 0)
+    return
+  }
+  const start = findIndexSS(structs, startClock)
+  const end = findIndexSS(structs, endClock - 1) + 1
+  encoding.writeVarUint(encoder.restEncoder, 1)
+  encoding.writeVarUint(encoder.restEncoder, end - start)
+  encoder.writeClient(client)
+  encoding.writeVarUint(encoder.restEncoder, startClock)
+  let clock = startClock
+  for (let i = start; i < end; i++) {
+    const struct = structs[i]
+    const structEnd = struct._clock + struct.length
+    const offsetEnd = math.max(structEnd - endClock, 0)
+    struct.write(encoder, clock - struct._clock, offsetEnd)
+    clock = structEnd - offsetEnd
+  }
+}
+
+/**
  * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
  * @param {Transaction} transaction
  *
  * @private
  * @function
  */
-export const writeStructsFromTransaction = (encoder, transaction) => writeStructsFromIdSet(encoder, transaction.doc.store, transaction.insertSet)
+export const writeStructsFromTransaction = (encoder, transaction) => {
+  const insSet = transaction._insertSet
+  if (insSet === null) {
+    if (transaction._insClient === -1) {
+      encoding.writeVarUint(encoder.restEncoder, 0)
+      return
+    }
+    writeSingleRangeStructs(encoder, transaction.doc.store, transaction._insClient, transaction._insClock, transaction._insLen)
+    return
+  }
+  writeStructsFromIdSet(encoder, transaction.doc.store, insSet)
+}
 
 /**
  * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
@@ -120,7 +173,9 @@ export const writeStructsFromTransaction = (encoder, transaction) => writeStruct
 export const writeUpdateMessageFromTransaction = (encoder, transaction) => {
   const ds = transaction._deleteSet
   const hasDeletes = ds !== null && ds.clients.size > 0
-  if (!hasDeletes && transaction.insertSet.clients.size === 0) {
+  const insSet = transaction._insertSet
+  const hasInserts = insSet === null ? transaction._insClient !== -1 : insSet.clients.size > 0
+  if (!hasDeletes && !hasInserts) {
     return false
   }
   writeStructsFromTransaction(encoder, transaction)

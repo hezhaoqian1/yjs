@@ -8683,6 +8683,325 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       doc.destroy()
     }
   }
+
+  // 9ah.8 FAST-TX-2b: Lazy YEvent.keysChanged, YNode._toDeltaSingleInsert (shallow & deep),
+  // deferred Transaction._singleCptEvent (including dynamic attach mid-callback & manual double
+  // callTypeObservers), and zero-IdSet writeSingleRangeStructs V1/V2 wire parity.
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 730
+    try {
+      const t = doc.get('t')
+      // (A) YEvent lazy keysChanged + adds() + unmaterialized tr._insertSet/_changed/_changedParentTypes
+      /** @type {Array<any>} */
+      const obsLog = []
+      const h = (/** @type {Y.YEvent<any>} */ ev, /** @type {Y.Transaction} */ tr) => {
+        const d = ev.delta
+        const addedFirst = t._start !== null && ev.adds(t._start)
+        const unmat = tr._insertSet === null && tr._changed === null && tr._changedParentTypes === null && tr._singleCptEvent === ev
+        // Reading keysChanged lazily returns an independent mutable Set
+        assertInvariant(ev._keysChanged === null, '9ah.8(A): expected lazy null _keysChanged before read')
+        const kc = ev.keysChanged
+        assertInvariant(kc.size === 0, '9ah.8(A): expected empty keysChanged on list insert')
+        kc.add('mut-probe')
+        assertInvariant(ev.keysChanged.has('mut-probe'), '9ah.8(A): keysChanged mutation not preserved')
+        obsLog.push({ delta: d, addedFirst, unmat })
+      }
+      t.observe(h)
+      t.insert(0, 'hello')
+      t.insert(5, ' world')
+      t.unobserve(h)
+      assertInvariant(
+        obsLog.length === 2 &&
+        obsLog[0].unmat && obsLog[0].addedFirst &&
+        obsLog[1].unmat &&
+        obsLog[1].delta.equals(delta.create().retain(5).insert(' world').done(false)),
+        `9ah.8(A): observed single-insert fast path mismatch: ${JSON.stringify(obsLog.map(x => ({ unmat: x.unmat, d: x.delta.toJSON() })))}`
+      )
+
+      // (B) Deferred _singleCptEvent: reading tr.changedParentTypes inside observe OR update
+      // returns the exact same YEvent on child and all ancestors; dynamically attaching observeDeep
+      // or 'delta' mid-observe fires in the SAME transaction!
+      const root = doc.get('root')
+      const mid = new Y.Node('div')
+      const leaf = new Y.Node('p')
+      root.push([mid])
+      mid.push([leaf])
+      /** @type {Y.YEvent<any> | null} */
+      let shallowEv = null
+      let sameRefInUpdate = false
+      let dynDeepFired = false
+      let dynDeltaFired = false
+      const leafObs = (/** @type {Y.YEvent<any>} */ ev) => {
+        shallowEv = ev
+        // Dynamically attach observeDeep & 'delta' on root mid-callback!
+        root.observeDeep(dynDeepFn)
+        root.on('delta', dynDeltaFn)
+      }
+      const dynDeepFn = () => { dynDeepFired = true }
+      const dynDeltaFn = () => { dynDeltaFired = true }
+      const updCheck = (/** @type {Uint8Array} */ _u, /** @type {any} */ _o, /** @type {Y.Doc} */ _d, /** @type {Y.Transaction} */ tr) => {
+        const rEvs = tr.changedParentTypes.get(root)
+        const mEvs = tr.changedParentTypes.get(mid)
+        const lEvs = tr.changedParentTypes.get(leaf)
+        sameRefInUpdate = Boolean(
+          shallowEv !== null &&
+          rEvs?.length === 1 && rEvs[0] === shallowEv &&
+          mEvs?.length === 1 && mEvs[0] === shallowEv &&
+          lEvs?.length === 1 && lEvs[0] === shallowEv
+        )
+      }
+      leaf.observe(leafObs)
+      doc.on('update', updCheck)
+      leaf.insert(0, 'dyn')
+      doc.off('update', updCheck)
+      leaf.unobserve(leafObs)
+      root.unobserveDeep(dynDeepFn)
+      root.off('delta', dynDeltaFn)
+      assertInvariant(
+        dynDeepFired && dynDeltaFired && sameRefInUpdate,
+        `9ah.8(B): deferred _singleCptEvent dynamic-attach/identity failed (deep=${dynDeepFired}, delta=${dynDeltaFired}, sameRef=${sameRefInUpdate})`
+      )
+
+      // (C) _toDeltaSingleInsert deep: false vs deep: true parity (surrogate split, ContentAny
+      // partial overlap non-mutation, nested ContentType, search markers, and on('delta') channel)
+      const dFast = new Y.Doc({ gc: false })
+      const dRef = new Y.Doc({ gc: false })
+      dFast.clientID = 731
+      dRef.clientID = 731
+      try {
+        const aFast = dFast.get('a')
+        const aRef = dRef.get('a')
+        aRef._hasFormatting = true // forces dRef off _toDeltaSingleInsert onto full toDelta
+        for (let i = 0; i < 30; i++) {
+          const s = `seg${i}_A\uD83D\uDE00B_`
+          aFast.insert(aFast.length, s)
+          aRef.insert(aRef.length, s)
+        }
+        aFast.insert(Math.floor(aFast.length / 2), 'M')
+        aRef.insert(Math.floor(aRef.length / 2), 'M')
+        // Insert deleted item to ensure deleted items are skipped
+        aFast.delete(5, 3)
+        aRef.delete(5, 3)
+
+        /** @type {Array<any>} */
+        const shallowFast = []
+        /** @type {Array<any>} */
+        const shallowRef = []
+        /** @type {Array<any>} */
+        const deepFast = []
+        /** @type {Array<any>} */
+        const deepRef = []
+        let stayedUnmatOnDelta = true
+        aFast.observe((ev, tr) => {
+          shallowFast.push(ev.delta)
+          if (tr._insertSet !== null || tr._changed !== null) stayedUnmatOnDelta = false
+        })
+        aRef.observe(ev => { shallowRef.push(ev.delta) })
+        aFast.on('delta', d => { deepFast.push(d) })
+        aRef.on('delta', d => { deepRef.push(d) })
+
+        // Sequential single-char typing, mid-doc insert, contiguous multi-insert in 1 tx, and ContentType insert
+        aFast.insert(aFast.length, 'x')
+        aRef.insert(aRef.length, 'x')
+        aFast.insert(Math.floor(aFast.length / 2), 'Y')
+        aRef.insert(Math.floor(aRef.length / 2), 'Y')
+        dFast.transact(() => { aFast.insert(aFast.length, 'p'); aFast.insert(aFast.length, 'q') })
+        dRef.transact(() => { aRef.insert(aRef.length, 'p'); aRef.insert(aRef.length, 'q') })
+        const cFast = new Y.Node('span')
+        const cRef = new Y.Node('span')
+        cFast.setAttr('k', 'v'); cFast.insert(0, 'hi')
+        cRef.setAttr('k', 'v'); cRef.insert(0, 'hi')
+        aFast.insert(aFast.length, [cFast])
+        aRef.insert(aRef.length, [cRef])
+
+        assertInvariant(stayedUnmatOnDelta, '9ah.8(C): single-insert observe/delta unexpectedly materialized _insertSet/_changed')
+        assertInvariant(shallowFast.length === shallowRef.length && shallowFast.length === 4, '9ah.8(C): shallow event count mismatch')
+        assertInvariant(deepFast.length === deepRef.length && deepFast.length === 4, '9ah.8(C): deep delta event count mismatch')
+        for (let i = 0; i < 4; i++) {
+          assertInvariant(shallowFast[i].equals(shallowRef[i]), `9ah.8(C): shallow delta[${i}] diverged`)
+          assertInvariant(deepFast[i].equals(deepRef[i]), `9ah.8(C): deep delta[${i}] diverged`)
+        }
+        // Direct _toDeltaSingleInsert partial-overlap parity on surrogate string & ContentAny (non-mutation!)
+        const anyDoc = new Y.Doc({ gc: false })
+        anyDoc.clientID = 732
+        try {
+          const na = anyDoc.get('na')
+          na.insert(0, 'A\uD83D\uDE00B')
+          na.insert(na.length, [10, 20, 30, 40])
+          const sItem = na._start
+          const aItem = sItem?.right ?? null
+          if (sItem === null || aItem === null) throw new Error('9ah.8(C): expected sItem and aItem')
+          const snapArr = JSON.stringify(/** @type {Y.ContentAny} */ (aItem._content).arr)
+          const pStrSet = Y.createIdSet()
+          pStrSet.add(732, sItem._clock + 1, 2) // splits surrogate pair on both sides!
+          const pStrFast = na._toDeltaSingleInsert(732, sItem._clock + 1, 2, false)
+          const pStrRef = na.toDelta({ itemsToRender: pStrSet })
+          assertInvariant(pStrFast.equals(pStrRef), '9ah.8(C): _toDeltaSingleInsert surrogate split diverged')
+          const pAnySet = Y.createIdSet()
+          pAnySet.add(732, aItem._clock + 1, 2)
+          const pAnyFast = na._toDeltaSingleInsert(732, aItem._clock + 1, 2, false)
+          const pAnyRef = na.toDelta({ itemsToRender: pAnySet })
+          assertInvariant(pAnyFast.equals(pAnyRef), '9ah.8(C): _toDeltaSingleInsert partial ContentAny diverged')
+          assertInvariant(
+            JSON.stringify(/** @type {Y.ContentAny} */ (aItem._content).arr) === snapArr,
+            '9ah.8(C): _toDeltaSingleInsert mutated ContentAny backing array!'
+          )
+        } finally {
+          anyDoc.destroy()
+        }
+      } finally {
+        dFast.destroy()
+        dRef.destroy()
+      }
+
+      // (D) Zero-IdSet writeSingleRangeStructs V1 & V2 wire byte-for-byte parity vs full IdSet path
+      const dW1 = new Y.Doc({ gc: false })
+      const dW2 = new Y.Doc({ gc: false })
+      dW1.clientID = 733
+      dW2.clientID = 733
+      try {
+        /** @type {Array<Uint8Array>} */
+        const v1Fast = []
+        /** @type {Array<Uint8Array>} */
+        const v2Fast = []
+        /** @type {Array<Uint8Array>} */
+        const v1Ref = []
+        /** @type {Array<Uint8Array>} */
+        const v2Ref = []
+        let keptUnmatInUpdate = true
+        dW1.on('update', (u, _o, _d, tr) => {
+          v1Fast.push(u)
+          if (tr._insertSet !== null) keptUnmatInUpdate = false
+        })
+        dW1.on('updateV2', (u, _o, _d, tr) => {
+          v2Fast.push(u)
+          if (tr._insertSet !== null) keptUnmatInUpdate = false
+        })
+        // Force dW2 to materialize insertSet before update encoding
+        dW2.on('beforeTransaction', tr => { if (tr.insertSet === null) throw new Error('unreachable') })
+        dW2.on('update', u => { v1Ref.push(u) })
+        dW2.on('updateV2', u => { v2Ref.push(u) })
+
+        for (const d of [dW1, dW2]) {
+          const tx = d.get('t')
+          tx.insert(0, 'a')
+          tx.insert(1, 'bc')
+          d.transact(() => { tx.insert(3, 'd'); tx.insert(4, 'ef') })
+          // Empty transaction must emit no update
+          d.transact(() => {})
+        }
+        assertInvariant(keptUnmatInUpdate, '9ah.8(D): writeUpdateMessageFromTransaction materialized _insertSet on single-range tx')
+        assertInvariant(v1Fast.length === v1Ref.length && v1Fast.length === 3 && v2Fast.length === 3, '9ah.8(D): update count mismatch')
+        for (let i = 0; i < v1Fast.length; i++) {
+          assertInvariant(equalBytes(v1Fast[i], v1Ref[i]), `9ah.8(D): V1 update[${i}] wire bytes diverged`)
+          assertInvariant(equalBytes(v2Fast[i], v2Ref[i]), `9ah.8(D): V2 updateV2[${i}] wire bytes diverged`)
+        }
+      } finally {
+        dW1.destroy()
+        dW2.destroy()
+      }
+
+      // (E) DiffReviewer blocking parity reproducers: lazy ev.delta read after nested/subsequent
+      // transaction merges a suffix (missing postLen retain) or deletes an inserted item (d.delete).
+      {
+        const d1Fast = new Y.Doc({ gc: false })
+        const d1Ref = new Y.Doc({ gc: false })
+        d1Fast.clientID = 734
+        d1Ref.clientID = 734
+        try {
+          const tFast = d1Fast.get('t')
+          const tRef = d1Ref.get('t')
+          tRef._hasFormatting = true
+          tFast.insert(0, 'zzzzz')
+          tRef.insert(0, 'zzzzz')
+
+          // E1: merged suffix partial overlap with remainingRenderIds > 0 in afterAllTransactions
+          let nestedDoneFast = false
+          let nestedDoneRef = false
+          /** @type {any} */
+          let ev1DeltaFast = null
+          /** @type {any} */
+          let ev1DeltaRef = null
+          tFast.observe(() => {
+            if (!nestedDoneFast) {
+              nestedDoneFast = true
+              tFast.insert(4, 'NEXT')
+            }
+          })
+          tRef.observe(() => {
+            if (!nestedDoneRef) {
+              nestedDoneRef = true
+              tRef.insert(4, 'NEXT')
+            }
+          })
+          d1Fast.once('afterAllTransactions', (_d, trs) => {
+            const evs = trs[0].changedParentTypes.get(tFast)
+            if (evs && evs.length > 0) ev1DeltaFast = evs[0].delta
+          })
+          d1Ref.once('afterAllTransactions', (_d, trs) => {
+            const evs = trs[0].changedParentTypes.get(tRef)
+            if (evs && evs.length > 0) ev1DeltaRef = evs[0].delta
+          })
+          d1Fast.transact(() => { tFast.insert(5, 'TAIL'); tFast.insert(0, 'HEAD') })
+          d1Ref.transact(() => { tRef.insert(5, 'TAIL'); tRef.insert(0, 'HEAD') })
+          assertInvariant(
+            ev1DeltaFast !== null && ev1DeltaRef !== null && ev1DeltaFast.equals(ev1DeltaRef),
+            `9ah.8(E1): lazy ev.delta after suffix merge diverged!\nfast=${JSON.stringify(ev1DeltaFast?.toJSON())}\nref =${JSON.stringify(ev1DeltaRef?.toJSON())}`
+          )
+        } finally {
+          d1Fast.destroy()
+          d1Ref.destroy()
+        }
+
+        // E2: subsequent delete before lazy ev.delta read must emit d.delete(delLen)
+        const d2Fast = new Y.Doc({ gc: false })
+        const d2Ref = new Y.Doc({ gc: false })
+        d2Fast.clientID = 735
+        d2Ref.clientID = 735
+        try {
+          const tFast = d2Fast.get('t')
+          const tRef = d2Ref.get('t')
+          tRef._hasFormatting = true
+          tFast.insert(0, 'abc')
+          tRef.insert(0, 'abc')
+          let delDoneFast = false
+          let delDoneRef = false
+          /** @type {any} */
+          let evDelFast = null
+          /** @type {any} */
+          let evDelRef = null
+          tFast.observe(ev => {
+            if (!delDoneFast) {
+              delDoneFast = true
+              tFast.delete(3, 2)
+              evDelFast = ev.delta
+            }
+          })
+          tRef.observe(ev => {
+            if (!delDoneRef) {
+              delDoneRef = true
+              tRef.delete(3, 2)
+              evDelRef = ev.delta
+            }
+          })
+          tFast.insert(3, 'XY')
+          tRef.insert(3, 'XY')
+          assertInvariant(
+            evDelFast !== null && evDelRef !== null && evDelFast.equals(evDelRef),
+            `9ah.8(E2): lazy ev.delta after subsequent delete diverged!\nfast=${JSON.stringify(evDelFast?.toJSON())}\nref =${JSON.stringify(evDelRef?.toJSON())}`
+          )
+        } finally {
+          d2Fast.destroy()
+          d2Ref.destroy()
+        }
+      }
+
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9ah.8:doc' })
+    } finally {
+      doc.destroy()
+    }
+  }
 }
 
 /**
