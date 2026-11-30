@@ -113,10 +113,14 @@ export const readBlockSet = (decoder) => {
     if (numberOfBlocks === 0) {
       continue
     }
+    // Pre-size transient decode array as PACKED_ELEMENTS (`fill(null)` avoids V8 HOLEY_ELEMENTS
+    // polymorphism with small `[]` clients while eliminating geometric push doublings).
     /**
      * @type {Array<GC|Item|Skip>}
      */
-    const refs = []
+    const refs = (numberOfBlocks >= 64 && numberOfBlocks <= (isV1 ? 262144 : 65536))
+      ? new Array(numberOfBlocks).fill(null)
+      : []
     clientRefs.clients.set(client, new BlockRange(refs))
     for (let j = 0; j < numberOfBlocks; j++) {
       const info = decoder.readInfo()
@@ -137,13 +141,15 @@ export const readBlockSet = (decoder) => {
           }
         }
       }
+      /** @type {GC | Item | Skip} */
+      let block
       switch (ref) {
         case 0: { // GC
           const len = decoder.readLen()
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          refs.push(createGCRaw(client, clock, len))
+          block = createGCRaw(client, clock, len)
           clock += len
           break
         }
@@ -153,7 +159,7 @@ export const readBlockSet = (decoder) => {
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          refs.push(createSkipRaw(client, clock, len))
+          block = createSkipRaw(client, clock, len)
           clock += len
           break
         }
@@ -196,7 +202,7 @@ export const readBlockSet = (decoder) => {
           // If parent = null and neither left nor right are defined, then we know that `parent` is child of `y`
           // and we read the next string as parentYKey.
           // It indicates how we store/retrieve parent from `y.share`
-          const block = createItemRaw(
+          block = createItemRaw(
             client,
             clock,
             null, // left
@@ -214,10 +220,10 @@ export const readBlockSet = (decoder) => {
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
-          refs.push(block)
           clock += block.length
         }
       }
+      refs[j] = block
     }
   }
   clientRefs.clients.forEach((blockRange, client) => trimBlockRangeSkips(clientRefs.clients, client, blockRange))
@@ -354,10 +360,47 @@ const mergeTwoBlockRanges = (clientid, localRanges, newRanges) => {
  * @return {Array<GC|Item|Skip>}
  */
 const concatDisjointRuns = (clientid, sortedRuns) => {
-  const out = sortedRuns[0]
-  let prevLast = out[out.length - 1]
+  const numRuns = sortedRuns.length
+  const first = sortedRuns[0]
+  let totalLen = first.length
+  let prevLast = first[first.length - 1]
   let prevEnd = prevLast._clock + prevLast.length
-  for (let k = 1; k < sortedRuns.length; k++) {
+  for (let k = 1; k < numRuns; k++) {
+    const run = sortedRuns[k]
+    if (run[0]._clock > prevEnd) {
+      totalLen++
+    }
+    totalLen += run.length
+    prevLast = run[run.length - 1]
+    prevEnd = prevLast._clock + prevLast.length
+  }
+  if (totalLen >= 64) {
+    /** @type {Array<GC|Item|Skip>} */
+    const out = new Array(totalLen).fill(null)
+    let pos = 0
+    for (let i = 0; i < first.length; i++) {
+      out[pos++] = first[i]
+    }
+    prevLast = first[first.length - 1]
+    prevEnd = prevLast._clock + prevLast.length
+    for (let k = 1; k < numRuns; k++) {
+      const run = sortedRuns[k]
+      const gap = run[0]._clock - prevEnd
+      if (gap > 0) {
+        out[pos++] = createSkipRaw(clientid, prevEnd, gap)
+      }
+      for (let i = 0; i < run.length; i++) {
+        out[pos++] = run[i]
+      }
+      prevLast = run[run.length - 1]
+      prevEnd = prevLast._clock + prevLast.length
+    }
+    return out
+  }
+  const out = first
+  prevLast = out[out.length - 1]
+  prevEnd = prevLast._clock + prevLast.length
+  for (let k = 1; k < numRuns; k++) {
     const run = sortedRuns[k]
     const gap = run[0]._clock - prevEnd
     if (gap > 0) {

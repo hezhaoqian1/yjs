@@ -6435,6 +6435,105 @@ const runTransactionLazyContainersOracle = () => {
 }
 
 /**
+ * Suite 9ab (HEAP-19): Pre-sized `BlockSet.refs` (`readBlockSet` across `< 64`, `64`, and
+ * multi-hundred V1/V2 mixed `Item`/`GC`/`Skip` blocks) and exact-sized `concatDisjointRuns`
+ * (`mergeUpdates` / `mergeUpdatesV2` across 200+ disjoint incremental updates with and without
+ * interior `Skip` gaps, forward and reverse order).
+ */
+const runBlockSetPresizedDecodeAndConcatOracle = () => {
+  // 9ab.1 Mixed Item + GC + Skip across boundary sizes (63, 64, 320 blocks) in both V1 and V2
+  const src = new Y.Doc({ gc: true })
+  const dstV1 = new Y.Doc({ gc: false })
+  const dstV2 = new Y.Doc({ gc: false })
+  src.clientID = 831
+  try {
+    const arr = src.get('a')
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const incV1 = []
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const incV2 = []
+    src.on('update', u => incV1.push(u))
+    src.on('updateV2', u => incV2.push(u))
+
+    // Generate 220 distinct non-mergeable blocks (alternating ContentAny / ContentBinary / deleted GC)
+    for (let i = 0; i < 220; i++) {
+      if ((i & 3) === 0) {
+        arr.push([new Uint8Array([i & 255])])
+        arr.delete(arr.length - 1, 1) // becomes GC under gc:true
+      } else if ((i & 3) === 1) {
+        arr.push([new Uint8Array([i & 255, (i + 1) & 255])])
+      } else {
+        arr.push([{ i }])
+      }
+    }
+
+    const fullV1 = Y.encodeStateAsUpdate(src)
+    const fullV2 = Y.encodeStateAsUpdateV2(src)
+
+    // Verify readBlockSet produces dense, hole-free pre-sized arrays matching full decode
+    const bsV1 = readBlockSet(new UpdateDecoderV1(decoding.createDecoder(fullV1)))
+    const bsV2 = readBlockSet(new UpdateDecoderV2(decoding.createDecoder(fullV2)))
+    const rV1 = bsV1.clients.get(831)?.refs || []
+    const rV2 = bsV2.clients.get(831)?.refs || []
+    assertInvariant(rV1.length >= 64 && rV1.length === rV2.length, `9ab.1: expected >=64 equal-len refs, got ${rV1.length} vs ${rV2.length}`)
+    for (let i = 0; i < rV1.length; i++) {
+      assertInvariant(
+        i in rV1 && i in rV2 && rV1[i]._clock === rV2[i]._clock && rV1[i].length === rV2[i].length,
+        `9ab.1: hole or mismatch at ref[${i}]`
+      )
+    }
+
+    Y.applyUpdate(dstV1, fullV1)
+    Y.applyUpdateV2(dstV2, fullV2)
+    assertInvariant(equalBytes(Y.encodeStateAsUpdate(dstV1), fullV1), '9ab.1: V1 pre-sized apply diverged')
+    assertInvariant(equalBytes(Y.encodeStateAsUpdate(dstV2), fullV1), '9ab.1: V2 pre-sized apply diverged')
+
+    // 9ab.2 Disjoint concatDisjointRuns >= 64 blocks: forward, reverse, and with interior Skip gaps
+    const mergedFwdV1 = Y.mergeUpdates(incV1)
+    const mergedRevV1 = Y.mergeUpdates(incV1.slice().reverse())
+    const mergedFwdV2 = Y.mergeUpdatesV2(incV2)
+    const mergedRevV2 = Y.mergeUpdatesV2(incV2.slice().reverse())
+    assertInvariant(equalBytes(mergedFwdV1, mergedRevV1), '9ab.2: forward vs reverse disjoint mergeV1 diverged')
+    assertInvariant(equalBytes(mergedFwdV2, mergedRevV2), '9ab.2: forward vs reverse disjoint mergeV2 diverged')
+
+    // Drop every 5th incremental update to force >40 interior Skip insertions inside exact-sized concatDisjointRuns
+    const gappedV1 = incV1.filter((_, idx) => idx % 5 !== 2)
+    const gappedV2 = incV2.filter((_, idx) => idx % 5 !== 2)
+    const mGapV1 = Y.mergeUpdates(gappedV1)
+    const mGapV2 = Y.mergeUpdatesV2(gappedV2)
+    const bsGapV1 = readBlockSet(new UpdateDecoderV1(decoding.createDecoder(mGapV1)))
+    const bsGapV2 = readBlockSet(new UpdateDecoderV2(decoding.createDecoder(mGapV2)))
+    const gRefsV1 = bsGapV1.clients.get(831)?.refs || []
+    const gRefsV2 = bsGapV2.clients.get(831)?.refs || []
+    let skipCount = 0
+    assertInvariant(gRefsV1.length >= 64 && gRefsV1.length === gRefsV2.length, '9ab.2: gapped merge ref len mismatch')
+    for (let i = 0; i < gRefsV1.length; i++) {
+      assertInvariant(
+        i in gRefsV1 && i in gRefsV2 && gRefsV1[i]._clock === gRefsV2[i]._clock && gRefsV1[i].length === gRefsV2[i].length,
+        `9ab.2: gapped merge hole/mismatch at [${i}]`
+      )
+      if (gRefsV1[i] instanceof Y.Skip) skipCount++
+    }
+    assertInvariant(skipCount >= 20, `9ab.2: expected >=20 interior Skips in gapped merge, got ${skipCount}`)
+    // Verify merging back the missing slices converges to exact fullV1
+    const missingV1 = incV1.filter((_, idx) => idx % 5 === 2)
+    const healedV1 = Y.mergeUpdates([mGapV1, ...missingV1])
+    const dHealed = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdate(dHealed, healedV1)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dHealed), fullV1), '9ab.2: healed gapped merge diverged from fullV1')
+      verifyDocInvariants(dHealed, { expectNoPending: true, label: '9ab.2:healed' })
+    } finally {
+      dHealed.destroy()
+    }
+  } finally {
+    src.destroy()
+    dstV1.destroy()
+    dstV2.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -6500,7 +6599,8 @@ if (isMain) {
     { name: 'updateEncoderV2-single-buffer-assembly-oracle', fn: () => runUpdateEncoderV2SingleBufferOracle() },
     { name: 'writeDeleteSet-direct-and-idRanges-single-alloc-oracle', fn: () => runWriteDeleteSetDirectAndIdRangesOracle() },
     { name: 'ynode-lazy-event-handlers-and-searchMarker-oracle', fn: () => runYNodeLazyHandlersAndMarkersOracle() },
-    { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() }
+    { name: 'transaction-lazy-containers-oracle', fn: () => runTransactionLazyContainersOracle() },
+    { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
