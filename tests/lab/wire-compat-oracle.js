@@ -6886,6 +6886,145 @@ const runToDeltaChangeRenderFastPathOracle = () => {
       work.destroy()
     }
   }
+
+  // 9ad.5 Audit R13 Findings #1, #2, #3: prototype-named format keys (toString, constructor,
+  // valueOf, hasOwnProperty) across formatText/insertContent/minimizeFormatChanges/DiffRenderer,
+  // plus __proto__ format key zero-prototype-mutation & zero-fabrication invariants
+  {
+    // (A) Finding #1: formatText preserves unrelated prototype-named formats; plain insert does not inherit them
+    const d1 = new Y.Doc({ gc: false })
+    d1.clientID = 403
+    try {
+      const t = d1.get('t')
+      const initDelta = t.delta
+      t.insert(0, 'hello', { toString: 'custom', constructor: 'ctor', valueOf: 7, hasOwnProperty: 'own' })
+      t.format(0, 5, { bold: true })
+      const afterFmt = /** @type {any} */ (t.toDelta().toJSON())
+      assertInvariant(
+        afterFmt.children.length === 1 &&
+        afterFmt.children[0].type === 'insert' &&
+        afterFmt.children[0].format.toString === 'custom' &&
+        afterFmt.children[0].format.constructor === 'ctor' &&
+        afterFmt.children[0].format.valueOf === 7 &&
+        afterFmt.children[0].format.hasOwnProperty === 'own' &&
+        afterFmt.children[0].format.bold === true,
+        `9ad.5(A): unrelated format() destroyed prototype-named formats: ${JSON.stringify(afterFmt)}`
+      )
+      assertInvariant(initDelta.equals(t.toDelta()), '9ad.5(A): maintained delta diverged after format')
+
+      // Plain insert inside prototype-formatted span MUST be unformatted
+      t.insert(2, 'PLAIN')
+      const afterIns = /** @type {any} */ (t.toDelta().toJSON())
+      assertInvariant(
+        afterIns.children.length === 3 &&
+        afterIns.children[0].insert === 'he' && afterIns.children[0].format.toString === 'custom' &&
+        afterIns.children[1].insert === 'PLAIN' && afterIns.children[1].format === undefined &&
+        afterIns.children[2].insert === 'llo' && afterIns.children[2].format.toString === 'custom',
+        `9ad.5(A): plain insert inherited prototype-named format: ${JSON.stringify(afterIns)}`
+      )
+      assertInvariant(initDelta.equals(t.toDelta()), '9ad.5(A): maintained delta diverged after plain insert')
+
+      // Clearing a prototype-named format via format(..., { toString: null }) & minimizeFormatChanges
+      t.format(0, 2, { toString: null })
+      const afterClr = /** @type {any} */ (t.toDelta().toJSON())
+      assertInvariant(
+        afterClr.children[0].insert === 'he' &&
+        !Object.prototype.hasOwnProperty.call(afterClr.children[0].format, 'toString') &&
+        afterClr.children[0].format.bold === true,
+        `9ad.5(A): format clear on toString failed: ${JSON.stringify(afterClr)}`
+      )
+      assertInvariant(initDelta.equals(t.toDelta()), '9ad.5(A): maintained delta diverged after clear')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9ad.5(A):d1' })
+    } finally {
+      d1.destroy()
+    }
+
+    // (B) Finding #2: DiffRenderer attributed prototype-named formats must not throw TypeError or leak stale attribution
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 404
+    work.clientID = 405
+    try {
+      base.get('t').insert(0, 'hello world')
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+      const tw = work.get('t')
+      const dr = Y.createDiffRenderer(base, work)
+      tw.useRenderer(dr)
+      const cachedAttr = tw.delta
+      tw.format(0, 5, { toString: 'custom', constructor: 'ctor', valueOf: 1, hasOwnProperty: true })
+      const fresh1 = tw.toDelta({ renderer: dr })
+      assertInvariant(cachedAttr.equals(fresh1), '9ad.5(B): DiffRenderer maintained delta diverged on prototype-named format')
+      // Undo the suggested prototype-named format (deletes marker -> exercises isDeletedFormatClear)
+      tw.format(0, 5, { toString: null, constructor: null })
+      const fresh2 = tw.toDelta({ renderer: dr })
+      assertInvariant(cachedAttr.equals(fresh2), '9ad.5(B): DiffRenderer maintained delta diverged on prototype-named format clear')
+      // Sync work into base so renderer accepts suggestion (exercises isAcceptedFormatClear)
+      Y.applyUpdate(base, Y.encodeStateAsUpdate(work, Y.encodeStateVector(base)))
+      const fresh3 = tw.toDelta({ renderer: dr })
+      assertInvariant(cachedAttr.equals(fresh3), '9ad.5(B): DiffRenderer maintained delta diverged after base accept')
+      verifyDocInvariants(work, { expectNoPending: true, label: '9ad.5(B):work' })
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+
+    // (C) Finding #3: __proto__ format key must NOT mutate [[Prototype]], fabricate inherited
+    // formats, leak past its closing marker, or emit an empty YEvent.delta
+    const dProto = new Y.Doc({ gc: false })
+    const dProtoV1 = new Y.Doc({ gc: false })
+    const dProtoV2 = new Y.Doc({ gc: false })
+    dProto.clientID = 406
+    try {
+      const tp = dProto.get('t')
+      tp.insert(0, 'abcdef')
+      /** @type {any} */
+      let lastEvDelta = null
+      tp.observe(ev => { lastEvDelta = ev.delta })
+      const protoFmt = Object.defineProperty({}, '__proto__', { value: { bold: true }, enumerable: true, configurable: true, writable: true })
+      tp.format(0, 3, protoFmt)
+
+      // Change render (ev.delta) must NOT be empty and must NOT fabricate 'bold' or mutate prototype
+      assertInvariant(lastEvDelta !== null && !lastEvDelta.isEmpty(), '9ad.5(C): ev.delta was empty on __proto__ format change!')
+      const evOp = lastEvDelta.children.start
+      assertInvariant(
+        evOp !== null && evOp.format != null &&
+        Object.getPrototypeOf(evOp.format) === Object.prototype &&
+        Object.prototype.hasOwnProperty.call(evOp.format, '__proto__') &&
+        !('bold' in evOp.format),
+        '9ad.5(C): ev.delta mutated prototype or fabricated bold on __proto__ format!'
+      )
+
+      // Full render (toDelta) must keep own __proto__ on 'abc', NO fabricated 'bold', and clean unformatted 'def'
+      const checkFullProto = (/** @type {Y.Node<any>} */ node, /** @type {string} */ tag) => {
+        const fd = node.toDelta()
+        const op0 = /** @type {any} */ (fd.children.start)
+        const op1 = /** @type {any} */ (op0 !== null ? op0.next : null)
+        assertInvariant(
+          op0 !== null && op1 !== null && op1.next === null &&
+          op0.insert === 'abc' && op1.insert === 'def' &&
+          op0.format != null &&
+          Object.getPrototypeOf(op0.format) === Object.prototype &&
+          Object.prototype.hasOwnProperty.call(op0.format, '__proto__') &&
+          Object.getOwnPropertyDescriptor(op0.format, '__proto__')?.value?.bold === true &&
+          !('bold' in op0.format) &&
+          op1.format === null,
+          `9ad.5(C) ${tag}: prototype mutation, format fabrication, or closer leak detected!`
+        )
+      }
+      checkFullProto(tp, 'local')
+
+      // V1 & V2 wire roundtrip must behave identically (untrusted remote ContentFormat('__proto__', ...))
+      Y.applyUpdate(dProtoV1, Y.encodeStateAsUpdate(dProto))
+      Y.applyUpdateV2(dProtoV2, Y.encodeStateAsUpdateV2(dProto))
+      checkFullProto(dProtoV1.get('t'), 'remoteV1')
+      checkFullProto(dProtoV2.get('t'), 'remoteV2')
+      verifyDocInvariants(dProto, { expectNoPending: true, label: '9ad.5(C):dProto' })
+    } finally {
+      dProto.destroy()
+      dProtoV1.destroy()
+      dProtoV2.destroy()
+    }
+  }
 }
 
 /**

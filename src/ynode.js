@@ -192,6 +192,43 @@ const EMPTY_FORMAT_MAP = new Map()
 const isEmptyFormat = fmt => fmt == null || object.isEmpty(fmt)
 
 /**
+ * Assign an own enumerable data property safely (using `Object.defineProperty` only when
+ * `key === '__proto__'` so plain `{}` format objects never have their `[[Prototype]]` mutated).
+ *
+ * @param {Object<string, any>} obj
+ * @param {string} key
+ * @param {any} val
+ */
+const setOwnProp = (obj, key, val) => {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, { value: val, enumerable: true, configurable: true, writable: true })
+  } else {
+    obj[key] = val
+  }
+}
+
+/**
+ * Shallow-clone a plain format record preserving any own `'__proto__'` property without mutating
+ * `[[Prototype]]`. Fast-paths to `object.assign({}, src)` when `src` has no own `'__proto__'`.
+ *
+ * @param {Object<string, any>} src
+ * @return {Object<string, any>}
+ */
+const cloneFormatObj = src => {
+  if (!object.hasProperty(src, '__proto__')) {
+    return object.assign({}, src)
+  }
+  /** @type {Object<string, any>} */
+  const dst = {}
+  for (const k in src) {
+    if (object.hasProperty(src, k)) {
+      setOwnProp(dst, k, src[k])
+    }
+  }
+  return dst
+}
+
+/**
  * Normalize `format` argument for direct `YNode.prototype.insert` to match
  * `delta.create().insert(content, format)` (`combineData(null, format, false)`):
  * strips `null` and `undefined` entries; returns `emptyFormats` when empty.
@@ -204,6 +241,7 @@ const normalizeInsertFormats = format => {
   let hasAny = false
   let needsStrip = false
   for (const k in format) {
+    if (!object.hasProperty(format, k)) continue
     if (format[k] == null) {
       needsStrip = true
     } else {
@@ -215,8 +253,9 @@ const normalizeInsertFormats = format => {
   /** @type {Object<string, any>} */
   const out = {}
   for (const k in format) {
+    if (!object.hasProperty(format, k)) continue
     const v = format[k]
-    if (v != null) out[k] = v
+    if (v != null) setOwnProp(out, k, v)
   }
   return out
 }
@@ -234,6 +273,7 @@ const normalizeRetainFormats = formats => {
   let hasAny = false
   let needsStrip = false
   for (const k in formats) {
+    if (!object.hasProperty(formats, k)) continue
     if (formats[k] === undefined) {
       needsStrip = true
     } else {
@@ -245,8 +285,9 @@ const normalizeRetainFormats = formats => {
   /** @type {Object<string, any>} */
   const out = {}
   for (const k in formats) {
+    if (!object.hasProperty(formats, k)) continue
     const v = formats[k]
-    if (v !== undefined) out[k] = v
+    if (v !== undefined) setOwnProp(out, k, v)
   }
   return out
 }
@@ -365,7 +406,7 @@ export class ItemTextListPosition {
       if (typeof rightContent !== 'string' && rightContent.constructor === ContentFormat) {
         if (!this.right.deleted) {
           const { key, value } = /** @type {ContentFormat} */ (rightContent)
-          const attr = formats[key]
+          const attr = object.hasProperty(formats, key) ? formats[key] : undefined
           if (attr !== undefined) {
             if (equalFormats(attr, value)) {
               if (negatedFormats !== null) negatedFormats.delete(key)
@@ -500,10 +541,15 @@ const updateCurrentFormats = (currentFormats, format) => {
 const minimizeFormatChanges = (currPos, formats) => {
   // go right while formats[right.key] === right.value (or right is deleted)
   while (true) {
-    if (currPos.right === null) {
+    const right = currPos.right
+    if (right === null) {
       break
-    } else if (currPos.right.deleted ? (rendererContentLength(currPos.renderer, currPos.right) === 0) : (!currPos.right.deleted && typeof currPos.right._content !== 'string' && currPos.right._content.constructor === ContentFormat && equalFormats(formats[(/** @type {ContentFormat} */ (currPos.right._content)).key] ?? null, /** @type {ContentFormat} */ (currPos.right._content).value))) {
-      //
+    } else if (right.deleted) {
+      if (rendererContentLength(currPos.renderer, right) !== 0) break
+    } else if (typeof right._content !== 'string' && right._content.constructor === ContentFormat) {
+      const cf = /** @type {ContentFormat} */ (right._content)
+      const fVal = object.hasProperty(formats, cf.key) ? (formats[cf.key] ?? null) : null
+      if (!equalFormats(fVal, cf.value)) break
     } else {
       break
     }
@@ -534,6 +580,7 @@ const insertFormats = (transaction, parent, currPos, formats) => {
   let negatedFormats = null
   // insert format-start items
   for (const key in formats) {
+    if (!object.hasProperty(formats, key)) continue
     const val = formats[key]
     const currentVal = currPos.currentFormats.get(key) ?? null
     if (!equalFormats(currentVal, val)) {
@@ -563,12 +610,12 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   if (currPos.currentFormats.size > 0) {
     let cloned = false
     for (const key of currPos.currentFormats.keys()) {
-      if (formats[key] === undefined) {
+      if (!object.hasProperty(formats, key) || formats[key] === undefined) {
         if (!cloned) {
-          formats = object.assign({}, formats)
+          formats = cloneFormatObj(formats)
           cloned = true
         }
-        formats[key] = null
+        setOwnProp(formats, key, null)
       }
     }
   }
@@ -1757,11 +1804,11 @@ export class YNode extends ObservableV2 {
        *   that is not attributed.
        * @type {delta.Formats}
        */
-      const previousUnattributedFormats = {} // contains previously known unattributed formatting
+      const previousUnattributedFormats = object.create() // contains previously known unattributed formatting
       /**
        * @type {delta.Formats}
        */
-      const previousFormats = {} // The value before changes
+      const previousFormats = object.create() // The value before changes
       /**
        * Per-key provenance of `currentFormats`: `true` iff the marker currently governing the key
        * opened a *pending attributed* range (the attributor-push branch below). Consulted only at
@@ -1770,7 +1817,7 @@ export class YNode extends ObservableV2 {
        * re-exposed pending suggested value (must preserve it — the re-bolding case).
        * @type {{ [key: string]: boolean }}
        */
-      const currentFormatsAttributed = {}
+      const currentFormatsAttributed = object.create()
       /**
        * Attribution argument for a change-render retain whose content lost its *own* attribution.
        * `null` clears everything — correct in an attribution-free context — but inside an ambient
@@ -1934,12 +1981,12 @@ export class YNode extends ObservableV2 {
             if (renderContent || renderDelete) {
               // create fresh references
               if (usingCurrentFormats) {
-                currentFormats = object.assign({}, currentFormats)
+                currentFormats = cloneFormatObj(currentFormats)
                 usingCurrentFormats = false
               }
               if (usingChangedFormats) {
                 usingChangedFormats = false
-                changedFormats = object.assign({}, changedFormats)
+                changedFormats = cloneFormatObj(changedFormats)
               }
             }
             if (renderContent || renderDelete) {
@@ -1965,7 +2012,7 @@ export class YNode extends ObservableV2 {
                 if (value == null) {
                   delete currentFormats[key]
                 } else {
-                  currentFormats[key] = value
+                  setOwnProp(currentFormats, key, value)
                 }
                 currentFormatsAttributed[key] = false
               }
@@ -1982,22 +2029,22 @@ export class YNode extends ObservableV2 {
                 if (!object.hasProperty(changedFormats, key)) {
                   changedFormatsCount++
                 }
-                changedFormats[key] = newCurrVal
+                setOwnProp(changedFormats, key, newCurrVal)
               }
             } else if (retainContent && !c.deleted) {
               // fresh reference to currentFormats only
               if (usingCurrentFormats) {
-                currentFormats = object.assign({}, currentFormats)
+                currentFormats = cloneFormatObj(currentFormats)
                 usingCurrentFormats = false
               }
               if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
                 usingChangedFormats = false
-                changedFormats = object.assign({}, changedFormats)
+                changedFormats = cloneFormatObj(changedFormats)
               }
               if (value == null) {
                 delete currentFormats[key]
               } else {
-                currentFormats[key] = value
+                setOwnProp(currentFormats, key, value)
               }
               currentFormatsAttributed[key] = false
               if (object.hasProperty(changedFormats, key)) {
@@ -2046,7 +2093,7 @@ export class YNode extends ObservableV2 {
                  * @type {Attribution}
                  */
               const formattingAttribution = object.assign({}, d.usedAttribution)
-              const changedAttributedFormats = /** @type {{ [key: string]: Array<any>|null }} */ (formattingAttribution.format = object.assign({}, formattingAttribution.format ?? {}))
+              const changedAttributedFormats = /** @type {{ [key: string]: Array<any>|null }} */ (formattingAttribution.format = formattingAttribution.format != null ? cloneFormatObj(formattingAttribution.format) : {})
               const sameAsPreviousAttributions = equalFormats(
                 object.hasProperty(previousUnattributedFormats, key) ? previousUnattributedFormats[key] : undefined,
                 object.hasProperty(currentFormats, key) ? currentFormats[key] : null
@@ -2061,13 +2108,13 @@ export class YNode extends ObservableV2 {
               // copy that is never installed, so the key survives on the following spans and the
               // change render must NOT clear it.
               const isRangeEndClear = attribution == null && sameAsPreviousAttributions && renderContent && !c.deleted && itemsToRender != null && renderer !== null && object.hasProperty(previousUnattributedFormats, key) && object.every(changedAttributedFormats, (_v, k) => k === key)
-              if ((isDeletedFormatClear || isAcceptedFormatClear) && changedAttributedFormats[key] == null) {
+              if ((isDeletedFormatClear || isAcceptedFormatClear) && (!object.hasProperty(changedAttributedFormats, key) || changedAttributedFormats[key] == null)) {
                 // uniformly emit the per-key clear — also for a marker that *ends* a formerly
                 // attributed range: the attributed render emits a trailing per-key `null` past
                 // the closing marker as well (see the `attribution != null` case below), so the
                 // heal render mirrors that exact span; where the cache holds no stale
                 // attribution the clear merges as a no-op.
-                changedAttributedFormats[key] = null
+                setOwnProp(changedAttributedFormats, key, null)
                 delete previousUnattributedFormats[key]
               } else if (isDeletedFormatClear || isAcceptedFormatClear) {
                 // deleted or accepted marker inside a *still-attributed* (pending) range for the
@@ -2100,7 +2147,7 @@ export class YNode extends ObservableV2 {
                 // resets-to-previous it is the range END of the attributed run in the new state
                 // and must clear the stale attribution from the cache like a rendered marker.
                 if (isRangeEndClear || (attribution != null && itemsToRender != null && (renderContent || renderDelete || c.fresh || renderedFormatKeys?.has(key) === true))) {
-                  changedAttributedFormats[key] = null
+                  setOwnProp(changedAttributedFormats, key, null)
                 } else {
                   delete changedAttributedFormats[key]
                   // pending per-key clears force this copy to install (the all-null disjunct
@@ -2110,7 +2157,7 @@ export class YNode extends ObservableV2 {
                   // spans — re-add the key as an explicit clear. Inert outside attributing
                   // change renders: null leaves cannot exist in fresh contexts.
                   if (itemsToRender != null && !object.isEmpty(changedAttributedFormats) && object.every(changedAttributedFormats, v => v == null)) {
-                    changedAttributedFormats[key] = null
+                    setOwnProp(changedAttributedFormats, key, null)
                   }
                 }
                 delete previousUnattributedFormats[key]
@@ -2120,7 +2167,9 @@ export class YNode extends ObservableV2 {
                 // that value-equals the previous unattributed value takes the reset branch above
                 // and correctly yields committed governance
                 if (!c.deleted) currentFormatsAttributed[key] = true
-                const by = changedAttributedFormats[key] = (changedAttributedFormats[key]?.slice() ?? [])
+                const existingBy = object.hasProperty(changedAttributedFormats, key) ? changedAttributedFormats[key] : null
+                const by = existingBy != null ? existingBy.slice() : []
+                setOwnProp(changedAttributedFormats, key, by)
                 by.push(...((c.deleted ? attribution.delete : attribution.insert) ?? []))
                 const attributedAt = (c.deleted ? attribution.deleteAt : attribution.insertAt)
                 if (attributedAt) formattingAttribution.formatAt = attributedAt
@@ -2256,19 +2305,19 @@ export class YNode extends ObservableV2 {
               if (itemsToRender === null) {
                 if (item.deleted) continue
                 if (usingCurrentFormats) {
-                  currentFormats = object.assign({}, currentFormats)
+                  currentFormats = cloneFormatObj(currentFormats)
                   usingCurrentFormats = false
                 }
                 if (value == null) {
                   delete currentFormats[key]
                 } else {
-                  currentFormats[key] = value
+                  setOwnProp(currentFormats, key, value)
                 }
                 if (retainInserts) {
                   previousFormats[key] = value
                   if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
                     usingChangedFormats = false
-                    changedFormats = object.assign({}, changedFormats)
+                    changedFormats = cloneFormatObj(changedFormats)
                   }
                   if (object.hasProperty(changedFormats, key)) {
                     delete changedFormats[key]
@@ -2280,12 +2329,12 @@ export class YNode extends ObservableV2 {
                 if (isRendered) {
                   if (canEarlyExit) remainingRenderIds -= 1
                   if (usingCurrentFormats) {
-                    currentFormats = object.assign({}, currentFormats)
+                    currentFormats = cloneFormatObj(currentFormats)
                     usingCurrentFormats = false
                   }
                   if (usingChangedFormats) {
                     usingChangedFormats = false
-                    changedFormats = object.assign({}, changedFormats)
+                    changedFormats = cloneFormatObj(changedFormats)
                   }
                   if (item.deleted) {
                     if (!retainInserts) previousFormats[key] = value
@@ -2294,7 +2343,7 @@ export class YNode extends ObservableV2 {
                     if (value == null) {
                       delete currentFormats[key]
                     } else {
-                      currentFormats[key] = value
+                      setOwnProp(currentFormats, key, value)
                     }
                   }
                   const curVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
@@ -2308,22 +2357,22 @@ export class YNode extends ObservableV2 {
                     if (!object.hasProperty(changedFormats, key)) {
                       changedFormatsCount++
                     }
-                    changedFormats[key] = curVal
+                    setOwnProp(changedFormats, key, curVal)
                   }
                   if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
                 } else if (!item.deleted) {
                   if (usingCurrentFormats) {
-                    currentFormats = object.assign({}, currentFormats)
+                    currentFormats = cloneFormatObj(currentFormats)
                     usingCurrentFormats = false
                   }
                   if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
                     usingChangedFormats = false
-                    changedFormats = object.assign({}, changedFormats)
+                    changedFormats = cloneFormatObj(changedFormats)
                   }
                   if (value == null) {
                     delete currentFormats[key]
                   } else {
-                    currentFormats[key] = value
+                    setOwnProp(currentFormats, key, value)
                   }
                   if (object.hasProperty(changedFormats, key)) {
                     delete changedFormats[key]
