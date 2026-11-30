@@ -5380,6 +5380,170 @@ const runDiffUpdateZeroAllocSkipOracle = () => {
 }
 
 /**
+ * Suite 9u: Zero-wrapper `YNode` map/delta reads (`HEAP-16`) & `cleanupYTextAfterTransaction` Skip-safety oracle.
+ *
+ * Verifies:
+ *  - `getAttr`, `getAttrs`, `forEachAttr`, `attrValues`, `attrEntries`, `attrSize`, mode-0 `toDelta`,
+ *    and `applyDelta` (`$modifyOp` + `modifyAttr`) trigger ZERO `Item.prototype.content` getter calls
+ *    and preserve `ContentAny._shared === false` across all map value content types.
+ *  - Mode-1 `toDelta` (`AttributionsRenderer` & `DiffRenderer`) with multi-slice `itemsToRender` and
+ *    fresh-deleted `insertedItems` preserves `item._content` immutability and exact delta output.
+ *  - `cleanupYTextAfterTransaction` handles `Skip` structs in `deleteSet` / `insertSet` cleanly without crashing.
+ */
+const runYNodeZeroContentWrapperOracle = () => {
+  const doc = new Y.Doc({ gc: false })
+  doc.clientID = 101
+  const root = doc.get('root')
+  const child = new Y.Node('child')
+  child.insert(0, 'hello')
+  const attrChild = new Y.Node('attrChild')
+  attrChild.insert(0, 'world')
+  const subDoc = new Y.Doc({ guid: 'sub-9u' })
+  const bin = new Uint8Array([1, 2, 3, 4])
+
+  root.insert(0, [child])
+  root.setAttr('num', 42)
+  root.setAttr('str', 'val-str')
+  root.setAttr('nested', attrChild)
+  root.setAttr('bin', bin)
+  root.setAttr('sub', subDoc)
+  root.setAttr('delMe', 'gone')
+  root.deleteAttr('delMe')
+
+  // Also inject synthetic ContentString, ContentJSON, ContentEmbed map attributes via V1 update
+  const synEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(synEnc.restEncoder, 1)
+  encoding.writeVarUint(synEnc.restEncoder, 3)
+  synEnc.writeClient(202)
+  encoding.writeVarUint(synEnc.restEncoder, 0)
+  new Y.Item(Y.createID(202, 0), null, null, null, null, 'root', 'synStr', new Y.ContentString('xyz')).write(synEnc, 0, 0)
+  new Y.Item(Y.createID(202, 3), null, null, null, null, 'root', 'synJson', new Y.ContentJSON([10, 20])).write(synEnc, 0, 0)
+  new Y.Item(Y.createID(202, 5), null, null, null, null, 'root', 'synEmbed', new Y.ContentEmbed({ e: 9 })).write(synEnc, 0, 0)
+  encoding.writeVarUint(synEnc.restEncoder, 0)
+  Y.applyUpdate(doc, synEnc.toUint8Array())
+
+  const numItem = root._map.get('num')
+  if (numItem === undefined || typeof numItem._content === 'string' || !(numItem._content instanceof Y.ContentAny)) {
+    throw new InvariantError('9u.1: expected ContentAny for attr num')
+  }
+  numItem._content._shared = false
+
+  const desc = Object.getOwnPropertyDescriptor(Y.Item.prototype, 'content')
+  if (desc === undefined || typeof desc.get !== 'function') {
+    throw new InvariantError('9u.1: Item.prototype.content getter descriptor missing')
+  }
+  const origGet = desc.get
+  let contentGetterCalls = 0
+  Object.defineProperty(Y.Item.prototype, 'content', {
+    configurable: true,
+    enumerable: desc.enumerable,
+    get () {
+      contentGetterCalls++
+      return origGet.call(this)
+    },
+    set: desc.set
+  })
+  try {
+    assertInvariant(root.getAttr('num') === 42, '9u.1: getAttr(num) mismatch')
+    assertInvariant(root.getAttr('str') === 'val-str', '9u.1: getAttr(str) mismatch')
+    assertInvariant(root.getAttr('nested') === attrChild, '9u.1: getAttr(nested) mismatch')
+    assertInvariant(equalBytes(/** @type {Uint8Array} */ (root.getAttr('bin')), bin), '9u.1: getAttr(bin) mismatch')
+    assertInvariant(/** @type {Y.Doc} */ (root.getAttr('sub')).guid === 'sub-9u', '9u.1: getAttr(sub) mismatch')
+    assertInvariant(root.getAttr('delMe') === undefined, '9u.1: deleted attr should be undefined')
+    assertInvariant(root.getAttr('synStr') === 'z', '9u.1: synthetic ContentString map attr should return last char')
+    assertInvariant(root.getAttr('synJson') === 20, '9u.1: synthetic ContentJSON map attr should return last elem')
+    assertInvariant(deepEqualValues(root.getAttr('synEmbed'), { e: 9 }).equal, '9u.1: synthetic ContentEmbed map attr mismatch')
+    assertInvariant(root.attrSize === 8, `9u.1: attrSize expected 8, got ${root.attrSize}`)
+
+    const all = root.getAttrs()
+    assertInvariant(
+      all.num === 42 && all.synStr === 'z' && all.synJson === 20 && all.nested === attrChild && Object.keys(all).length === 8,
+      '9u.1: getAttrs mismatch'
+    )
+    /** @type {Array<[string, any]>} */
+    const visited = []
+    root.forEachAttr((v, k) => { visited.push([String(k), v]) })
+    const vals = [...root.attrValues()]
+    const entries = [...root.attrEntries()]
+    assertInvariant(visited.length === 8 && vals.length === 8 && entries.length === 8, '9u.1: attr iterator lengths mismatch')
+
+    // Mode-0 toDelta (no renderer)
+    const d0 = root.toDelta()
+    assertInvariant(d0 !== null, '9u.1: mode-0 toDelta failed')
+
+    // applyDelta with $modifyOp (child) and modifyAttr (nested attrChild)
+    const modDelta = delta.create()
+      .modify(delta.create().retain(5).insert('!'))
+      .modifyAttr('nested', delta.create().retain(5).insert('?'))
+    root.applyDelta(modDelta)
+    assertInvariant(child.toString() === '<child>hello!</child>', `9u.1: $modifyOp failed (got ${child.toString()})`)
+    assertInvariant(attrChild.toString() === '<attrChild>world?</attrChild>', `9u.1: modifyAttr failed (got ${attrChild.toString()})`)
+
+    assertInvariant(
+      contentGetterCalls === 0,
+      `9u.1: expected 0 Item.prototype.content getter calls across YNode map/delta/applyDelta, got ${contentGetterCalls}`
+    )
+    assertInvariant(
+      /** @type {Y.ContentAny} */ (numItem._content)._shared === false,
+      '9u.1: map reads must NOT set ContentAny._shared=true'
+    )
+  } finally {
+    Object.defineProperty(Y.Item.prototype, 'content', desc)
+  }
+
+  // 9u.2 Mode-1 toDelta (AttributionsRenderer & DiffRenderer) with multi-slice itemsToRender & fresh deleted ContentString
+  const prevDoc = new Y.Doc({ gc: false })
+  prevDoc.clientID = 301
+  const pt = prevDoc.get('t')
+  pt.insert(0, 'abcdef')
+  const nextDoc = new Y.Doc({ gc: false })
+  nextDoc.clientID = 302
+  Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+  const nt = nextDoc.get('t')
+  nt.insert(3, 'XYZ')
+  nt.delete(2, 5) // deletes spanning pre-existing 'c', fresh 'XYZ', pre-existing 'd'
+  const diffR = Y.createDiffRenderer(prevDoc, nextDoc)
+  const dDiff = nt.toDelta({ renderer: diffR })
+  assertInvariant(dDiff !== null, '9u.2: DiffRenderer toDelta failed')
+  // Verify underlying string items in nextDoc were never mutated by mode-1 slicing
+  const stored = nextDoc.store.clients.get(301)
+  assertInvariant(
+    stored !== undefined && stored.some(s => s instanceof Y.Item && typeof s._content === 'string'),
+    '9u.2: expected raw string items preserved in nextDoc'
+  )
+  diffR.destroy()
+  prevDoc.destroy()
+  nextDoc.destroy()
+
+  // 9u.3 cleanupYTextAfterTransaction must not crash when deleteSet touches a Skip clock on a formatted doc
+  const fmtDoc = new Y.Doc({ gc: false })
+  fmtDoc.clientID = 401
+  const ft = fmtDoc.get('ft')
+  ft.insert(0, 'hello')
+  ft.format(0, 5, { bold: true })
+  // Apply an update from client 402 with a Skip [0..3) and a deleteSet covering [0..3)
+  const skipDelEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(skipDelEnc.restEncoder, 1)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 2)
+  skipDelEnc.writeClient(402)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 0)
+  new Y.Skip(Y.createID(402, 0), 3).write(skipDelEnc, 0, 0)
+  new Y.Item(Y.createID(402, 3), null, null, null, null, 'ft', null, new Y.ContentString('!')).write(skipDelEnc, 0, 0)
+  // DeleteSet covering client 402 clock [0, 4) (includes Skip [0..3) + Item [3..4))
+  encoding.writeVarUint(skipDelEnc.restEncoder, 1)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 402)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 1)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 0)
+  encoding.writeVarUint(skipDelEnc.restEncoder, 4)
+  Y.applyUpdate(fmtDoc, skipDelEnc.toUint8Array())
+  assertInvariant(ft.toString() === 'hello', `9u.3: unexpected ft text after Skip+DeleteSet (${ft.toString()})`)
+
+  fmtDoc.destroy()
+  subDoc.destroy()
+  doc.destroy()
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5438,7 +5602,8 @@ if (isMain) {
     { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() },
     { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() },
     { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() },
-    { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() }
+    { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() },
+    { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

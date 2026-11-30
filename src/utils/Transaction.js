@@ -7,7 +7,6 @@ import { ContentFormat } from '../structs/Item.js'
 import { getStateVector } from './StructStore.js'
 import { callEventHandlerListeners } from './EventHandler.js'
 import { createIdSet, iterateStructsByIdSet } from './ids.js'
-import { GC } from '../structs/GC.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
@@ -530,7 +529,7 @@ export const cleanupYTextAfterTransaction = transaction => {
   const doc = transaction.doc
   iterateStructsByIdSet(transaction, transaction.insertSet, (item) => {
     if (
-      !item.deleted && item.constructor !== GC &&
+      !item.deleted && item.isItem &&
       typeof /** @type {Item} */ (item)._content !== 'string' &&
       /** @type {Item} */ (item)._content.constructor === ContentFormat
     ) {
@@ -540,17 +539,21 @@ export const cleanupYTextAfterTransaction = transaction => {
   // cleanup in a new transaction
   transact(doc, (t) => {
     iterateStructsByIdSet(transaction, transaction.deleteSet, item => {
-      if (item instanceof GC || !(/** @type {YNode} */ (item.parent)._hasFormatting) || needFullCleanup.has(/** @type {YNode} */ (item.parent))) {
+      if (!item.isItem) {
         return
       }
-      const parent = /** @type {YNode} */ (item.parent)
-      if (typeof item._content !== 'string' && item._content.constructor === ContentFormat) {
+      const it = /** @type {Item} */ (item)
+      const parent = /** @type {YNode} */ (it.parent)
+      if (!parent._hasFormatting || needFullCleanup.has(parent)) {
+        return
+      }
+      if (typeof it._content !== 'string' && it._content.constructor === ContentFormat) {
         needFullCleanup.add(parent)
       } else {
         // If no format was inserted or deleted, we can make due with contextless
         // formatting cleanups.
         // Contextless: it is not necessary to compute currentFormats for the affected position.
-        cleanupContextlessFormattingGap(t, item)
+        cleanupContextlessFormattingGap(t, it)
       }
     })
     // If a formatting item was inserted, we simply clean the whole type.

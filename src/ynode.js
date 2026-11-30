@@ -76,6 +76,44 @@ const createLocalItem = (client, clock, left, right, parent, parentSub, content)
   )
 
 /**
+ * Extract the last element value of an `Item._content` or `AbstractContent` directly without
+ * allocating `ContentString` wrappers, 1-element `[val]` arrays, `str.split('')` arrays, or
+ * setting `_shared = true` on `ContentAny`/`ContentJSON` (preserving CoW fast-path merges).
+ *
+ * @param {import('./structs/Item.js').AbstractContent | string} c
+ * @return {any}
+ */
+const getContentLastValue = c => {
+  if (typeof c === 'string') {
+    return c.length > 0 ? c[c.length - 1] : undefined
+  }
+  switch (c.constructor) {
+    case ContentAny:
+    case ContentJSON: {
+      const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+      return arr[arr.length - 1]
+    }
+    case ContentType:
+      return /** @type {ContentType} */ (c).type
+    case ContentBinary:
+      return /** @type {ContentBinary} */ (c).content
+    case ContentDoc:
+      return /** @type {ContentDoc} */ (c).doc
+    case ContentEmbed:
+      return /** @type {ContentEmbed} */ (c).embed
+    case ContentString: {
+      const str = /** @type {ContentString} */ (c).str
+      return str.length > 0 ? str[str.length - 1] : undefined
+    }
+    case ContentDeleted:
+    case ContentFormat:
+      return undefined
+    default:
+      return array.last(c.getContent())
+  }
+}
+
+/**
  * https://docs.yjs.dev/getting-started/working-with-shared-types#caveats
  */
 export const warnPrematureAccess = () => { log.warn('Invalid access: Add Yjs type to a document before reading data.') }
@@ -1809,7 +1847,9 @@ export class YNode extends ObservableV2 {
             }
           }
         } else {
-          const content = item.content
+          const rawC = item._content
+          const isStr = typeof rawC === 'string'
+          const content = isStr ? new ContentString(rawC) : rawC
           const r = /** @type {AbstractRenderer} */ (renderer) // mode 1 implies a renderer
           cs.length = 0
           if (itemsToRender != null) {
@@ -1823,9 +1863,10 @@ export class YNode extends ObservableV2 {
             // markers are exempt and keep mode 0 (the retained-marker path; they never merge, so
             // the whole-item check is exact): the format state machine treats fresh-deleted
             // markers exactly like before this change rendered.
-            const checkFresh = item.deleted && insertedItems !== null && content.constructor !== ContentFormat
-            const freshFormat = item.deleted && insertedItems !== null && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
-            let itemContent = rslice.length > 1 ? content.copy() : content
+            const checkFresh = item.deleted && insertedItems !== null && (isStr || content.constructor !== ContentFormat)
+            const freshFormat = item.deleted && insertedItems !== null && !isStr && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
+            let itemContent = (!isStr && rslice.length > 1) ? content.copy() : content
+            const owned = isStr || rslice.length > 1
             for (let ir = 0; ir < rslice.length; ir++) {
               const idrange = rslice[ir]
               let c = itemContent
@@ -1839,7 +1880,7 @@ export class YNode extends ObservableV2 {
                 // an exists range may itself straddle fresh and pre-existing ids (ranges from
                 // different sources merge in `itemsToRender`) — split it against `insertedItems`
                 const fslice = insertedItems.slice(item._client, idrange.clock, idrange.len)
-                let subContent = fslice.length > 1 ? c.copy() : c
+                let subContent = (!owned && fslice.length > 1) ? c.copy() : c
                 for (let fi = 0; fi < fslice.length; fi++) {
                   const frange = fslice[fi]
                   c = subContent
@@ -1979,7 +2020,8 @@ export class YNode extends ObservableV2 {
           } else if (delta.$modifyOp.check(op)) {
             let item = pos.right
             while (item !== null && rendererContentLength(renderer, item) === 0) { item = item.right }
-            if (item == null || item.content.constructor !== ContentType) { error.unexpectedCase() }
+            if (item == null || typeof item._content === 'string' || item._content.constructor !== ContentType) { error.unexpectedCase() }
+            const itemType = /** @type {ContentType} */ (item._content).type
             if (item.deleted) {
               // deleted but rendered: revert instead of apply. Advance the cursor first (populating
               // `currentFormats` with any markers up to the node) without applying `op.format`, then
@@ -1990,12 +2032,12 @@ export class YNode extends ObservableV2 {
               for (const k in op.format) {
                 (invFormat ?? (invFormat = {}))[k] = pos.currentFormats.get(k) ?? null
               }
-              const childFix = /** @type {ContentType} */ (item.content).type.applyDelta(op.value, origin, { renderer })
+              const childFix = itemType.applyDelta(op.value, origin, { renderer })
               if (childFix !== null || invFormat !== undefined) {
                 appendModifyFix(childFix, invFormat)
               }
             } else {
-              const childFix = /** @type {ContentType} */ (item.content).type.applyDelta(op.value, origin, { renderer })
+              const childFix = itemType.applyDelta(op.value, origin, { renderer })
               pos.formatText(transaction, /** @type {any} */ (this), 1, op.format || emptyFormats)
               if (childFix !== null) {
                 appendModifyFix(childFix)
@@ -2031,10 +2073,10 @@ export class YNode extends ObservableV2 {
           const sub = mapItem === null
             ? undefined
             : (mapItem.deleted
-                ? (mapItem.content.constructor === ContentType && rendererContentLength(renderer, mapItem) > 0
-                    ? /** @type {ContentType} */ (mapItem.content).type
+                ? (typeof mapItem._content !== 'string' && mapItem._content.constructor === ContentType && rendererContentLength(renderer, mapItem) > 0
+                    ? /** @type {ContentType} */ (mapItem._content).type
                     : undefined)
-                : mapItem.content.getContent()[mapItem.length - 1])
+                : getContentLastValue(mapItem._content))
           if (!(sub instanceof YNode)) {
             error.unexpectedCase()
           }
@@ -2342,7 +2384,7 @@ export class YNode extends ObservableV2 {
   forEachAttr (f) {
     this._map.forEach((item, key) => {
       if (!item.deleted) {
-        f(item.content.getContent()[item.length - 1], /** @type {any} */ (key), this)
+        f(getContentLastValue(item._content), /** @type {any} */ (key), this)
       }
     })
   }
@@ -2362,7 +2404,7 @@ export class YNode extends ObservableV2 {
    * @return {IterableIterator<delta.DeltaConfGetAttrs<DConf>[any]>}
    */
   attrValues () {
-    return iterator.iteratorMap(createMapIterator(this), /** @param {any} v */ v => v[1].content.getContent()[v[1].length - 1])
+    return iterator.iteratorMap(createMapIterator(this), /** @param {any} v */ v => getContentLastValue(v[1]._content))
   }
 
   /**
@@ -2371,7 +2413,7 @@ export class YNode extends ObservableV2 {
    * @return {IterableIterator<{ [K in keyof delta.DeltaConfGetAttrs<DConf>]: [K,delta.DeltaConfGetAttrs<DConf>[K]] }[any]>}
    */
   attrEntries () {
-    return iterator.iteratorMap(createMapIterator(this), /** @param {any} v */ v => /** @type {any} */ ([v[0], v[1].content.getContent()[v[1].length - 1]]))
+    return iterator.iteratorMap(createMapIterator(this), /** @param {any} v */ v => /** @type {any} */ ([v[0], getContentLastValue(v[1]._content)]))
   }
 
   /**
@@ -2380,7 +2422,12 @@ export class YNode extends ObservableV2 {
    * @return {number}
    */
   get attrSize () {
-    return [...createMapIterator(this)].length
+    this.doc ?? warnPrematureAccess()
+    let size = 0
+    this._map.forEach(item => {
+      if (!item.deleted) size++
+    })
+    return size
   }
 
   /**
@@ -2867,7 +2914,7 @@ export const nodeMapSet = (transaction, parent, key, value) => {
 export const nodeMapGet = (parent, key) => {
   parent.doc ?? warnPrematureAccess()
   const val = parent._map.get(key)
-  return val !== undefined && !val.deleted ? val.content.getContent()[val.length - 1] : undefined
+  return val !== undefined && !val.deleted ? getContentLastValue(val._content) : undefined
 }
 
 /**
@@ -2885,7 +2932,7 @@ export const nodeMapGetAll = (parent) => {
   parent.doc ?? warnPrematureAccess()
   parent._map.forEach((value, key) => {
     if (!value.deleted) {
-      res[key] = value.content.getContent()[value.length - 1]
+      res[key] = getContentLastValue(value._content)
     }
   })
   return res
@@ -2943,15 +2990,16 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
    */
   const renderAttrs = (item, key) => {
     /**
-     * The key's rendered value: its newest write that the renderer does not ignore, if that write
-     * renders (alive, or deleted under an attribution — a diff view). `null` if that write is a
-     * tombstone (deleted, unattributed): the key is deleted in the rendered state.
-     *
-     * lrc: last rendered content
-     *
-     * @type {{ deleted: boolean, attrs: Array<ContentAttribute<any>>?, content: AbstractContent }?}
+     * The key's rendered state: its newest write that the renderer does not ignore, if that write
+     * renders (alive, or deleted under an attribution — a diff view). `hasValue === false` if that
+     * write is a tombstone (deleted, unattributed): the key is deleted in the rendered state.
      */
-    let lrc = null
+    let hasValue = false
+    let deleted = false
+    /** @type {Array<ContentAttribute<any>>?} */
+    let attrs = null
+    /** @type {any} */
+    let c
     // Walk the key's item chain (`_map` entry, then `left` through the values it overwrote) to its
     // newest write that is part of the rendered state. The list walk lets the renderer decide every
     // item; the map walk only steps over writes the renderer ignores (`hasItem() === 2`, e.g.
@@ -2973,7 +3021,10 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
       }
       if (mode === 0) {
         // generic fast path — the item's own fields, no renderer involved
-        if (!item.deleted) lrc = { deleted: false, attrs: null, content: item.content }
+        if (!item.deleted) {
+          hasValue = true
+          c = getContentLastValue(item._content)
+        }
       } else {
         /**
          * @type {Array<AttributedContent<any>>}
@@ -2985,20 +3036,23 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
         // single item), without the ignored ones. The newest decides: it renders, or it is a
         // tombstone (`renderContent` in `toDelta` uses the same predicate).
         const last = cs.length > 0 ? cs[cs.length - 1] : null
-        if (last !== null && last.render && (!last.deleted || last.attrs != null)) lrc = last
+        if (last !== null && last.render && (!last.deleted || last.attrs != null)) {
+          hasValue = true
+          deleted = last.deleted
+          attrs = last.attrs
+          c = getContentLastValue(last.content)
+        }
       }
       break
     }
-    if (lrc === null) {
+    if (!hasValue) {
       // Tombstone: the key is deleted in the rendered state. A change render emits the removal if
       // this change deleted it, so consumers (the `YEvent` delta, RDT bindings, the maintained
       // `delta` cache) can apply it; a full-state render omits the key.
       if (itemsToRender != null && itemsToRender.intersects(item._client, item._clock, item.length)) d.deleteAttr(key)
       return
     }
-    const { deleted, attrs, content } = lrc
     const attribution = createAttributionFromAttributionItems(attrs, deleted)
-    let c = array.last(content.getContent())
     const isNewAttrItem = itemsToRender != null && itemsToRender.has(item._client, item._clock + item.length - 1) && !opts?.retainInserts
     if (deleted) {
       // A deleted write renders only under attribution (suggestion view / diff renderer, in a
