@@ -16149,6 +16149,126 @@ export const REPRODUCERS = [
         assertThrows('BUG-R10(E:V2:transcode-bin)', () => Y.convertUpdateFormatV2ToV1(enc2.toUint8Array()))
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R10-OVERLONG-VARUINT-DECODER',
+    targetPr: 'Audit R10 Decoder Hardening P1',
+    title: 'Overlong 148B zero varUint/varInt bypasses lib0 subarray/readVarUint in UpdateDecoder helpers (skipBuf/readBuf/skipVarString/readSafeAny/readRleUint8/IdSetDecoderV2)',
+    run: () => {
+      const overlongNaN = new Uint8Array(148).fill(0x80)
+      overlongNaN[147] = 0x00
+      // 149-byte overlong zero varInt: first byte 0x80 (sign+, val=0, mult=64), 147 x 0x80 -> Infinity, 0x00 -> NaN
+      const overlongVarIntNaN = new Uint8Array(149).fill(0x80)
+      overlongVarIntNaN[148] = 0x00
+      const emptySV = new Uint8Array([0])
+      /**
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        let threw = false
+        try {
+          fn()
+        } catch {
+          threw = true
+        }
+        assertInvariant(threw, `${label}: expected throw on overlong NaN varUint/varInt, but succeeded silently`)
+      }
+
+      // Part A: ContentBinary (readBuf / skipBuf) with overlongNaN length
+      {
+        const u1Bin = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x03, 0x01, 0x01, 0x74, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10-DEC(A:decode-bin)', () => Y.decodeUpdate(u1Bin))
+        assertThrows('BUG-R10-DEC(A:sv-bin)', () => Y.encodeStateVectorFromUpdate(u1Bin))
+        const svHigh = encoding.createEncoder()
+        encoding.writeVarUint(svHigh, 1); encoding.writeVarUint(svHigh, 1); encoding.writeVarUint(svHigh, 10)
+        assertThrows('BUG-R10-DEC(A:diff-bin)', () => Y.diffUpdate(u1Bin, encoding.toUint8Array(svHigh)))
+      }
+
+      // Part B: ContentString / ContentFormat / ContentEmbed (readFastVarString / skipVarStringV1 / readJSONV1 / skipJSONV1 / readInternedVarKey)
+      {
+        const u1Str = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x04, 0x01, 0x01, 0x74, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10-DEC(B:decode-str)', () => Y.decodeUpdate(u1Str))
+        assertThrows('BUG-R10-DEC(B:sv-str)', () => Y.encodeStateVectorFromUpdate(u1Str))
+
+        const u1FmtKey = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x06, 0x01, 0x01, 0x74, ...overlongNaN, 0x04, 0x74, 0x72, 0x75, 0x65, 0x00])
+        assertThrows('BUG-R10-DEC(B:decode-fmtKey)', () => Y.decodeUpdate(u1FmtKey))
+        assertThrows('BUG-R10-DEC(B:sv-fmtKey)', () => Y.encodeStateVectorFromUpdate(u1FmtKey))
+
+        const u1Embed = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x05, 0x01, 0x01, 0x74, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10-DEC(B:decode-embed)', () => Y.decodeUpdate(u1Embed))
+        assertThrows('BUG-R10-DEC(B:sv-embed)', () => Y.encodeStateVectorFromUpdate(u1Embed))
+      }
+
+      // Part C: ContentAny tags 116 (Uint8Array), 117 (Array), 118 (Object), 125 (VarInt) with overlongNaN
+      for (const [name, tag, payload] of /** @type {Array<[string, number, Uint8Array]>} */ ([
+        ['any-buf-116', 116, overlongNaN],
+        ['any-arr-117', 117, overlongNaN],
+        ['any-obj-118', 118, overlongNaN],
+        ['any-varint-125', 125, overlongVarIntNaN]
+      ])) {
+        const u1Any = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x08, 0x01, 0x01, 0x74, 0x01, tag, ...payload, 0x00])
+        assertThrows(`BUG-R10-DEC(C:decode-${name})`, () => Y.decodeUpdate(u1Any))
+        assertThrows(`BUG-R10-DEC(C:sv-${name})`, () => Y.encodeStateVectorFromUpdate(u1Any))
+      }
+
+      // Part D: V2 constructor feature flag & sub-stream header + RLE count + IdSetDecoderV2 dsClock/dsLen
+      {
+        // Feature flag = overlongNaN
+        const v2Feat = new Uint8Array([...overlongNaN, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+        assertThrows('BUG-R10-DEC(D:v2-featureFlag)', () => Y.decodeUpdateV2(v2Feat))
+
+        // Sub-stream header length = overlongNaN (keyClockDecoder)
+        const v2SubLen = new Uint8Array([0, ...overlongNaN, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+        assertThrows('BUG-R10-DEC(D:v2-substreamLen)', () => Y.decodeUpdateV2(v2SubLen))
+
+        // RleDecoder (infoDecoder) count = overlongNaN (previously produced dec.count = NaN -> infinite RLE run!)
+        const encRle = encoding.createEncoder()
+        encoding.writeVarUint(encRle, 0) // feature flag
+        encoding.writeVarUint8Array(encRle, new Uint8Array(0)) // keyClock
+        const clientEnc = new encoding.UintOptRleEncoder(); clientEnc.write(1)
+        encoding.writeVarUint8Array(encRle, clientEnc.toUint8Array()) // client
+        encoding.writeVarUint8Array(encRle, new Uint8Array(0)) // leftClock
+        encoding.writeVarUint8Array(encRle, new Uint8Array(0)) // rightClock
+        encoding.writeVarUint8Array(encRle, new Uint8Array([0x00, ...overlongNaN])) // infoDecoder: val=0 (GC), count=NaN!
+        encoding.writeVarUint8Array(encRle, new Uint8Array([0])) // stringDecoder
+        encoding.writeVarUint8Array(encRle, new Uint8Array(0)) // parentInfo
+        encoding.writeVarUint8Array(encRle, new Uint8Array(0)) // typeRef
+        const lenEnc = new encoding.UintOptRleEncoder(); lenEnc.write(1); lenEnc.write(1)
+        encoding.writeVarUint8Array(encRle, lenEnc.toUint8Array()) // lenDecoder
+        encoding.writeUint8Array(encRle, new Uint8Array([1, 2, 0, 0])) // 1 client, 2 structs, clock=0, ds=0
+        const v2Rle = encoding.toUint8Array(encRle)
+        assertThrows('BUG-R10-DEC(D:v2-rle-count-NaN)', () => Y.decodeUpdateV2(v2Rle))
+        assertThrows('BUG-R10-DEC(D:v2-rle-count-NaN:diff)', () => Y.diffUpdateV2(v2Rle, emptySV))
+
+        // IdSetDecoderV2 readDsClock / readDsLen with overlongNaN
+        const encDs = new Y.UpdateEncoderV2()
+        encoding.writeVarUint(encDs.restEncoder, 0) // 0 struct clients
+        encoding.writeVarUint(encDs.restEncoder, 1) // 1 ds client
+        encoding.writeVarUint(encDs.restEncoder, 1) // client 1
+        encoding.writeVarUint(encDs.restEncoder, 1) // 1 range
+        encoding.writeUint8Array(encDs.restEncoder, overlongNaN) // dsClock = NaN!
+        encoding.writeVarUint(encDs.restEncoder, 0) // dsLen = 1
+        assertThrows('BUG-R10-DEC(D:v2-dsClock-NaN)', () => Y.decodeUpdateV2(encDs.toUint8Array()))
+
+        // V2 StringDecoder inner payload starts with overlongNaN -> previously poisoned stringDecoder.decoder.pos = NaN!
+        const encStrNaN = encoding.createEncoder()
+        encoding.writeVarUint(encStrNaN, 0) // feature flag
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // keyClock
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // client
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // leftClock
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // rightClock
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // info
+        encoding.writeVarUint8Array(encStrNaN, overlongNaN) // stringDecoder payload = overlongNaN!
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // parentInfo
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // typeRef
+        encoding.writeVarUint8Array(encStrNaN, new Uint8Array(0)) // lenDecoder
+        encoding.writeUint8Array(encStrNaN, new Uint8Array([0, 0]))
+        const v2StrNaN = encoding.toUint8Array(encStrNaN)
+        assertThrows('BUG-R10-DEC(D:v2-stringDecoder-NaN:decode)', () => Y.decodeUpdateV2(v2StrNaN))
+        assertThrows('BUG-R10-DEC(D:v2-stringDecoder-NaN:sv)', () => Y.encodeStateVectorFromUpdateV2(v2StrNaN))
+      }
+    }
   }
 ]
 

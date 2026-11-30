@@ -7,17 +7,68 @@ import * as number from 'lib0/number'
 import { ID, createID } from './ID.js'
 
 /**
+ * Read a varUint in `[0, MAX_SAFE_INTEGER]` with an inline single-byte fast path,
+ * rejecting IEEE-754 overflow `NaN` (e.g. 148-byte overlong zero varUints) and out-of-range values.
+ *
  * @param {decoding.Decoder} decoder
  * @return {number}
  *
  * @private
  */
 export const readSafeVarUint = decoder => {
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (pos < arr.length) {
+    const b0 = arr[pos]
+    if (b0 < 128) {
+      decoder.pos = pos + 1
+      return b0
+    }
+  }
   const num = decoding.readVarUint(decoder)
   if (!(num >= 0 && num <= number.MAX_SAFE_INTEGER)) {
     throw error.unexpectedCase()
   }
   return num
+}
+
+/**
+ * Read a signed varInt, rejecting overlong-varInt `NaN` and `±Infinity` while preserving
+ * `lib0` `IntDiffOptRleDecoder` parity for shifted diffs (`2 * actualDiff | hasCount`).
+ *
+ * @param {decoding.Decoder} decoder
+ * @return {number}
+ *
+ * @private
+ */
+export const readSafeVarInt = decoder => {
+  if (decoder.pos >= decoder.arr.length) {
+    throw error.create('Unexpected end of array')
+  }
+  const num = decoding.readVarInt(decoder)
+  if (!Number.isFinite(num)) {
+    throw error.unexpectedCase()
+  }
+  return num
+}
+
+/**
+ * Read a var-length `Uint8Array` view with `NaN`-safe length validation and exact bounds checking.
+ *
+ * @template {ArrayBufferLike} Buf
+ * @param {decoding.Decoder<Buf>} decoder
+ * @return {Uint8Array<Buf>}
+ *
+ * @private
+ */
+export const readSafeVarUint8Array = decoder => {
+  const len = readSafeVarUint(decoder)
+  const pos = decoder.pos
+  if (len > decoder.arr.length - pos) {
+    throw error.create('Unexpected end of array')
+  }
+  decoder.pos = pos + len
+  return new Uint8Array(decoder.arr.buffer, decoder.arr.byteOffset + pos, len)
 }
 
 /**
@@ -76,7 +127,7 @@ export const readUintOptRle = dec => {
         dec.pos = pos + 1
         dec.count = b0 + 1
       } else {
-        dec.count = decoding.readVarUint(dec) + 1
+        dec.count = readSafeVarUint(dec) + 1
       }
     } else {
       throw error.create('Unexpected end of array')
@@ -119,7 +170,7 @@ export const readIntDiffOptRle = dec => {
     diff = (b0 & 64) !== 0 ? -(b0 & 63) : (b0 & 63)
     dec.diff = diff >> 1
   } else {
-    diff = decoding.readVarInt(dec)
+    diff = readSafeVarInt(dec)
     dec.diff = (diff >= -2147483648 && diff <= 2147483647) ? (diff >> 1) : math.floor(diff / 2)
   }
   if ((diff & 1) !== 0) {
@@ -130,7 +181,7 @@ export const readIntDiffOptRle = dec => {
         dec.pos = p2 + 1
         dec.count = c0 + 1
       } else {
-        dec.count = decoding.readVarUint(dec) + 1
+        dec.count = readSafeVarUint(dec) + 1
       }
     } else {
       throw error.create('Unexpected end of array')
@@ -178,7 +229,7 @@ export const readRleUint8 = dec => {
       dec.pos = nextPos + 1
       dec.count = b0
     } else {
-      dec.count = decoding.readVarUint(dec)
+      dec.count = readSafeVarUint(dec)
     }
   } else {
     dec.count = -2
@@ -296,7 +347,7 @@ const copyFlatStringSlice = (str, spos, len) => {
  */
 const readFastVarString = decoder => {
   const startPos = decoder.pos
-  const len = decoding.readVarUint(decoder)
+  const len = readSafeVarUint(decoder)
   if (len === 0) {
     return ''
   }
@@ -398,7 +449,7 @@ const decodeAsciiSlice = (arr, pos, len) => {
  */
 const readInternedVarKey = (decoder, owner) => {
   const startPos = decoder.pos
-  const len = decoding.readVarUint(decoder)
+  const len = readSafeVarUint(decoder)
   if (len === 0) {
     return ''
   }
@@ -472,7 +523,7 @@ const _readSafeAny = (decoder, maxDepth, depth, owner) => {
       if (decoder.pos >= decoder.arr.length) {
         throw error.create('Unexpected end of array')
       }
-      return decoding.readVarInt(decoder)
+      return readSafeVarInt(decoder)
     case 124:
       return decoding.readFloat32(decoder)
     case 123:
@@ -489,7 +540,7 @@ const _readSafeAny = (decoder, maxDepth, depth, owner) => {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
       }
-      const len = decoding.readVarUint(decoder)
+      const len = readSafeVarUint(decoder)
       if (len * 2 > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
@@ -513,7 +564,7 @@ const _readSafeAny = (decoder, maxDepth, depth, owner) => {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
       }
-      const len = decoding.readVarUint(decoder)
+      const len = readSafeVarUint(decoder)
       if (len > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
@@ -541,7 +592,7 @@ const _readSafeAny = (decoder, maxDepth, depth, owner) => {
       return arr
     }
     case 116:
-      return buffer.copyUint8Array(decoding.readVarUint8Array(decoder))
+      return buffer.copyUint8Array(readSafeVarUint8Array(decoder))
     default:
       throw error.unexpectedCase()
   }
@@ -567,7 +618,7 @@ export const readSafeAny = (decoder, maxDepth = 128) => _readSafeAny(decoder, ma
  */
 export const skipVarStringV1 = decoder => {
   const startPos = decoder.pos
-  const byteLen = decoding.readVarUint(decoder)
+  const byteLen = readSafeVarUint(decoder)
   if (byteLen === 0) return 0
   const arr = decoder.arr
   const pos = decoder.pos
@@ -670,7 +721,7 @@ export const skipStringV2 = strDec => {
  * @private
  */
 export const skipBuf = decoder => {
-  const len = decoding.readVarUint(decoder)
+  const len = readSafeVarUint(decoder)
   if (len > decoder.arr.length - decoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -689,7 +740,7 @@ export const skipBuf = decoder => {
  */
 export const skipJSONV1 = decoder => {
   const startPos = decoder.pos
-  const byteLen = decoding.readVarUint(decoder)
+  const byteLen = readSafeVarUint(decoder)
   const arr = decoder.arr
   const pos = decoder.pos
   if (byteLen <= arr.length - pos) {
@@ -767,7 +818,7 @@ const _skipSafeAny = (decoder, maxDepth, depth) => {
       if (decoder.pos >= decoder.arr.length) {
         throw error.create('Unexpected end of array')
       }
-      decoding.readVarInt(decoder)
+      readSafeVarInt(decoder)
       return
     case 124:
       if (decoder.arr.length - decoder.pos < 4) {
@@ -789,7 +840,7 @@ const _skipSafeAny = (decoder, maxDepth, depth) => {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
       }
-      const len = decoding.readVarUint(decoder)
+      const len = readSafeVarUint(decoder)
       if (len * 2 > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
@@ -804,7 +855,7 @@ const _skipSafeAny = (decoder, maxDepth, depth) => {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
       }
-      const len = decoding.readVarUint(decoder)
+      const len = readSafeVarUint(decoder)
       if (len > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
@@ -815,7 +866,7 @@ const _skipSafeAny = (decoder, maxDepth, depth) => {
       return
     }
     case 116: {
-      const len = decoding.readVarUint(decoder)
+      const len = readSafeVarUint(decoder)
       if (len > decoder.arr.length - decoder.pos) {
         throw error.create('Unexpected end of array')
       }
@@ -877,7 +928,7 @@ export class IdSetDecoderV1 {
  */
 const readJSONV1 = decoder => {
   const startPos = decoder.pos
-  const byteLen = decoding.readVarUint(decoder)
+  const byteLen = readSafeVarUint(decoder)
   const arr = decoder.arr
   const pos = decoder.pos
   if (byteLen <= arr.length - pos) {
@@ -996,7 +1047,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {boolean} isKey
    */
   readParentInfo () {
-    const info = decoding.readVarUint(this.restDecoder)
+    const info = readSafeVarUint(this.restDecoder)
     if (info !== 0 && info !== 1) {
       throw error.unexpectedCase()
     }
@@ -1030,7 +1081,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {Uint8Array}
    */
   readBuf () {
-    return buffer.copyUint8Array(decoding.readVarUint8Array(this.restDecoder))
+    return buffer.copyUint8Array(readSafeVarUint8Array(this.restDecoder))
   }
 
   /**
@@ -1070,7 +1121,7 @@ export class IdSetDecoderV2 {
    * @return {number}
    */
   readDsClock () {
-    const diff = decoding.readVarUint(this.restDecoder)
+    const diff = readSafeVarUint(this.restDecoder)
     if (diff > number.MAX_SAFE_INTEGER - this.dsCurrVal) {
       throw error.unexpectedCase()
     }
@@ -1082,7 +1133,7 @@ export class IdSetDecoderV2 {
    * @return {number}
    */
   readDsLen () {
-    const raw = decoding.readVarUint(this.restDecoder)
+    const raw = readSafeVarUint(this.restDecoder)
     if (raw >= number.MAX_SAFE_INTEGER - this.dsCurrVal) {
       throw error.unexpectedCase()
     }
@@ -1123,16 +1174,19 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
      * @type {boolean}
      */
     this._discardKeys = false
-    decoding.readVarUint(decoder) // read feature flag - currently unused
-    this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(decoding.readVarUint8Array(decoder))
-    this.clientDecoder = new decoding.UintOptRleDecoder(decoding.readVarUint8Array(decoder))
-    this.leftClockDecoder = new decoding.IntDiffOptRleDecoder(decoding.readVarUint8Array(decoder))
-    this.rightClockDecoder = new decoding.IntDiffOptRleDecoder(decoding.readVarUint8Array(decoder))
-    this.infoDecoder = new decoding.RleDecoder(decoding.readVarUint8Array(decoder), decoding.readUint8)
-    this.stringDecoder = new decoding.StringDecoder(decoding.readVarUint8Array(decoder))
-    this.parentInfoDecoder = new decoding.RleDecoder(decoding.readVarUint8Array(decoder), decoding.readUint8)
-    this.typeRefDecoder = new decoding.UintOptRleDecoder(decoding.readVarUint8Array(decoder))
-    this.lenDecoder = new decoding.UintOptRleDecoder(decoding.readVarUint8Array(decoder))
+    readSafeVarUint(decoder) // read feature flag - currently unused
+    this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.clientDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.leftClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.rightClockDecoder = new decoding.IntDiffOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.infoDecoder = new decoding.RleDecoder(readSafeVarUint8Array(decoder), decoding.readUint8)
+    this.stringDecoder = new decoding.StringDecoder(readSafeVarUint8Array(decoder))
+    if (!(this.stringDecoder.decoder.pos >= 0)) {
+      throw error.unexpectedCase()
+    }
+    this.parentInfoDecoder = new decoding.RleDecoder(readSafeVarUint8Array(decoder), decoding.readUint8)
+    this.typeRefDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
+    this.lenDecoder = new decoding.UintOptRleDecoder(readSafeVarUint8Array(decoder))
   }
 
   /**
@@ -1220,7 +1274,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {Uint8Array}
    */
   readBuf () {
-    return buffer.copyUint8Array(decoding.readVarUint8Array(this.restDecoder))
+    return buffer.copyUint8Array(readSafeVarUint8Array(this.restDecoder))
   }
 
   /**
