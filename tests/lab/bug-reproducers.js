@@ -15951,6 +15951,66 @@ export const REPRODUCERS = [
         )
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES',
+    title: 'mergeIdSets falsely marks AttrRanges from IdMap as sorted=true, breaking covers(), equalIdSets(), and wire roundtrip (Audit R8 Finding 1 P1)',
+    targetPr: 'PR #5',
+    run: () => {
+      // Part A: Single-source IdMap (AttrRanges) with contiguous differing-attribute ranges [0,5) + [5,5)
+      {
+        const im = Y.createIdMap()
+        im.add(1, 0, 5, [Y.createContentAttribute('author', 'alice')])
+        im.add(1, 5, 5, [Y.createContentAttribute('author', 'bob')])
+        const imAsSet = /** @type {Y.IdSet} */ (/** @type {unknown} */ (im))
+        const merged = Y.mergeIdSets([imAsSet])
+        const expected = Y.createIdSet()
+        expected.add(1, 0, 10)
+        assertInvariant(
+          merged.covers(1, 0, 10),
+          'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(A:covers): merged.covers(1, 0, 10) returned false'
+        )
+        assertInvariant(
+          Y.equalIdSets(merged, expected),
+          'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(A:equal): equalIdSets(merged, expected) returned false'
+        )
+        const roundtripped = Y.decodeIdSet(Y.encodeIdSet(merged))
+        assertInvariant(
+          Y.equalIdSets(merged, roundtripped),
+          'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(A:wire): wire roundtrip diverged'
+        )
+        // Must strip AttrRange wrapper (no own .attrs array retained on pure IdRange)
+        const r0 = merged.clients.get(1)?.getIds()[0]
+        assertInvariant(
+          r0 !== undefined && !Object.prototype.hasOwnProperty.call(r0, 'attrs') && r0.constructor.name === 'IdRange',
+          'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(A:strip): merged range retained AttrRange instead of pure IdRange'
+        )
+        merged.add(1, 10, 5)
+        assertInvariant(
+          merged.covers(1, 0, 15),
+          'BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(A:postAdd): covers(1, 0, 15) failed after .add()'
+        )
+      }
+
+      // Part B: Multi-source (IdSet + IdMap on same client with non-adjacent AttrRange) strips AttrRange cleanly
+      {
+        const s = Y.createIdSet()
+        s.add(1, 0, 3)
+        const im = Y.createIdMap()
+        im.add(1, 10, 4, [Y.createContentAttribute('author', 'alice')])
+        im.add(1, 14, 2, [Y.createContentAttribute('author', 'bob')])
+        const imAsSet = /** @type {Y.IdSet} */ (/** @type {unknown} */ (im))
+        const merged = Y.mergeIdSets([s, imAsSet])
+        const ranges = merged.clients.get(1)?.getIds() || []
+        assertInvariant(
+          ranges.length === 2 &&
+          ranges[0].clock === 0 && ranges[0].len === 3 &&
+          ranges[1].clock === 10 && ranges[1].len === 6 &&
+          ranges.every(r => !Object.prototype.hasOwnProperty.call(r, 'attrs') && r.constructor.name === 'IdRange'),
+          `BUG-AUDIT-R8-MERGEIDSET-ATTRRANGES(B:multi): expected [[0,3],[10,6]] pure IdRanges, got ${JSON.stringify(ranges)}`
+        )
+      }
+    }
   }
 ]
 

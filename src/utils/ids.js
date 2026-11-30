@@ -664,14 +664,16 @@ export const mergeIdSets = idSets => {
   for (let dssI = 0; dssI < idSets.length; dssI++) {
     idSets[dssI].clients.forEach((rangesLeft, client) => {
       const srcIds = rangesLeft.getIds()
+      const isPureIdRanges = rangesLeft instanceof IdRanges && !rangesLeft._hasAttrs
+      const cleanIds = isPureIdRanges ? srcIds : srcIds.map(r => new IdRange(r.clock, r.len))
       const existing = merged.clients.get(client)
       if (existing === undefined) {
-        const mergedRanges = new IdRanges(srcIds.slice())
-        mergedRanges.sorted = !rangesLeft._hasAttrs
+        const mergedRanges = new IdRanges(isPureIdRanges ? cleanIds.slice() : cleanIds)
+        mergedRanges.sorted = isPureIdRanges
         mergedRanges._lastIsUsed = true
         merged.clients.set(client, mergedRanges)
       } else {
-        existing.appendIds(srcIds)
+        existing.appendIds(cleanIds)
       }
     })
   }
