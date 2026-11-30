@@ -9596,7 +9596,8 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
     // (E) Coalesced re-keep (no O(cap^2) split storm), multi-UndoManager protection under eviction,
     // multi-client multiBounds re-keep, and map-key _evictedRedoDeletes on redoStack eviction.
     {
-      // E1: Coalesced sliding-window eviction keeps merged deleted Item unshattered (O(1) structs)
+      // E1: Bounded rolling eviction isolates StackItem boundaries (BIT9) for zero-split GC,
+      // coalesces all evicted tombstones into 1 leading ContentDeleted, and clears BIT9 on clear().
       const d = new Y.Doc({ gc: true })
       d.clientID = 764
       const t = d.get('t')
@@ -9609,7 +9610,13 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
         assertInvariant(um.undoStack.length === 200, `9ah.11(E1): expected undoStack=200, got ${um.undoStack.length}`)
         assertInvariant(countDeletedChars(d) === 20000, `9ah.11(E1): expected 20000 deleted chars, got ${countDeletedChars(d)}`)
         const structs = d.store.clients.get(764) || []
-        assertInvariant(structs.length <= 3, `9ah.11(E1): expected coalesced <=3 structs, got ${structs.length}`)
+        const first = /** @type {Y.Item} */ (structs[0])
+        assertInvariant(first.isItem && first.deleted && !first.keep && first._content instanceof Y.ContentDeleted && first.length === 40000, `9ah.11(E1): expected 40000-char coalesced ContentDeleted prefix, got len=${first.length}`)
+        assertInvariant(structs.length === 202, `9ah.11(E1): expected 1 GC prefix + 200 kept + 1 alive = 202 structs, got ${structs.length}`)
+        // Clearing must strip BIT9 from all 200 kept items so they merge into a single 60000-char ContentDeleted!
+        um.clear()
+        const afterClear = d.store.clients.get(764) || []
+        assertInvariant(countDeletedChars(d) === 0 && afterClear.length === 2 && afterClear[0].length === 60000, `9ah.11(E1-clear): expected 2 structs (60k GC + 5k live), got len=${afterClear.length}`)
       } finally {
         um.destroy()
         d.destroy()
@@ -9685,6 +9692,167 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
         umMap.destroy()
         mDoc1.destroy()
         mDoc2.destroy()
+      }
+    }
+
+    // (F) Audit R17 Bug 1: 4096-unit kept-tombstone merge cap under doc.gc=true (for dynamic
+    // shrink from Infinity and multi-tx captureTimeout), ContentAny rolling eviction, and
+    // doc.gc=false preserving unbounded merge parity.
+    {
+      // F1: Dynamic shrink from Infinity with >4096 deleted chars caps kept chunks at <=4096
+      const dInf = new Y.Doc({ gc: true })
+      dInf.clientID = 769
+      const tInf = dInf.get('t')
+      tInf.insert(0, 'm'.repeat(20000))
+      const umInf = new Y.UndoManager(tInf, { captureTimeout: 0 }) // default Infinity
+      try {
+        for (let i = 0; i < 20; i++) {
+          tInf.delete(0, 1000)
+        }
+        const structs = dInf.store.clients.get(769) || []
+        for (let i = 0; i < structs.length; i++) {
+          const s = /** @type {Y.Item} */ (structs[i])
+          if (s.isItem && s.deleted && s.keep) {
+            assertInvariant(s.length <= 4096, `9ah.11(F1): kept tombstone chunk exceeded 4096 (${s.length})`)
+          }
+        }
+        // Now dynamically shrink to 3 -> oldest 17 x 1000 GC'd immediately, newest 3 x 1000 undo cleanly!
+        umInf.maxStackSize = 3
+        tInf.insert(0, 'NEW')
+        assertInvariant(umInf.undoStack.length === 3 && countDeletedChars(dInf) === 2000, `9ah.11(F1-shrink): expected stack=3 & 2000 deleted chars, got stack=${umInf.undoStack.length} chars=${countDeletedChars(dInf)}`)
+        umInf.undo() // undo 'NEW'
+        umInf.undo() // restore 1000
+        umInf.undo() // restore 1000
+        assertInvariant(tInf.length === 2000 && !umInf.canUndo(), `9ah.11(F1-undo): unexpected len ${tInf.length}`)
+        verifyDocInvariants(dInf, { expectNoPending: true, label: '9ah.11:F1' })
+      } finally {
+        umInf.destroy()
+        dInf.destroy()
+      }
+
+      // F2: doc.gc=false preserves unbounded upstream merge behavior (no 4096 cap / no BIT9)
+      const dNoGc = new Y.Doc({ gc: false })
+      dNoGc.clientID = 770
+      const tNoGc = dNoGc.get('t')
+      tNoGc.insert(0, 'n'.repeat(10000))
+      const umNoGc = new Y.UndoManager(tNoGc, { captureTimeout: 0, maxStackSize: 5 })
+      try {
+        for (let i = 0; i < 10; i++) {
+          tNoGc.delete(0, 1000)
+        }
+        const structs = dNoGc.store.clients.get(770) || []
+        assertInvariant(structs.length === 1 && structs[0].length === 10000, `9ah.11(F2): doc.gc=false must preserve full merge, got structs=${structs.length}`)
+      } finally {
+        umNoGc.destroy()
+        dNoGc.destroy()
+      }
+
+      // F3: ContentAny array rolling eviction under doc.gc=true
+      const dArr = new Y.Doc({ gc: true })
+      dArr.clientID = 771
+      const arr = dArr.get('a')
+      arr.insert(0, Array.from({ length: 40 }, (_, i) => i))
+      const umArr = new Y.UndoManager(arr, { captureTimeout: 0, maxStackSize: 3 })
+      try {
+        for (let i = 0; i < 20; i++) {
+          arr.delete(0, 2)
+        }
+        assertInvariant(umArr.undoStack.length === 3 && arr.length === 0, '9ah.11(F3): expected 3 steps and empty array')
+        umArr.undo()
+        umArr.undo()
+        umArr.undo()
+        assertInvariant(arr.length === 6 && !umArr.canUndo(), `9ah.11(F3): expected 6 restored elements, got ${arr.length}`)
+        const vals = arr.toArray()
+        assertInvariant(vals[0] === 34 && vals[5] === 39, `9ah.11(F3): restored element values mismatch: ${JSON.stringify(vals)}`)
+        verifyDocInvariants(dArr, { expectNoPending: true, label: '9ah.11:F3' })
+      } finally {
+        umArr.destroy()
+        dArr.destroy()
+      }
+    }
+
+    // (G) Audit R17 Bug 2: Reentrant um.clear() / um.destroy() inside 'stack-cleared' must NOT
+    // detach local `stack`, drop the branching edit, or leak permanent keep=true tombstones.
+    {
+      // G1: Reentrant um.clear(true, false) inside 'stack-cleared'
+      const d1 = new Y.Doc({ gc: true })
+      d1.clientID = 772
+      const t1 = d1.get('t')
+      t1.insert(0, 'SECRET')
+      const um1 = new Y.UndoManager(t1, { captureTimeout: 0 })
+      try {
+        t1.insert(6, 'A')
+        t1.insert(7, 'B')
+        um1.undo()
+        let cleared = false
+        um1.on('stack-cleared', () => {
+          if (!cleared) {
+            cleared = true
+            um1.clear(true, false)
+          }
+        })
+        t1.delete(0, 6)
+        assertInvariant(um1.undoStack.length === 1 && um1.canUndo(), `9ah.11(G1): branching delete lost after reentrant clear (${um1.undoStack.length})`)
+        um1.undo()
+        assertInvariant(t1.toString() === 'SECRETA', `9ah.11(G1): undo failed after reentrant clear (${t1.toString()})`)
+        um1.redo()
+        assertInvariant(t1.toString() === 'A', `9ah.11(G1): redo failed after reentrant clear (${t1.toString()})`)
+        um1.clear()
+        um1.destroy()
+        assertInvariant(countDeletedChars(d1) === 0, `9ah.11(G1): permanent keep=true leak after clear/destroy (${countDeletedChars(d1)})`)
+        const s0 = /** @type {Y.Item} */ (d1.store.getRaw(772, 0))
+        assertInvariant(!s0.keep && s0._content instanceof Y.ContentDeleted, '9ah.11(G1): SECRET item remained kept!')
+      } finally {
+        um1.destroy()
+        d1.destroy()
+      }
+
+      // G2: Reentrant um.destroy() inside 'stack-cleared'
+      const d2 = new Y.Doc({ gc: true })
+      d2.clientID = 773
+      const t2 = d2.get('t')
+      t2.insert(0, 'SECRET')
+      const um2 = new Y.UndoManager(t2, { captureTimeout: 0 })
+      try {
+        t2.insert(6, 'A')
+        t2.insert(7, 'B')
+        um2.undo()
+        let addedAfterDestroy = 0
+        um2.on('stack-item-added', () => { addedAfterDestroy++ })
+        um2.on('stack-cleared', () => { um2.destroy() })
+        t2.delete(0, 6)
+        assertInvariant(um2.undoStack.length === 0 && addedAfterDestroy === 0, `9ah.11(G2): destroyed UM still captured/emitted (len=${um2.undoStack.length}, added=${addedAfterDestroy})`)
+        assertInvariant(countDeletedChars(d2) === 0, `9ah.11(G2): destroyed UM leaked kept tombstone (${countDeletedChars(d2)})`)
+      } finally {
+        um2.destroy()
+        d2.destroy()
+      }
+    }
+
+    // (H) Audit R17 Bug 3: Dynamic maxStackSize=0 stack drain resets _evictedRedoDeletes,
+    // _conflictedMapHeads, and _conflictedRedoneDeletes consistently with clearStacks().
+    {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 774
+      const m = d.get('m')
+      const um = new Y.UndoManager(m, { captureTimeout: 0 })
+      try {
+        m.setAttr('k', 'v1')
+        m.setAttr('k', 'v2')
+        um.undo()
+        m.setAttr('k', 'v3')
+        assertInvariant(!um._evictedRedoDeletes.isEmpty(), '9ah.11(H): setup expected non-empty _evictedRedoDeletes')
+        um._conflictedMapHeads.add(774, 0, 1)
+        um._conflictedRedoneDeletes.add(774, 0, 1)
+        um.maxStackSize = 0
+        m.setAttr('k', 'v4')
+        assertInvariant(um.undoStack.length === 0 && um.redoStack.length === 0, '9ah.11(H): expected both stacks empty')
+        assertInvariant(um._evictedRedoDeletes.isEmpty(), '9ah.11(H): _evictedRedoDeletes not reset on maxSize=0 drain')
+        assertInvariant(um._conflictedMapHeads.isEmpty(), '9ah.11(H): _conflictedMapHeads not reset on maxSize=0 drain')
+        assertInvariant(um._conflictedRedoneDeletes.isEmpty(), '9ah.11(H): _conflictedRedoneDeletes not reset on maxSize=0 drain')
+      } finally {
+        um.destroy()
+        d.destroy()
       }
     }
   }

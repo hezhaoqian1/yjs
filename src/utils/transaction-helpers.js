@@ -326,15 +326,16 @@ export const addChangedTypeToTransaction = (transaction, type, parentSub) => {
 /**
  * @param {Array<GC | Item | Skip>} structs
  * @param {number} pos
+ * @param {boolean} [capKeptMerge=false]
  * @return {number} # of merged structs
  */
-export const tryToMergeWithLefts = (structs, pos) => {
+export const tryToMergeWithLefts = (structs, pos, capKeptMerge = false) => {
   let right = structs[pos]
   let left = structs[pos - 1]
   let i = pos
   for (; i > 0; right = left, left = structs[--i - 1]) {
     if (left.deleted === right.deleted && left.constructor === right.constructor) {
-      if (left.mergeWith(/** @type {any} */ (right))) {
+      if (/** @type {any} */ (left).mergeWith(right, capKeptMerge)) {
         if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
           /** @type {YNode} */ (right.parent)._map.set(right.parentSub, /** @type {Item} */ (left))
         }
@@ -359,9 +360,10 @@ export const tryToMergeWithLefts = (structs, pos) => {
  *
  * @param {Array<GC | Item | Skip>} structs
  * @param {number} firstIdx
+ * @param {boolean} [capKeptMerge=false]
  * @return {boolean}
  */
-export const mergeStructsFrom = (structs, firstIdx) => {
+export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false) => {
   const oldLen = structs.length
   if (oldLen <= 1) {
     return false
@@ -377,7 +379,7 @@ export const mergeStructsFrom = (structs, firstIdx) => {
       left.deleted === right.deleted &&
       left.constructor === right.constructor &&
       left._clock + left.length === right._clock &&
-      left.mergeWith(/** @type {any} */ (right))
+      /** @type {any} */ (left).mergeWith(right, capKeptMerge)
     ) {
       if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
         /** @type {YNode} */ (right.parent)._map.set(right.parentSub, /** @type {Item} */ (left))
@@ -443,8 +445,9 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
 /**
  * @param {IdSet} ds
  * @param {StructStore} store
+ * @param {boolean} [capKeptMerge=false]
  */
-export const tryMerge = (ds, store) => {
+export const tryMerge = (ds, store, capKeptMerge = false) => {
   // try to merge deleted / gc'd items
   // merge from right to left for better efficiency and so we don't miss any merge targets
   ds.clients.forEach((_deleteItems, client) => {
@@ -467,7 +470,7 @@ export const tryMerge = (ds, store) => {
         si > 0 && struct._clock >= startClock;
         struct = structs[si]
       ) {
-        si -= 1 + tryToMergeWithLefts(structs, si)
+        si -= 1 + tryToMergeWithLefts(structs, si, capKeptMerge)
       }
     }
     if (oldLen >= 64 && structs.length <= oldLen * 0.75) {

@@ -247,7 +247,8 @@ export class Item extends AbstractStruct {
      * bit6: endsWithHighSurrogate - inlined string `_content` ends with UTF-16 `0xD800..0xDBFF`
      * bit7: hasRightOrigin - `_rightOriginClient`/`_rightOriginClock` are valid
      * bit8: hasOrigin - `_originClient`/`_originClock` are valid
-     * @type {number} byte
+     * bit9: keptBoundary - bounded-UndoManager StackItem delete boundary (prevents cross-StackItem tombstone merge; cleared on unkeep/gc)
+     * @type {number}
      */
     this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
       ((isStr && endsWithHighSurrogate(rawContent)) ? binary.BIT6 : 0) |
@@ -351,6 +352,9 @@ export class Item extends AbstractStruct {
 
   set keep (doKeep) {
     const next = Boolean(doKeep)
+    if (!next) {
+      this.info &= ~binary.BIT9
+    }
     if (this.keep !== next) {
       this.info ^= binary.BIT1
       const p = this.parent
@@ -623,9 +627,12 @@ export class Item extends AbstractStruct {
    * Try to merge two items
    *
    * @param {Item} right
+   * @param {boolean} [capKeptMerge=false] When `true` (`doc.gc === true`), cap merged kept-deleted
+   *   tombstone chunks at 4096 units so rolling eviction or single-step undo never flattens/copies
+   *   unbounded multi-MB `ConsString` / `ContentAny` tombstones.
    * @return {boolean}
    */
-  mergeWith (right) {
+  mergeWith (right, capKeptMerge = false) {
     const lc = this._content
     const rc = right._content
     const isStringContent = typeof lc === 'string'
@@ -641,6 +648,8 @@ export class Item extends AbstractStruct {
       ((this.info ^ right.info) & (binary.BIT3 | binary.BIT7)) === 0 &&
       ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
+      (right.info & binary.BIT9) === 0 &&
+      (!capKeptMerge || (this.info & binary.BIT3) === 0 || ((this.info | right.info) & binary.BIT1) === 0 || isDeletedContent || this.length + right.length <= 4096) &&
       (isStringContent
         ? typeof rc === 'string'
         : (typeof rc !== 'string' && lc.constructor === rc.constructor && (isDeletedContent || lc.mergeWith(rc))))
@@ -754,7 +763,7 @@ export class Item extends AbstractStruct {
       replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
       this._content = createContentDeleted(this.length)
-      this.info &= ~binary.BIT6
+      this.info &= ~(binary.BIT6 | binary.BIT9)
     }
   }
 

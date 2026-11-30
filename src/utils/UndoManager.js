@@ -360,16 +360,27 @@ const isScopeChangedTransaction = (doc, scope, transaction) => {
 
 /**
  * Mark every deleted in-scope `Item` in `deleteSet` as `keep = true` so GC does not reclaim it
- * while referenced by an undo/redo stack item.
+ * while referenced by an undo/redo stack item. When `markBoundary` is true (bounded `maxStackSize`
+ * under `doc.gc === true` starting a new `StackItem`), stamps `binary.BIT9` on the leading item of
+ * each contiguous kept range so adjacent `StackItem`s do not merge across rolling eviction
+ * boundaries (eliminating O(K*C) `ConsString` flatten/copy storms and self-scans).
  *
  * @param {Transaction} transaction
  * @param {Array<YNode | Doc>} scope
  * @param {IdSet} deleteSet
+ * @param {boolean} [markBoundary=false]
  */
-const keepDeletedItemsInScope = (transaction, scope, deleteSet) => {
+const keepDeletedItemsInScope = (transaction, scope, deleteSet, markBoundary = false) => {
+  let lastClient = -1
+  let lastEnd = -1
   iterateStructsByIdSet(transaction, deleteSet, /** @param {Item|GC} item */ item => {
     if (item instanceof Item && isItemInScope(transaction.doc, scope, item)) {
       keepItem(item, true)
+      if (markBoundary && (item._client !== lastClient || item._clock !== lastEnd)) {
+        item.info |= binary.BIT9
+      }
+      lastClient = item._client
+      lastEnd = item._clock + item.length
     }
   })
 }
@@ -448,6 +459,9 @@ const deletesOverlapBounds = (del, singleClient, singleMin, singleMax, multiBoun
  * Re-apply `keep = true` only on remaining `StackItem`s across active `UndoManager`s on `doc`
  * whose `deletes` overlap `unkeptIds`. Under `doc.gc === true`, splits only the exact sub-ranges
  * still owned by surviving `StackItem`s so evicted/unowned halves stay `keep = false` for GC.
+ * When `skipUm` is non-null (no unkept struct extended beyond `releasedDeletes` and no ancestor
+ * was unkept), skips scanning `skipUm`'s own stacks because per-`UndoManager` `StackItem#deletes`
+ * are pairwise disjoint across transactions.
  *
  * @param {Transaction} tr
  * @param {Doc} doc
@@ -456,8 +470,9 @@ const deletesOverlapBounds = (del, singleClient, singleMin, singleMax, multiBoun
  * @param {number} singleMin
  * @param {number} singleMax
  * @param {Map<number, { min: number, max: number }> | null} multiBounds
+ * @param {UndoManager | null} [skipUm=null]
  */
-const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds) => {
+const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds, skipUm = null) => {
   const ums = docUndoManagers.get(doc)
   if (ums === undefined) {
     return
@@ -469,6 +484,9 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
   const uStart = isSingleUnkeptRange ? singleUnkeptRanges[0].clock : 0
   const uEnd = isSingleUnkeptRange ? uStart + singleUnkeptRanges[0].len : 0
   for (const otherUm of ums) {
+    if (otherUm === skipUm) {
+      continue
+    }
     /** @type {IdSet | null} */
     let rekeepSet = null
     /** @type {Array<IdSet> | null} */
@@ -524,9 +542,17 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
     }
     const scope = otherUm.scope
     if (gcEnabled) {
+      const markBoundary = normalizeMaxStackSize(otherUm.maxStackSize) < Infinity
+      let lastClient = -1
+      let lastEnd = -1
       iterateStructsByIdSet(tr, rekeepSet, item => {
         if (item instanceof Item && isItemInScope(doc, scope, item)) {
           keepItem(item, true)
+          if (markBoundary && (item._client !== lastClient || item._clock !== lastEnd)) {
+            item.info |= binary.BIT9
+          }
+          lastClient = item._client
+          lastEnd = item._clock + item.length
         }
       })
     } else {
@@ -598,6 +624,7 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
   let multiBounds = null
   /** @type {IdSet | null} */
   let gcSet = tr._gcIds
+  let extendedBeyondReleased = false
 
   /**
    * @param {number} c
@@ -666,6 +693,9 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
             continue
           }
           item.keep = false
+          if (item._clock < startClock || sEnd > endClock) {
+            extendedBeyondReleased = true
+          }
           recordUnkept(item._client, item._clock, item.length)
           if (gcEnabled && item.deleted) {
             if (gcSet === null) {
@@ -683,6 +713,7 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
             }
             if (anc.keep) {
               anc.keep = false
+              extendedBeyondReleased = true
               recordUnkept(anc._client, anc._clock, anc.length)
               if (gcEnabled && anc.deleted) {
                 if (gcSet === null) {
@@ -706,7 +737,7 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
   }
 
   if (unkeptIds !== null) {
-    rekeepOverlappingUndoManagers(tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds)
+    rekeepOverlappingUndoManagers(tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds, extendedBeyondReleased ? null : um)
   }
 }
 
@@ -2221,113 +2252,128 @@ export class UndoManager extends ObservableV2 {
         const txDs = transaction._deleteSet
         const hasTxDeletes = txDs !== null && !txDs.isEmpty()
         if (shouldCapture && !clearedTarget) {
-          const stack = undoing ? this.redoStack : this.undoStack
           if (undoing) {
             this.stopCapturing() // next undo should not be appended to last stack item
           } else if (!redoing && this.redoStack.length > 0) {
             // neither undoing nor redoing: delete redoStack (do not poison future pending ops queued by observers)
             clearStacks(this, false, true, false)
           }
-          const maxSize = normalizeMaxStackSize(this.maxStackSize)
-          if (maxSize === 0) {
-            if (stack.length > 0) {
-              const evicted = stack.splice(0, stack.length)
-              const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
-              releaseStackItems(transaction, this, evicted, recordEvicted)
-            }
-            if (undoing && this.undoStack.length > 0 && hasTxDeletes) {
-              recordEvictedRedoMapDeletes(transaction.doc, this.scope, /** @type {IdSet} */ (txDs), this._evictedRedoDeletes)
-            }
-            if (!undoing && !redoing) {
-              this.lastChange = 0
-            }
-          } else {
-            const txInsSet = transaction._insertSet
-            const hasSingleIns = txInsSet === null && transaction._insClient !== -1
-            const hasAnyIns = txInsSet !== null ? !txInsSet.isEmpty() : hasSingleIns
-            const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
-            const now = time.getUnixTime()
-            let didAdd = false
-            if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
-              // append change to last stack op
-              const lastOp = stack[stack.length - 1]
-              if (hasTxDeletes) {
-                const prevDel = lastOp._deletes
-                const delSet = /** @type {IdSet} */ (txDs)
-                lastOp.deletes = prevDel === null || prevDel.clients.size === 0
-                  ? mergeIdSets([delSet])
-                  : mergeIdSets([prevDel, delSet])
-              } else if (hasStackObs) {
-                const prevDel = lastOp._deletes
-                lastOp.deletes = prevDel === null || prevDel.clients.size === 0
-                  ? createIdSet()
-                  : mergeIdSets([prevDel])
+          // Re-check liveness and bind `stack` AFTER `clearStacks` because a `'stack-cleared'`
+          // listener may have called `um.clear()` (replacing `this.undoStack`) or `um.destroy()`.
+          if (docUndoManagers.get(this.doc)?.has(this) === true) {
+            const stack = undoing ? this.redoStack : this.undoStack
+            const maxSize = normalizeMaxStackSize(this.maxStackSize)
+            if (maxSize === 0) {
+              if (stack.length > 0) {
+                const evicted = stack.splice(0, stack.length)
+                const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
+                releaseStackItems(transaction, this, evicted, recordEvicted)
               }
-              if (!hasAnyIns) {
-                if (hasStackObs) {
-                  lastOp.inserts = mergeIdSets([lastOp.inserts])
+              if (undoing && this.undoStack.length > 0 && hasTxDeletes) {
+                recordEvictedRedoMapDeletes(transaction.doc, this.scope, /** @type {IdSet} */ (txDs), this._evictedRedoDeletes)
+              }
+              if (this.undoStack.length === 0 && !this._evictedRedoDeletes.isEmpty()) {
+                this._evictedRedoDeletes = createIdSet()
+              }
+              if (this.undoStack.length === 0 && this.redoStack.length === 0) {
+                if (!this._conflictedMapHeads.isEmpty()) {
+                  this._conflictedMapHeads = createIdSet()
                 }
-              } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
-                const insClient = transaction._insClient
-                const insClock = transaction._insClock
-                const insLen = transaction._insLen
-                if (lastOp._insClient === -1) {
-                  lastOp._insClient = insClient
-                  lastOp._insClock = insClock
-                  lastOp._insLen = insLen
-                } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
-                  lastOp._insLen += insLen
+                if (!this._conflictedRedoneDeletes.isEmpty()) {
+                  this._conflictedRedoneDeletes = createIdSet()
+                }
+              }
+              if (!undoing && !redoing) {
+                this.lastChange = 0
+              }
+            } else {
+              const txInsSet = transaction._insertSet
+              const hasSingleIns = txInsSet === null && transaction._insClient !== -1
+              const hasAnyIns = txInsSet !== null ? !txInsSet.isEmpty() : hasSingleIns
+              const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
+              const now = time.getUnixTime()
+              let didAdd = false
+              if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
+                // append change to last stack op
+                const lastOp = stack[stack.length - 1]
+                if (hasTxDeletes) {
+                  const prevDel = lastOp._deletes
+                  const delSet = /** @type {IdSet} */ (txDs)
+                  lastOp.deletes = prevDel === null || prevDel.clients.size === 0
+                    ? mergeIdSets([delSet])
+                    : mergeIdSets([prevDel, delSet])
+                } else if (hasStackObs) {
+                  const prevDel = lastOp._deletes
+                  lastOp.deletes = prevDel === null || prevDel.clients.size === 0
+                    ? createIdSet()
+                    : mergeIdSets([prevDel])
+                }
+                if (!hasAnyIns) {
+                  if (hasStackObs) {
+                    lastOp.inserts = mergeIdSets([lastOp.inserts])
+                  }
+                } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
+                  const insClient = transaction._insClient
+                  const insClock = transaction._insClock
+                  const insLen = transaction._insLen
+                  if (lastOp._insClient === -1) {
+                    lastOp._insClient = insClient
+                    lastOp._insClock = insClock
+                    lastOp._insLen = insLen
+                  } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
+                    lastOp._insLen += insLen
+                  } else {
+                    lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
+                  }
                 } else {
                   lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
                 }
               } else {
-                lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
+                // create a new stack op
+                const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : null
+                if (txInsSet === null) {
+                  stack.push(createInternalStackItem(
+                    null,
+                    hasSingleIns ? transaction._insClient : -1,
+                    hasSingleIns ? transaction._insClock : 0,
+                    hasSingleIns ? transaction._insLen : 0,
+                    del
+                  ))
+                } else {
+                  stack.push(createInternalStackItem(txInsSet, -1, 0, 0, del))
+                }
+                didAdd = true
               }
-            } else {
-              // create a new stack op
-              const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : null
-              if (txInsSet === null) {
-                stack.push(createInternalStackItem(
-                  null,
-                  hasSingleIns ? transaction._insClient : -1,
-                  hasSingleIns ? transaction._insClock : 0,
-                  hasSingleIns ? transaction._insLen : 0,
-                  del
-                ))
-              } else {
-                stack.push(createInternalStackItem(txInsSet, -1, 0, 0, del))
+              if (!undoing && !redoing) {
+                this.lastChange = now
               }
-              didAdd = true
-            }
-            if (!undoing && !redoing) {
-              this.lastChange = now
-            }
-            if (transaction._closingFormats !== null || transaction._hasFormatChange || (txOps !== undefined && txOps.length > 0)) {
-              recordStackItemFormatMeta(this.doc, this.scope, transaction, stack[stack.length - 1], didAdd, txOps)
-            }
-            // make sure that deleted structs are not gc'd
-            if (hasTxDeletes) {
-              keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs))
-            }
-            // Evict oldest StackItems exceeding maxStackSize directly on the active transaction
-            // so released deleted structs are reclaimed in cleanupTransactions with zero extra tx.
-            if (stack.length > maxSize) {
-              const evicted = stack.splice(0, stack.length - maxSize)
-              const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
-              releaseStackItems(transaction, this, evicted, recordEvicted)
-            }
-            const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
-            if (this._observers.size > 0 && this._observers.has(eventName)) {
-              /**
-               * @type {[StackItemEvent, UndoManager]}
-               */
-              const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
-              try {
-                this.emit(eventName, changeEvent)
-              } catch (err) {
-                if (!hasErr) {
-                  hasErr = true
-                  firstErr = err
+              if (transaction._closingFormats !== null || transaction._hasFormatChange || (txOps !== undefined && txOps.length > 0)) {
+                recordStackItemFormatMeta(this.doc, this.scope, transaction, stack[stack.length - 1], didAdd, txOps)
+              }
+              // make sure that deleted structs are not gc'd
+              if (hasTxDeletes) {
+                keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs), didAdd && this.doc.gc && maxSize < Infinity)
+              }
+              // Evict oldest StackItems exceeding maxStackSize directly on the active transaction
+              // so released deleted structs are reclaimed in cleanupTransactions with zero extra tx.
+              if (stack.length > maxSize) {
+                const evicted = stack.splice(0, stack.length - maxSize)
+                const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
+                releaseStackItems(transaction, this, evicted, recordEvicted)
+              }
+              const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
+              if (this._observers.size > 0 && this._observers.has(eventName)) {
+                /**
+                 * @type {[StackItemEvent, UndoManager]}
+                 */
+                const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
+                try {
+                  this.emit(eventName, changeEvent)
+                } catch (err) {
+                  if (!hasErr) {
+                    hasErr = true
+                    firstErr = err
+                  }
                 }
               }
             }

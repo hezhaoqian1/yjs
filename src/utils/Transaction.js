@@ -959,11 +959,12 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
       }
       try {
+        const capKeptMerge = doc.gc
         if (ds !== null && !ds.isEmpty()) {
-          tryMerge(ds, store)
+          tryMerge(ds, store, capKeptMerge)
         }
         if (gcIds !== null && !gcIds.isEmpty()) {
-          tryMerge(gcIds, store)
+          tryMerge(gcIds, store, capKeptMerge)
         }
 
         // on all affected store.clients props, try to merge
@@ -978,7 +979,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               const insLen = transaction._insLen
               const firstChangePos = findIndexSS(structs, insClock)
               const hasTailHint = hasUpdateListener && prepareTailMergeHint(transaction, structs, firstChangePos, insClock, insLen)
-              if (mergeStructsFrom(structs, firstChangePos)) {
+              if (mergeStructsFrom(structs, firstChangePos, capKeptMerge)) {
                 store.clients.set(insClient, structs.slice())
               }
               if (hasTailHint && (/** @type {Item} */ (transaction._tailItem).length !== transaction._tailOffset + insLen || typeof /** @type {Item} */ (transaction._tailItem)._content !== 'string')) {
@@ -997,7 +998,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
             const r0 = idArr[0]
             const firstChangePos = findIndexSS(structs, r0.clock)
             const hasTailHint = singleClientIns && idArr.length === 1 && prepareTailMergeHint(transaction, structs, firstChangePos, r0.clock, r0.len)
-            if (mergeStructsFrom(structs, firstChangePos)) {
+            if (mergeStructsFrom(structs, firstChangePos, capKeptMerge)) {
               store.clients.set(client, structs.slice())
             }
             if (hasTailHint && (/** @type {Item} */ (transaction._tailItem).length !== transaction._tailOffset + r0.len || typeof /** @type {Item} */ (transaction._tailItem)._content !== 'string')) {
@@ -1019,12 +1020,12 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               if (structs == null || structs.length <= 1) continue
               const replacedStructPos = findIndexSS(structs, mergeStruct._clock)
               if (replacedStructPos + 1 < structs.length) {
-                if (tryToMergeWithLefts(structs, replacedStructPos + 1) > 1) {
+                if (tryToMergeWithLefts(structs, replacedStructPos + 1, capKeptMerge) > 1) {
                   continue // no need to perform next check, both are already merged
                 }
               }
               if (replacedStructPos > 0) {
-                tryToMergeWithLefts(structs, replacedStructPos)
+                tryToMergeWithLefts(structs, replacedStructPos, capKeptMerge)
               }
             }
           } else {
@@ -1044,7 +1045,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               const structs = store.clients.get(client)
               if (structs == null || structs.length <= 1) continue
               const firstPos = findIndexSS(structs, minClock)
-              if (mergeStructsFrom(structs, firstPos)) {
+              if (mergeStructsFrom(structs, firstPos, capKeptMerge)) {
                 store.clients.set(client, structs.slice())
               }
             }
