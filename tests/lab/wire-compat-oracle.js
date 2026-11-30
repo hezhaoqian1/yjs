@@ -7024,6 +7024,48 @@ const runToDeltaChangeRenderFastPathOracle = () => {
       dProtoV1.destroy()
       dProtoV2.destroy()
     }
+
+    // (D) Audit R14 Finding #2: applyDelta deleted-but-rendered modifyOp revert with __proto__ format
+    // must return a non-null fix carrying own '__proto__' without mutating prototype or fabricating keys
+    for (const activeProto of [false, true]) {
+      const bDoc = new Y.Doc({ gc: false })
+      const wDoc = new Y.Doc({ gc: false })
+      bDoc.clientID = 407
+      wDoc.clientID = 408
+      try {
+        bDoc.get('root').push([new Y.Node('p'), 'keep'])
+        Y.applyUpdate(wDoc, Y.encodeStateAsUpdate(bDoc))
+        const wr = wDoc.get('root')
+        if (activeProto) {
+          const initProto = Object.defineProperty({}, '__proto__', { value: { italic: true }, enumerable: true, configurable: true, writable: true })
+          wr.format(0, 2, initProto)
+        }
+        const dr = Y.createDiffRenderer(bDoc, wDoc)
+        wr.delete(0, 1) // deleted-but-rendered under DiffRenderer
+        const opFmt = Object.defineProperty({}, '__proto__', { value: { x: 1 }, enumerable: true, configurable: true, writable: true })
+        const change = delta.create().useFormats(opFmt).modify(delta.create().done()).done()
+        const fix = wr.applyDelta(change, null, { renderer: dr })
+        assertInvariant(fix !== null, `9ad.5(D, active=${activeProto}): applyDelta fix was null on __proto__ modifyOp!`)
+        const fixOp = /** @type {any} */ (fix !== null ? fix.children.start : null)
+        assertInvariant(
+          fixOp !== null && fixOp.format != null &&
+          Object.getPrototypeOf(fixOp.format) === Object.prototype &&
+          Object.prototype.hasOwnProperty.call(fixOp.format, '__proto__') &&
+          !('italic' in fixOp.format) &&
+          !('x' in fixOp.format),
+          `9ad.5(D, active=${activeProto}): invFormat mutated prototype or fabricated keys!`
+        )
+        const ownVal = Object.getOwnPropertyDescriptor(fixOp.format, '__proto__')?.value
+        if (activeProto) {
+          assertInvariant(ownVal != null && ownVal.italic === true, '9ad.5(D, active=true): invFormat lost active __proto__ value')
+        } else {
+          assertInvariant(ownVal === null, `9ad.5(D, active=false): expected own __proto__: null, got ${String(ownVal)}`)
+        }
+      } finally {
+        bDoc.destroy()
+        wDoc.destroy()
+      }
+    }
   }
 }
 
@@ -7951,6 +7993,75 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       assertInvariant(doc._transactionCleanups.length === 0, '9ah.5: _transactionCleanups leaked after throw')
     } finally {
       doc.destroy()
+    }
+  }
+
+  // 9ah.6 Audit R14 Finding #1: transaction.changedParentTypes must be populated inside
+  // 'update', 'updateV2', 'subdocs', and 'beforeObserverCalls'-captured references even when
+  // no YNode observer or afterTransaction* listener is attached!
+  {
+    for (const evName of /** @type {Array<'update' | 'updateV2'>} */ (['update', 'updateV2'])) {
+      const doc = new Y.Doc({ gc: false })
+      doc.clientID = 707
+      try {
+        const root = doc.get('root')
+        const child = new Y.Node('p')
+        root.push([child])
+        let sawRoot = false
+        let sawChild = false
+        let eventTargetOk = false
+        doc.on(evName, (_u, _origin, _doc, tr) => {
+          sawRoot = tr.changedParentTypes.has(root)
+          sawChild = tr.changedParentTypes.has(child)
+          const evs = tr.changedParentTypes.get(root)
+          eventTargetOk = evs !== undefined && evs.length === 1 && evs[0].target === child
+        })
+        child.insert(0, 'hello')
+        assertInvariant(
+          sawRoot && sawChild && eventTargetOk,
+          `9ah.6(${evName}): tr.changedParentTypes missing ancestor/child (root=${sawRoot}, child=${sawChild}, evOk=${eventTargetOk})`
+        )
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // 'subdocs' listener reading tr.changedParentTypes
+    const docSub = new Y.Doc({ gc: false })
+    docSub.clientID = 708
+    const sub = new Y.Doc({ guid: 'sub-9ah6' })
+    try {
+      const root = docSub.get('root')
+      let sawRootInSubdocs = false
+      docSub.on('subdocs', (_ev, _d, tr) => {
+        sawRootInSubdocs = tr.changedParentTypes.has(root)
+      })
+      root.push([sub])
+      assertInvariant(sawRootInSubdocs, '9ah.6(subdocs): tr.changedParentTypes missing root in subdocs listener')
+    } finally {
+      sub.destroy()
+      docSub.destroy()
+    }
+
+    // 'beforeObserverCalls' capturing tr.changedParentTypes reference before cleanup
+    const docPre = new Y.Doc({ gc: false })
+    docPre.clientID = 709
+    try {
+      const root = docPre.get('root')
+      const child = new Y.Node('p')
+      root.push([child])
+      /** @type {any} */
+      let capturedCpt = null
+      docPre.once('beforeObserverCalls', tr => {
+        capturedCpt = tr.changedParentTypes
+      })
+      child.insert(0, 'captured')
+      assertInvariant(
+        capturedCpt !== null && capturedCpt.has(root) && capturedCpt.has(child),
+        '9ah.6(beforeObserverCalls): captured changedParentTypes reference was not populated'
+      )
+    } finally {
+      docPre.destroy()
     }
   }
 }

@@ -166,6 +166,15 @@ export class Transaction {
      * @type {boolean}
      */
     this._clientIdCollision = false
+    /**
+     * Set when `cleanupTransactions` skips eager `YNode._callObserver` dispatch because no node
+     * observer or `afterTransaction*` listener was registered; lets `get changedParentTypes()`
+     * lazily populate the ancestor-closed event map if later read inside `'update'`, `'updateV2'`,
+     * or `'subdocs'` listeners.
+     *
+     * @type {boolean}
+     */
+    this._observersSkipped = false
     this._done = false
   }
 
@@ -209,13 +218,32 @@ export class Transaction {
    * @type {Map<YNode,Array<YEvent<any>>>}
    */
   get changedParentTypes () {
-    return this._changedParentTypes ?? (this._changedParentTypes = new Map())
+    if (this._changedParentTypes === null) {
+      /** @type {Map<YNode, Array<YEvent<any>>>} */
+      const cpt = new Map()
+      this._changedParentTypes = cpt
+      if (this._observersSkipped && this.changed.size > 0) {
+        this._observersSkipped = false
+        for (const [type, subs] of this.changed) {
+          const event = new YEvent(type, this, subs)
+          /** @type {YNode} */
+          let curr = type
+          while (true) {
+            map.setIfUndefined(cpt, curr, () => /** @type {Array<YEvent<any>>} */ ([])).push(event)
+            if (curr._item === null) break
+            curr = /** @type {YNode} */ (curr._item.parent)
+          }
+        }
+      }
+    }
+    return this._changedParentTypes
   }
 
   /**
    * @param {Map<YNode,Array<YEvent<any>>>} v
    */
   set changedParentTypes (v) {
+    this._observersSkipped = false
     this._changedParentTypes = v
   }
 
@@ -442,7 +470,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         // a suggestion-deleted tombstone that a custom renderer still renders — bubble to live
         // ancestors) and decides itself whether the type's own observers fire.
         if (transaction.changed.size > 0) {
-          let anyObserved = hasDocAfterListeners(doc)
+          let anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc)
           if (!anyObserved) {
             for (const itemtype of transaction.changed.keys()) {
               if (hasNodeOrAncestorObservers(itemtype)) {
@@ -453,8 +481,10 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           }
           if (!anyObserved) {
             // No observer, deep observer, delta listener, live delta cache, or doc after-tx
-            // listener can observe any changed type's YEvent or changedParentTypes; run only the
-            // two non-observer side effects of YNode._callObserver directly.
+            // listener can observe any changed type's YEvent eagerly; mark skipped so any later
+            // 'update'/'updateV2'/'subdocs' listener reading `tr.changedParentTypes` materializes
+            // it on demand, and run only the two non-observer side effects of YNode._callObserver.
+            transaction._observersSkipped = true
             if (!transaction.local) {
               for (const itemtype of transaction.changed.keys()) {
                 const sm = itemtype._searchMarker

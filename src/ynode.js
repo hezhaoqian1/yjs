@@ -2656,7 +2656,13 @@ export class YNode extends ObservableV2 {
       const appendModifyFix = (childFix, invFormat) => {
         const f = fix ?? (fix = /** @type {any} */ (delta.create()))
         expectedIndex > fixLen && f.retain(expectedIndex - fixLen)
-        f.modify(/** @type {any} */ (childFix ?? delta.create().done(false)), invFormat)
+        if (invFormat !== undefined) {
+          f.useFormats(invFormat)
+          f.modify(/** @type {any} */ (childFix ?? delta.create().done(false)))
+          f.useFormats(null)
+        } else {
+          f.modify(/** @type {any} */ (childFix ?? delta.create().done(false)))
+        }
         fixLen = expectedIndex + 1
       }
       const manageMarkers = renderer === null && this._searchMarker !== null
@@ -2709,7 +2715,9 @@ export class YNode extends ObservableV2 {
               /** @type {{ [k:string]: any }|undefined} */
               let invFormat
               for (const k in op.format) {
-                (invFormat ?? (invFormat = {}))[k] = pos.currentFormats.get(k) ?? null
+                if (!object.hasProperty(op.format, k)) continue
+                if (invFormat === undefined) invFormat = {}
+                setOwnProp(invFormat, k, pos.currentFormats.get(k) ?? null)
               }
               const childFix = itemType.applyDelta(op.value, origin, { renderer })
               if (childFix !== null || invFormat !== undefined) {
