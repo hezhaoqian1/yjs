@@ -16,6 +16,7 @@ import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from
 import {
   UpdateDecoderV1,
   UpdateDecoderV2,
+  enableV2KeyDiscard,
   readSafeVarUint,
   readUintOptRle,
   readIntDiffOptRle,
@@ -1977,6 +1978,562 @@ export const finishLazyStructWriting = (lazyWriter) => {
 }
 
 /**
+ * Write a slice `str[spos..spos+len)` from `UpdateDecoderV2.stringDecoder.str` directly into
+ * a V1 `encoding.Encoder` as a length-prefixed UTF-8 string without allocating a JS substring
+ * on the pure-ASCII fast path (`<= 16383` chars).
+ *
+ * @param {encoding.Encoder} outRest
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ */
+const writeV2StringSliceToV1 = (outRest, str, spos, len) => {
+  if (len === 0) {
+    encoding.write(outRest, 0)
+    return
+  }
+  if (len <= 127) {
+    encoding.verifyLen(outRest, 1 + len)
+    const startPos = outRest.cpos
+    const cbuf = outRest.cbuf
+    cbuf[startPos] = len
+    const base = startPos + 1
+    for (let i = 0; i < len; i++) {
+      const c = str.charCodeAt(spos + i)
+      if (c >= 0x80) {
+        encoding.writeVarString(outRest, str.slice(spos, spos + len))
+        return
+      }
+      cbuf[base + i] = c
+    }
+    outRest.cpos = base + len
+    return
+  }
+  if (len <= 16383) {
+    encoding.verifyLen(outRest, 2 + len)
+    const startPos = outRest.cpos
+    const cbuf = outRest.cbuf
+    cbuf[startPos] = 0x80 | (len & 0x7f)
+    cbuf[startPos + 1] = len >>> 7
+    const base = startPos + 2
+    for (let i = 0; i < len; i++) {
+      const c = str.charCodeAt(spos + i)
+      if (c >= 0x80) {
+        encoding.writeVarString(outRest, str.slice(spos, spos + len))
+        return
+      }
+      cbuf[base + i] = c
+    }
+    outRest.cpos = base + len
+    return
+  }
+  encoding.writeVarString(outRest, str.slice(spos, spos + len))
+}
+
+/**
+ * Replace the initial `headerLen`-byte `numOfStateUpdates` varUint prefix in `encoder.restEncoder`
+ * with `writtenClients` when an input update contained one or more zero-struct clients.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @param {number} headerLen
+ * @param {number} writtenClients
+ */
+const patchClientCountHeader = (encoder, headerLen, writtenClients) => {
+  const old = encoder.restEncoder
+  const fixed = encoding.createEncoder()
+  encoding.writeVarUint(fixed, writtenClients)
+  if (old.bufs.length === 0) {
+    if (old.cpos > headerLen) {
+      encoding.writeUint8Array(fixed, old.cbuf.subarray(headerLen, old.cpos))
+    }
+  } else {
+    if (fixed.cpos > 0) {
+      fixed.bufs.push(new Uint8Array(fixed.cbuf.buffer, fixed.cbuf.byteOffset, fixed.cpos))
+      fixed.cbuf = new Uint8Array(100)
+      fixed.cpos = 0
+    }
+    const first = old.bufs[0]
+    if (first.length > headerLen) {
+      fixed.bufs.push(first.subarray(headerLen))
+    }
+    for (let bi = 1; bi < old.bufs.length; bi++) {
+      fixed.bufs.push(old.bufs[bi])
+    }
+    if (old.cpos > 0) {
+      fixed.bufs.push(new Uint8Array(old.cbuf.buffer, old.cbuf.byteOffset, old.cpos))
+    }
+  }
+  encoder.restEncoder = fixed
+}
+
+/**
+ * Direct zero-`Item` streaming V1 -> V2 struct transcoder for `convertUpdateFormatV1ToV2`.
+ * Eliminates `Item`/`GC`/`Skip`/`ID`/`Content*`/`YNode` allocations, `ContentBinary` buffer
+ * copies, and `LazyStructReader`/`LazyStructWriter` buffering while preserving exact canonical
+ * wire output (including `BIT6` stripping when `!cantCopyParentInfo` and high-bit clearing on
+ * `GC`/`Skip`) and identical validation/error semantics.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {UpdateEncoderV2} encoder
+ */
+const transcodeV1ToV2 = (decoder, encoder) => {
+  const restDecoder = decoder.restDecoder
+  const arr = restDecoder.arr
+  const arrLen = arr.length
+  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  const outRest = encoder.restEncoder
+  const clientEncoder = encoder.clientEncoder
+  const leftClockEncoder = encoder.leftClockEncoder
+  const rightClockEncoder = encoder.rightClockEncoder
+  const infoEncoder = encoder.infoEncoder
+  const stringEncoder = encoder.stringEncoder
+  const parentInfoEncoder = encoder.parentInfoEncoder
+  const typeRefEncoder = encoder.typeRefEncoder
+  const lenEncoder = encoder.lenEncoder
+  encoding.writeVarUint(outRest, numOfStateUpdates)
+  const headerLen = outRest.cpos
+  let writtenClients = 0
+  /** @type {Set<number> | null} */
+  const seenClients = numOfStateUpdates > 1 ? new Set() : null
+  for (let i = 0; i < numOfStateUpdates; i++) {
+    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const client = readSafeVarUint(restDecoder)
+    let clock = decoding.readVarUint(restDecoder)
+    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
+      throw error.unexpectedCase()
+    }
+    if (numberOfStructs * 2 > arrLen - restDecoder.pos) {
+      throw error.create('Unexpected end of array')
+    }
+    if (numberOfStructs === 0) {
+      continue
+    }
+    if (seenClients !== null) {
+      seenClients.add(client)
+    }
+    writtenClients++
+    encoding.writeVarUint(outRest, numberOfStructs)
+    clientEncoder.write(client)
+    encoding.writeVarUint(outRest, clock)
+    for (let j = 0; j < numberOfStructs; j++) {
+      if (restDecoder.pos >= arrLen) {
+        throw error.create('Unexpected end of array')
+      }
+      const info = arr[restDecoder.pos++]
+      const ref = binary.BITS5 & info
+      if (ref === 0) { // GC
+        const len = readSafeVarUint(restDecoder)
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        infoEncoder.write(0)
+        lenEncoder.write(len)
+        clock += len
+      } else if (ref === 10) { // Skip
+        const len = decoding.readVarUint(restDecoder)
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        infoEncoder.write(10)
+        encoding.writeVarUint(outRest, len)
+        clock += len
+      } else { // Item
+        const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+        infoEncoder.write(cantCopyParentInfo ? info : (info & ~binary.BIT6))
+        if ((info & binary.BIT8) !== 0) {
+          clientEncoder.write(readSafeVarUint(restDecoder))
+          leftClockEncoder.write(readSafeVarUint(restDecoder))
+        }
+        if ((info & binary.BIT7) !== 0) {
+          clientEncoder.write(readSafeVarUint(restDecoder))
+          rightClockEncoder.write(readSafeVarUint(restDecoder))
+        }
+        if (cantCopyParentInfo) {
+          const pi = decoding.readVarUint(restDecoder)
+          if (pi !== 0 && pi !== 1) {
+            throw error.unexpectedCase()
+          }
+          parentInfoEncoder.write(pi)
+          if (pi === 1) {
+            stringEncoder.write(decoder.readString())
+          } else {
+            clientEncoder.write(readSafeVarUint(restDecoder))
+            leftClockEncoder.write(readSafeVarUint(restDecoder))
+          }
+          if ((info & binary.BIT6) !== 0) {
+            stringEncoder.write(decoder.readString())
+          }
+        }
+        let len
+        switch (ref) {
+          case 4: { // ContentString
+            const str = decoder.readString()
+            len = str.length
+            if (len === 0) {
+              throw error.unexpectedCase()
+            }
+            stringEncoder.write(str)
+            break
+          }
+          case 6: { // ContentFormat
+            encoder.writeKey(decoder.readKey())
+            encoder.writeJSON(decoder.readJSON())
+            len = 1
+            break
+          }
+          case 1: { // ContentDeleted
+            len = readSafeVarUint(restDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            lenEncoder.write(len)
+            break
+          }
+          case 8: { // ContentAny
+            len = readSafeVarUint(restDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            if (len > arrLen - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+            lenEncoder.write(len)
+            for (let k = 0; k < len; k++) {
+              encoder.writeAny(decoder.readAny())
+            }
+            break
+          }
+          case 7: { // ContentType
+            const typeRef = readSafeVarUint(restDecoder)
+            if (typeRef < 0 || typeRef > 6) {
+              throw error.unexpectedCase()
+            }
+            typeRefEncoder.write(typeRef)
+            if (typeRef === 3 || typeRef === 5) {
+              encoder.writeKey(decoder.readKey())
+            }
+            len = 1
+            break
+          }
+          case 3: { // ContentBinary (zero-copy subarray -> output)
+            encoding.writeVarUint8Array(outRest, decoding.readVarUint8Array(restDecoder))
+            len = 1
+            break
+          }
+          case 5: { // ContentEmbed
+            encoder.writeJSON(decoder.readJSON())
+            len = 1
+            break
+          }
+          case 2: { // ContentJSON
+            len = readSafeVarUint(restDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            if (len * 2 > arrLen - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+            lenEncoder.write(len)
+            for (let k = 0; k < len; k++) {
+              const s = decoder.readString()
+              const v = s === 'undefined' ? undefined : JSON.parse(s)
+              stringEncoder.write(v === undefined ? 'undefined' : JSON.stringify(v))
+            }
+            break
+          }
+          case 9: { // ContentDoc
+            const guid = decoder.readString()
+            const opts = decoder.readAny()
+            if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+              throw error.unexpectedCase()
+            }
+            stringEncoder.write(guid)
+            encoder.writeAny(opts)
+            len = 1
+            break
+          }
+          default:
+            throw error.unexpectedCase()
+        }
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        clock += len
+      }
+    }
+  }
+  if (writtenClients < numOfStateUpdates) {
+    patchClientCountHeader(encoder, headerLen, writtenClients)
+  }
+}
+
+/**
+ * Direct zero-`Item` streaming V2 -> V1 struct transcoder for `convertUpdateFormatV2ToV1`.
+ * Streams ASCII slices straight from `stringDecoder.str` into the V1 output buffer with zero
+ * intermediate JS string allocations, avoids `ContentBinary` copies, preserves exact canonical
+ * wire output, and enforces the V2 RLE DoS sliding-window budget identically to `LazyStructReader`.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {UpdateEncoderV1} encoder
+ */
+const transcodeV2ToV1 = (decoder, encoder) => {
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  const enforceV2Limit = !isTrustedV2Decoder(decoder)
+  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+  const maxStructs = enforceV2Limit
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    : 0
+  let lastReadPos = enforceV2Limit ? getDecoderReadPos(decoder) : 0
+  let totalStructs = 0
+  let decodedStructs = 0
+  let v2Budget = maxV2BlocksBase
+  let v2WindowExtraCost = 0
+  const clientDecoder = decoder.clientDecoder
+  const infoDecoder = decoder.infoDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const rightClockDecoder = decoder.rightClockDecoder
+  const parentInfoDecoder = decoder.parentInfoDecoder
+  const stringDecoder = decoder.stringDecoder
+  const typeRefDecoder = decoder.typeRefDecoder
+  const lenDecoder = decoder.lenDecoder
+  const strBuf = stringDecoder.str
+  const strBufLen = strBuf.length
+  const strLenDec = stringDecoder.decoder
+  const outRest = encoder.restEncoder
+  encoding.writeVarUint(outRest, numOfStateUpdates)
+  const headerLen = outRest.cpos
+  let writtenClients = 0
+  /** @type {Set<number> | null} */
+  const seenClients = numOfStateUpdates > 1 ? new Set() : null
+  for (let i = 0; i < numOfStateUpdates; i++) {
+    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const client = readUintOptRle(clientDecoder)
+    let clock = decoding.readVarUint(restDecoder)
+    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
+      throw error.unexpectedCase()
+    }
+    if (enforceV2Limit) {
+      totalStructs += numberOfStructs
+      if (!(numberOfStructs >= 0) || !(totalStructs <= maxStructs)) {
+        throw error.create('Update exceeds maximum block limit')
+      }
+    }
+    if (numberOfStructs === 0) {
+      continue
+    }
+    if (seenClients !== null) {
+      seenClients.add(client)
+    }
+    writtenClients++
+    encoding.writeVarUint(outRest, numberOfStructs)
+    encoding.writeVarUint(outRest, client)
+    encoding.writeVarUint(outRest, clock)
+    for (let j = 0; j < numberOfStructs; j++) {
+      const info = readRleUint8(infoDecoder)
+      const ref = binary.BITS5 & info
+      if (enforceV2Limit) {
+        decodedStructs++
+        if (ref === 7) {
+          v2WindowExtraCost += v2ContentTypeExtraCost
+        }
+        if ((decodedStructs & v2BlockBudgetCheckMask) === 0) {
+          const readPos = getDecoderReadPos(decoder)
+          const deltaConsumed = readPos - lastReadPos
+          lastReadPos = readPos
+          v2Budget = math.min(maxV2BlocksBase, v2Budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + v2WindowExtraCost))
+          v2WindowExtraCost = 0
+          if (!(v2Budget >= 0)) {
+            throw error.create('Update exceeds maximum block limit')
+          }
+        }
+      }
+      if (ref === 0) { // GC
+        const len = readUintOptRle(lenDecoder)
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        encoding.write(outRest, 0)
+        encoding.writeVarUint(outRest, len)
+        clock += len
+      } else if (ref === 10) { // Skip
+        const len = decoding.readVarUint(restDecoder)
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        encoding.write(outRest, 10)
+        encoding.writeVarUint(outRest, len)
+        clock += len
+      } else { // Item
+        const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+        encoding.write(outRest, cantCopyParentInfo ? info : (info & ~binary.BIT6))
+        if ((info & binary.BIT8) !== 0) {
+          encoding.writeVarUint(outRest, readUintOptRle(clientDecoder))
+          encoding.writeVarUint(outRest, readIntDiffOptRle(leftClockDecoder))
+        }
+        if ((info & binary.BIT7) !== 0) {
+          encoding.writeVarUint(outRest, readUintOptRle(clientDecoder))
+          encoding.writeVarUint(outRest, readIntDiffOptRle(rightClockDecoder))
+        }
+        if (cantCopyParentInfo) {
+          const pi = readRleUint8(parentInfoDecoder)
+          if (pi !== 0 && pi !== 1) {
+            throw error.unexpectedCase()
+          }
+          encoding.writeVarUint(outRest, pi)
+          if (pi === 1) {
+            const slen = readUintOptRle(strLenDec)
+            const spos = stringDecoder.spos
+            const end = spos + slen
+            if (end > strBufLen) {
+              throw error.create('Unexpected end of array')
+            }
+            stringDecoder.spos = end
+            writeV2StringSliceToV1(outRest, strBuf, spos, slen)
+          } else {
+            encoding.writeVarUint(outRest, readUintOptRle(clientDecoder))
+            encoding.writeVarUint(outRest, readIntDiffOptRle(leftClockDecoder))
+          }
+          if ((info & binary.BIT6) !== 0) {
+            const slen = readUintOptRle(strLenDec)
+            const spos = stringDecoder.spos
+            const end = spos + slen
+            if (end > strBufLen) {
+              throw error.create('Unexpected end of array')
+            }
+            stringDecoder.spos = end
+            writeV2StringSliceToV1(outRest, strBuf, spos, slen)
+          }
+        }
+        let len
+        switch (ref) {
+          case 4: { // ContentString (zero substring allocation for ASCII)
+            len = readUintOptRle(strLenDec)
+            const spos = stringDecoder.spos
+            const end = spos + len
+            if (end > strBufLen) {
+              throw error.create('Unexpected end of array')
+            }
+            stringDecoder.spos = end
+            if (len === 0) {
+              throw error.unexpectedCase()
+            }
+            writeV2StringSliceToV1(outRest, strBuf, spos, len)
+            break
+          }
+          case 6: { // ContentFormat
+            encoder.writeKey(decoder.readKey())
+            encoder.writeJSON(decoder.readJSON())
+            len = 1
+            break
+          }
+          case 1: { // ContentDeleted
+            len = readUintOptRle(lenDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            encoding.writeVarUint(outRest, len)
+            break
+          }
+          case 8: { // ContentAny
+            len = readUintOptRle(lenDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            if (len > arrLen - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+            encoding.writeVarUint(outRest, len)
+            for (let k = 0; k < len; k++) {
+              encoder.writeAny(decoder.readAny())
+            }
+            break
+          }
+          case 7: { // ContentType
+            const typeRef = readUintOptRle(typeRefDecoder)
+            if (typeRef < 0 || typeRef > 6) {
+              throw error.unexpectedCase()
+            }
+            encoding.writeVarUint(outRest, typeRef)
+            if (typeRef === 3 || typeRef === 5) {
+              encoder.writeKey(decoder.readKey())
+            }
+            len = 1
+            break
+          }
+          case 3: { // ContentBinary (zero-copy subarray -> output)
+            encoding.writeVarUint8Array(outRest, decoding.readVarUint8Array(restDecoder))
+            len = 1
+            break
+          }
+          case 5: { // ContentEmbed
+            encoder.writeJSON(decoder.readJSON())
+            len = 1
+            break
+          }
+          case 2: { // ContentJSON
+            len = readUintOptRle(lenDecoder)
+            if (len <= 0) {
+              throw error.unexpectedCase()
+            }
+            if (len > strBufLen - stringDecoder.spos) {
+              throw error.create('Unexpected end of array')
+            }
+            encoding.writeVarUint(outRest, len)
+            for (let k = 0; k < len; k++) {
+              const slen = readUintOptRle(strLenDec)
+              const spos = stringDecoder.spos
+              const end = spos + slen
+              if (end > strBufLen) {
+                throw error.create('Unexpected end of array')
+              }
+              stringDecoder.spos = end
+              const s = strBuf.slice(spos, end)
+              const v = s === 'undefined' ? undefined : JSON.parse(s)
+              encoder.writeString(v === undefined ? 'undefined' : JSON.stringify(v))
+            }
+            break
+          }
+          case 9: { // ContentDoc
+            const slen = readUintOptRle(strLenDec)
+            const spos = stringDecoder.spos
+            const end = spos + slen
+            if (end > strBufLen) {
+              throw error.create('Unexpected end of array')
+            }
+            stringDecoder.spos = end
+            const opts = decoder.readAny()
+            if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+              throw error.unexpectedCase()
+            }
+            writeV2StringSliceToV1(outRest, strBuf, spos, slen)
+            encoder.writeAny(opts)
+            len = 1
+            break
+          }
+          default:
+            throw error.unexpectedCase()
+        }
+        if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+          throw error.unexpectedCase()
+        }
+        clock += len
+      }
+    }
+  }
+  if (writtenClients < numOfStateUpdates) {
+    patchClientCountHeader(encoder, headerLen, writtenClients)
+  }
+}
+
+/**
  * @param {Uint8Array} update
  * @param {function(Item|GC|Skip):Item|GC|Skip} blockTransformer
  * @param {typeof UpdateDecoderV2 | typeof UpdateDecoderV1} YDecoder
@@ -1984,8 +2541,25 @@ export const finishLazyStructWriting = (lazyWriter) => {
  */
 export const convertUpdateFormat = (update, blockTransformer, YDecoder, YEncoder) => {
   const updateDecoder = new YDecoder(decoding.createDecoder(update))
-  const lazyDecoder = new LazyStructReader(updateDecoder, false)
   const updateEncoder = new YEncoder()
+  if (blockTransformer === f.id) {
+    if (YEncoder === UpdateEncoderV2 && isStandardUpdateDecoderV1(updateDecoder)) {
+      transcodeV1ToV2(/** @type {UpdateDecoderV1} */ (updateDecoder), /** @type {UpdateEncoderV2} */ (updateEncoder))
+      const ds = readIdSet(updateDecoder)
+      writeIdSet(updateEncoder, ds)
+      return updateEncoder.toUint8Array()
+    }
+    if (YEncoder === UpdateEncoderV1 && isStandardUpdateDecoderV2(updateDecoder)) {
+      if (YDecoder === UpdateDecoderV2) {
+        enableV2KeyDiscard(/** @type {UpdateDecoderV2} */ (updateDecoder))
+      }
+      transcodeV2ToV1(/** @type {UpdateDecoderV2} */ (updateDecoder), /** @type {UpdateEncoderV1} */ (updateEncoder))
+      const ds = readIdSet(updateDecoder)
+      writeIdSet(updateEncoder, ds)
+      return updateEncoder.toUint8Array()
+    }
+  }
+  const lazyDecoder = new LazyStructReader(updateDecoder, false)
   const lazyWriter = new LazyStructWriter(updateEncoder)
   for (let curr = lazyDecoder.curr; curr !== null; curr = lazyDecoder.next()) {
     writeStructToLazyStructWriter(lazyWriter, blockTransformer(curr), 0, 0)

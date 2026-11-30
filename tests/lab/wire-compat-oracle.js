@@ -3,7 +3,7 @@ import * as Y from '../../src/index.js'
 import { mergeStructsFrom } from '../../src/utils/transaction-helpers.js'
 import { createContentDeleted } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
-import { LazyStructReader, sliceStruct } from '../../src/utils/updates.js'
+import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { readContentJSON } from '../../src/ynode.js'
@@ -5544,6 +5544,198 @@ const runYNodeZeroContentWrapperOracle = () => {
 }
 
 /**
+ * Suite 9v: Direct zero-`Item` streaming V1<->V2 transcoder (`UPDATES-08`) oracle.
+ *
+ * Verifies exact byte-for-byte parity and throw-for-throw parity between the direct zero-`Item`
+ * `transcodeV1ToV2`/`transcodeV2ToV1` fast paths and the `LazyStructReader`+`LazyStructWriter`
+ * fallback (`blockTransformer = x => x`) across:
+ *  - All 11 struct refs (`0..10`), short/medium/long (`>16383`) ASCII + UTF-8 + surrogate strings,
+ *    `ContentBinary`, `ContentJSON` whitespace canonicalization & `'undefined'`, `ContentAny`
+ *    canonicalization (Float32 tag 124, Float64 integer 3.0), `ContentType` (`0..6`), `ContentDoc`,
+ *    `ContentFormat`, `ContentEmbed`, `GC`, `ContentDeleted`, `Skip`.
+ *  - Non-canonical `info` high bits (`BIT6` on `!cantCopyParentInfo` Items, high bits on `GC`/`Skip`).
+ *  - Zero-struct clients (`numberOfStructs === 0`) on both single-chunk (`<100B`) and multi-chunk
+ *    (`>4KB`) updates (`patchClientCountHeader` both branches).
+ *  - V2 non-monotonic cross-client `keyClock` back-references and malformed-input / V2 RLE DoS parity.
+ */
+const runZeroItemTranscoderOracle = () => {
+  /** @param {any} x */
+  const idFallback = x => x
+
+  /**
+   * @param {Uint8Array<ArrayBuffer>} u1
+   * @param {string} label
+   */
+  const assertV1ToV2Parity = (u1, label) => {
+    const fastV2 = Y.convertUpdateFormatV1ToV2(u1)
+    const slowV2 = convertUpdateFormat(u1, idFallback, UpdateDecoderV1, UpdateEncoderV2)
+    assertInvariant(equalBytes(fastV2, slowV2), `9v(${label}): V1->V2 diverged from LazyStructReader fallback`)
+    const fastV1 = Y.convertUpdateFormatV2ToV1(fastV2)
+    const slowV1 = convertUpdateFormat(fastV2, idFallback, UpdateDecoderV2, UpdateEncoderV1)
+    assertInvariant(equalBytes(fastV1, slowV1), `9v(${label}): V2->V1 diverged from LazyStructReader fallback`)
+  }
+
+  // 9v.1 Comprehensive multi-client doc + synthetic edge cases
+  const d1 = new Y.Doc({ gc: true })
+  d1.clientID = 501
+  const t1 = d1.get('txt')
+  t1.insert(0, 'Hello 😀🌍世界 ' + 'a'.repeat(200) + ' ' + 'b'.repeat(17000)) // <=127, 128..16383, >16383 ASCII & non-ASCII
+  t1.format(0, 10, { bold: true, color: '#09f', size: 14 })
+  t1.delete(2, 4) // GC
+  const a1 = d1.get('arr')
+  a1.insert(0, [1, 'two', 3.5, BigInt('9007199254740993'), { nested: [true, null, new Uint8Array([9, 8])] }])
+  const m1 = d1.get('mp')
+  m1.setAttr('bin', new Uint8Array(2048).fill(0xab))
+  m1.setAttr('sub', new Y.Doc({ guid: 'sub-9v', gc: false }))
+  const el1 = new Y.Node('article')
+  el1.setAttr('k', 'v')
+  m1.setAttr('el', el1)
+  assertV1ToV2Parity(Y.encodeStateAsUpdate(d1), 'rich-doc')
+
+  // Synthetic V1 update with non-canonical info high bits, ContentJSON whitespace + undefined,
+  // ContentAny Float32/Float64 canonicalization, ContentEmbed, ContentType(YXmlHook=5), GC, Skip, ContentDeleted
+  const synEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(synEnc.restEncoder, 1)
+  encoding.writeVarUint(synEnc.restEncoder, 10)
+  synEnc.writeClient(502)
+  encoding.writeVarUint(synEnc.restEncoder, 0)
+  // Struct 0: GC with high bits BIT6|BIT7|BIT8 set -> canonicalized to info=0
+  synEnc.writeInfo(0 | binary.BIT6 | binary.BIT7 | binary.BIT8)
+  synEnc.writeLen(3)
+  // Struct 1: Skip with high bits BIT6|BIT7|BIT8 set -> canonicalized to info=10
+  synEnc.writeInfo(10 | binary.BIT6 | binary.BIT7 | binary.BIT8)
+  encoding.writeVarUint(synEnc.restEncoder, 2)
+  // Struct 2: ContentDeleted with BIT8|BIT6 -> BIT6 stripped!
+  synEnc.writeInfo(1 | binary.BIT8 | binary.BIT6)
+  synEnc.writeLeftID(Y.createID(502, 4))
+  synEnc.writeLen(4)
+  // Struct 3: ContentJSON with whitespace + undefined
+  synEnc.writeInfo(2)
+  synEnc.writeParentInfo(true)
+  synEnc.writeString('js')
+  synEnc.writeLen(3)
+  synEnc.writeString('undefined')
+  synEnc.writeString('{ "a" : 1 , "b" : [ 2 , 3 ] }')
+  synEnc.writeString('"ok"')
+  // Struct 4: ContentAny with explicit Float32 (tag 124) and integer Float64 (tag 123, 3.0)
+  synEnc.writeInfo(8 | binary.BIT8)
+  synEnc.writeLeftID(Y.createID(502, 11))
+  synEnc.writeLen(2)
+  encoding.writeUint8(synEnc.restEncoder, 124); encoding.writeFloat32(synEnc.restEncoder, 1.5)
+  encoding.writeUint8(synEnc.restEncoder, 123); encoding.writeFloat64(synEnc.restEncoder, 3.0)
+  // Struct 5: ContentString with cantCopyParentInfo + ID parent + parentSub + non-ASCII
+  new Y.Item(Y.createID(502, 14), null, null, null, null, Y.createID(501, 0), 'pSub😀', new Y.ContentString('ab😀cd')).write(synEnc, 0, 0)
+  // Struct 6: ContentBinary
+  new Y.Item(Y.createID(502, 20), null, Y.createID(502, 19), null, null, null, null, new Y.ContentBinary(new Uint8Array([0, 1, 255]))).write(synEnc, 0, 0)
+  // Struct 7: ContentEmbed
+  new Y.Item(Y.createID(502, 21), null, Y.createID(502, 20), null, null, null, null, new Y.ContentEmbed({ e: '😀', n: 7 })).write(synEnc, 0, 0)
+  // Struct 8: ContentType YXmlHook (typeRef=5)
+  synEnc.writeInfo(7 | binary.BIT8)
+  synEnc.writeLeftID(Y.createID(502, 21))
+  synEnc.writeTypeRef(5)
+  synEnc.writeKey('hook-9v')
+  // Struct 9: ContentDoc with non-ASCII guid & opts
+  synEnc.writeInfo(9 | binary.BIT8)
+  synEnc.writeLeftID(Y.createID(502, 22))
+  synEnc.writeString('guid-中文-😀')
+  synEnc.writeAny({ gc: false, meta: { x: 1 } })
+  encoding.writeVarUint(synEnc.restEncoder, 0)
+  assertV1ToV2Parity(synEnc.toUint8Array(), 'synthetic-all-refs-and-canonical-bits')
+
+  // Zero-struct clients (numberOfStructs === 0) on BOTH single-chunk (<100B) and multi-chunk (>4KB)
+  const smallZeroEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(smallZeroEnc.restEncoder, 3) // 3 clients, 2nd is empty
+  encoding.writeVarUint(smallZeroEnc.restEncoder, 1); smallZeroEnc.writeClient(1); encoding.writeVarUint(smallZeroEnc.restEncoder, 0); new Y.GC(Y.createID(1, 0), 2).write(smallZeroEnc, 0, 0)
+  encoding.writeVarUint(smallZeroEnc.restEncoder, 0); smallZeroEnc.writeClient(2); encoding.writeVarUint(smallZeroEnc.restEncoder, 0)
+  encoding.writeVarUint(smallZeroEnc.restEncoder, 1); smallZeroEnc.writeClient(3); encoding.writeVarUint(smallZeroEnc.restEncoder, 0); new Y.GC(Y.createID(3, 0), 3).write(smallZeroEnc, 0, 0)
+  encoding.writeVarUint(smallZeroEnc.restEncoder, 0)
+  assertV1ToV2Parity(smallZeroEnc.toUint8Array(), 'zero-struct-client-small')
+
+  const largeZeroEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(largeZeroEnc.restEncoder, 3)
+  encoding.writeVarUint(largeZeroEnc.restEncoder, 1); largeZeroEnc.writeClient(10); encoding.writeVarUint(largeZeroEnc.restEncoder, 0)
+  new Y.Item(Y.createID(10, 0), null, null, null, null, 't', null, new Y.ContentString('x'.repeat(2000))).write(largeZeroEnc, 0, 0)
+  encoding.writeVarUint(largeZeroEnc.restEncoder, 0); largeZeroEnc.writeClient(20); encoding.writeVarUint(largeZeroEnc.restEncoder, 0)
+  encoding.writeVarUint(largeZeroEnc.restEncoder, 1); largeZeroEnc.writeClient(30); encoding.writeVarUint(largeZeroEnc.restEncoder, 0)
+  new Y.Item(Y.createID(30, 0), null, null, null, null, 't', null, new Y.ContentBinary(new Uint8Array(3000).fill(7))).write(largeZeroEnc, 0, 0)
+  encoding.writeVarUint(largeZeroEnc.restEncoder, 0)
+  assertV1ToV2Parity(largeZeroEnc.toUint8Array(), 'zero-struct-client-large-multichunk')
+
+  // Also test V2 with zero-struct client directly via V2->V1 (both small and large)
+  const v2ZeroEnc = new UpdateEncoderV2()
+  encoding.writeVarUint(v2ZeroEnc.restEncoder, 3)
+  encoding.writeVarUint(v2ZeroEnc.restEncoder, 0); v2ZeroEnc.writeClient(1); encoding.writeVarUint(v2ZeroEnc.restEncoder, 0)
+  encoding.writeVarUint(v2ZeroEnc.restEncoder, 1); v2ZeroEnc.writeClient(2); encoding.writeVarUint(v2ZeroEnc.restEncoder, 0)
+  new Y.Item(Y.createID(2, 0), null, null, null, null, 't', null, new Y.ContentString('z'.repeat(2500))).write(v2ZeroEnc, 0, 0)
+  encoding.writeVarUint(v2ZeroEnc.restEncoder, 0); v2ZeroEnc.writeClient(3); encoding.writeVarUint(v2ZeroEnc.restEncoder, 0)
+  encoding.writeVarUint(v2ZeroEnc.restEncoder, 0)
+  const v2Zero = v2ZeroEnc.toUint8Array()
+  assertInvariant(
+    equalBytes(Y.convertUpdateFormatV2ToV1(v2Zero), convertUpdateFormat(v2Zero, idFallback, UpdateDecoderV2, UpdateEncoderV1)),
+    '9v(v2-zero-struct-client): V2->V1 diverged'
+  )
+
+  // V2 non-monotonic keyClock back-reference in V2->V1
+  const backRefV2Enc = new UpdateEncoderV2()
+  encoding.writeVarUint(backRefV2Enc.restEncoder, 1)
+  encoding.writeVarUint(backRefV2Enc.restEncoder, 3)
+  backRefV2Enc.writeClient(7)
+  encoding.writeVarUint(backRefV2Enc.restEncoder, 0)
+  backRefV2Enc.writeInfo(6); backRefV2Enc.writeParentInfo(true); backRefV2Enc.writeString('t'); backRefV2Enc.keyClockEncoder.write(0); backRefV2Enc.stringEncoder.write('k0'); backRefV2Enc.writeJSON(true)
+  backRefV2Enc.writeInfo(7 | binary.BIT8); backRefV2Enc.writeLeftID(Y.createID(7, 0)); backRefV2Enc.writeTypeRef(3); backRefV2Enc.keyClockEncoder.write(1); backRefV2Enc.stringEncoder.write('tag1')
+  backRefV2Enc.writeInfo(6 | binary.BIT8); backRefV2Enc.writeLeftID(Y.createID(7, 1)); backRefV2Enc.keyClockEncoder.write(0); backRefV2Enc.writeJSON(null)
+  encoding.writeVarUint(backRefV2Enc.restEncoder, 0)
+  const backRefV2 = backRefV2Enc.toUint8Array()
+  assertInvariant(
+    equalBytes(Y.convertUpdateFormatV2ToV1(backRefV2), convertUpdateFormat(backRefV2, idFallback, UpdateDecoderV2, UpdateEncoderV1)),
+    '9v(v2-backref): V2->V1 non-monotonic keyClock back-ref diverged'
+  )
+
+  // 9v.2 Malformed-input throw parity (fast vs LazyStructReader fallback)
+  /**
+   * @param {Uint8Array<ArrayBuffer>} payload
+   * @param {boolean} isV2ToV1
+   * @param {string} label
+   */
+  const assertTranscodeThrowParity = (payload, isV2ToV1, label) => {
+    /** @type {string | null} */
+    let fastMsg = null
+    /** @type {string | null} */
+    let slowMsg = null
+    try {
+      if (isV2ToV1) Y.convertUpdateFormatV2ToV1(payload)
+      else Y.convertUpdateFormatV1ToV2(payload)
+    } catch (e) { fastMsg = e instanceof Error ? e.message : String(e) }
+    try {
+      if (isV2ToV1) convertUpdateFormat(payload, idFallback, UpdateDecoderV2, UpdateEncoderV1)
+      else convertUpdateFormat(payload, idFallback, UpdateDecoderV1, UpdateEncoderV2)
+    } catch (e) { slowMsg = e instanceof Error ? e.message : String(e) }
+    assertInvariant(
+      fastMsg !== null && slowMsg !== null && fastMsg === slowMsg,
+      `9v.2(${label}): throw mismatch (fast=${fastMsg}, slow=${slowMsg})`
+    )
+  }
+  const u1Full = Y.encodeStateAsUpdate(d1)
+  const u2Full = Y.encodeStateAsUpdateV2(d1)
+  assertTranscodeThrowParity(u1Full.slice(0, Math.floor(u1Full.length / 2)), false, 'trunc-v1')
+  assertTranscodeThrowParity(u2Full.slice(0, Math.floor(u2Full.length / 2)), true, 'trunc-v2')
+  // V2 RLE DoS bomb
+  const bombEnc = new UpdateEncoderV2()
+  encoding.writeVarUint(bombEnc.restEncoder, 1)
+  encoding.writeVarUint(bombEnc.restEncoder, 600000)
+  bombEnc.writeClient(1)
+  encoding.writeVarUint(bombEnc.restEncoder, 0)
+  for (let i = 0; i < 600000; i++) {
+    bombEnc.writeInfo(0)
+    bombEnc.writeLen(1)
+  }
+  encoding.writeVarUint(bombEnc.restEncoder, 0)
+  assertTranscodeThrowParity(bombEnc.toUint8Array(), true, 'v2-rle-bomb')
+
+  d1.destroy()
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5603,7 +5795,8 @@ if (isMain) {
     { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() },
     { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() },
     { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() },
-    { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() }
+    { name: 'ynode-zero-content-wrapper-and-transaction-skip-oracle', fn: () => runYNodeZeroContentWrapperOracle() },
+    { name: 'zero-item-v1-v2-streaming-transcoder-oracle', fn: () => runZeroItemTranscoderOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
