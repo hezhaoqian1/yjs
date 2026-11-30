@@ -61,11 +61,17 @@ export class StackItem {
     this._insClock = 0
     /** @type {number} */
     this._insLen = 0
-    this.deletes = deletions
     /**
-     * Use this to save and restore metadata like selection range
+     * Backing field for {@link StackItem#deletes} (`null` for delete-free stack items until
+     * first external read).
+     * @type {IdSet | null}
      */
-    this.meta = new Map()
+    this._deletes = deletions
+    /**
+     * Backing field for {@link StackItem#meta} (lazily allocated on first access).
+     * @type {Map<any, any> | null}
+     */
+    this._meta = null
   }
 
   /**
@@ -91,26 +97,67 @@ export class StackItem {
     this._insClient = -1
     this._inserts = v
   }
+
+  /**
+   * @type {IdSet}
+   */
+  get deletes () {
+    return this._deletes ?? (this._deletes = createIdSet())
+  }
+
+  /**
+   * @param {IdSet} v
+   */
+  set deletes (v) {
+    this._deletes = v
+  }
+
+  /**
+   * Use this to save and restore metadata like selection range
+   *
+   * @type {Map<any, any>}
+   */
+  get meta () {
+    return this._meta ?? (this._meta = new Map())
+  }
+
+  /**
+   * @param {Map<any, any>} v
+   */
+  set meta (v) {
+    this._meta = v
+  }
 }
 
 /**
- * Create a `StackItem` storing a single contiguous insert range (or empty inserts when `client === -1`)
- * inline until first read via `StackItem#inserts`. Because the first read materializes `_inserts`,
- * subsequent `captureTimeout` merges detect any external reference in O(1) and allocate a fresh `IdSet`.
+ * Create a `StackItem` with optional inline single-range `inserts` (`insertions === null`) and
+ * optional lazy empty `deletes` (`deletions === null`). Because the first property read of
+ * `StackItem#inserts` materializes `_inserts`, subsequent `captureTimeout` merges detect any
+ * external reference in O(1) and allocate a fresh `IdSet`.
  *
+ * @param {IdSet | null} insertions
  * @param {number} client
  * @param {number} clock
  * @param {number} len
- * @param {IdSet} deletions
+ * @param {IdSet | null} deletions
  * @return {StackItem}
  */
-const createSingleRangeStackItem = (client, clock, len, deletions) => {
-  const item = new StackItem(/** @type {any} */ (null), deletions)
+const createInternalStackItem = (insertions, client, clock, len, deletions) => {
+  const item = new StackItem(/** @type {any} */ (insertions), /** @type {any} */ (deletions))
   item._insClient = client
   item._insClock = clock
   item._insLen = len
   return item
 }
+
+/**
+ * Normalize `UndoManager#maxStackSize` to a non-negative integer or `Infinity`.
+ *
+ * @param {number} maxStackSize
+ * @return {number}
+ */
+const normalizeMaxStackSize = maxStackSize =>
+  maxStackSize === Infinity ? Infinity : (Number.isFinite(maxStackSize) && maxStackSize > 0 ? math.floor(maxStackSize) : 0)
 
 /**
  * Safely resolve `item.redone` to the next `Item` in `store`, or `null` if none / GC'd / out of bounds.
@@ -417,34 +464,77 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
   }
   const store = doc.store
   const gcEnabled = doc.gc
+  const singleUnkeptRanges = multiBounds === null ? unkeptIds.clients.get(singleClient)?.getIds() : undefined
+  const isSingleUnkeptRange = singleUnkeptRanges !== undefined && singleUnkeptRanges.length === 1
+  const uStart = isSingleUnkeptRange ? singleUnkeptRanges[0].clock : 0
+  const uEnd = isSingleUnkeptRange ? uStart + singleUnkeptRanges[0].len : 0
   for (const otherUm of ums) {
-    const scope = otherUm.scope
+    /** @type {IdSet | null} */
+    let rekeepSet = null
+    /** @type {Array<IdSet> | null} */
+    let overlappingDels = null
     const stacks = [otherUm.undoStack, otherUm.redoStack]
     for (let si = 0; si < 2; si++) {
       const stack = stacks[si]
-      for (let i = 0; i < stack.length; i++) {
-        const del = stack[i].deletes
-        if (!deletesOverlapBounds(del, singleClient, singleMin, singleMax, multiBounds)) {
-          continue
-        }
-        const overlap = intersectSets(del, unkeptIds)
-        if (overlap.isEmpty()) {
-          continue
-        }
-        if (gcEnabled) {
-          iterateStructsByIdSet(tr, overlap, item => {
-            if (item instanceof Item && isItemInScope(doc, scope, item)) {
-              keepItem(item, true)
+      if (isSingleUnkeptRange) {
+        for (let i = 0; i < stack.length; i++) {
+          const del = stack[i]._deletes
+          if (del === null || del.clients.size === 0) continue
+          const ranges = del.clients.get(singleClient)
+          if (ranges === undefined) continue
+          const ids = ranges.getIds()
+          const idsLen = ids.length
+          if (idsLen === 0) continue
+          const last = ids[idsLen - 1]
+          if (last.clock + last.len <= uStart || ids[0].clock >= uEnd) continue
+          for (let ri = 0; ri < idsLen; ri++) {
+            const r = ids[ri]
+            const ovStart = math.max(r.clock, uStart)
+            const ovEnd = math.min(r.clock + r.len, uEnd)
+            if (ovEnd > ovStart) {
+              if (rekeepSet === null) {
+                rekeepSet = createIdSet()
+              }
+              rekeepSet.add(singleClient, ovStart, ovEnd - ovStart)
             }
-          })
-        } else {
-          iterateStructsByIdSetWithoutSplits(store, overlap, struct => {
-            if (struct.isItem && isItemInScope(doc, scope, /** @type {Item} */ (struct))) {
-              keepItem(/** @type {Item} */ (struct), true)
-            }
-          })
+          }
+        }
+      } else {
+        for (let i = 0; i < stack.length; i++) {
+          const del = stack[i]._deletes
+          if (del === null || !deletesOverlapBounds(del, singleClient, singleMin, singleMax, multiBounds)) {
+            continue
+          }
+          if (overlappingDels === null) {
+            overlappingDels = [del]
+          } else {
+            overlappingDels.push(del)
+          }
         }
       }
+    }
+    if (!isSingleUnkeptRange && overlappingDels !== null) {
+      rekeepSet = intersectSets(
+        overlappingDels.length === 1 ? overlappingDels[0] : mergeIdSets(overlappingDels),
+        unkeptIds
+      )
+    }
+    if (rekeepSet === null || rekeepSet.isEmpty()) {
+      continue
+    }
+    const scope = otherUm.scope
+    if (gcEnabled) {
+      iterateStructsByIdSet(tr, rekeepSet, item => {
+        if (item instanceof Item && isItemInScope(doc, scope, item)) {
+          keepItem(item, true)
+        }
+      })
+    } else {
+      iterateStructsByIdSetWithoutSplits(store, rekeepSet, struct => {
+        if (struct.isItem && isItemInScope(doc, scope, /** @type {Item} */ (struct))) {
+          keepItem(/** @type {Item} */ (struct), true)
+        }
+      })
     }
   }
 }
@@ -478,8 +568,8 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
   /** @type {Array<IdSet> | null} */
   let nonEmptyList = null
   for (let i = 0; i < stackItems.length; i++) {
-    const del = stackItems[i].deletes
-    if (del.clients.size === 0) continue
+    const del = stackItems[i]._deletes
+    if (del === null || del.clients.size === 0) continue
     if (releasedDeletes === null) {
       releasedDeletes = del
     } else {
@@ -1743,7 +1833,10 @@ const popStackItem = (undoManager, stack, eventType) => {
               }
             }
           })
-          const deletesToRedo = stackItem.inserts.isEmpty() ? stackItem.deletes : diffIdSet(stackItem.deletes, stackItem.inserts)
+          const sDel = stackItem._deletes
+          const deletesToRedo = (sDel === null || sDel.isEmpty())
+            ? null
+            : (stackItem.inserts.isEmpty() ? sDel : diffIdSet(sDel, stackItem.inserts))
           /**
            * When multiple deleted map items target the same `(canonicalParent, parentSub)` in one
            * `StackItem` (e.g. multiple remote overwrites deleted within `captureTimeout`), keep only
@@ -1752,57 +1845,59 @@ const popStackItem = (undoManager, stack, eventType) => {
            * @type {Map<YNode, Map<string, { item: Item, hops: number }>> | null}
            */
           let mapRedoByParent = null
-          iterateStructsByIdSet(transaction, deletesToRedo, struct => {
-            if (
-              struct instanceof Item &&
-              isItemInScope(doc, scope, struct)
-            ) {
-              const sc = struct._content
-              const isGcdUnredone = struct.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
-              // Merged deleted map items represent multiple sequential overwrites; only the
-              // last clock holds the winning value. Split off the last clock so `redoItem`
-              // never creates a live `length > 1` map head or leaks superseded values.
-              if (!isGcdUnredone && struct.parentSub !== null && struct.length > 1) {
-                getItemCleanStartRaw(transaction, struct._client, struct._clock + struct.length - 1)
-                return
-              }
-              if (struct.parentSub !== null) {
-                const { type: canonParent, hops } = resolveParentRedone(store, /** @type {YNode} */ (struct.parent))
-                if (mapRedoByParent === null) {
-                  mapRedoByParent = new Map()
+          if (deletesToRedo !== null) {
+            iterateStructsByIdSet(transaction, deletesToRedo, struct => {
+              if (
+                struct instanceof Item &&
+                isItemInScope(doc, scope, struct)
+              ) {
+                const sc = struct._content
+                const isGcdUnredone = struct.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
+                // Merged deleted map items represent multiple sequential overwrites; only the
+                // last clock holds the winning value. Split off the last clock so `redoItem`
+                // never creates a live `length > 1` map head or leaks superseded values.
+                if (!isGcdUnredone && struct.parentSub !== null && struct.length > 1) {
+                  getItemCleanStartRaw(transaction, struct._client, struct._clock + struct.length - 1)
+                  return
                 }
-                let bySub = mapRedoByParent.get(canonParent)
-                if (bySub === undefined) {
-                  bySub = new Map()
-                  mapRedoByParent.set(canonParent, bySub)
-                }
-                const prev = bySub.get(struct.parentSub)
-                if (prev !== undefined) {
-                  let structIsNewer = false
-                  if (hops !== prev.hops) {
-                    structIsNewer = hops < prev.hops
-                  } else {
-                    let cur = prev.item.right
-                    while (cur !== null && cur !== struct) {
-                      cur = cur.right
+                if (struct.parentSub !== null) {
+                  const { type: canonParent, hops } = resolveParentRedone(store, /** @type {YNode} */ (struct.parent))
+                  if (mapRedoByParent === null) {
+                    mapRedoByParent = new Map()
+                  }
+                  let bySub = mapRedoByParent.get(canonParent)
+                  if (bySub === undefined) {
+                    bySub = new Map()
+                    mapRedoByParent.set(canonParent, bySub)
+                  }
+                  const prev = bySub.get(struct.parentSub)
+                  if (prev !== undefined) {
+                    let structIsNewer = false
+                    if (hops !== prev.hops) {
+                      structIsNewer = hops < prev.hops
+                    } else {
+                      let cur = prev.item.right
+                      while (cur !== null && cur !== struct) {
+                        cur = cur.right
+                      }
+                      structIsNewer = cur === struct
                     }
-                    structIsNewer = cur === struct
+                    if (!structIsNewer) {
+                      return
+                    }
+                    itemsToRedo.delete(prev.item)
+                    redoIds.delete(prev.item._client, prev.item._clock, prev.item.length)
                   }
-                  if (!structIsNewer) {
-                    return
-                  }
-                  itemsToRedo.delete(prev.item)
-                  redoIds.delete(prev.item._client, prev.item._clock, prev.item.length)
+                  bySub.set(struct.parentSub, { item: struct, hops })
                 }
-                bySub.set(struct.parentSub, { item: struct, hops })
+                if (isGcdUnredone) {
+                  return
+                }
+                itemsToRedo.add(struct)
+                redoIds.add(struct._client, struct._clock, struct.length)
               }
-              if (isGcdUnredone) {
-                return
-              }
-              itemsToRedo.add(struct)
-              redoIds.add(struct._client, struct._clock, struct.length)
-            }
-          })
+            })
+          }
           /**
            * Live map head `Item`s rejected by `undoManager.deleteFilter` during `redoItem` so
            * recursive parent redos and the subsequent `itemsToDelete` loop do not invoke
@@ -1820,7 +1915,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           // or throws inside `deleteFilter`.
           let mergeLenBefore = transaction._mergeStructs.length
           itemsToRedo.forEach(struct => {
-            redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems)
+            redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems)
           })
           // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
           // right-halves too so no deleted range in `redoIds` is silently dropped.
@@ -1843,7 +1938,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               break
             }
             for (let i = 0; i < splitRedos.length; i++) {
-              redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem.deletes, filteredDeleteItems)
+              redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems)
             }
           }
           if (store.getClock(doc.clientID) !== clockBeforeRedo) {
@@ -1929,6 +2024,7 @@ const popStackItem = (undoManager, stack, eventType) => {
 /**
  * @typedef {Object} UndoManagerOptions
  * @property {number} [UndoManagerOptions.captureTimeout=500]
+ * @property {number} [UndoManagerOptions.maxStackSize=Infinity] Maximum number of entries retained in `undoStack` (and `redoStack`). Oldest entries exceeding the cap are evicted and their released deleted content is immediately eligible for GC when `doc.gc` is enabled. Defaults to `Infinity` (unbounded, upstream Yjs default).
  * @property {function(Transaction):boolean} [UndoManagerOptions.captureTransaction] Do not capture changes of a Transaction if result false.
  * @property {function(Item):boolean} [UndoManagerOptions.deleteFilter=()=>true] Sometimes
  * it is necessary to filter what an Undo/Redo operation can delete. If this
@@ -1963,6 +2059,7 @@ export class UndoManager extends ObservableV2 {
    */
   constructor (typeScope, {
     captureTimeout = 500,
+    maxStackSize = Infinity,
     captureTransaction = _tr => true,
     deleteFilter = () => true,
     trackedOrigins = new Set([null]),
@@ -2049,6 +2146,11 @@ export class UndoManager extends ObservableV2 {
     this.ignoreRemoteAttributeChanges = ignoreRemoteAttributeChanges
     this.captureTimeout = captureTimeout
     /**
+     * Maximum number of entries retained per stack (`Infinity` = unbounded).
+     * @type {number}
+     */
+    this.maxStackSize = maxStackSize
+    /**
      * @param {Transaction} transaction
      */
     this.beforeObserverCallsHandler = transaction => {
@@ -2126,77 +2228,107 @@ export class UndoManager extends ObservableV2 {
             // neither undoing nor redoing: delete redoStack (do not poison future pending ops queued by observers)
             clearStacks(this, false, true, false)
           }
-          const txInsSet = transaction._insertSet
-          const hasSingleIns = txInsSet === null && transaction._insClient !== -1
-          const hasAnyIns = txInsSet !== null ? !txInsSet.isEmpty() : hasSingleIns
-          const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
-          const now = time.getUnixTime()
-          let didAdd = false
-          if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
-            // append change to last stack op
-            const lastOp = stack[stack.length - 1]
-            if (hasTxDeletes) {
-              lastOp.deletes = mergeIdSets([lastOp.deletes, /** @type {IdSet} */ (txDs)])
-            } else if (hasStackObs) {
-              lastOp.deletes = mergeIdSets([lastOp.deletes])
+          const maxSize = normalizeMaxStackSize(this.maxStackSize)
+          if (maxSize === 0) {
+            if (stack.length > 0) {
+              const evicted = stack.splice(0, stack.length)
+              const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
+              releaseStackItems(transaction, this, evicted, recordEvicted)
             }
-            if (!hasAnyIns) {
-              if (hasStackObs) {
-                lastOp.inserts = mergeIdSets([lastOp.inserts])
+            if (undoing && this.undoStack.length > 0 && hasTxDeletes) {
+              recordEvictedRedoMapDeletes(transaction.doc, this.scope, /** @type {IdSet} */ (txDs), this._evictedRedoDeletes)
+            }
+            if (!undoing && !redoing) {
+              this.lastChange = 0
+            }
+          } else {
+            const txInsSet = transaction._insertSet
+            const hasSingleIns = txInsSet === null && transaction._insClient !== -1
+            const hasAnyIns = txInsSet !== null ? !txInsSet.isEmpty() : hasSingleIns
+            const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
+            const now = time.getUnixTime()
+            let didAdd = false
+            if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
+              // append change to last stack op
+              const lastOp = stack[stack.length - 1]
+              if (hasTxDeletes) {
+                const prevDel = lastOp._deletes
+                const delSet = /** @type {IdSet} */ (txDs)
+                lastOp.deletes = prevDel === null || prevDel.clients.size === 0
+                  ? mergeIdSets([delSet])
+                  : mergeIdSets([prevDel, delSet])
+              } else if (hasStackObs) {
+                const prevDel = lastOp._deletes
+                lastOp.deletes = prevDel === null || prevDel.clients.size === 0
+                  ? createIdSet()
+                  : mergeIdSets([prevDel])
               }
-            } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
-              const insClient = transaction._insClient
-              const insClock = transaction._insClock
-              const insLen = transaction._insLen
-              if (lastOp._insClient === -1) {
-                lastOp._insClient = insClient
-                lastOp._insClock = insClock
-                lastOp._insLen = insLen
-              } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
-                lastOp._insLen += insLen
+              if (!hasAnyIns) {
+                if (hasStackObs) {
+                  lastOp.inserts = mergeIdSets([lastOp.inserts])
+                }
+              } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
+                const insClient = transaction._insClient
+                const insClock = transaction._insClock
+                const insLen = transaction._insLen
+                if (lastOp._insClient === -1) {
+                  lastOp._insClient = insClient
+                  lastOp._insClock = insClock
+                  lastOp._insLen = insLen
+                } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
+                  lastOp._insLen += insLen
+                } else {
+                  lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
+                }
               } else {
                 lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
               }
             } else {
-              lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
+              // create a new stack op
+              const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : null
+              if (txInsSet === null) {
+                stack.push(createInternalStackItem(
+                  null,
+                  hasSingleIns ? transaction._insClient : -1,
+                  hasSingleIns ? transaction._insClock : 0,
+                  hasSingleIns ? transaction._insLen : 0,
+                  del
+                ))
+              } else {
+                stack.push(createInternalStackItem(txInsSet, -1, 0, 0, del))
+              }
+              didAdd = true
             }
-          } else {
-            // create a new stack op
-            const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : createIdSet()
-            if (txInsSet === null) {
-              stack.push(createSingleRangeStackItem(
-                hasSingleIns ? transaction._insClient : -1,
-                hasSingleIns ? transaction._insClock : 0,
-                hasSingleIns ? transaction._insLen : 0,
-                del
-              ))
-            } else {
-              stack.push(new StackItem(txInsSet, del))
+            if (!undoing && !redoing) {
+              this.lastChange = now
             }
-            didAdd = true
-          }
-          if (!undoing && !redoing) {
-            this.lastChange = now
-          }
-          if (transaction._closingFormats !== null || transaction._hasFormatChange || (txOps !== undefined && txOps.length > 0)) {
-            recordStackItemFormatMeta(this.doc, this.scope, transaction, stack[stack.length - 1], didAdd, txOps)
-          }
-          // make sure that deleted structs are not gc'd
-          if (hasTxDeletes) {
-            keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs))
-          }
-          const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
-          if (this._observers.size > 0 && this._observers.has(eventName)) {
-            /**
-             * @type {[StackItemEvent, UndoManager]}
-             */
-            const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
-            try {
-              this.emit(eventName, changeEvent)
-            } catch (err) {
-              if (!hasErr) {
-                hasErr = true
-                firstErr = err
+            if (transaction._closingFormats !== null || transaction._hasFormatChange || (txOps !== undefined && txOps.length > 0)) {
+              recordStackItemFormatMeta(this.doc, this.scope, transaction, stack[stack.length - 1], didAdd, txOps)
+            }
+            // make sure that deleted structs are not gc'd
+            if (hasTxDeletes) {
+              keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs))
+            }
+            // Evict oldest StackItems exceeding maxStackSize directly on the active transaction
+            // so released deleted structs are reclaimed in cleanupTransactions with zero extra tx.
+            if (stack.length > maxSize) {
+              const evicted = stack.splice(0, stack.length - maxSize)
+              const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
+              releaseStackItems(transaction, this, evicted, recordEvicted)
+            }
+            const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
+            if (this._observers.size > 0 && this._observers.has(eventName)) {
+              /**
+               * @type {[StackItemEvent, UndoManager]}
+               */
+              const changeEvent = [{ stackItem: stack[stack.length - 1], origin: transaction.origin, type: undoing ? 'redo' : 'undo', changedParentTypes: transaction.changedParentTypes }, this]
+              try {
+                this.emit(eventName, changeEvent)
+              } catch (err) {
+                if (!hasErr) {
+                  hasErr = true
+                  firstErr = err
+                }
               }
             }
           }
@@ -2451,7 +2583,15 @@ const resolveParentRedone = (store, parent) => {
  * @param {number} client
  * @param {number} clock
  */
-const isClockDeletedByUndoStack = (stack, client, clock) => array.some(stack, /** @param {StackItem} s */ s => s.deletes.has(client, clock))
+const isClockDeletedByUndoStack = (stack, client, clock) => {
+  for (let i = 0; i < stack.length; i++) {
+    const del = stack[i]._deletes
+    if (del !== null && del.has(client, clock)) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * Check whether every clock of `item` (`[clock, clock + length)`) is contained in `idSet`.

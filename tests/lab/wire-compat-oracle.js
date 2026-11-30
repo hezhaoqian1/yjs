@@ -9450,6 +9450,244 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       }
     }
   }
+
+  // 9ah.11 UNDO-STACK-BOUND: maxStackSize rolling eviction + instant sliding-window GC,
+  // dynamic maxStackSize shrink & maxStackSize=0 handling, and lazy StackItem#meta / #deletes slimming.
+  {
+    /**
+     * Count remaining un-GC'd deleted string characters in `doc.store`.
+     *
+     * @param {Y.Doc} doc
+     */
+    const countDeletedChars = doc => {
+      let chars = 0
+      for (const structs of doc.store.clients.values()) {
+        for (let i = 0; i < structs.length; i++) {
+          const s = structs[i]
+          if (s.isItem && s.deleted && typeof /** @type {Y.Item} */ (s)._content === 'string') {
+            chars += /** @type {string} */ (/** @type {Y.Item} */ (s)._content).length
+          }
+        }
+      }
+      return chars
+    }
+
+    // (A) Lazy StackItem#meta and StackItem#deletes isolation + API parity (default maxStackSize=Infinity)
+    {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 760
+      const t = d.get('t')
+      const um = new Y.UndoManager(t, { captureTimeout: 0 })
+      try {
+        assertInvariant(um.maxStackSize === Infinity, '9ah.11(A): default maxStackSize must be Infinity')
+        t.insert(0, 'a')
+        t.insert(1, 'b')
+        assertInvariant(um.undoStack.length === 2, '9ah.11(A): expected 2 steps')
+        const s0 = um.undoStack[0]
+        const s1 = um.undoStack[1]
+        assertInvariant(s0._meta === null && s0._deletes === null && s1._meta === null && s1._deletes === null, '9ah.11(A): pure-insert StackItems must keep _meta and _deletes null')
+        // Mutating s0.deletes and s0.meta must NOT affect s1!
+        s0.deletes.add(999, 0, 1)
+        s0.meta.set('cursor', 42)
+        assertInvariant(s0.deletes.has(999, 0) && !s1.deletes.has(999, 0) && s1._deletes !== s0._deletes, '9ah.11(A): StackItem.deletes leaked across items!')
+        assertInvariant(s0.meta.get('cursor') === 42 && s1.meta.size === 0 && s1._meta !== s0._meta, '9ah.11(A): StackItem.meta leaked across items!')
+        s1.meta = new Map([['k', 'v']])
+        assertInvariant(s1.meta.get('k') === 'v', '9ah.11(A): StackItem.meta setter failed')
+      } finally {
+        um.destroy()
+        d.destroy()
+      }
+    }
+
+    // (B) maxStackSize=0 (and negative / NaN): captures nothing, emits 0 stack-item-added,
+    // still clears redoStack on edit, and dynamic shrink to 0 trims & GCs existing stack.
+    for (const rawCap of [0, -5, Number.NaN]) {
+      const d0 = new Y.Doc({ gc: true })
+      d0.clientID = 761
+      const t0 = d0.get('t')
+      const um0 = new Y.UndoManager(t0, { captureTimeout: 0, maxStackSize: rawCap })
+      try {
+        let added = 0
+        um0.on('stack-item-added', () => { added++ })
+        t0.insert(0, 'abcdef')
+        t0.delete(0, 6)
+        assertInvariant(um0.undoStack.length === 0 && added === 0 && countDeletedChars(d0) === 0, `9ah.11(B,${String(rawCap)}): expected 0 captured and 0 leaked chars`)
+      } finally {
+        um0.destroy()
+        d0.destroy()
+      }
+    }
+
+    // (C) maxStackSize=5 rolling eviction on contiguous sliding deleted Item + dynamic runtime shrink
+    {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 762
+      const t = d.get('t')
+      const block = 'z'.repeat(1000)
+      // Pre-populate 50 KB in one block so sequential 1 KB deletes merge into a single contiguous deleted Item!
+      t.insert(0, block.repeat(50))
+      const um = new Y.UndoManager(t, { captureTimeout: 0, maxStackSize: 5 })
+      try {
+        let clearedEvents = 0
+        let maxLenSeenInAdded = 0
+        um.on('stack-cleared', () => { clearedEvents++ })
+        um.on('stack-item-added', () => {
+          if (um.undoStack.length > maxLenSeenInAdded) maxLenSeenInAdded = um.undoStack.length
+        })
+        for (let i = 0; i < 30; i++) {
+          t.delete(0, 1000)
+          assertInvariant(um.undoStack.length === Math.min(i + 1, 5), `9ah.11(C,i=${i}): stack length exceeded cap (${um.undoStack.length})`)
+        }
+        assertInvariant(clearedEvents === 0, `9ah.11(C): rolling eviction must NOT emit stack-cleared (${clearedEvents})`)
+        assertInvariant(maxLenSeenInAdded === 5, `9ah.11(C): stack.length exceeded maxStackSize before stack-item-added (${maxLenSeenInAdded})`)
+        // Only the newest 5 x 1000 deleted chars must remain kept; oldest 25 x 1000 must be immediately GC'd!
+        assertInvariant(countDeletedChars(d) === 5000, `9ah.11(C): expected 5000 kept deleted chars, got ${countDeletedChars(d)}`)
+
+        // Dynamic runtime shrink: lower maxStackSize to 2 -> next edit trims oldest 4 entries & GCs immediately!
+        um.maxStackSize = 2
+        t.delete(0, 1000)
+        assertInvariant(um.undoStack.length === 2 && countDeletedChars(d) === 2000, `9ah.11(C-shrink): expected len=2 & 2000 chars, got len=${um.undoStack.length} chars=${countDeletedChars(d)}`)
+
+        // Remaining 2 steps undo and redo cleanly
+        const lenBeforeUndo = t.length
+        um.undo()
+        um.undo()
+        assertInvariant(t.length === lenBeforeUndo + 2000 && !um.canUndo(), `9ah.11(C-undo): unexpected len ${t.length}`)
+        um.redo()
+        um.redo()
+        assertInvariant(t.length === lenBeforeUndo && !um.canRedo(), `9ah.11(C-redo): unexpected len ${t.length}`)
+
+        // Dynamic shrink to 0 clears stack on next tracked edit and GCs everything
+        um.maxStackSize = 0
+        t.delete(0, 1000)
+        assertInvariant(um.undoStack.length === 0 && countDeletedChars(d) === 0, `9ah.11(C-zero): expected 0 stack & 0 deleted chars, got len=${um.undoStack.length} chars=${countDeletedChars(d)}`)
+        verifyDocInvariants(d, { expectNoPending: true, label: '9ah.11:C' })
+      } finally {
+        um.destroy()
+        d.destroy()
+      }
+    }
+
+    // (D) redoStack also respects maxStackSize and immediately GCs evicted redo deletes
+    {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 763
+      const t = d.get('t')
+      const um = new Y.UndoManager(t, { captureTimeout: 0, maxStackSize: 10 })
+      try {
+        for (let i = 0; i < 6; i++) {
+          t.insert(0, 'ABCD')
+        }
+        um.maxStackSize = 2
+        for (let i = 0; i < 5; i++) {
+          um.undo()
+        }
+        assertInvariant(um.redoStack.length === 2, `9ah.11(D): expected redoStack capped at 2, got ${um.redoStack.length}`)
+        assertInvariant(countDeletedChars(d) === 8, `9ah.11(D): expected only 2x4=8 redo deleted chars kept, got ${countDeletedChars(d)}`)
+        um.redo()
+        um.redo()
+        assertInvariant(t.toString() === 'ABCD'.repeat(3) && !um.canRedo(), `9ah.11(D): redo state mismatch: ${t.toString()}`)
+      } finally {
+        um.destroy()
+        d.destroy()
+      }
+    }
+
+    // (E) Coalesced re-keep (no O(cap^2) split storm), multi-UndoManager protection under eviction,
+    // multi-client multiBounds re-keep, and map-key _evictedRedoDeletes on redoStack eviction.
+    {
+      // E1: Coalesced sliding-window eviction keeps merged deleted Item unshattered (O(1) structs)
+      const d = new Y.Doc({ gc: true })
+      d.clientID = 764
+      const t = d.get('t')
+      t.insert(0, 'q'.repeat(65000))
+      const um = new Y.UndoManager(t, { captureTimeout: 0, maxStackSize: 200 })
+      try {
+        for (let i = 0; i < 600; i++) {
+          t.delete(0, 100)
+        }
+        assertInvariant(um.undoStack.length === 200, `9ah.11(E1): expected undoStack=200, got ${um.undoStack.length}`)
+        assertInvariant(countDeletedChars(d) === 20000, `9ah.11(E1): expected 20000 deleted chars, got ${countDeletedChars(d)}`)
+        const structs = d.store.clients.get(764) || []
+        assertInvariant(structs.length <= 3, `9ah.11(E1): expected coalesced <=3 structs, got ${structs.length}`)
+      } finally {
+        um.destroy()
+        d.destroy()
+      }
+
+      // E2: Overlapping UndoManagers with different maxStackSize + multi-client multiBounds re-keep
+      const d1 = new Y.Doc({ gc: true })
+      const d2 = new Y.Doc({ gc: true })
+      d1.clientID = 765
+      d2.clientID = 766
+      const t1 = d1.get('t')
+      const t2 = d2.get('t')
+      t1.insert(0, 'A'.repeat(200))
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      t2.insert(200, 'B'.repeat(200))
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      const umSmall = new Y.UndoManager(t1, { captureTimeout: 0, maxStackSize: 2 })
+      const umLarge = new Y.UndoManager(t1, { captureTimeout: 0, maxStackSize: 5 })
+      try {
+        // Delete slices spanning BOTH client 765 ('A') and client 766 ('B') in each transaction
+        for (let i = 0; i < 6; i++) {
+          d1.transact(() => {
+            t1.delete(0, 10)
+            t1.delete(t1.length - 10, 10)
+          })
+        }
+        assertInvariant(umSmall.undoStack.length === 2 && umLarge.undoStack.length === 5, '9ah.11(E2): unexpected stack lengths')
+        // umLarge still protects the newest 5 transactions (5 * 20 = 100 chars); oldest 1 tx (20 chars) GC'd
+        assertInvariant(countDeletedChars(d1) === 100, `9ah.11(E2): expected 100 chars protected by umLarge, got ${countDeletedChars(d1)}`)
+        // Once umLarge is destroyed, only umSmall's 2 newest transactions (40 chars) stay kept!
+        umLarge.destroy()
+        assertInvariant(countDeletedChars(d1) === 40, `9ah.11(E2): expected 40 chars after umLarge.destroy, got ${countDeletedChars(d1)}`)
+        // Undo both remaining steps on umSmall and verify exact restored text
+        umSmall.undo()
+        umSmall.undo()
+        assertInvariant(t1.length === 400 - 4 * 20, `9ah.11(E2): unexpected text len after umSmall undo: ${t1.length}`)
+        verifyDocInvariants(d1, { expectNoPending: true, label: '9ah.11:E2' })
+      } finally {
+        umSmall.destroy()
+        umLarge.destroy()
+        d1.destroy()
+        d2.destroy()
+      }
+
+      // E3: Map key undo with redoStack capped at maxStackSize=1 + peer convergence
+      const mDoc1 = new Y.Doc({ gc: true })
+      const mDoc2 = new Y.Doc({ gc: true })
+      mDoc1.clientID = 767
+      mDoc2.clientID = 768
+      const m1 = mDoc1.get('m')
+      const m2 = mDoc2.get('m')
+      const umMap = new Y.UndoManager(m1, { captureTimeout: 0, maxStackSize: 5 })
+      try {
+        m1.setAttr('k', 'v1')
+        m1.setAttr('k', 'v2')
+        m1.setAttr('k', 'v3')
+        m1.setAttr('k', 'v4')
+        Y.applyUpdate(mDoc2, Y.encodeStateAsUpdate(mDoc1))
+        // Shrink maxStackSize to 1 so undoing v4->v3->v2 evicts redoStack entries into _evictedRedoDeletes
+        umMap.maxStackSize = 1
+        umMap.undo() // -> v3, redo=[v4]
+        umMap.undo() // -> v2, redo=[v3], v4 evicted!
+        umMap.undo() // -> v1, redo=[v2], v3 evicted!
+        assertInvariant(umMap.redoStack.length === 1 && m1.getAttr('k') === 'v1', `9ah.11(E3): expected v1 & redo=1, got k=${m1.getAttr('k')} redo=${umMap.redoStack.length}`)
+        umMap.redo()
+        assertInvariant(m1.getAttr('k') === 'v2' && !umMap.canRedo(), `9ah.11(E3): expected v2 after redo, got ${m1.getAttr('k')}`)
+        Y.applyUpdate(mDoc2, Y.encodeStateAsUpdate(mDoc1))
+        Y.applyUpdate(mDoc1, Y.encodeStateAsUpdate(mDoc2))
+        assertInvariant(m1.getAttr('k') === m2.getAttr('k') && m2.getAttr('k') === 'v2', `9ah.11(E3): peer divergence: ${m1.getAttr('k')} vs ${m2.getAttr('k')}`)
+        verifyDocInvariants(mDoc1, { expectNoPending: true, label: '9ah.11:E3:1' })
+        verifyDocInvariants(mDoc2, { expectNoPending: true, label: '9ah.11:E3:2' })
+      } finally {
+        umMap.destroy()
+        mDoc1.destroy()
+        mDoc2.destroy()
+      }
+    }
+  }
 }
 
 /**
