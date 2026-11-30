@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
-import { ContentDeleted, ContentFormat, ContentType, Item, createItemRaw } from '../structs/Item.js'
+import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createItemRaw, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
 import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
 import { UpdateEncoderV1 } from './UpdateEncoder.js'
@@ -192,7 +192,8 @@ export class AttributionsRenderer extends ObservableV2 {
    * @return {number}
    */
   contentLength (item) {
-    if (!item.content.isCountable()) {
+    const c = item._content
+    if (typeof c !== 'string' && !c.isCountable()) {
       return 0
     }
     const client = item._client
@@ -219,18 +220,31 @@ export const createAttributionsRenderer = (attributions, options) => new Attribu
  * @param {number} client
  * @param {number} clock
  * @param {number} len
- * @return {AbstractContent | null}
+ * @return {AbstractContent | string | null}
  */
 const getItemContent = (store, client, clock, len) => {
   if (clock >= store.getClock(client) || store.skips.has(client, clock)) {
     return null
   }
   const prevItem = store.getRaw(client, clock)
-  if (!(prevItem instanceof Item) || prevItem.content instanceof ContentDeleted) {
+  if (!(prevItem instanceof Item)) {
+    return null
+  }
+  const pc = prevItem._content
+  if (typeof pc === 'string') {
+    if (len <= 0) return ''
+    const diffStart = clock - prevItem._clock
+    let s = diffStart > 0 ? splitStringRight(pc, diffStart) : pc
+    if (len < s.length) {
+      s = splitStringLeft(s, len)
+    }
+    return s
+  }
+  if (pc instanceof ContentDeleted) {
     return null
   }
   const diffStart = clock - prevItem._clock
-  let content = prevItem.content.copy()
+  let content = pc.copy()
   // trim itemContent to the correct size.
   if (diffStart > 0) {
     content = content.splice(diffStart)
@@ -273,8 +287,9 @@ const collectSubtree = (type, inserts, deletes) => {
         if (item.deleted) {
           deletes.add(item._client, item._clock, item.length)
         }
-        if (item.content instanceof ContentType) {
-          stack.push(item.content.type)
+        const ic = item._content
+        if (typeof ic !== 'string' && ic instanceof ContentType) {
+          stack.push(ic.type)
         }
       }
     }
@@ -304,7 +319,8 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
     let left = null
     for (let srcItem = src._start; srcItem !== null; srcItem = srcItem.right) {
       if (srcItem.deleted) continue
-      const content = srcItem.content.copy()
+      const sc = srcItem._content
+      const content = typeof sc === 'string' ? sc : sc.copy()
       /** @type {Item} */
       const newItem = createItemRaw(
         ownClientID,
@@ -320,13 +336,14 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
       )
       newItem.integrate(tr, 0)
       left = newItem
-      if (srcItem.content instanceof ContentType && content instanceof ContentType) {
-        stack.push([srcItem.content.type, content.type])
+      if (typeof sc !== 'string' && sc instanceof ContentType && typeof content !== 'string' && content instanceof ContentType) {
+        stack.push([sc.type, content.type])
       }
     }
     src._map.forEach((srcItem, key) => {
       if (srcItem.deleted) return
-      const content = srcItem.content.copy()
+      const sc = srcItem._content
+      const content = typeof sc === 'string' ? sc : sc.copy()
       const newItem = createItemRaw(
         ownClientID,
         store.getClock(ownClientID),
@@ -337,8 +354,8 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
         content
       )
       newItem.integrate(tr, 0)
-      if (srcItem.content instanceof ContentType && content instanceof ContentType) {
-        stack.push([srcItem.content.type, content.type])
+      if (typeof sc !== 'string' && sc instanceof ContentType && typeof content !== 'string' && content instanceof ContentType) {
+        stack.push([sc.type, content.type])
       }
     })
   }
@@ -363,9 +380,10 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
   const endClock = sClock + sLen
   while (cClock < endClock) {
     const splicedItem = getItemCleanStartRaw(tr, itemClient, cClock)
-    if (!(splicedItem.content instanceof ContentDeleted)) {
-      if (splicedItem.content instanceof ContentType) {
-        deletedTypesStack.push(splicedItem.content.type)
+    const sc = splicedItem._content
+    if (typeof sc === 'string' || !(sc instanceof ContentDeleted)) {
+      if (typeof sc !== 'string' && sc instanceof ContentType) {
+        deletedTypesStack.push(sc.type)
       }
       cClock += splicedItem.length
       continue
@@ -380,7 +398,8 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
     if (content === null) {
       break
     }
-    const clen = content.getLength()
+    const isStr = typeof content === 'string'
+    const clen = isStr ? content.length : content.getLength()
     if (clen <= 0) {
       break
     }
@@ -389,16 +408,16 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
       getItemCleanStartRaw(tr, itemClient, cClock + clen)
     }
     splicedItem.content = content
-    if (content instanceof ContentType) {
+    if (!isStr && content instanceof ContentType) {
       content.type._integrate(tr.doc, splicedItem)
       if (rehydratedTypes !== null) {
         const prevItem = renderer._prevDocStore.getRaw(itemClient, cClock)
-        if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-          rehydratedTypes.push({ item: splicedItem, prevType: prevItem.content.type })
+        if (prevItem instanceof Item && typeof prevItem._content !== 'string' && prevItem._content instanceof ContentType) {
+          rehydratedTypes.push({ item: splicedItem, prevType: prevItem._content.type })
         }
       }
     }
-    if (content.isCountable()) {
+    if (isStr || content.isCountable()) {
       splicedItem.info |= binary.BIT2
     } else {
       splicedItem.info &= ~binary.BIT2
@@ -437,8 +456,9 @@ const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, delet
         rejectedDeletedInserts.add(itemClient, insSeg.clock, insSeg.len)
       }
       const splitIns = getItemCleanStartRaw(tr, itemClient, insSeg.clock)
-      if (splitIns.content instanceof ContentType) {
-        deletedTypesStack.push(splitIns.content.type)
+      const sic = splitIns._content
+      if (typeof sic !== 'string' && sic instanceof ContentType) {
+        deletedTypesStack.push(sic.type)
       }
     } else {
       const delSlice = renderer.deletes.slice(itemClient, insSeg.clock, insSeg.len)
@@ -502,14 +522,16 @@ const getBaselineFormatValue = (renderer, item, key) => {
   const prevStore = renderer._prevDocStore
   let cur = item.left
   while (cur !== null) {
+    const cc = cur._content
     if (
-      cur.content instanceof ContentFormat &&
-      cur.content.key === key &&
+      typeof cc !== 'string' &&
+      cc instanceof ContentFormat &&
+      cc.key === key &&
       !renderer.inserts.has(cur._client, cur._clock) &&
       (!cur.deleted || renderer.deletes.has(cur._client, cur._clock))
     ) {
-      return cur.content.value
-    } else if (cur.deleted && cur.content instanceof ContentDeleted) {
+      return cc.value
+    } else if (cur.deleted && typeof cc !== 'string' && cc instanceof ContentDeleted) {
       const client = cur._client
       const prevClock = prevStore.getClock(client)
       if (prevClock > cur._clock && renderer.deletes.clients.has(client)) {
@@ -520,14 +542,16 @@ const getBaselineFormatValue = (renderer, item, key) => {
           let clock = math.min(s.clock + s.len, prevClock) - 1
           while (clock >= s.clock) {
             const prevStruct = prevStore.getRaw(client, clock)
-            if (
-              prevStruct instanceof Item &&
-              !prevStruct.deleted &&
-              prevStruct.content instanceof ContentFormat &&
-              prevStruct.content.key === key &&
-              !renderer.inserts.has(client, prevStruct._clock)
-            ) {
-              return prevStruct.content.value
+            if (prevStruct instanceof Item && !prevStruct.deleted) {
+              const psc = prevStruct._content
+              if (
+                typeof psc !== 'string' &&
+                psc instanceof ContentFormat &&
+                psc.key === key &&
+                !renderer.inserts.has(client, prevStruct._clock)
+              ) {
+                return psc.value
+              }
             }
             clock = prevStruct._clock - 1
           }
@@ -549,8 +573,11 @@ const getBaselineFormatValue = (renderer, item, key) => {
 const getCurrentFormatValue = (item, key) => {
   let cur = item.left
   while (cur !== null) {
-    if (!cur.deleted && cur.content instanceof ContentFormat && cur.content.key === key) {
-      return cur.content.value
+    if (!cur.deleted) {
+      const cc = cur._content
+      if (typeof cc !== 'string' && cc instanceof ContentFormat && cc.key === key) {
+        return cc.value
+      }
     }
     cur = cur.left
   }
@@ -630,13 +657,14 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
   // walk to the left and find first un-attributed change that is rendered
   while (item.left != null) {
     item = item.left
-    if (!item.deleted && item.content instanceof ContentFormat && item.content.value == null) {
+    const ic = item._content
+    if (!item.deleted && typeof ic !== 'string' && ic instanceof ContentFormat && ic.value == null) {
       // Stop on a live ContentFormat(..., null) only when it is unattributed or restores a `null`
       // committed baseline (i.e. a closing marker). An attributed `null` marker inside a non-null
       // committed format (e.g. plain insert or unformat inside bold text) is an opener.
       if (
         !renderer.inserts.has(item._client, item._clock) ||
-        equalFormats(getBaselineFormatValue(renderer, item, item.content.key), null)
+        equalFormats(getBaselineFormatValue(renderer, item, ic.key), null)
       ) {
         item = item.right
         break
@@ -649,13 +677,13 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
           const s = slice[i]
           if (s.attrs == null) break
           inserts.add(item._client, s.clock, s.len)
-          if (item.content instanceof ContentType) {
+          if (typeof ic !== 'string' && ic instanceof ContentType) {
             if (collectAll) {
-              collectSubtree(item.content.type, inserts, deletes)
+              collectSubtree(ic.type, inserts, deletes)
             } else if (rejectedInsertSubtrees !== null) {
               const subInserts = createIdSet()
               const subDeletes = createIdSet()
-              collectSubtree(item.content.type, subInserts, subDeletes)
+              collectSubtree(ic.type, subInserts, subDeletes)
               rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
             }
           }
@@ -670,15 +698,17 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
   itemLoop: while (item != null) {
     const itemClient = item._client
     const nextRight = item.right
+    const ic = item._content
     foundEndItem ||= item === endItem
     if (item.deleted) {
       if (
-        item.content instanceof ContentFormat &&
+        typeof ic !== 'string' &&
+        ic instanceof ContentFormat &&
         !renderer.inserts.has(itemClient, item._clock) &&
         renderer.deletes.has(itemClient, item._clock)
       ) {
-        recordCommittedFormatDelete(item.content.key, item.content.value, item)
-      } else if (item.content instanceof ContentDeleted) {
+        recordCommittedFormatDelete(ic.key, ic.value, item)
+      } else if (typeof ic !== 'string' && ic instanceof ContentDeleted) {
         const prevStore = renderer._prevDocStore
         const prevClock = prevStore.getClock(itemClient)
         if (prevClock > item._clock && renderer.deletes.clients.has(itemClient)) {
@@ -690,13 +720,15 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
             let clock = s.clock
             while (clock < endClock) {
               const prevStruct = prevStore.getRaw(itemClient, clock)
-              if (
-                prevStruct instanceof Item &&
-                !prevStruct.deleted &&
-                prevStruct.content instanceof ContentFormat &&
-                !renderer.inserts.has(itemClient, prevStruct._clock)
-              ) {
-                recordCommittedFormatDelete(prevStruct.content.key, prevStruct.content.value, item)
+              if (prevStruct instanceof Item && !prevStruct.deleted) {
+                const psc = prevStruct._content
+                if (
+                  typeof psc !== 'string' &&
+                  psc instanceof ContentFormat &&
+                  !renderer.inserts.has(itemClient, prevStruct._clock)
+                ) {
+                  recordCommittedFormatDelete(psc.key, psc.value, item)
+                }
               }
               clock = prevStruct._clock + prevStruct.length
             }
@@ -726,14 +758,14 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
             }
           }
         }
-        if (collectAll && item.content instanceof ContentType) {
-          collectSubtree(item.content.type, inserts, deletes)
+        if (collectAll && typeof ic !== 'string' && ic instanceof ContentType) {
+          collectSubtree(ic.type, inserts, deletes)
         }
       }
     } else {
       const slice = renderer.inserts.slice(itemClient, item._clock, item.length)
-      if (item.content instanceof ContentFormat) {
-        const { key, value } = item.content
+      if (typeof ic !== 'string' && ic instanceof ContentFormat) {
+        const { key, value } = ic
         if (renderer.inserts.has(itemClient, item._clock)) {
           if (baselineFormats === null) {
             baselineFormats = new Map()
@@ -768,13 +800,13 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
         const s = slice[i]
         if (s.attrs != null) {
           inserts.add(itemClient, s.clock, s.len)
-          if (item.content instanceof ContentType) {
+          if (typeof ic !== 'string' && ic instanceof ContentType) {
             if (collectAll) {
-              collectSubtree(item.content.type, inserts, deletes)
+              collectSubtree(ic.type, inserts, deletes)
             } else if (rejectedInsertSubtrees !== null) {
               const subInserts = createIdSet()
               const subDeletes = createIdSet()
-              collectSubtree(item.content.type, subInserts, subDeletes)
+              collectSubtree(ic.type, subInserts, subDeletes)
               rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
             }
           }
@@ -965,8 +997,8 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
     inserts.delete(hClient, hClock, len)
     rejectedRedoneDeletes.add(hClient, hClock, len)
     addAttributedInserts(renderer, rejectedDeletedInserts, hClient, hClock, len)
-    if (hopItem instanceof Item && hopItem.content instanceof ContentType) {
-      const subType = hopItem.content.type
+    if (hopItem instanceof Item && typeof hopItem._content !== 'string' && hopItem._content instanceof ContentType) {
+      const subType = hopItem._content.type
       if (!collectedDeletedTypes.has(subType)) {
         collectedDeletedTypes.add(subType)
         const subIns = createIdSet()
@@ -1026,12 +1058,15 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
             prevDocHopIds.push({ client: hItem._client, clock: hop.clock })
           }
           if (hItem instanceof Item) {
-            if (hItem.content instanceof ContentDeleted) {
-              hasContentDeletedHop = true
-            } else if (hItem.content instanceof ContentType) {
-              intermediateTypes.push(hItem.content.type)
-              if (!renderer.inserts.has(hItem._client, hItem._clock)) {
-                prevDocHopTypes.push(hItem.content.type)
+            const hc = hItem._content
+            if (typeof hc !== 'string') {
+              if (hc instanceof ContentDeleted) {
+                hasContentDeletedHop = true
+              } else if (hc instanceof ContentType) {
+                intermediateTypes.push(hc.type)
+                if (!renderer.inserts.has(hItem._client, hItem._clock)) {
+                  prevDocHopTypes.push(hc.type)
+                }
               }
             }
           }
@@ -1079,10 +1114,12 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         const splicedTarget = getItemCleanStartRaw(tr, tClient, tClock + off)
         const segLen = math.min(len - off, splicedTarget.length)
         const origStruct = store.getRaw(origClient, origClock + off)
-        if (!(splicedTarget.content instanceof ContentDeleted)) {
+        const stc = splicedTarget._content
+        if (typeof stc === 'string' || !(stc instanceof ContentDeleted)) {
           if (
-            splicedTarget.content instanceof ContentType &&
-            ((origStruct instanceof Item && origStruct.content instanceof ContentDeleted) || (hasContentDeletedHop && renderer.inserts.has(splicedTarget._client, splicedTarget._clock)))
+            typeof stc !== 'string' &&
+            stc instanceof ContentType &&
+            ((origStruct instanceof Item && typeof origStruct._content !== 'string' && origStruct._content instanceof ContentDeleted) || (hasContentDeletedHop && renderer.inserts.has(splicedTarget._client, splicedTarget._clock)))
           ) {
             /** @type {Item | null} */
             let prevItem = null
@@ -1090,7 +1127,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
               const hid = prevDocHopIds[hi]
               if (isClockInStore(prevStore, hid.client, hid.clock + off)) {
                 const cand = prevStore.getRaw(hid.client, hid.clock + off)
-                if (cand instanceof Item && cand.content instanceof ContentType) {
+                if (cand instanceof Item && typeof cand._content !== 'string' && cand._content instanceof ContentType) {
                   prevItem = cand
                   break
                 }
@@ -1098,24 +1135,24 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
             }
             if (prevItem === null && isClockInStore(prevStore, origClient, origClock + off)) {
               const cand = prevStore.getRaw(origClient, origClock + off)
-              if (cand instanceof Item && cand.content instanceof ContentType) {
+              if (cand instanceof Item && typeof cand._content !== 'string' && cand._content instanceof ContentType) {
                 prevItem = cand
               }
             }
-            if (prevItem !== null && prevItem.content instanceof ContentType) {
-              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
-              collectSubtree(splicedTarget.content.type, stripInserts, stripDeletes)
-              strippedTypes.add(splicedTarget.content.type)
-              if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
-                collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
+            if (prevItem !== null && typeof prevItem._content !== 'string' && prevItem._content instanceof ContentType) {
+              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem._content.type })
+              collectSubtree(stc.type, stripInserts, stripDeletes)
+              strippedTypes.add(stc.type)
+              if (origStruct instanceof Item && typeof origStruct._content !== 'string' && origStruct._content instanceof ContentType) {
+                collectSubtree(origStruct._content.type, stripInserts, stripDeletes)
               }
               for (let ti = 0; ti < intermediateTypes.length; ti++) {
                 collectSubtree(intermediateTypes[ti], stripInserts, stripDeletes)
                 strippedTypes.add(intermediateTypes[ti])
               }
             }
-          } else if (splicedTarget.content instanceof ContentType && !renderer.inserts.has(splicedTarget._client, splicedTarget._clock)) {
-            prevDocHopTypes.push(splicedTarget.content.type)
+          } else if (typeof stc !== 'string' && stc instanceof ContentType && !renderer.inserts.has(splicedTarget._client, splicedTarget._clock)) {
+            prevDocHopTypes.push(stc.type)
           }
           off += segLen
           continue
@@ -1123,7 +1160,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         const hasTargetInPrev = !renderer.inserts.has(tClient, tClock + off)
         let srcClient = origClient
         let srcClock = origClock + off
-        /** @type {import('../structs/Item.js').AbstractContent | null} */
+        /** @type {import('../structs/Item.js').AbstractContent | string | null} */
         let content = null
         let usedTargetSrc = false
         if (hasTargetInPrev) {
@@ -1154,7 +1191,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         if (content === null) {
           break
         }
-        const clen = content.getLength()
+        const clen = typeof content === 'string' ? content.length : content.getLength()
         if (clen <= 0) {
           break
         }
@@ -1162,15 +1199,15 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
           getItemCleanStartRaw(tr, tClient, tClock + off + clen)
         }
         splicedTarget.content = content
-        if (content instanceof ContentType) {
+        if (typeof content !== 'string' && content instanceof ContentType) {
           content.type._integrate(tr.doc, splicedTarget)
           if (isClockInStore(prevStore, srcClient, srcClock)) {
             const prevItem = prevStore.getRaw(srcClient, srcClock)
-            if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem.content.type })
+            if (prevItem instanceof Item && typeof prevItem._content !== 'string' && prevItem._content instanceof ContentType) {
+              rehydratedTypes.push({ item: splicedTarget, prevType: prevItem._content.type })
               if (!usedTargetSrc) {
-                if (origStruct instanceof Item && origStruct.content instanceof ContentType) {
-                  collectSubtree(origStruct.content.type, stripInserts, stripDeletes)
+                if (origStruct instanceof Item && typeof origStruct._content !== 'string' && origStruct._content instanceof ContentType) {
+                  collectSubtree(origStruct._content.type, stripInserts, stripDeletes)
                 }
                 for (let ti = 0; ti < intermediateTypes.length; ti++) {
                   collectSubtree(intermediateTypes[ti], stripInserts, stripDeletes)
@@ -1180,7 +1217,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
             }
           }
         }
-        if (content.isCountable()) {
+        if (typeof content === 'string' || content.isCountable()) {
           splicedTarget.info |= binary.BIT2
         } else {
           splicedTarget.info &= ~binary.BIT2
@@ -1670,8 +1707,8 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
               if (!hasPrevSkips) {
                 deletes.delete(client, origStart, origLen)
                 const prevItem = prevStore.getRaw(client, origStart)
-                if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-                  withheldSubtrees.push(prevItem.content.type)
+                if (prevItem instanceof Item && typeof prevItem._content !== 'string' && prevItem._content instanceof ContentType) {
+                  withheldSubtrees.push(prevItem._content.type)
                 }
               } else {
                 const skipSlices = prevStore.skips.slice(client, origStart, origLen)
@@ -1680,8 +1717,8 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
                   if (!ps.exists) {
                     deletes.delete(client, ps.clock, ps.len)
                     const prevItem = prevStore.getRaw(client, ps.clock)
-                    if (prevItem instanceof Item && prevItem.content instanceof ContentType) {
-                      withheldSubtrees.push(prevItem.content.type)
+                    if (prevItem instanceof Item && typeof prevItem._content !== 'string' && prevItem._content instanceof ContentType) {
+                      withheldSubtrees.push(prevItem._content.type)
                     }
                   }
                 }
@@ -1930,7 +1967,7 @@ export class DiffRenderer extends ObservableV2 {
             const next = tr.doc.store.get(target.redone)
             target = next instanceof Item ? next : null
           }
-          if (target !== null && !target.deleted && tr.insertSet.has(target._client, target._clock) && target.content instanceof ContentType) {
+          if (target !== null && !target.deleted && tr.insertSet.has(target._client, target._clock) && typeof target._content !== 'string' && target._content instanceof ContentType) {
             if (rehydratedTypes.length > 1) {
               if (clonedTargets === null) {
                 clonedTargets = new Set()
@@ -1940,7 +1977,7 @@ export class DiffRenderer extends ObservableV2 {
               }
               clonedTargets.add(target)
             }
-            cloneTypeSubtree(tr, prevType, target.content.type)
+            cloneTypeSubtree(tr, prevType, target._content.type)
           }
         }
       } finally {
@@ -2007,8 +2044,8 @@ export class DiffRenderer extends ObservableV2 {
         const endClock = range.clock + range.len
         for (let si = findIndexSS(structs, range.clock); si < structs.length && structs[si]._clock < endClock; si++) {
           const s = structs[si]
-          if (s instanceof Item && !s.deleted && s.content instanceof ContentType) {
-            collectSubtree(s.content.type, inserts, deletes)
+          if (s instanceof Item && !s.deleted && typeof s._content !== 'string' && s._content instanceof ContentType) {
+            collectSubtree(s._content.type, inserts, deletes)
           }
         }
       })
@@ -2061,14 +2098,22 @@ export class DiffRenderer extends ObservableV2 {
           continue
         }
         const prevItem = this._prevDocStore.getRaw(client, s.clock)
-        if (!(prevItem instanceof Item) || prevItem.content instanceof ContentDeleted) {
+        if (!(prevItem instanceof Item)) {
+          continue
+        }
+        const pc = prevItem._content
+        if (typeof pc !== 'string' && pc instanceof ContentDeleted) {
           continue
         }
         const diffStart = s.clock - prevItem._clock
-        content = prevItem.length > 1 ? prevItem.content.copy() : prevItem.content
-        // trim itemContent to the correct size.
-        if (diffStart > 0) {
-          content = content.splice(diffStart)
+        if (typeof pc === 'string') {
+          content = new ContentString(diffStart > 0 ? splitStringRight(pc, diffStart) : pc)
+        } else {
+          content = prevItem.length > 1 ? pc.copy() : pc
+          // trim itemContent to the correct size.
+          if (diffStart > 0) {
+            content = content.splice(diffStart)
+          }
         }
       }
       const c = /** @type {AbstractContent} */ (content)
@@ -2094,15 +2139,24 @@ export class DiffRenderer extends ObservableV2 {
    * @return {number}
    */
   contentLength (item) {
+    const c = item._content
     if (!item.deleted) {
-      return item.content.isCountable() ? item.length : 0
+      return (typeof c === 'string' || c.isCountable()) ? item.length : 0
+    }
+    if (this.readContent === DiffRenderer.prototype.readContent) {
+      if (typeof c === 'string') {
+        return this.deletes.coveredLength(item._client, item._clock, item.length)
+      }
+      if (!(c instanceof ContentDeleted)) {
+        return c.isCountable() ? this.deletes.coveredLength(item._client, item._clock, item.length) : 0
+      }
     }
     /**
      * @type {Array<AttributedContent<any>>}
      */
     const cs = []
     this.readContent(cs, item._client, item._clock, true, item.content, 0)
-    return cs.reduce((cnt, c) => cnt + ((c.attrs != null && c.content.isCountable()) ? c.content.getLength() : 0), 0)
+    return cs.reduce((cnt, ac) => cnt + ((ac.attrs != null && ac.content.isCountable()) ? ac.content.getLength() : 0), 0)
   }
 }
 

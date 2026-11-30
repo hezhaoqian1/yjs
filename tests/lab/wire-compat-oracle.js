@@ -4888,6 +4888,114 @@ export const runUndoManagerZeroContentWrapperOracle = () => {
 }
 
 /**
+ * Suite 9r (`HEAP-15`): Verify `AttributionsRenderer` & `DiffRenderer` avoid `Item.prototype.content`
+ * getter materializations (`ContentString` wrappers) across `contentLength` (incl. GC'd
+ * `ContentDeleted` where `item.countable` stays `true`), `acceptChanges`, and `rejectChanges`
+ * (both `gc: false` and `gc: true`, including nested `YNode` subtrees and formatted text).
+ */
+export const runRendererZeroContentWrapperOracle = () => {
+  const desc = Object.getOwnPropertyDescriptor(Y.Item.prototype, 'content')
+  if (desc === undefined || typeof desc.get !== 'function') {
+    throw new InvariantError('9r: missing Item.prototype.content getter')
+  }
+  const origGet = desc.get
+  let stringGetterCalls = 0
+  Object.defineProperty(Y.Item.prototype, 'content', {
+    configurable: true,
+    enumerable: desc.enumerable,
+    get () {
+      if (typeof this._content === 'string') {
+        stringGetterCalls++
+      }
+      return origGet.call(this)
+    },
+    set: desc.set
+  })
+  try {
+    // 9r.1 AttributionsRenderer.contentLength on live text, deleted non-GC text, format, and GC'd ContentDeleted
+    for (const gc of [false, true]) {
+      const doc = new Y.Doc({ gc })
+      doc.clientID = 1
+      const t = doc.get('t')
+      t.insert(0, 'hello world')
+      t.format(0, 5, { bold: true })
+      t.delete(0, 5)
+      const insMap = Y.createIdMap()
+      const delMap = Y.createIdMap()
+      const attr = Y.createContentAttribute('author', 'alice')
+      insMap.add(1, 0, 11, [attr])
+      delMap.add(1, 0, 11, [attr])
+      const ar = Y.createAttributionsRenderer({ inserts: insMap, deletes: delMap })
+      stringGetterCalls = 0
+      let sum = 0
+      for (let it = t._start; it !== null; it = it.right) {
+        sum += ar.contentLength(it)
+      }
+      assertInvariant(
+        stringGetterCalls === 0,
+        `9r.1(gc=${gc}): AttributionsRenderer.contentLength triggered ${stringGetterCalls} ContentString wrappers`
+      )
+      // Under gc:true, deleted 'hello' became ContentDeleted (isCountable()===false -> length 0 even though BIT2 stays set!)
+      assertInvariant(
+        sum === (gc ? 6 : 11),
+        `9r.1(gc=${gc}): expected contentLength sum=${gc ? 6 : 11}, got ${sum}`
+      )
+      doc.destroy()
+    }
+
+    // 9r.2 DiffRenderer contentLength + acceptChanges + rejectChanges (gc:false & gc:true, formatted text + nested YNode)
+    for (const gc of [false, true]) {
+      const prev = new Y.Doc({ gc })
+      prev.clientID = 1
+      prev.get('t').insert(0, 'hello world')
+      prev.get('t').format(0, 5, { bold: true })
+      const pNode = new Y.Node('p')
+      pNode.insert(0, 'inside para')
+      prev.get('r').insert(0, [pNode])
+      const next = Y.cloneDoc(prev)
+      next.clientID = 2
+      const dr = new Y.DiffRenderer(prev, next)
+      try {
+        next.get('t').delete(0, 5)
+        next.get('t').insert(0, 'HEY')
+        next.get('t').format(4, 5, { italic: true })
+        next.get('r').delete(0, 1)
+        const p2 = new Y.Node('p')
+        p2.insert(0, 'draft para')
+        next.get('r').insert(0, [p2])
+
+        stringGetterCalls = 0
+        let tLen = 0
+        for (let it = next.get('t')._start; it !== null; it = it.right) {
+          tLen += dr.contentLength(it)
+        }
+        assertInvariant(tLen === 14, `9r.2(gc=${gc}): expected DiffRenderer contentLength=14 ('HEY' + 'hello' + ' world'), got ${tLen}`)
+        // Reject deleted 'hello' + reject deleted pNode (exercises getItemContent, rehydrateDeletedSlice, cloneTypeSubtree, collectSuggestedChanges)
+        dr.rejectChanges(Y.createID(1, 0))
+        dr.rejectChanges(/** @type {Y.Item} */ (pNode._item).id)
+        // Accept remaining draft changes
+        dr.acceptAllChanges()
+        assertInvariant(
+          stringGetterCalls === 0,
+          `9r.2(gc=${gc}): DiffRenderer triggered ${stringGetterCalls} ContentString wrappers (expected 0)`
+        )
+        assertInvariant(
+          prev.get('t').toString() === next.get('t').toString() &&
+          JSON.stringify(prev.toJSON()) === JSON.stringify(next.toJSON()),
+          `9r.2(gc=${gc}): prev/next diverged after reject+accept`
+        )
+      } finally {
+        dr.destroy()
+        prev.destroy()
+        next.destroy()
+      }
+    }
+  } finally {
+    Object.defineProperty(Y.Item.prototype, 'content', desc)
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -4943,7 +5051,8 @@ if (isMain) {
     { name: 'updateDecoderV2-rle-and-key-cache-invariants', fn: () => runUpdateDecoderV2RleAndKeyOracle() },
     { name: 'updateEncoder-fast-string-json-any-parity', fn: () => runUpdateEncoderFastParityOracle() },
     { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() },
-    { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() }
+    { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() },
+    { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
