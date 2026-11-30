@@ -176,12 +176,80 @@ let globalSearchMarkerTimestamp = 0
 const emptyFormats = Object.freeze({})
 
 /**
+ * Shared read-only empty `Map` for `ItemTextListPosition.currentFormats` on unformatted
+ * `YNode` operations (never mutated; `Item.integrate` sets `_hasFormatting = true` before
+ * any `ContentFormat` can exist on a node).
+ * @type {Map<string, any>}
+ */
+const EMPTY_FORMAT_MAP = new Map()
+
+/**
  * Allocation-free check for whether a format map is nullish or empty.
  *
  * @param {Object<string, any> | null | undefined} fmt
  * @return {boolean}
  */
 const isEmptyFormat = fmt => fmt == null || object.isEmpty(fmt)
+
+/**
+ * Normalize `format` argument for direct `YNode.prototype.insert` to match
+ * `delta.create().insert(content, format)` (`combineData(null, format, false)`):
+ * strips `null` and `undefined` entries; returns `emptyFormats` when empty.
+ *
+ * @param {Object<string, any> | null | undefined} format
+ * @return {Object<string, any>}
+ */
+const normalizeInsertFormats = format => {
+  if (format == null) return emptyFormats
+  let hasAny = false
+  let needsStrip = false
+  for (const k in format) {
+    if (format[k] == null) {
+      needsStrip = true
+    } else {
+      hasAny = true
+    }
+  }
+  if (!hasAny) return emptyFormats
+  if (!needsStrip) return format
+  /** @type {Object<string, any>} */
+  const out = {}
+  for (const k in format) {
+    const v = format[k]
+    if (v != null) out[k] = v
+  }
+  return out
+}
+
+/**
+ * Normalize `formats` argument for direct `YNode.prototype.format` to match
+ * `delta.create().retain(len, formats)` (`combineInstr(null, formats, false)`):
+ * preserves `null` removals, strips only `undefined` entries; returns `emptyFormats` when empty.
+ *
+ * @param {Object<string, any> | null | undefined} formats
+ * @return {Object<string, any>}
+ */
+const normalizeRetainFormats = formats => {
+  if (formats == null) return emptyFormats
+  let hasAny = false
+  let needsStrip = false
+  for (const k in formats) {
+    if (formats[k] === undefined) {
+      needsStrip = true
+    } else {
+      hasAny = true
+    }
+  }
+  if (!hasAny) return emptyFormats
+  if (!needsStrip) return formats
+  /** @type {Object<string, any>} */
+  const out = {}
+  for (const k in formats) {
+    const v = formats[k]
+    if (v !== undefined) out[k] = v
+  }
+  return out
+}
 
 export class ItemTextListPosition {
   /**
@@ -228,10 +296,58 @@ export class ItemTextListPosition {
    */
   formatText (transaction, parent, length, formats) {
     const hasFormatChanges = !isEmptyFormat(formats)
+    if (!hasFormatChanges) {
+      if (length === 0) {
+        minimizeFormatChanges(this, formats)
+        return
+      }
+      while (this.right !== null && length > 0) {
+        const rightContent = this.right._content
+        if (typeof rightContent === 'string' || rightContent.constructor !== ContentFormat) {
+          const item = this.right
+          const rightLen = rendererContentLength(this.renderer, item)
+          if (length < rightLen) {
+            if (this.renderer !== null && rendererMode(this.renderer, item) === 1) {
+              /**
+               * @type {Array<AttributedContent<any>>}
+               */
+              const contents = []
+              this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
+              let i = 0
+              for (; i < contents.length && length > 0; i++) {
+                const c = contents[i]
+                if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+                  length -= c.content.getLength()
+                }
+              }
+              if (length < 0 || (length === 0 && i !== contents.length)) {
+                const c = contents[--i]
+                getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
+              }
+            } else {
+              // plain content: split directly at the offset
+              getItemCleanStartRaw(transaction, item._client, item._clock + length)
+              length = 0
+            }
+          } else {
+            length -= rightLen
+          }
+        }
+        this.forward()
+      }
+      if (length > 0) {
+        throw new Error('Exceeded content range')
+      }
+      // Match `insertNegatedFormats` cursor positioning past immediately following deleted items
+      while (this.right !== null && this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) {
+        this.forward()
+      }
+      return
+    }
     const formatStartIndex = this.index
     const formatLength = length
     minimizeFormatChanges(this, formats)
-    const negatedFormats = insertFormats(transaction, parent, this, formats)
+    let negatedFormats = insertFormats(transaction, parent, this, formats)
     // iterate until first non-format or null is found
     // delete all formats with formats[format.key] != null
     // also check the formats after the first non-format as we do not want to insert redundant negated formats there
@@ -240,7 +356,7 @@ export class ItemTextListPosition {
       this.right !== null &&
       (length > 0 ||
         (
-          negatedFormats.size > 0 &&
+          negatedFormats !== null && negatedFormats.size > 0 &&
           ((this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) || (typeof this.right._content !== 'string' && this.right._content.constructor === ContentFormat))
         )
       )
@@ -252,13 +368,14 @@ export class ItemTextListPosition {
           const attr = formats[key]
           if (attr !== undefined) {
             if (equalFormats(attr, value)) {
-              negatedFormats.delete(key)
+              if (negatedFormats !== null) negatedFormats.delete(key)
             } else {
               if (length === 0) {
                 // no need to further extend negatedFormats
                 // eslint-disable-next-line no-labels
                 break iterationLoop
               }
+              if (negatedFormats === null) negatedFormats = new Map()
               negatedFormats.set(key, value)
             }
             this.right.delete(transaction)
@@ -302,7 +419,7 @@ export class ItemTextListPosition {
       throw new Error('Exceeded content range')
     }
     insertNegatedFormats(transaction, parent, this, negatedFormats)
-    if (hasFormatChanges && this.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+    if (this.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
       evictMarkersInRange(parent._searchMarker, formatStartIndex, formatStartIndex + formatLength)
     }
   }
@@ -314,12 +431,18 @@ export class ItemTextListPosition {
  * @param {Transaction} transaction
  * @param {YNode} parent
  * @param {ItemTextListPosition} currPos
- * @param {Map<string,any>} negatedFormats
+ * @param {Map<string,any> | null} negatedFormats
  *
  * @private
  * @function
  */
 const insertNegatedFormats = (transaction, parent, currPos, negatedFormats) => {
+  if (negatedFormats === null || negatedFormats.size === 0) {
+    while (currPos.right !== null && currPos.right.deleted && rendererContentLength(currPos.renderer, currPos.right) === 0) {
+      currPos.forward()
+    }
+    return
+  }
   // check if we really need to remove formats
   while (
     currPos.right !== null && (
@@ -393,24 +516,29 @@ const minimizeFormatChanges = (currPos, formats) => {
  * @param {YNode} parent
  * @param {ItemTextListPosition} currPos
  * @param {Object<string,any>} formats
- * @return {Map<string,any>}
+ * @return {Map<string,any> | null}
  *
  * @private
  * @function
  **/
 const insertFormats = (transaction, parent, currPos, formats) => {
-  const doc = transaction.doc
-  const ownClientId = doc.clientID
   if (transaction._hasFormatChange) {
     transaction._hasMultiFormatOps = true
   }
-  const negatedFormats = new Map()
+  if (formats === emptyFormats) {
+    return null
+  }
+  const doc = transaction.doc
+  const ownClientId = doc.clientID
+  /** @type {Map<string, any> | null} */
+  let negatedFormats = null
   // insert format-start items
   for (const key in formats) {
     const val = formats[key]
     const currentVal = currPos.currentFormats.get(key) ?? null
     if (!equalFormats(currentVal, val)) {
       // save negated format (set null if currentVal undefined)
+      if (negatedFormats === null) negatedFormats = new Map()
       negatedFormats.set(key, currentVal)
       const { left, right } = currPos
       currPos.right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, createContentFormat(key, val))
@@ -468,27 +596,57 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
  * @param {Object<string,any>} formats
  */
 export const insertContentHelper = (transaction, parent, currPos, insert, formats) => {
-  if (s.$string.check(insert)) {
+  if (typeof insert === 'string') {
     insertContent(transaction, parent, currPos, insert, formats)
-  } else {
-    insert = insert.map(ins => delta.$deltaAny.check(ins) ? YNode.from(ins) : ins)
-    for (let i = 0; i < insert.length;) {
-      const first = insert[i]
+    return
+  }
+  const len = insert.length
+  if (len === 1) {
+    const first = insert[0]
+    if (first !== null && typeof first === 'object') {
+      if (delta.$deltaAny.check(first)) {
+        insertContent(transaction, parent, currPos, new ContentType(YNode.from(first)), formats)
+        return
+      }
       if (first instanceof YNode) {
         insertContent(transaction, parent, currPos, new ContentType(first), formats)
-        i++
-      } else if ($doc.check(first)) {
+        return
+      }
+      if ($doc.check(first)) {
         insertContent(transaction, parent, currPos, createContentDocFromDoc(first), formats)
-        i++
-      } else {
-        // insert "any" content
-        // compute slice len
-        let j = i + 1
-        for (; j < insert.length && !(insert[j] instanceof YNode || $doc.check(insert[j])); j++) { /* nop */ }
-        insertContent(transaction, parent, currPos, new ContentAny((i === 0 && j === insert.length) ? insert : insert.slice(i, j)), formats)
-        i = j
+        return
       }
     }
+    insertContent(transaction, parent, currPos, new ContentAny([first]), formats)
+    return
+  }
+  for (let i = 0; i < len;) {
+    let elem = insert[i]
+    if (elem !== null && typeof elem === 'object') {
+      if (delta.$deltaAny.check(elem)) {
+        elem = YNode.from(elem)
+      }
+      if (elem instanceof YNode) {
+        insertContent(transaction, parent, currPos, new ContentType(elem), formats)
+        i++
+        continue
+      }
+      if ($doc.check(elem)) {
+        insertContent(transaction, parent, currPos, createContentDocFromDoc(elem), formats)
+        i++
+        continue
+      }
+    }
+    // Contiguous plain "any" content slice (fresh array copy so ContentAny never aliases caller's array)
+    let j = i + 1
+    for (; j < len; j++) {
+      const next = insert[j]
+      if (next !== null && typeof next === 'object' && (next instanceof YNode || $doc.check(next) || delta.$deltaAny.check(next))) {
+        break
+      }
+    }
+    insertContent(transaction, parent, currPos, new ContentAny(insert.slice(i, j)), formats)
+    i = j
   }
 }
 
@@ -499,6 +657,36 @@ export const insertContentHelper = (transaction, parent, currPos, insert, format
  * @param {AttributedContent<any>} c
  */
 const isRenderedCountable = c => c.content.isCountable() && (!c.deleted || c.attrs != null)
+
+/**
+ * Position an `ItemTextListPosition` at `index` on a live, renderer-free `YNode` using
+ * `ArraySearchMarker`s when available. Throws `'Exceeded content range'` if `index > node._length`.
+ *
+ * @param {Transaction} transaction
+ * @param {YNode<any>} node
+ * @param {number} index
+ * @param {boolean} needMutableFormats
+ * @return {ItemTextListPosition}
+ */
+const seekPosition = (transaction, node, index, needMutableFormats) => {
+  if (index > 0) {
+    if (node._searchMarker !== null && index <= node._length) {
+      const marker = findMarker(node, index - 1)
+      if (marker !== null && marker.index < index) {
+        const initFormats = marker.formats !== null
+          ? map.copy(marker.formats)
+          : (needMutableFormats ? new Map() : EMPTY_FORMAT_MAP)
+        const pos = new ItemTextListPosition(marker.p.left, marker.p, marker.index, initFormats, null)
+        pos.formatText(transaction, node, index - marker.index, emptyFormats)
+        return pos
+      }
+    }
+    const pos = new ItemTextListPosition(null, node._start, 0, needMutableFormats ? new Map() : EMPTY_FORMAT_MAP, null)
+    pos.formatText(transaction, node, index, emptyFormats)
+    return pos
+  }
+  return new ItemTextListPosition(null, node._start, 0, needMutableFormats ? new Map() : EMPTY_FORMAT_MAP, null)
+}
 
 /**
  * Deletes `length` positions of the rendered state (as `currPos.renderer` renders it) after
@@ -516,8 +704,10 @@ const isRenderedCountable = c => c.content.isCountable() && (!c.deleted || c.att
 export const deleteText = (transaction, currPos, length) => {
   const startLength = length
   const delStart = currPos.index
-  const startFormats = map.copy(currPos.currentFormats)
   const start = currPos.right
+  const startFormats = (start !== null && /** @type {YNode<any>} */ (start.parent)._hasFormatting)
+    ? map.copy(currPos.currentFormats)
+    : null
   const renderer = currPos.renderer
   while (length > 0 && currPos.right !== null) {
     const item = currPos.right
@@ -605,7 +795,7 @@ export const deleteText = (transaction, currPos, length) => {
     }
     currPos.forward()
   }
-  if (start) {
+  if (start && startFormats !== null) {
     cleanupFormattingGap(transaction, start, currPos.right, startFormats, currPos.currentFormats)
   }
   if (renderer === null && startLength > length) {
@@ -2610,6 +2800,41 @@ export class YNode extends ObservableV2 {
    * @param {delta.Formats} [format]
    */
   insert (index, content, format) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+      const isStr = typeof content === 'string'
+      if (isStr) {
+        if (content.length === 0) return
+      } else if (Array.isArray(content)) {
+        if (content.length === 0) return
+      } else {
+        return
+      }
+      const fmt = format == null ? emptyFormats : normalizeInsertFormats(format)
+      transact(this.doc, transaction => {
+        const manageMarkers = this._searchMarker !== null
+        if (manageMarkers) {
+          this._updatingMarkers = true
+        }
+        try {
+          const pos = seekPosition(transaction, this, index, this._hasFormatting || fmt !== emptyFormats)
+          if (isStr) {
+            insertContent(transaction, /** @type {any} */ (this), pos, content, fmt)
+          } else {
+            insertContentHelper(transaction, this, pos, content, fmt)
+          }
+        } catch (err) {
+          if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+            clearSearchMarkers(this._searchMarker)
+          }
+          throw err
+        } finally {
+          if (manageMarkers) {
+            this._updatingMarkers = false
+          }
+        }
+      })
+      return
+    }
     this.applyDelta(delta.create().retain(index).insert(/** @type {any} */ (content), format).done())
   }
 
@@ -2632,6 +2857,33 @@ export class YNode extends ObservableV2 {
    *
    */
   format (index, length, formats) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+      if (!(length > 0)) return
+      if (formats !== null) {
+        const fmt = normalizeRetainFormats(formats)
+        if (fmt === emptyFormats) return
+        transact(this.doc, transaction => {
+          const manageMarkers = this._searchMarker !== null
+          if (manageMarkers) {
+            this._updatingMarkers = true
+          }
+          try {
+            const pos = seekPosition(transaction, this, index, true)
+            pos.formatText(transaction, /** @type {any} */ (this), length, fmt)
+          } catch (err) {
+            if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
+            throw err
+          } finally {
+            if (manageMarkers) {
+              this._updatingMarkers = false
+            }
+          }
+        })
+        return
+      }
+    }
     this.applyDelta(delta.create().retain(index).retain(length, formats))
   }
 
@@ -2662,6 +2914,29 @@ export class YNode extends ObservableV2 {
    * @param {number} length The number of elements to remove. Defaults to 1.
    */
   delete (index, length = 1) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+      if (!(length > 0)) return
+      transact(this.doc, transaction => {
+        const manageMarkers = this._searchMarker !== null
+        if (manageMarkers) {
+          this._updatingMarkers = true
+        }
+        try {
+          const pos = seekPosition(transaction, this, index, this._hasFormatting)
+          deleteText(transaction, pos, length)
+        } catch (err) {
+          if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+            clearSearchMarkers(this._searchMarker)
+          }
+          throw err
+        } finally {
+          if (manageMarkers) {
+            this._updatingMarkers = false
+          }
+        }
+      })
+      return
+    }
     this.applyDelta(delta.create().retain(index).delete(length))
   }
 

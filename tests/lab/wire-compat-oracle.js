@@ -7130,6 +7130,195 @@ const runRelativePositionSearchMarkerOracle = () => {
 }
 
 /**
+ * Suite 9af (FAST-EDIT-1): Verify direct zero-Delta fast paths in `YNode.insert`, `YNode.format`,
+ * and `YNode.delete`, lazy `negatedFormats` in `insertFormats`/`formatText`, single-pass
+ * `insertContentHelper`, and `deleteText` unformatted fast path against canonical `applyDelta`.
+ */
+const runFastEditDirectApiOracle = () => {
+  // 9af.1 Format normalization (`null` vs `undefined` keys), negative/NaN index, empty content
+  // at out-of-bounds index, non-empty out-of-bounds throw + `_updatingMarkers` reset, and
+  // extending an already-active format across an existing closing marker (lazy `negatedFormats`!)
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 501
+    dRef.clientID = 501
+    try {
+      const tFast = dFast.get('t')
+      const tRef = dRef.get('t')
+
+      // Empty / zero-length / plain-retain ops at out-of-bounds index -> no-op (matches Delta.isEmpty())
+      tFast.insert(999, '')
+      tRef.applyDelta(delta.create().retain(999).insert('').done())
+      tFast.insert(999, [])
+      tRef.applyDelta(delta.create(delta.$deltaAny).retain(999).insert([]).done())
+      tFast.delete(0, 0)
+      tRef.applyDelta(delta.create().retain(0).delete(0))
+      tFast.delete(999, 0)
+      tRef.applyDelta(delta.create().retain(999).delete(0))
+      tFast.format(999, 5, {})
+      tRef.applyDelta(delta.create().retain(999).retain(5, {}))
+      tFast.format(999, 0, { bold: true })
+      tRef.applyDelta(delta.create().retain(999).retain(0, { bold: true }))
+      tFast.format(999, 5, /** @type {any} */ ({ nope: undefined }))
+      tRef.applyDelta(delta.create().retain(999).retain(5, /** @type {any} */ ({ nope: undefined })))
+
+      // Format normalization on insert: null & undefined stripped identically to combineData
+      const insFmt1 = /** @type {any} */ ({ bold: null, italic: undefined })
+      const insFmt2 = /** @type {any} */ ({ bold: true, italic: null, strike: undefined })
+      tFast.insert(0, 'hello ', insFmt1)
+      tRef.applyDelta(delta.create().retain(0).insert('hello ', insFmt1).done())
+      tFast.insert(6, 'bold', insFmt2)
+      tRef.applyDelta(delta.create().retain(6).insert('bold', insFmt2).done())
+      tFast.insert(10, ' tail')
+      tRef.applyDelta(delta.create().retain(10).insert(' tail').done())
+
+      // Negative & NaN index -> clamped to 0 identically to delta.retain
+      tFast.insert(-5, 'PRE:')
+      tRef.applyDelta(delta.create().retain(-5).insert('PRE:').done())
+      tFast.insert(Number.NaN, 'NAN:')
+      tRef.applyDelta(delta.create().retain(Number.NaN).insert('NAN:').done())
+
+      // CRITICAL: Extend already-active `{ bold: true }` across existing `bold: null` closer!
+      // At index 15 (inside 'bold'), `insertFormats` sees bold===true (returns null negatedFormats),
+      // then hits `bold: null` at index 18 and MUST lazily allocate `negatedFormats` to emit a new
+      // closing `bold: null` at index 20 so 'il' stays unbolded!
+      const extFmt = /** @type {any} */ ({ bold: true, ignored: undefined })
+      tFast.format(15, 5, extFmt)
+      tRef.applyDelta(delta.create().retain(15).retain(5, extFmt))
+      assertInvariant(tFast.toDelta().equals(tRef.toDelta()), '9af.1: extending active format across closer diverged!')
+
+      // Unformat with `{ bold: null, nope: undefined }` (null MUST be preserved, undefined stripped)
+      const unFmt = /** @type {any} */ ({ bold: null, nope: undefined })
+      tFast.format(14, 4, unFmt)
+      tRef.applyDelta(delta.create().retain(14).retain(4, unFmt))
+
+      // Delete across deleted tombstones & formatted boundaries
+      tFast.delete(5, 2)
+      tRef.applyDelta(delta.create().retain(5).delete(2))
+      tFast.delete(5, 3)
+      tRef.applyDelta(delta.create().retain(5).delete(3))
+
+      assertInvariant(tFast.toDelta().equals(tRef.toDelta()), '9af.1: final delta diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFast), Y.encodeStateAsUpdate(dRef)), '9af.1: V1 bytes diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dFast), Y.encodeStateAsUpdateV2(dRef)), '9af.1: V2 bytes diverged')
+
+      // Out-of-bounds non-empty insert / delete / format MUST throw and reset `_updatingMarkers`
+      for (const op of [
+        () => tFast.insert(999, 'x'),
+        () => tFast.delete(999, 1),
+        () => tFast.format(999, 1, { bold: true }),
+        () => tFast.format(0, 999, { bold: true })
+      ]) {
+        let threw = false
+        try {
+          op()
+        } catch (err) {
+          threw = err instanceof Error && err.message === 'Exceeded content range'
+        }
+        assertInvariant(threw, '9af.1: expected Exceeded content range throw')
+        assertInvariant(tFast._updatingMarkers === false, '9af.1: _updatingMarkers leaked true after throw')
+      }
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9af.1:dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9af.2 Array single-pass insertContentHelper: no caller array aliasing (len=1 and len>1),
+  // mixed [primitive, delta, Y.Node, Y.Doc, object] parity with applyDelta
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 502
+    dRef.clientID = 502
+    try {
+      const aFast = dFast.get('arr')
+      const aRef = dRef.get('arr')
+
+      const single = [42]
+      aFast.push(single)
+      aRef.applyDelta(delta.create(delta.$deltaAny).insert([42]).done())
+      single[0] = 999 // must NOT alias into ContentAny!
+
+      const multi = [1, 2, 3]
+      aFast.insert(1, multi)
+      aRef.applyDelta(delta.create(delta.$deltaAny).retain(1).insert([1, 2, 3]).done())
+      multi[1] = 888 // must NOT alias into ContentAny!
+
+      // Mixed array: primitive, Delta -> YNode, YNode, object
+      const dChildFast = delta.create('p').insert('fromDelta')
+      const dChildRef = delta.create('p').insert('fromDelta')
+      const nChildFast = new Y.Node('span')
+      const nChildRef = new Y.Node('span')
+      aFast.insert(2, ['pre', dChildFast, nChildFast, { k: 1 }, 'post'])
+      aRef.applyDelta(delta.create(delta.$deltaAny).retain(2).insert(['pre', dChildRef, nChildRef, { k: 1 }, 'post']).done())
+
+      assertInvariant(aFast.get(0) === 42 && aFast.get(1) === 1 && aFast.get(7) === 2, '9af.2: caller array mutation aliased into ContentAny!')
+      assertInvariant(aFast.toDeltaDeep().equals(aRef.toDeltaDeep()), '9af.2: mixed array toDeltaDeep mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFast), Y.encodeStateAsUpdate(dRef)), '9af.2: mixed array V1 bytes diverged')
+
+      // Subdoc insertion parity
+      const sub1 = new Y.Doc({ guid: 'sub-9af' })
+      const sub2 = new Y.Doc({ guid: 'sub-9af' })
+      aFast.push([sub1])
+      aRef.applyDelta(delta.create(delta.$deltaAny).retain(aRef.length).insert([sub2]).done())
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFast), Y.encodeStateAsUpdate(dRef)), '9af.2: subdoc V1 bytes diverged')
+      sub1.destroy()
+      sub2.destroy()
+
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9af.2:dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9af.3 Detached (preliminary), deleted, and active-renderer nodes fall back cleanly
+  {
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 503
+    work.clientID = 504
+    try {
+      // Preliminary node edits before integration
+      const prelim = new Y.Node('p')
+      prelim.insert(0, 'abc')
+      prelim.format(0, 2, { bold: true })
+      prelim.delete(1, 1)
+      base.get('root').push([prelim])
+      assertInvariant(prelim.toString() === '<p>ac</p>', `9af.3: preliminary edits failed: ${prelim.toString()}`)
+
+      // Active DiffRenderer on work doc
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+      const wp = /** @type {Y.Node<any>} */ (work.get('root').get(0))
+      const dr = Y.createDiffRenderer(base, work)
+      wp.useRenderer(dr)
+      wp.delete(0, 1) // deleted under DiffRenderer -> still rendered at index 0
+      wp.insert(1, 'X') // index 1 in rendered space (after deleted 'a')
+      wp.format(0, 2, { italic: true })
+      assertInvariant(wp.toString() === '<p>aXc</p>', `9af.3: DiffRenderer rendered toString mismatch: ${wp.toString()}`)
+
+      // Detach renderer -> plain state omits deleted 'a' -> '<p>Xc</p>'
+      wp.useRenderer(null)
+      assertInvariant(wp.toString() === '<p>Xc</p>', `9af.3: plain toString after detach mismatch: ${wp.toString()}`)
+
+      // Deleted unrendered node silently drops further direct edits (stays '<p />')
+      work.get('root').delete(0, 1)
+      assertInvariant(wp.toString() === '<p />', `9af.3: deleted node toString mismatch: ${wp.toString()}`)
+      wp.insert(0, 'IGNORED')
+      wp.delete(0, 1)
+      wp.format(0, 1, { bold: true })
+      assertInvariant(wp.toString() === '<p />', '9af.3: unrendered deleted node should ignore direct edits')
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -7199,7 +7388,8 @@ if (isMain) {
     { name: 'blockSet-presized-decode-and-concat-oracle', fn: () => runBlockSetPresizedDecodeAndConcatOracle() },
     { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() },
     { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() },
-    { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() }
+    { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() },
+    { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
