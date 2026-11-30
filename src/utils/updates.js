@@ -142,7 +142,7 @@ export class LazyStructReader {
    */
   constructor (decoder, filterSkips) {
     const restDecoder = decoder.restDecoder
-    const numOfStateUpdates = decoding.readVarUint(restDecoder)
+    const numOfStateUpdates = readSafeVarUint(restDecoder)
     if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
       throw error.create('Unexpected end of array')
     }
@@ -218,10 +218,10 @@ export class LazyStructReader {
             return null
           }
           this._clientIdx++
-          const numberOfStructs = decoding.readVarUint(restDecoder)
+          const numberOfStructs = readSafeVarUint(restDecoder)
           const rawClient = decoder.readClient()
           const client = rawClient <= 0x3fffffff ? rawClient : this._canonClientSlow(rawClient)
-          const clock = decoding.readVarUint(restDecoder)
+          const clock = readSafeVarUint(restDecoder)
           if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (this._seenClients !== null && this._seenClients.has(client))) {
             throw error.unexpectedCase()
           }
@@ -276,7 +276,7 @@ export class LazyStructReader {
           this.curr = struct
           return struct
         } else if (ref === 10) { // Skip
-          const len = decoding.readVarUint(restDecoder)
+          const len = readSafeVarUint(restDecoder)
           if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
           }
@@ -481,7 +481,7 @@ const scanUpdateMetadataV1 = (decoder, outSvEncoder, outInserts) => {
   const restDecoder = decoder.restDecoder
   const arr = restDecoder.arr
   const arrLen = arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -489,9 +489,9 @@ const scanUpdateMetadataV1 = (decoder, outSvEncoder, outInserts) => {
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   let svSize = 0
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readSafeVarUint(restDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -523,7 +523,7 @@ const scanUpdateMetadataV1 = (decoder, outSvEncoder, outInserts) => {
         if (!stopCounting) svClock = clock
         runLen += len
       } else if (ref === 10) { // Skip
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -545,7 +545,7 @@ const scanUpdateMetadataV1 = (decoder, outSvEncoder, outInserts) => {
           readSafeVarUint(restDecoder)
         }
         if (cantCopyParentInfo) {
-          const pi = decoding.readVarUint(restDecoder)
+          const pi = readSafeVarUint(restDecoder)
           if (pi !== 0 && pi !== 1) {
             throw error.unexpectedCase()
           }
@@ -676,7 +676,7 @@ const scanUpdateMetadataV1 = (decoder, outSvEncoder, outInserts) => {
 const scanUpdateMetadataV2 = (decoder, outSvEncoder, outInserts) => {
   const restDecoder = decoder.restDecoder
   const arrLen = restDecoder.arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -704,9 +704,9 @@ const scanUpdateMetadataV2 = (decoder, outSvEncoder, outInserts) => {
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   let svSize = 0
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readUintOptRle(clientDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -754,7 +754,7 @@ const scanUpdateMetadataV2 = (decoder, outSvEncoder, outInserts) => {
         if (!stopCounting) svClock = clock
         runLen += len
       } else if (ref === 10) { // Skip
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -933,7 +933,7 @@ const decodeStructV1 = (decoder, restDecoder, info, ref, client, clock) => {
     return createGCRaw(client, clock, len)
   }
   if (ref === 10) {
-    const len = decoding.readVarUint(restDecoder)
+    const len = readSafeVarUint(restDecoder)
     if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
       throw error.unexpectedCase()
     }
@@ -995,7 +995,7 @@ const decodeStructV2 = (decoder, restDecoder, info, ref, client, clock) => {
     return createGCRaw(client, clock, len)
   }
   if (ref === 10) {
-    const len = decoding.readVarUint(restDecoder)
+    const len = readSafeVarUint(restDecoder)
     if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
       throw error.unexpectedCase()
     }
@@ -1051,16 +1051,16 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
   const restDecoder = decoder.restDecoder
   const arr = restDecoder.arr
   const arrLen = arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
   /** @type {Set<number> | null} */
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readSafeVarUint(restDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -1084,7 +1084,7 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
       const info = arr[restDecoder.pos++]
       const ref = binary.BITS5 & info
       if (ref === 10) { // Leading Skip before first emitted struct is never written
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -1135,7 +1135,7 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
       let hasParentSub = false
       let parentSubPos = 0
       if (cantCopyParentInfo) {
-        parentInfo = decoding.readVarUint(restDecoder)
+        parentInfo = readSafeVarUint(restDecoder)
         if (parentInfo !== 0 && parentInfo !== 1) {
           throw error.unexpectedCase()
         }
@@ -1351,7 +1351,7 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
 const diffStructsToWriterV2 = (decoder, state, lazyStructWriter) => {
   const restDecoder = decoder.restDecoder
   const arrLen = restDecoder.arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -1376,9 +1376,9 @@ const diffStructsToWriterV2 = (decoder, state, lazyStructWriter) => {
   /** @type {Set<number> | null} */
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readUintOptRle(clientDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -1418,7 +1418,7 @@ const diffStructsToWriterV2 = (decoder, state, lazyStructWriter) => {
         }
       }
       if (ref === 10) { // Leading Skip before first emitted struct is never written
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -2080,7 +2080,7 @@ const transcodeV1ToV2 = (decoder, encoder) => {
   const restDecoder = decoder.restDecoder
   const arr = restDecoder.arr
   const arrLen = arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -2099,9 +2099,9 @@ const transcodeV1ToV2 = (decoder, encoder) => {
   /** @type {Set<number> | null} */
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readSafeVarUint(restDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -2133,7 +2133,7 @@ const transcodeV1ToV2 = (decoder, encoder) => {
         lenEncoder.write(len)
         clock += len
       } else if (ref === 10) { // Skip
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -2152,7 +2152,7 @@ const transcodeV1ToV2 = (decoder, encoder) => {
           rightClockEncoder.write(readSafeVarUint(restDecoder))
         }
         if (cantCopyParentInfo) {
-          const pi = decoding.readVarUint(restDecoder)
+          const pi = readSafeVarUint(restDecoder)
           if (pi !== 0 && pi !== 1) {
             throw error.unexpectedCase()
           }
@@ -2219,7 +2219,12 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             break
           }
           case 3: { // ContentBinary (zero-copy subarray -> output)
-            encoding.writeVarUint8Array(outRest, decoding.readVarUint8Array(restDecoder))
+            const binLen = readSafeVarUint(restDecoder)
+            if (binLen > arrLen - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+            encoding.writeVarUint8Array(outRest, restDecoder.arr.subarray(restDecoder.pos, restDecoder.pos + binLen))
+            restDecoder.pos += binLen
             len = 1
             break
           }
@@ -2282,7 +2287,7 @@ const transcodeV1ToV2 = (decoder, encoder) => {
 const transcodeV2ToV1 = (decoder, encoder) => {
   const restDecoder = decoder.restDecoder
   const arrLen = restDecoder.arr.length
-  const numOfStateUpdates = decoding.readVarUint(restDecoder)
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
   if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
@@ -2314,9 +2319,9 @@ const transcodeV2ToV1 = (decoder, encoder) => {
   /** @type {Set<number> | null} */
   const seenClients = numOfStateUpdates > 1 ? new Set() : null
   for (let i = 0; i < numOfStateUpdates; i++) {
-    const numberOfStructs = decoding.readVarUint(restDecoder)
+    const numberOfStructs = readSafeVarUint(restDecoder)
     const client = readUintOptRle(clientDecoder)
-    let clock = decoding.readVarUint(restDecoder)
+    let clock = readSafeVarUint(restDecoder)
     if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
       throw error.unexpectedCase()
     }
@@ -2364,7 +2369,7 @@ const transcodeV2ToV1 = (decoder, encoder) => {
         encoding.writeVarUint(outRest, len)
         clock += len
       } else if (ref === 10) { // Skip
-        const len = decoding.readVarUint(restDecoder)
+        const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
@@ -2469,7 +2474,12 @@ const transcodeV2ToV1 = (decoder, encoder) => {
             break
           }
           case 3: { // ContentBinary (zero-copy subarray -> output)
-            encoding.writeVarUint8Array(outRest, decoding.readVarUint8Array(restDecoder))
+            const binLen = readSafeVarUint(restDecoder)
+            if (binLen > arrLen - restDecoder.pos) {
+              throw error.create('Unexpected end of array')
+            }
+            encoding.writeVarUint8Array(outRest, restDecoder.arr.subarray(restDecoder.pos, restDecoder.pos + binLen))
+            restDecoder.pos += binLen
             len = 1
             break
           }

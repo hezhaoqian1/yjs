@@ -16011,6 +16011,144 @@ export const REPRODUCERS = [
         )
       }
     }
+  },
+  {
+    id: 'BUG-AUDIT-R10-OVERLONG-VARUINT-UPDATES',
+    targetPr: 'Audit R10 Findings 1-2 P1',
+    title: 'Overlong 148B zero varUint returns NaN from lib0 readVarUint, causing wire corruption in transcode/diffUpdate and infinite-loop DoS in diffUpdate fallback',
+    run: () => {
+      // 148-byte overlong zero varUint: mult overflows binary64 to Infinity, 0 * Infinity === NaN
+      const overlongNaN = new Uint8Array(148).fill(0x80)
+      overlongNaN[147] = 0x00
+      const emptySV = new Uint8Array([0])
+      /**
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        let threw = false
+        try {
+          fn()
+        } catch {
+          threw = true
+        }
+        assertInvariant(threw, `${label}: expected throw on overlong NaN varUint, but succeeded silently`)
+      }
+      /**
+       * Build a V2 update with empty sub-streams (clientEncoder pre-seeded with `clients`,
+       * infoEncoder with `infos`, lenEncoder with `lens`) and explicit raw `restBytes`.
+       *
+       * @param {Array<number>} clients
+       * @param {Array<number>} infos
+       * @param {Array<number>} lens
+       * @param {Array<number>} restBytes
+       * @return {Uint8Array<ArrayBuffer>}
+       */
+      const buildRawV2 = (clients, infos, lens, restBytes) => {
+        const enc = new Y.UpdateEncoderV2()
+        for (let i = 0; i < clients.length; i++) enc.writeClient(clients[i])
+        for (let i = 0; i < infos.length; i++) enc.writeInfo(infos[i])
+        for (let i = 0; i < lens.length; i++) enc.writeLen(lens[i])
+        encoding.writeUint8Array(enc.restEncoder, new Uint8Array(restBytes))
+        return enc.toUint8Array()
+      }
+
+      // Part A: numOfStateUpdates = NaN (V1 & V2)
+      {
+        const u1 = new Uint8Array([...overlongNaN, 0x00])
+        assertThrows('BUG-R10(A:V1:transcode)', () => Y.convertUpdateFormatV1ToV2(u1))
+        assertThrows('BUG-R10(A:V1:diff)', () => Y.diffUpdate(u1, emptySV))
+        assertThrows('BUG-R10(A:V1:sv)', () => Y.encodeStateVectorFromUpdate(u1))
+        assertThrows('BUG-R10(A:V1:cids)', () => Y.createContentIdsFromUpdate(u1))
+        assertThrows('BUG-R10(A:V1:decode)', () => Y.decodeUpdate(u1))
+
+        const u2 = buildRawV2([], [], [], [...overlongNaN, 0x00])
+        assertThrows('BUG-R10(A:V2:transcode)', () => Y.convertUpdateFormatV2ToV1(u2))
+        assertThrows('BUG-R10(A:V2:diff)', () => Y.diffUpdateV2(u2, emptySV))
+        assertThrows('BUG-R10(A:V2:sv)', () => Y.encodeStateVectorFromUpdateV2(u2))
+        assertThrows('BUG-R10(A:V2:cids)', () => Y.createContentIdsFromUpdateV2(u2))
+        assertThrows('BUG-R10(A:V2:decode)', () => Y.decodeUpdateV2(u2))
+      }
+
+      // Part B: numberOfStructs = NaN (V1 & V2)
+      {
+        const u1 = new Uint8Array([0x01, ...overlongNaN, 0x01, 0x00, 0x00])
+        assertThrows('BUG-R10(B:V1:transcode)', () => Y.convertUpdateFormatV1ToV2(u1))
+        assertThrows('BUG-R10(B:V1:diff)', () => Y.diffUpdate(u1, emptySV))
+        assertThrows('BUG-R10(B:V1:sv)', () => Y.encodeStateVectorFromUpdate(u1))
+        assertThrows('BUG-R10(B:V1:cids)', () => Y.createContentIdsFromUpdate(u1))
+        assertThrows('BUG-R10(B:V1:decode)', () => Y.decodeUpdate(u1))
+
+        const u2 = buildRawV2([1], [], [], [0x01, ...overlongNaN, 0x00, 0x00])
+        assertThrows('BUG-R10(B:V2:transcode)', () => Y.convertUpdateFormatV2ToV1(u2))
+        assertThrows('BUG-R10(B:V2:diff)', () => Y.diffUpdateV2(u2, emptySV))
+        assertThrows('BUG-R10(B:V2:sv)', () => Y.encodeStateVectorFromUpdateV2(u2))
+        assertThrows('BUG-R10(B:V2:cids)', () => Y.createContentIdsFromUpdateV2(u2))
+        assertThrows('BUG-R10(B:V2:decode)', () => Y.decodeUpdateV2(u2))
+      }
+
+      // Part C: clock = NaN -> previously emitted corrupt GC(0) in diffUpdate(V2) & hung forever in fallback!
+      {
+        const u1 = new Uint8Array([0x01, 0x01, 0x01, ...overlongNaN, 0x00, 0x01, 0x00])
+        assertThrows('BUG-R10(C:V1:diff)', () => Y.diffUpdate(u1, emptySV))
+        assertThrows('BUG-R10(C:V1:transcode)', () => Y.convertUpdateFormatV1ToV2(u1))
+        assertThrows('BUG-R10(C:V1:sv)', () => Y.encodeStateVectorFromUpdate(u1))
+        assertThrows('BUG-R10(C:V1:cids)', () => Y.createContentIdsFromUpdate(u1))
+        // Must reject inside LazyStructReader BEFORE entering diffUpdateV2's fallback loop (prevents infinite-loop DoS)
+        assertThrows('BUG-R10(C:V1:decode)', () => Y.decodeUpdate(u1))
+        class FallbackV1 extends Y.UpdateDecoderV1 {
+          readInfo () { return super.readInfo() }
+        }
+        assertThrows('BUG-R10(C:V1:diffFallback)', () => Y.diffUpdateV2(u1, emptySV, FallbackV1, Y.UpdateEncoderV1))
+
+        const u2 = buildRawV2([1], [0], [1], [0x01, 0x01, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10(C:V2:diff)', () => Y.diffUpdateV2(u2, emptySV))
+        assertThrows('BUG-R10(C:V2:transcode)', () => Y.convertUpdateFormatV2ToV1(u2))
+        assertThrows('BUG-R10(C:V2:sv)', () => Y.encodeStateVectorFromUpdateV2(u2))
+        assertThrows('BUG-R10(C:V2:cids)', () => Y.createContentIdsFromUpdateV2(u2))
+        assertThrows('BUG-R10(C:V2:decode)', () => Y.decodeUpdateV2(u2))
+        class FallbackV2 extends Y.UpdateDecoderV2 {
+          readInfo () { return super.readInfo() }
+        }
+        assertThrows('BUG-R10(C:V2:diffFallback)', () => Y.diffUpdateV2(u2, emptySV, FallbackV2, Y.UpdateEncoderV2))
+      }
+
+      // Part D: Skip.len = NaN (solo and followed by valid GC(1)) -> previously emitted corrupt Skip(0) / poisoned clock
+      {
+        const u1Solo = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x0a, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10(D:V1:transcode-solo)', () => Y.convertUpdateFormatV1ToV2(u1Solo))
+        assertThrows('BUG-R10(D:V1:diff-solo)', () => Y.diffUpdate(u1Solo, emptySV))
+        assertThrows('BUG-R10(D:V1:decode-solo)', () => Y.decodeUpdate(u1Solo))
+
+        const u1Follow = new Uint8Array([0x01, 0x02, 0x01, 0x00, 0x0a, ...overlongNaN, 0x00, 0x01, 0x00])
+        assertThrows('BUG-R10(D:V1:transcode-follow)', () => Y.convertUpdateFormatV1ToV2(u1Follow))
+        assertThrows('BUG-R10(D:V1:diff-follow)', () => Y.diffUpdate(u1Follow, emptySV))
+        assertThrows('BUG-R10(D:V1:sv-follow)', () => Y.encodeStateVectorFromUpdate(u1Follow))
+        assertThrows('BUG-R10(D:V1:cids-follow)', () => Y.createContentIdsFromUpdate(u1Follow))
+        assertThrows('BUG-R10(D:V1:decode-follow)', () => Y.decodeUpdate(u1Follow))
+
+        const u2Follow = buildRawV2([1], [10, 0], [1], [0x01, 0x02, 0x00, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10(D:V2:transcode-follow)', () => Y.convertUpdateFormatV2ToV1(u2Follow))
+        assertThrows('BUG-R10(D:V2:diff-follow)', () => Y.diffUpdateV2(u2Follow, emptySV))
+        assertThrows('BUG-R10(D:V2:sv-follow)', () => Y.encodeStateVectorFromUpdateV2(u2Follow))
+        assertThrows('BUG-R10(D:V2:cids-follow)', () => Y.createContentIdsFromUpdateV2(u2Follow))
+        assertThrows('BUG-R10(D:V2:decode-follow)', () => Y.decodeUpdateV2(u2Follow))
+      }
+
+      // Part E: ContentBinary with overlongNaN length in transcodeV1ToV2 & transcodeV2ToV1
+      {
+        const u1Bin = new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x03, 0x01, 0x01, 0x74, ...overlongNaN, 0x00])
+        assertThrows('BUG-R10(E:V1:transcode-bin)', () => Y.convertUpdateFormatV1ToV2(u1Bin))
+
+        const enc2 = new Y.UpdateEncoderV2()
+        enc2.writeClient(1)
+        enc2.writeInfo(3)
+        enc2.writeParentInfo(true)
+        enc2.writeString('t')
+        encoding.writeUint8Array(enc2.restEncoder, new Uint8Array([0x01, 0x01, 0x00, ...overlongNaN, 0x00]))
+        assertThrows('BUG-R10(E:V2:transcode-bin)', () => Y.convertUpdateFormatV2ToV1(enc2.toUint8Array()))
+      }
+    }
   }
 ]
 
