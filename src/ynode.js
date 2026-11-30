@@ -2970,6 +2970,46 @@ export class YNode extends ObservableV2 {
    * @return {Array<delta.DeltaConfGetChildren<DConf> | delta.DeltaConfGetText<DConf>>}
    */
   toArray () {
+    if (this._renderer === null && !this._hasFormatting) {
+      /**
+       * @type {Array<any>}
+       */
+      const children = []
+      let pendingStr = ''
+      for (let item = this._start; item !== null; item = item.right) {
+        if (item.deleted) continue
+        const c = item._content
+        if (typeof c === 'string') {
+          pendingStr += c
+        } else if (c.constructor === ContentString) {
+          pendingStr += /** @type {ContentString} */ (c).str
+        } else if (c.constructor === ContentFormat || c.constructor === ContentDeleted) {
+          // non-rendered
+        } else {
+          if (pendingStr.length > 0) {
+            children.push(pendingStr)
+            pendingStr = ''
+          }
+          if (c.constructor === ContentType) {
+            children.push(/** @type {ContentType} */ (c).type)
+          } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
+            const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+            for (let i = 0; i < arr.length; i++) {
+              children.push(arr[i])
+            }
+          } else {
+            const content = c.getContent()
+            for (let i = 0; i < content.length; i++) {
+              children.push(content[i])
+            }
+          }
+        }
+      }
+      if (pendingStr.length > 0) {
+        children.push(pendingStr)
+      }
+      return children
+    }
     const dcontent = this.toDelta()
     /**
      * @type {Array<any>}
@@ -3022,19 +3062,75 @@ export class YNode extends ObservableV2 {
    * @param {boolean} [opts.forceTag] enforce creating a surrouning <name /> tag, even if it is null.
    */
   toString ({ forceTag = false } = {}) {
-    /**
-     * @type {Array<[string|number,string]>}
-     */
-    const attrs = []
-    this.forEachAttr((attr, key) => {
-      attrs.push([(key), /** @type {any} */ (attr) instanceof YNode ? attr.toString({ forceTag: true }) : JSON.stringify(attr)])
-    })
-    const attrsString = (attrs.length > 0 ? ' ' : '') + attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1).map(attr => attr[0] + '=' + attr[1]).join(' ')
+    let attrsString = ''
+    let hasAttrs = false
+    if (this._map.size > 0) {
+      /**
+       * @type {Array<[string|number,string]>}
+       */
+      const attrs = []
+      this.forEachAttr((attr, key) => {
+        attrs.push([(key), /** @type {any} */ (attr) instanceof YNode ? attr.toString({ forceTag: true }) : JSON.stringify(attr)])
+      })
+      if (attrs.length > 0) {
+        hasAttrs = true
+        attrsString = ' ' + attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1).map(attr => attr[0] + '=' + attr[1]).join(' ')
+      }
+    }
+    const untagged = this.name == null && !forceTag && !hasAttrs
+    if (this._renderer === null) {
+      if (!untagged && this.length === 0) {
+        return `<${this.name ?? ''}${attrsString} />`
+      }
+      let children = ''
+      for (let item = this._start; item !== null; item = item.right) {
+        if (item.deleted) continue
+        const c = item._content
+        if (typeof c === 'string') {
+          children += c
+        } else {
+          switch (c.constructor) {
+            case ContentFormat:
+            case ContentDeleted:
+              break
+            case ContentString:
+              children += /** @type {ContentString} */ (c).str
+              break
+            case ContentType:
+              children += /** @type {ContentType} */ (c).type.toString({ forceTag: true })
+              break
+            case ContentAny:
+            case ContentJSON: {
+              const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+              for (let i = 0; i < arr.length; i++) {
+                const el = arr[i]
+                const sEl = typeof el === 'string' ? el : (el instanceof YNode ? el.toString({ forceTag: true }) : JSON.stringify(el))
+                if (sEl !== undefined) children += sEl
+              }
+              break
+            }
+            default: {
+              const content = c.getContent()
+              for (let i = 0; i < content.length; i++) {
+                const el = content[i]
+                const sEl = typeof el === 'string' ? el : (el instanceof YNode ? el.toString({ forceTag: true }) : JSON.stringify(el))
+                if (sEl !== undefined) children += sEl
+              }
+              break
+            }
+          }
+        }
+      }
+      if (untagged) {
+        return children
+      }
+      return `<${this.name ?? ''}${attrsString}>${children}</${this.name ?? ''}>`
+    }
     /**
      * @type {string}
      */
     const children = this.toArray().map(c => s.$string.check(c) ? c : (c instanceof YNode ? c.toString({ forceTag: true }) : JSON.stringify(c))).join('')
-    if (this.name == null && !forceTag && attrs.length === 0) {
+    if (untagged) {
       return children
     }
     if (this.length === 0) {

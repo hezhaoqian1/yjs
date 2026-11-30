@@ -7319,6 +7319,158 @@ const runFastEditDirectApiOracle = () => {
 }
 
 /**
+ * Suite 9ag (FAST-READ): Verify direct linked-list `YNode.prototype.toString` and unformatted
+ * `YNode.prototype.toArray` fast paths against canonical `toDelta()` reference across formatted
+ * text, deleted/GC'd items, nested XML-like trees with sorted/deleted/YNode attrs, `forceTag`,
+ * `ContentAny` with `undefined`/strings/objects, `ContentBinary`/`ContentEmbed`/`ContentDoc`,
+ * and active `DiffRenderer` fallback.
+ */
+const runFastReadToStringToArrayOracle = () => {
+  /**
+   * Canonical reference matching pre-FAST-READ `toArray()` via `toDelta()`.
+   * @param {Y.Node<any>} node
+   */
+  const refToArray = node => {
+    const d = node.toDelta()
+    /** @type {Array<any>} */
+    const out = []
+    for (const child of d.children) {
+      if (delta.$insertOp.check(child)) {
+        for (let i = 0; i < child.insert.length; i++) out.push(child.insert[i])
+      } else if (delta.$textOp.check(child)) {
+        out.push(child.insert)
+      }
+    }
+    return out
+  }
+
+  /**
+   * Canonical reference matching pre-FAST-READ `toString()` via `refToArray()`.
+   * @param {Y.Node<any>} node
+   * @param {boolean} [forceTag]
+   * @return {string}
+   */
+  const refToString = (node, forceTag = false) => {
+    /** @type {Array<[string|number, string]>} */
+    const attrs = []
+    node.forEachAttr((attr, key) => {
+      attrs.push([key, attr instanceof Y.Node ? refToString(attr, true) : JSON.stringify(attr)])
+    })
+    const attrsString = (attrs.length > 0 ? ' ' : '') + attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1).map(a => a[0] + '=' + a[1]).join(' ')
+    const children = refToArray(node).map(c => typeof c === 'string' ? c : (c instanceof Y.Node ? refToString(c, true) : JSON.stringify(c))).join('')
+    if (node.name == null && !forceTag && attrs.length === 0) return children
+    if (node.length === 0) return `<${node.name ?? ''}${attrsString} />`
+    return `<${node.name ?? ''}${attrsString}>${children}</${node.name ?? ''}>`
+  }
+
+  // 9ag.1 Rich formatted text with deletes, GC'd ContentDeleted, embeds & forceTag
+  for (const gc of [false, true]) {
+    const doc = new Y.Doc({ gc })
+    doc.clientID = 601
+    try {
+      const t = doc.get('t')
+      t.insert(0, 'Hello ', { bold: true })
+      t.insert(t.length, 'cruel ')
+      t.insert(t.length, 'world!', { italic: true })
+      t.delete(6, 6) // deletes 'cruel ' (GC'd to ContentDeleted when gc=true)
+      t.applyDelta(delta.create(delta.$deltaAny).retain(t.length).insert([{ img: 'a.png' }]))
+      assertInvariant(t.toString() === refToString(t), `9ag.1(gc=${gc}): toString mismatch: ${t.toString()} vs ${refToString(t)}`)
+      assertInvariant(t.toString({ forceTag: true }) === refToString(t, true), `9ag.1(gc=${gc}): forceTag toString mismatch`)
+      // Formatted node toArray() must still split at format boundaries (exact parity with toDelta)
+      assertInvariant(JSON.stringify(t.toArray()) === JSON.stringify(refToArray(t)), `9ag.1(gc=${gc}): formatted toArray mismatch`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ag.2 Mixed unformatted node: adjacent strings + ContentAny([undefined, 'x', null, {a:1}]) +
+  // ContentType + ContentBinary + sorted/YNode/deleted attrs + empty tagged & untagged nodes
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 602
+    try {
+      const root = doc.get('root')
+      const el = new Y.Node('div')
+      const attrNode = new Y.Node('meta')
+      const emptyTag = new Y.Node('br')
+      const deletedAttrsNode = new Y.Node()
+      root.push([el, emptyTag, deletedAttrsNode])
+      attrNode.insert(0, 'info')
+      el.setAttr('z', 1)
+      el.setAttr('a', 'hi')
+      el.setAttr('m', attrNode)
+      // Adjacent plain string items separated by a deleted item (must coalesce in toArray!)
+      el.insert(0, 'ab')
+      el.insert(2, 'XX')
+      el.insert(4, 'cd')
+      el.delete(2, 2) // now 'ab' -> deleted('XX') -> 'cd'
+      // ContentAny containing string 's', undefined (MUST become '' not 'undefined'!), null, obj, binary
+      el.insert(el.length, /** @type {any} */ (['s', undefined, null, { k: 2 }, new Uint8Array([7, 8])]))
+      el.insert(el.length, 'ef')
+      const childSpan = new Y.Node('span')
+      el.push([childSpan])
+      childSpan.insert(0, 'inner')
+
+      // All attrs deleted -> nameless node reverts to untagged plain text!
+      deletedAttrsNode.setAttr('tmp', 'gone')
+      deletedAttrsNode.deleteAttr('tmp')
+      deletedAttrsNode.insert(0, 'plain')
+
+      for (const node of [root, el, emptyTag, deletedAttrsNode, childSpan]) {
+        assertInvariant(node.toString() === refToString(node), `9ag.2: toString mismatch on ${String(node.name)}: got=${node.toString()} ref=${refToString(node)}`)
+        assertInvariant(node.toString({ forceTag: true }) === refToString(node, true), `9ag.2: forceTag mismatch on ${String(node.name)}`)
+        const gotArr = node.toArray()
+        const refArr = refToArray(node)
+        assertInvariant(gotArr.length === refArr.length, `9ag.2: toArray len mismatch (${gotArr.length} vs ${refArr.length})`)
+        for (let i = 0; i < gotArr.length; i++) {
+          if (gotArr[i] instanceof Y.Node || refArr[i] instanceof Y.Node) {
+            assertInvariant(gotArr[i] === refArr[i], `9ag.2: toArray YNode mismatch at ${i}`)
+          } else {
+            assertInvariant(JSON.stringify(gotArr[i]) === JSON.stringify(refArr[i]), `9ag.2: toArray elem mismatch at ${i}`)
+          }
+        }
+      }
+      // Explicitly verify undefined did NOT stringify to "undefined"
+      assertInvariant(!el.toString().includes('undefined'), `9ag.2: undefined leaked into toString: ${el.toString()}`)
+      // Explicitly verify ContentAny(['s']) did NOT merge into adjacent 'abcd' string in toArray()
+      const elArr = el.toArray()
+      assertInvariant(elArr[0] === 'abcd' && elArr[1] === 's' && elArr[2] === undefined, `9ag.2: ContentAny string coalescing/undefined mismatch: ${JSON.stringify(elArr)}`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ag.3 Active DiffRenderer fallback on both toString() & toArray() + detached empty node
+  {
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 603
+    work.clientID = 604
+    try {
+      base.get('t').insert(0, 'hello world')
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+      const tw = work.get('t')
+      tw.delete(5, 6)
+      const dr = Y.createDiffRenderer(base, work)
+      tw.useRenderer(dr)
+      assertInvariant(tw.toString() === 'hello world', `9ag.3: DiffRenderer toString mismatch: ${tw.toString()}`)
+      assertInvariant(tw.toArray().join('') === 'hello world', '9ag.3: DiffRenderer toArray mismatch')
+      tw.useRenderer(null)
+      assertInvariant(tw.toString() === 'hello', `9ag.3: detached renderer toString mismatch: ${tw.toString()}`)
+      assertInvariant(tw.toArray().length === 1 && tw.toArray()[0] === 'hello', '9ag.3: detached renderer toArray mismatch')
+
+      // Detached preliminary empty nodes
+      const emptyNameless = new Y.Node()
+      assertInvariant(emptyNameless.toString() === '', '9ag.3: empty nameless toString mismatch')
+      assertInvariant(emptyNameless.toArray().length === 0, '9ag.3: empty nameless toArray mismatch')
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -7389,7 +7541,8 @@ if (isMain) {
     { name: 'ynode-shared-empty-map-sentinel-oracle', fn: () => runYNodeSharedEmptyMapSentinelOracle() },
     { name: 'toDelta-change-render-fast-path-oracle', fn: () => runToDeltaChangeRenderFastPathOracle() },
     { name: 'relativePosition-searchMarker-bidirectional-oracle', fn: () => runRelativePositionSearchMarkerOracle() },
-    { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() }
+    { name: 'fast-edit-direct-api-edge-cases-oracle', fn: () => runFastEditDirectApiOracle() },
+    { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
