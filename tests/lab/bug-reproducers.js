@@ -16355,6 +16355,39 @@ export const REPRODUCERS = [
       // attrName varString length = overlongNaN poisons decoder.pos = NaN in lib0 readVarString
       assertThrows('BUG-R10-IDS(B:idmap-attrName-strLen)', () => Y.decodeIdMap(new Uint8Array([0x01, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, ...overlongNaN, 126])))
     }
+  },
+  {
+    id: 'BUG-AUDIT-R10-OVERLONG-VARUINT-RPOS',
+    targetPr: 'Audit R10 ID & RelativePosition Hardening P1',
+    title: 'Overlong 148B zero varUint/varInt returns NaN in readID and readRelativePosition (item/type IDs, tname string, assoc)',
+    run: () => {
+      const overlongNaN = new Uint8Array(148).fill(0x80)
+      overlongNaN[147] = 0x00
+      /**
+       * @param {string} label
+       * @param {() => void} fn
+       */
+      const assertThrows = (label, fn) => {
+        let threw = false
+        try {
+          fn()
+        } catch {
+          threw = true
+        }
+        assertInvariant(threw, `${label}: expected throw on overlong NaN varUint/varInt, but succeeded silently`)
+      }
+
+      // case 0: itemID (readID client / clock)
+      assertThrows('BUG-R10-RPOS(case0-item-client)', () => Y.decodeRelativePosition(new Uint8Array([0x00, ...overlongNaN, 0x00])))
+      assertThrows('BUG-R10-RPOS(case0-item-clock)', () => Y.decodeRelativePosition(new Uint8Array([0x00, 0x01, ...overlongNaN])))
+      // case 1: tname (readVarString length = overlongNaN)
+      assertThrows('BUG-R10-RPOS(case1-tname-strLen)', () => Y.decodeRelativePosition(new Uint8Array([0x01, ...overlongNaN])))
+      // case 2: type ID (readID client / clock)
+      assertThrows('BUG-R10-RPOS(case2-type-client)', () => Y.decodeRelativePosition(new Uint8Array([0x02, ...overlongNaN, 0x00])))
+      assertThrows('BUG-R10-RPOS(case2-type-clock)', () => Y.decodeRelativePosition(new Uint8Array([0x02, 0x01, ...overlongNaN])))
+      // trailing assoc (readVarInt = overlongNaN -> assoc = NaN)
+      assertThrows('BUG-R10-RPOS(assoc-varInt-NaN)', () => Y.decodeRelativePosition(new Uint8Array([0x00, 0x01, 0x00, ...overlongNaN])))
+    }
   }
 ]
 

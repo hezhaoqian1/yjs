@@ -5,6 +5,7 @@ import * as error from 'lib0/error'
 import { Item, followRedone, ContentType } from '../structs/Item.js'
 import { writeID, readID, compareIDs, findRootTypeKey, createID } from './ID.js'
 import { rendererContentLength } from './renderer-helpers.js'
+import { readSafeVarUint, readSafeVarInt, readFastVarString } from './UpdateDecoder.js'
 
 /**
  * A relative position is based on the Yjs model and is not affected by document changes.
@@ -222,14 +223,14 @@ export const readRelativePosition = decoder => {
   let type = null
   let tname = null
   let itemID = null
-  switch (decoding.readVarUint(decoder)) {
+  switch (readSafeVarUint(decoder)) {
     case 0:
       // case 1: found position somewhere in the linked list
       itemID = readID(decoder)
       break
     case 1:
       // case 2: found position at the end of the list and type is stored in y.share
-      tname = decoding.readVarString(decoder)
+      tname = readFastVarString(decoder)
       break
     case 2: {
       // case 3: found position at the end of the list and type is attached to an item
@@ -239,7 +240,7 @@ export const readRelativePosition = decoder => {
     default:
       throw error.unexpectedCase()
   }
-  const assoc = decoding.hasContent(decoder) ? decoding.readVarInt(decoder) : 0
+  const assoc = decoding.hasContent(decoder) ? readSafeVarInt(decoder) : 0
   return new RelativePosition(type, tname, itemID, assoc)
 }
 

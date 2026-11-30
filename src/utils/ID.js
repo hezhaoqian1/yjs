@@ -84,7 +84,7 @@ export const writeID = (encoder, id) => {
 export const readID = decoder => {
   const client = decoding.readVarUint(decoder)
   const clock = decoding.readVarUint(decoder)
-  if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER) {
+  if (!(client >= 0 && client <= number.MAX_SAFE_INTEGER && clock >= 0 && clock <= number.MAX_SAFE_INTEGER)) {
     throw error.unexpectedCase()
   }
   return createID(client, clock)
