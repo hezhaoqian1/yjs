@@ -29,7 +29,7 @@ import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet,
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
-import { convertUpdateFormat, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
+import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { createBlockSetFromRuns, readBlockSet, writeBlockSet } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
@@ -758,7 +758,10 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
   if (n === 1) {
     return updates[0]
   } else if (n === 0) {
-    return encodeStateAsUpdateV2(new Doc(), new Uint8Array([0]), new YEncoder())
+    const updateEncoder = new YEncoder()
+    encoding.writeVarUint(updateEncoder.restEncoder, 0)
+    encoding.writeVarUint(updateEncoder.restEncoder, 0)
+    return updateEncoder.toUint8Array()
   }
   /** @type {Map<number, Array<Array<GC | Item | Skip>>>} */
   const runsByClient = new Map()
@@ -805,27 +808,32 @@ export const diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = 
   const encoder = new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
   const decoder = new YDecoder(decoding.createDecoder(update))
-  const reader = new LazyStructReader(decoder, false)
-  while (reader.curr) {
-    const curr = reader.curr
-    const currClient = curr._client
-    const svClock = state.get(currClient) || 0
-    if (reader.curr.constructor === Skip) {
-      // the first written struct shouldn't be a skip
-      reader.next()
-      continue
-    }
-    if (curr._clock + curr.length > svClock) {
-      writeStructToLazyStructWriter(lazyStructWriter, curr, math.max(svClock - curr._clock, 0), 0)
-      reader.next()
-      while (reader.curr && reader.curr._client === currClient) {
-        writeStructToLazyStructWriter(lazyStructWriter, reader.curr, 0, 0)
+  if (YDecoder === UpdateDecoderV2) {
+    enableV2KeyDiscard(/** @type {UpdateDecoderV2} */ (decoder))
+  }
+  if (!diffStructsToWriter(decoder, state, lazyStructWriter)) {
+    const reader = new LazyStructReader(decoder, false)
+    while (reader.curr) {
+      const curr = reader.curr
+      const currClient = curr._client
+      const svClock = state.get(currClient) || 0
+      if (reader.curr.constructor === Skip) {
+        // the first written struct shouldn't be a skip
         reader.next()
+        continue
       }
-    } else {
-      // read until something new comes up
-      while (reader.curr && reader.curr._client === currClient && reader.curr._clock + reader.curr.length <= svClock) {
+      if (curr._clock + curr.length > svClock) {
+        writeStructToLazyStructWriter(lazyStructWriter, curr, math.max(svClock - curr._clock, 0), 0)
         reader.next()
+        while (reader.curr && reader.curr._client === currClient) {
+          writeStructToLazyStructWriter(lazyStructWriter, reader.curr, 0, 0)
+          reader.next()
+        }
+      } else {
+        // read until something new comes up
+        while (reader.curr && reader.curr._client === currClient && reader.curr._clock + reader.curr.length <= svClock) {
+          reader.next()
+        }
       }
     }
   }

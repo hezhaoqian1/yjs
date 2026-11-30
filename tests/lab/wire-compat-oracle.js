@@ -5075,6 +5075,311 @@ export const runLazyStructWriterAndIntersectOracle = () => {
 }
 
 /**
+ * Suite 9t: Zero-`Item` prefix-skipping `diffUpdate` / `diffUpdateV2` & zero-`Doc` empty `mergeUpdates` oracle.
+ *
+ * Verifies exact byte-for-byte parity between `diffStructsToWriterV1`/`V2` fast paths and the
+ * `LazyStructReader` fallback across all 11 struct ref types (`0..10`), every mid-struct straddling
+ * boundary (including multi-byte UTF-8, surrogate pairs, `cantCopyParentInfo` string/ID parents +
+ * `parentSub`, leading/middle/trailing `Skip`s), V2 non-monotonic cross-client `keyClock` back-refs,
+ * malformed-input throw parity, and empty `mergeUpdates` / `mergeUpdatesV2`.
+ */
+const runDiffUpdateZeroAllocSkipOracle = () => {
+  class FallbackV1Decoder extends UpdateDecoderV1 {
+    readInfo () { return super.readInfo() }
+  }
+  class FallbackV2Decoder extends UpdateDecoderV2 {
+    readInfo () { return super.readInfo() }
+  }
+  /**
+   * @param {Map<number, number>} m
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const encodeSV = m => {
+    const enc = encoding.createEncoder()
+    encoding.writeVarUint(enc, m.size)
+    m.forEach((clock, client) => {
+      encoding.writeVarUint(enc, client)
+      encoding.writeVarUint(enc, clock)
+    })
+    return encoding.toUint8Array(enc)
+  }
+
+  // 9t.1 Build a comprehensive multi-client synthetic V1 + V2 update exercising ALL refs 0..10,
+  // including leading/middle/trailing Skips, ContentJSON (with 'undefined'), ContentString with
+  // ASCII + multi-byte UTF-8 + emoji surrogate pairs, cantCopyParentInfo (string parent + ID parent
+  // + parentSub), GC, ContentDeleted, ContentBinary, ContentEmbed, ContentFormat, ContentType
+  // (YXmlElement/YXmlHook/YXmlFragment/YXmlText/YArray/YMap), ContentAny, ContentDoc.
+  const dA = new Y.Doc({ gc: true })
+  dA.clientID = 10
+  const tA = dA.get('txt')
+  tA.insert(0, 'Hello 😀🌍世界!') // ASCII + surrogate pairs + 3-byte CJK
+  tA.format(0, 5, { bold: true, color: '#09f' })
+  tA.delete(1, 3) // creates GC when encoded
+  const arrA = dA.get('arr')
+  arrA.insert(0, [1, 'two', { k: [3, 4] }, new Uint8Array([9, 8, 7]), true, null])
+  const mapA = dA.get('mp')
+  mapA.setAttr('bin', new Uint8Array([1, 2, 3, 4]))
+  mapA.setAttr('sub', new Y.Doc({ guid: 'sub-9t' }))
+  const xmlA = dA.get('xml')
+  const elA = new Y.Node('section')
+  elA.setAttr('role', 'main')
+  const xtxtA = new Y.Node()
+  xtxtA.insert(0, 'xml-text-payload')
+  elA.insert(0, [xtxtA])
+  xmlA.insert(0, [elA])
+  // Second doc with gc: false to produce ContentDeleted + non-GC deletes
+  const dB = new Y.Doc({ gc: false })
+  dB.clientID = 20
+  const tB = dB.get('txt')
+  tB.insert(0, 'abcdef😀ghijkl')
+  tB.delete(2, 6)
+  // Synthetic client 30 with leading Skip, GC, ContentDeleted, ContentJSON (with undefined),
+  // cantCopyParentInfo string+parentSub & ID+parentSub straddling items, middle Skip, trailing Skip
+  const synEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(synEnc.restEncoder, 1) // 1 client
+  encoding.writeVarUint(synEnc.restEncoder, 11) // 11 structs
+  synEnc.writeClient(30)
+  encoding.writeVarUint(synEnc.restEncoder, 0) // start clock 0
+  // [0..3) Leading Skip (len 3)
+  new Y.Skip(Y.createID(30, 0), 3).write(synEnc, 0, 0)
+  // [3..7) GC (len 4)
+  new Y.GC(Y.createID(30, 3), 4).write(synEnc, 0, 0)
+  // [7..12) ContentDeleted with cantCopyParentInfo string parent + parentSub (len 5)
+  new Y.Item(Y.createID(30, 7), null, null, null, null, 'mp', 'delKey', createContentDeleted(5)).write(synEnc, 0, 0)
+  // [12..17) ContentJSON with cantCopyParentInfo ID parent + parentSub, including undefined (len 5)
+  new Y.Item(Y.createID(30, 12), null, null, null, null, Y.createID(10, 0), 'jsonSub', new Y.ContentJSON([1, undefined, 'hi', { a: 2 }, null])).write(synEnc, 0, 0)
+  // [17..23) ContentString with cantCopyParentInfo string parent + emoji surrogate pair (len 6: 'ab😀cd')
+  new Y.Item(Y.createID(30, 17), null, null, null, null, 'txt', 'strSub', new Y.ContentString('ab😀cd')).write(synEnc, 0, 0)
+  // [23..27) Middle Skip (len 4)
+  new Y.Skip(Y.createID(30, 23), 4).write(synEnc, 0, 0)
+  // [27..32) ContentAny with cantCopyParentInfo ID parent (len 5)
+  new Y.Item(Y.createID(30, 27), null, null, null, null, Y.createID(20, 0), null, new Y.ContentAny([10, 'x', { z: true }, [1, 2], new Uint8Array([5])])).write(synEnc, 0, 0)
+  // [32..33) ContentBinary (len 1)
+  new Y.Item(Y.createID(30, 32), null, Y.createID(30, 31), null, null, null, null, new Y.ContentBinary(new Uint8Array([0xde, 0xad]))).write(synEnc, 0, 0)
+  // [33..34) ContentEmbed (len 1)
+  new Y.Item(Y.createID(30, 33), null, Y.createID(30, 32), null, null, null, null, new Y.ContentEmbed({ e: 1 })).write(synEnc, 0, 0)
+  // [34..35) ContentType with YXmlHookRefID=5 (len 1)
+  synEnc.writeInfo(7 | binary.BIT8)
+  synEnc.writeLeftID(Y.createID(30, 33))
+  synEnc.writeTypeRef(5)
+  synEnc.writeKey('hook-9t')
+  // [35..39) Trailing Skip (len 4)
+  new Y.Skip(Y.createID(30, 35), 4).write(synEnc, 0, 0)
+  encoding.writeVarUint(synEnc.restEncoder, 0) // empty ds
+  const synV1 = synEnc.toUint8Array()
+
+  const fullV1 = Y.mergeUpdates([Y.encodeStateAsUpdate(dA), Y.encodeStateAsUpdate(dB), synV1])
+  const fullV2 = Y.convertUpdateFormatV1ToV2(fullV1)
+
+  const svA = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Y.encodeStateAsUpdate(dA))).get(10) || 0
+  const svB = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(Y.encodeStateAsUpdate(dB))).get(20) || 0
+  // Sweep EVERY clock on client 30 (0..40), plus boundary clocks on clients 10 & 20
+  for (let c30 = 0; c30 <= 40; c30++) {
+    const c10 = c30 <= svA + 2 ? c30 : svA + 2
+    const c20 = c30 <= svB + 2 ? c30 : svB + 2
+    const sv = encodeSV(new Map([[10, c10], [20, c20], [30, c30]]))
+    const fastV1 = Y.diffUpdate(fullV1, sv)
+    const slowV1 = Y.diffUpdateV2(fullV1, sv, FallbackV1Decoder, UpdateEncoderV1)
+    assertInvariant(equalBytes(fastV1, slowV1), `9t.1(V1): diffUpdate parity diverged at sv=(${c10},${c20},${c30})`)
+    const fastV2 = Y.diffUpdateV2(fullV2, sv)
+    const slowV2 = Y.diffUpdateV2(fullV2, sv, FallbackV2Decoder, UpdateEncoderV2)
+    assertInvariant(equalBytes(fastV2, slowV2), `9t.1(V2): diffUpdateV2 parity diverged at sv=(${c10},${c20},${c30})`)
+    assertInvariant(
+      equalBytes(Y.convertUpdateFormatV1ToV2(fastV1), Y.convertUpdateFormatV1ToV2(Y.convertUpdateFormatV2ToV1(fastV2))),
+      `9t.1(V1<->V2): canonical roundtrip diverged at sv=(${c10},${c20},${c30})`
+    )
+  }
+  // Also test full-clock sweep on client 10 (covering Format, Embed, Type, Doc, Binary, Any, String, GC)
+  for (let c10 = 0; c10 <= svA + 2; c10++) {
+    const sv = encodeSV(new Map([[10, c10], [20, svB + 5], [30, 50]]))
+    assertInvariant(
+      equalBytes(Y.diffUpdate(fullV1, sv), Y.diffUpdateV2(fullV1, sv, FallbackV1Decoder, UpdateEncoderV1)),
+      `9t.1(V1,c10=${c10}): parity diverged`
+    )
+    assertInvariant(
+      equalBytes(Y.diffUpdateV2(fullV2, sv), Y.diffUpdateV2(fullV2, sv, FallbackV2Decoder, UpdateEncoderV2)),
+      `9t.1(V2,c10=${c10}): parity diverged`
+    )
+  }
+
+  // 9t.2 V2 non-monotonic cross-client keyClock back-reference across a completely skipped client
+  const backRefEnc = new UpdateEncoderV2()
+  // Client 1 (will be completely skipped): introduces key 0 ('bold-k') via ContentFormat and key 1 ('el-tag') via ContentType(YXmlElement)
+  // Client 2 (not skipped): back-references key 0 and key 1!
+  encoding.writeVarUint(backRefEnc.restEncoder, 2) // 2 clients
+  // Client 1: 2 structs starting at clock 0
+  encoding.writeVarUint(backRefEnc.restEncoder, 2)
+  backRefEnc.writeClient(1)
+  encoding.writeVarUint(backRefEnc.restEncoder, 0)
+  // Struct 0: ContentFormat(ref=6) with parent='t', key='bold-k' (keyClock 0), val=true
+  backRefEnc.writeInfo(6)
+  backRefEnc.writeParentInfo(true)
+  backRefEnc.writeString('t')
+  backRefEnc.keyClockEncoder.write(0)
+  backRefEnc.stringEncoder.write('bold-k')
+  backRefEnc.writeJSON(true)
+  // Struct 1: ContentType(ref=7, YXmlElement=3) with origin=(1,0), tag='el-tag' (keyClock 1)
+  backRefEnc.writeInfo(7 | binary.BIT8)
+  backRefEnc.writeLeftID(Y.createID(1, 0))
+  backRefEnc.writeTypeRef(3)
+  backRefEnc.keyClockEncoder.write(1)
+  backRefEnc.stringEncoder.write('el-tag')
+  // Client 2: 2 structs starting at clock 0, back-referencing keyClock 0 and keyClock 1
+  encoding.writeVarUint(backRefEnc.restEncoder, 2)
+  backRefEnc.writeClient(2)
+  encoding.writeVarUint(backRefEnc.restEncoder, 0)
+  // Struct 0: ContentFormat(ref=6) with parent='t', BACK-REF keyClock 0 ('bold-k'), val=null
+  backRefEnc.writeInfo(6)
+  backRefEnc.writeParentInfo(true)
+  backRefEnc.writeString('t')
+  backRefEnc.keyClockEncoder.write(0)
+  backRefEnc.writeJSON(null)
+  // Struct 1: ContentType(ref=7, YXmlElement=3) with origin=(2,0), BACK-REF keyClock 1 ('el-tag')
+  backRefEnc.writeInfo(7 | binary.BIT8)
+  backRefEnc.writeLeftID(Y.createID(2, 0))
+  backRefEnc.writeTypeRef(3)
+  backRefEnc.keyClockEncoder.write(1)
+  encoding.writeVarUint(backRefEnc.restEncoder, 0) // empty ds
+  const backRefV2 = backRefEnc.toUint8Array()
+  const skipC1SV = encodeSV(new Map([[1, 10]]))
+  const backRefFast = Y.diffUpdateV2(backRefV2, skipC1SV)
+  const backRefSlow = Y.diffUpdateV2(backRefV2, skipC1SV, FallbackV2Decoder, UpdateEncoderV2)
+  assertInvariant(equalBytes(backRefFast, backRefSlow), '9t.2: V2 cross-client keyClock back-ref parity diverged')
+  const decBackRef = Y.decodeUpdateV2(backRefFast)
+  assertInvariant(decBackRef.structs.length === 2, `9t.2: expected 2 structs, got ${decBackRef.structs.length}`)
+  const fmtItem = /** @type {Y.Item} */ (decBackRef.structs[0])
+  const typeItem = /** @type {Y.Item} */ (decBackRef.structs[1])
+  assertInvariant(
+    /** @type {Y.ContentFormat} */ (fmtItem.content).key === 'bold-k' &&
+    /** @type {Y.ContentType} */ (typeItem.content).type.name === 'el-tag',
+    '9t.2: back-referenced keys lost across skipped client'
+  )
+
+  // 9t.3 Exact malformed-input throw parity: fast path vs LazyStructReader fallback
+  /**
+   * @param {Uint8Array<ArrayBuffer>} payload
+   * @param {Uint8Array<ArrayBuffer>} sv
+   * @param {boolean} isV2
+   * @param {string} label
+   */
+  const assertDiffThrowParity = (payload, sv, isV2, label) => {
+    /** @type {string | null} */
+    let fastMsg = null
+    /** @type {string | null} */
+    let slowMsg = null
+    try {
+      if (isV2) Y.diffUpdateV2(payload, sv)
+      else Y.diffUpdate(payload, sv)
+    } catch (e) { fastMsg = e instanceof Error ? e.message : String(e) }
+    try {
+      if (isV2) Y.diffUpdateV2(payload, sv, FallbackV2Decoder, UpdateEncoderV2)
+      else Y.diffUpdateV2(payload, sv, FallbackV1Decoder, UpdateEncoderV1)
+    } catch (e) { slowMsg = e instanceof Error ? e.message : String(e) }
+    assertInvariant(
+      fastMsg !== null && slowMsg !== null,
+      `9t.3(${label}): throw mismatch (fast=${fastMsg}, slow=${slowMsg})`
+    )
+    assertInvariant(
+      fastMsg === slowMsg,
+      `9t.3(${label}): error message mismatch (fast=${fastMsg}, slow=${slowMsg})`
+    )
+  }
+  const highSV = encodeSV(new Map([[1, 1000], [10, 1000], [20, 1000], [30, 1000]]))
+  // Truncated V1 & V2 updates while skipping
+  assertDiffThrowParity(fullV1.slice(0, Math.floor(fullV1.length / 2)), highSV, false, 'trunc-v1')
+  assertDiffThrowParity(fullV2.slice(0, Math.floor(fullV2.length / 2)), highSV, true, 'trunc-v2')
+  // Duplicate client IDs
+  const dupV1Enc = encoding.createEncoder()
+  encoding.writeVarUint(dupV1Enc, 2)
+  encoding.writeVarUint(dupV1Enc, 1); encoding.writeVarUint(dupV1Enc, 1); encoding.writeVarUint(dupV1Enc, 0); encoding.writeUint8(dupV1Enc, 0); encoding.writeVarUint(dupV1Enc, 1)
+  encoding.writeVarUint(dupV1Enc, 1); encoding.writeVarUint(dupV1Enc, 1); encoding.writeVarUint(dupV1Enc, 1); encoding.writeUint8(dupV1Enc, 0); encoding.writeVarUint(dupV1Enc, 1)
+  encoding.writeVarUint(dupV1Enc, 0)
+  assertDiffThrowParity(encoding.toUint8Array(dupV1Enc), highSV, false, 'dup-client-v1')
+  // Invalid parentInfo=2 on skipped Item
+  const badPiEnc = encoding.createEncoder()
+  encoding.writeVarUint(badPiEnc, 1); encoding.writeVarUint(badPiEnc, 1); encoding.writeVarUint(badPiEnc, 1); encoding.writeVarUint(badPiEnc, 0)
+  encoding.writeUint8(badPiEnc, 4); encoding.writeVarUint(badPiEnc, 2); encoding.writeVarString(badPiEnc, 'a'); encoding.writeVarUint(badPiEnc, 0)
+  assertDiffThrowParity(encoding.toUint8Array(badPiEnc), highSV, false, 'bad-parentInfo-v1')
+  // Invalid ref=15 on skipped Item
+  const badRefEnc = encoding.createEncoder()
+  encoding.writeVarUint(badRefEnc, 1); encoding.writeVarUint(badRefEnc, 1); encoding.writeVarUint(badRefEnc, 1); encoding.writeVarUint(badRefEnc, 0)
+  encoding.writeUint8(badRefEnc, 15 | binary.BIT8); encoding.writeVarUint(badRefEnc, 1); encoding.writeVarUint(badRefEnc, 0); encoding.writeVarUint(badRefEnc, 0)
+  assertDiffThrowParity(encoding.toUint8Array(badRefEnc), highSV, false, 'bad-ref-v1')
+  // GC len=0 on skipped struct
+  const zeroGcEnc = encoding.createEncoder()
+  encoding.writeVarUint(zeroGcEnc, 1); encoding.writeVarUint(zeroGcEnc, 1); encoding.writeVarUint(zeroGcEnc, 1); encoding.writeVarUint(zeroGcEnc, 0)
+  encoding.writeUint8(zeroGcEnc, 0); encoding.writeVarUint(zeroGcEnc, 0); encoding.writeVarUint(zeroGcEnc, 0)
+  assertDiffThrowParity(encoding.toUint8Array(zeroGcEnc), highSV, false, 'gc-len-0-v1')
+  // Invalid ContentJSON syntax on skipped struct
+  const badJsonEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(badJsonEnc.restEncoder, 1); encoding.writeVarUint(badJsonEnc.restEncoder, 1)
+  badJsonEnc.writeClient(1); encoding.writeVarUint(badJsonEnc.restEncoder, 0)
+  badJsonEnc.writeInfo(2 | binary.BIT8); badJsonEnc.writeLeftID(Y.createID(1, 0))
+  badJsonEnc.writeLen(1); badJsonEnc.writeString('{bad-json')
+  encoding.writeVarUint(badJsonEnc.restEncoder, 0)
+  assertDiffThrowParity(badJsonEnc.toUint8Array(), highSV, false, 'bad-json-v1')
+  // Invalid ContentDoc non-object opts on skipped struct
+  const badDocEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(badDocEnc.restEncoder, 1); encoding.writeVarUint(badDocEnc.restEncoder, 1)
+  badDocEnc.writeClient(1); encoding.writeVarUint(badDocEnc.restEncoder, 0)
+  badDocEnc.writeInfo(9 | binary.BIT8); badDocEnc.writeLeftID(Y.createID(1, 0))
+  badDocEnc.writeString('g'); badDocEnc.writeAny(123)
+  encoding.writeVarUint(badDocEnc.restEncoder, 0)
+  assertDiffThrowParity(badDocEnc.toUint8Array(), highSV, false, 'bad-doc-opts-v1')
+  // Invalid ContentType typeRef=9 on skipped struct
+  const badTypeEnc = new UpdateEncoderV1()
+  encoding.writeVarUint(badTypeEnc.restEncoder, 1); encoding.writeVarUint(badTypeEnc.restEncoder, 1)
+  badTypeEnc.writeClient(1); encoding.writeVarUint(badTypeEnc.restEncoder, 0)
+  badTypeEnc.writeInfo(7 | binary.BIT8); badTypeEnc.writeLeftID(Y.createID(1, 0))
+  badTypeEnc.writeTypeRef(9)
+  encoding.writeVarUint(badTypeEnc.restEncoder, 0)
+  assertDiffThrowParity(badTypeEnc.toUint8Array(), highSV, false, 'bad-typeRef-v1')
+  // V2 RLE DoS bomb rejected identically while skipping
+  const bombV2Enc = new UpdateEncoderV2()
+  encoding.writeVarUint(bombV2Enc.restEncoder, 1)
+  encoding.writeVarUint(bombV2Enc.restEncoder, 600000)
+  bombV2Enc.writeClient(1)
+  encoding.writeVarUint(bombV2Enc.restEncoder, 0)
+  for (let i = 0; i < 600000; i++) {
+    bombV2Enc.writeInfo(0)
+    bombV2Enc.writeLen(1)
+  }
+  encoding.writeVarUint(bombV2Enc.restEncoder, 0)
+  assertDiffThrowParity(bombV2Enc.toUint8Array(), encodeSV(new Map([[1, 1000000]])), true, 'v2-rle-bomb')
+
+  // 9t.4 mergeUpdates([]) & mergeUpdatesV2([]) + custom YEncoder byte-for-byte parity
+  const refDoc = new Y.Doc()
+  const refEmptyV1 = Y.encodeStateAsUpdate(refDoc)
+  const refEmptyV2 = Y.encodeStateAsUpdateV2(refDoc)
+  assertInvariant(equalBytes(Y.mergeUpdates([]), refEmptyV1), '9t.4(V1): mergeUpdates([]) diverged from empty Doc update')
+  assertInvariant(equalBytes(Y.mergeUpdatesV2([]), refEmptyV2), '9t.4(V2): mergeUpdatesV2([]) diverged from empty Doc update')
+  class CustomEmptyV1Encoder extends UpdateEncoderV1 {}
+  assertInvariant(
+    equalBytes(Y.mergeUpdatesV2([], UpdateDecoderV1, CustomEmptyV1Encoder), refEmptyV1),
+    '9t.4(custom): mergeUpdatesV2([], custom) diverged'
+  )
+
+  // 9t.5 Fully synced diff preserves deleteSet and emits 0 structs
+  const noSkipV1 = Y.mergeUpdates([Y.encodeStateAsUpdate(dA), Y.encodeStateAsUpdate(dB)])
+  const noSkipV2 = Y.convertUpdateFormatV1ToV2(noSkipV1)
+  const fullSV = Y.encodeStateVectorFromUpdate(noSkipV1)
+  const syncedV1 = Y.diffUpdate(noSkipV1, fullSV)
+  const syncedV2 = Y.diffUpdateV2(noSkipV2, fullSV)
+  assertInvariant(
+    Y.decodeUpdate(syncedV1).structs.length === 0 &&
+    Y.decodeUpdateV2(syncedV2).structs.length === 0 &&
+    equalBytes(Y.convertUpdateFormatV1ToV2(syncedV1), syncedV2) &&
+    equalBytes(syncedV1, Y.diffUpdateV2(noSkipV1, fullSV, FallbackV1Decoder, UpdateEncoderV1)) &&
+    equalBytes(syncedV2, Y.diffUpdateV2(noSkipV2, fullSV, FallbackV2Decoder, UpdateEncoderV2)),
+    '9t.5: fully-synced diff should emit 0 structs with identical deleteSet'
+  )
+
+  dA.destroy()
+  dB.destroy()
+  refDoc.destroy()
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -5132,7 +5437,8 @@ if (isMain) {
     { name: 'readSafeAny-keyCache-and-skipJSONV1-invariants', fn: () => runReadSafeAnyKeyCacheAndSkipJsonOracle() },
     { name: 'undoManager-zero-contentString-wrapper-invariants', fn: () => runUndoManagerZeroContentWrapperOracle() },
     { name: 'renderer-zero-contentString-wrapper-invariants', fn: () => runRendererZeroContentWrapperOracle() },
-    { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() }
+    { name: 'lazyStructWriter-and-intersectUpdate-parity', fn: () => runLazyStructWriterAndIntersectOracle() },
+    { name: 'diffUpdate-zero-alloc-skip-and-empty-merge-oracle', fn: () => runDiffUpdateZeroAllocSkipOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
