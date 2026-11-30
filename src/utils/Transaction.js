@@ -63,6 +63,14 @@ export class Transaction {
      */
     this._deleteSet = null
     /**
+     * Deleted struct IDs released from `keep = true` during this transaction (e.g. via
+     * `UndoManager#clear`, `destroy`, stack eviction, or `popStackItem`) that should be
+     * garbage-collected and merged during `cleanupTransactions` when `doc.gc` is enabled,
+     * without polluting `deleteSet` or emitting wire updates.
+     * @type {IdSet | null}
+     */
+    this._gcIds = null
+    /**
      * Backing field for {@link Transaction#cleanUps} (lazily allocated on formatting cleanup).
      * @type {IdSet | null}
      */
@@ -927,19 +935,35 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       // Replace deleted items with ItemDeleted / GC.
       // This is where content is actually removed from the Yjs Doc.
       const ds = transaction._deleteSet
-      if (doc.gc && ds !== null && !ds.isEmpty()) {
-        try {
-          tryGcDeleteSet(transaction, ds, doc.gcFilter)
-        } catch (err) {
-          if (!hasErr) {
-            hasErr = true
-            firstErr = err
+      const gcIds = transaction._gcIds
+      if (doc.gc) {
+        if (ds !== null && !ds.isEmpty()) {
+          try {
+            tryGcDeleteSet(transaction, ds, doc.gcFilter)
+          } catch (err) {
+            if (!hasErr) {
+              hasErr = true
+              firstErr = err
+            }
+          }
+        }
+        if (gcIds !== null && !gcIds.isEmpty()) {
+          try {
+            tryGcDeleteSet(transaction, gcIds, doc.gcFilter)
+          } catch (err) {
+            if (!hasErr) {
+              hasErr = true
+              firstErr = err
+            }
           }
         }
       }
       try {
         if (ds !== null && !ds.isEmpty()) {
           tryMerge(ds, store)
+        }
+        if (gcIds !== null && !gcIds.isEmpty()) {
+          tryMerge(gcIds, store)
         }
 
         // on all affected store.clients props, try to merge

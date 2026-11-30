@@ -6,12 +6,12 @@ import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet, intersectSets } from './ids.js'
-import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat } from '../structs/Item.js'
+import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat, hasKeptChildren } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
 import { isParentOf } from './isParentOf.js'
-import { getItemCleanStartRaw, getItemCleanEndRaw, equalFormats } from './transaction-helpers.js'
+import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw, equalFormats } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
 import { YNode, clearSearchMarkers } from '../ynode.js'
 
@@ -345,49 +345,278 @@ const recordEvictedRedoMapDeletes = (doc, scope, deleteSet, targetIdSet) => {
 }
 
 /**
- * @param {Transaction} tr
- * @param {UndoManager} um
- * @param {StackItem} stackItem
- * @param {boolean} keep
- * @param {IdSet | null} [recordMapDeletes]
+ * Test whether a candidate `StackItem#deletes` `IdSet` overlaps the coarse per-client bounding box
+ * of `unkeptIds` without allocating.
+ *
+ * @param {IdSet} del
+ * @param {number} singleClient
+ * @param {number} singleMin
+ * @param {number} singleMax
+ * @param {Map<number, { min: number, max: number }> | null} multiBounds
+ * @return {boolean}
  */
-const setStackItemKeep = (tr, um, stackItem, keep, recordMapDeletes = null) => {
-  iterateStructsByIdSet(tr, stackItem.deletes, item => {
-    if (item instanceof Item && isItemInScope(tr.doc, um.scope, item)) {
-      if (recordMapDeletes !== null && item.parentSub !== null) {
-        recordMapDeletes.add(item._client, item._clock, item.length)
-      }
-      keepItem(item, keep)
+const deletesOverlapBounds = (del, singleClient, singleMin, singleMax, multiBounds) => {
+  if (del.clients.size === 0) {
+    return false
+  }
+  if (multiBounds === null) {
+    const ranges = del.clients.get(singleClient)
+    if (ranges === undefined) {
+      return false
     }
-  })
+    const ids = ranges.getIds()
+    if (ids.length === 0) {
+      return false
+    }
+    const last = ids[ids.length - 1]
+    return last.clock + last.len > singleMin && ids[0].clock < singleMax
+  }
+  if (del.clients.size <= multiBounds.size) {
+    for (const [client, ranges] of del.clients) {
+      const b = multiBounds.get(client)
+      if (b === undefined) continue
+      const ids = ranges.getIds()
+      if (ids.length === 0) continue
+      const last = ids[ids.length - 1]
+      if (last.clock + last.len > b.min && ids[0].clock < b.max) {
+        return true
+      }
+    }
+  } else {
+    for (const [client, b] of multiBounds) {
+      const ranges = del.clients.get(client)
+      if (ranges === undefined) continue
+      const ids = ranges.getIds()
+      if (ids.length === 0) continue
+      const last = ids[ids.length - 1]
+      if (last.clock + last.len > b.min && ids[0].clock < b.max) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 /**
- * @param {Transaction} tr
- * @param {UndoManager} um
- * @param {StackItem} stackItem
- */
-const clearUndoManagerStackItem = (tr, um, stackItem) => {
-  setStackItemKeep(tr, um, stackItem, false)
-}
-
-/**
- * Re-apply `keep = true` for every remaining stack item across all active UndoManagers on `doc`.
+ * Re-apply `keep = true` only on remaining `StackItem`s across active `UndoManager`s on `doc`
+ * whose `deletes` overlap `unkeptIds`. Under `doc.gc === true`, splits only the exact sub-ranges
+ * still owned by surviving `StackItem`s so evicted/unowned halves stay `keep = false` for GC.
  *
  * @param {Transaction} tr
  * @param {Doc} doc
+ * @param {IdSet} unkeptIds
+ * @param {number} singleClient
+ * @param {number} singleMin
+ * @param {number} singleMax
+ * @param {Map<number, { min: number, max: number }> | null} multiBounds
  */
-const rekeepDocUndoManagers = (tr, doc) => {
+const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds) => {
   const ums = docUndoManagers.get(doc)
-  if (ums !== undefined) {
-    ums.forEach(um => {
-      for (let i = 0; i < um.undoStack.length; i++) {
-        setStackItemKeep(tr, um, um.undoStack[i], true)
+  if (ums === undefined) {
+    return
+  }
+  const store = doc.store
+  const gcEnabled = doc.gc
+  for (const otherUm of ums) {
+    const scope = otherUm.scope
+    const stacks = [otherUm.undoStack, otherUm.redoStack]
+    for (let si = 0; si < 2; si++) {
+      const stack = stacks[si]
+      for (let i = 0; i < stack.length; i++) {
+        const del = stack[i].deletes
+        if (!deletesOverlapBounds(del, singleClient, singleMin, singleMax, multiBounds)) {
+          continue
+        }
+        const overlap = intersectSets(del, unkeptIds)
+        if (overlap.isEmpty()) {
+          continue
+        }
+        if (gcEnabled) {
+          iterateStructsByIdSet(tr, overlap, item => {
+            if (item instanceof Item && isItemInScope(doc, scope, item)) {
+              keepItem(item, true)
+            }
+          })
+        } else {
+          iterateStructsByIdSetWithoutSplits(store, overlap, struct => {
+            if (struct.isItem && isItemInScope(doc, scope, /** @type {Item} */ (struct))) {
+              keepItem(/** @type {Item} */ (struct), true)
+            }
+          })
+        }
       }
-      for (let i = 0; i < um.redoStack.length; i++) {
-        setStackItemKeep(tr, um, um.redoStack[i], true)
+    }
+  }
+}
+
+/**
+ * Release `keep = true` on all in-scope deleted items referenced by `stackItems` (already removed
+ * from `um.undoStack` / `um.redoStack`), re-keep any overlapping structs still protected by
+ * remaining `StackItem`s across active `UndoManager`s on `tr.doc`, and schedule newly unkept
+ * deleted structs for GC & merging in `cleanupTransactions` when `tr.doc.gc` is enabled.
+ *
+ * - Coalesces `stackItems[i].deletes` first so full `clear()` / `destroy()` performs zero splits
+ *   on merged deleted `ConsString` items.
+ * - Never preemptively splits merged items before unkeeping (preventing orphaned `keep = true` on
+ *   unowned merged remote halves); `rekeepOverlappingUndoManagers` splits only genuinely overlapping
+ *   ranges still owned by surviving `StackItem`s.
+ * - Uses O(1) `hasKeptChildren` per `YNode` so releasing a `ContentType` or walking ancestors
+ *   runs in strict O(depth) with zero `_start`/`_map` scans while preserving the ancestor `keep`
+ *   invariant.
+ *
+ * @param {Transaction} tr
+ * @param {UndoManager} um
+ * @param {Array<StackItem>} stackItems
+ * @param {IdSet | null} [recordMapDeletes]
+ */
+const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
+  if (stackItems.length === 0) {
+    return
+  }
+  /** @type {IdSet | null} */
+  let releasedDeletes = null
+  /** @type {Array<IdSet> | null} */
+  let nonEmptyList = null
+  for (let i = 0; i < stackItems.length; i++) {
+    const del = stackItems[i].deletes
+    if (del.clients.size === 0) continue
+    if (releasedDeletes === null) {
+      releasedDeletes = del
+    } else {
+      if (nonEmptyList === null) {
+        nonEmptyList = [releasedDeletes]
       }
-    })
+      nonEmptyList.push(del)
+    }
+  }
+  if (releasedDeletes === null) {
+    return
+  }
+  if (nonEmptyList !== null) {
+    releasedDeletes = mergeIdSets(nonEmptyList)
+  }
+  const doc = tr.doc
+  const store = doc.store
+  const scope = um.scope
+  const gcEnabled = doc.gc
+  /** @type {IdSet | null} */
+  let unkeptIds = null
+  let singleClient = -1
+  let singleMin = 0
+  let singleMax = 0
+  /** @type {Map<number, { min: number, max: number }> | null} */
+  let multiBounds = null
+  /** @type {IdSet | null} */
+  let gcSet = tr._gcIds
+
+  /**
+   * @param {number} c
+   * @param {number} clk
+   * @param {number} len
+   */
+  const recordUnkept = (c, clk, len) => {
+    const end = clk + len
+    if (unkeptIds === null) {
+      unkeptIds = createIdSet()
+      singleClient = c
+      singleMin = clk
+      singleMax = end
+    } else if (multiBounds === null) {
+      if (c === singleClient) {
+        if (clk < singleMin) singleMin = clk
+        if (end > singleMax) singleMax = end
+      } else {
+        multiBounds = new Map()
+        multiBounds.set(singleClient, { min: singleMin, max: singleMax })
+        multiBounds.set(c, { min: clk, max: end })
+      }
+    } else {
+      const b = multiBounds.get(c)
+      if (b === undefined) {
+        multiBounds.set(c, { min: clk, max: end })
+      } else {
+        if (clk < b.min) b.min = clk
+        if (end > b.max) b.max = end
+      }
+    }
+    unkeptIds.add(c, clk, len)
+  }
+
+  for (const [client, idRanges] of releasedDeletes.clients) {
+    const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
+    if (structs == null || structs.length === 0) continue
+    const ranges = idRanges.getIds()
+    if (ranges.length === 0) continue
+    const firstClock = structs[0]._clock
+    const lastStruct = structs[structs.length - 1]
+    const nextClock = lastStruct._clock + lastStruct.length
+    for (let ri = 0; ri < ranges.length; ri++) {
+      const r = ranges[ri]
+      const startClock = math.max(r.clock, firstClock)
+      const endClock = math.min(r.clock + r.len, nextClock)
+      if (startClock >= endClock) continue
+      let si = findIndexSS(structs, startClock)
+      while (si < structs.length) {
+        const struct = structs[si]
+        if (struct._clock >= endClock) break
+        si++
+        if (!struct.isItem) continue
+        const item = /** @type {Item} */ (struct)
+        if (!isItemInScope(doc, scope, item)) continue
+        const sEnd = item._clock + item.length
+        if (recordMapDeletes !== null && item.parentSub !== null) {
+          const ovStart = math.max(item._clock, startClock)
+          const ovEnd = math.min(sEnd, endClock)
+          if (ovEnd > ovStart) {
+            recordMapDeletes.add(client, ovStart, ovEnd - ovStart)
+          }
+        }
+        if (item.keep) {
+          if (typeof item._content !== 'string' && item._content instanceof ContentType && hasKeptChildren(item._content.type)) {
+            continue
+          }
+          item.keep = false
+          recordUnkept(item._client, item._clock, item.length)
+          if (gcEnabled && item.deleted) {
+            if (gcSet === null) {
+              gcSet = createIdSet()
+              tr._gcIds = gcSet
+            }
+            gcSet.add(item._client, item._clock, item.length)
+          }
+          /** @type {Item | null} */
+          let anc = /** @type {YNode} */ (item.parent)._item
+          while (anc !== null) {
+            const ac = anc._content
+            if (typeof ac !== 'string' && ac instanceof ContentType && hasKeptChildren(ac.type)) {
+              break
+            }
+            if (anc.keep) {
+              anc.keep = false
+              recordUnkept(anc._client, anc._clock, anc.length)
+              if (gcEnabled && anc.deleted) {
+                if (gcSet === null) {
+                  gcSet = createIdSet()
+                  tr._gcIds = gcSet
+                }
+                gcSet.add(anc._client, anc._clock, anc.length)
+              }
+            } else if (gcEnabled && anc.deleted && typeof ac !== 'string' && ac instanceof ContentType) {
+              if (gcSet === null) {
+                gcSet = createIdSet()
+                tr._gcIds = gcSet
+              }
+              gcSet.add(anc._client, anc._clock, anc.length)
+            }
+            anc = /** @type {YNode} */ (anc.parent)._item
+          }
+        }
+      }
+    }
+  }
+
+  if (unkeptIds !== null) {
+    rekeepOverlappingUndoManagers(tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds)
   }
 }
 
@@ -721,16 +950,22 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
   }
   if ((clearUndoStack && (um.canUndo() || hasPendingUndo)) || (clearRedoStack && (um.canRedo() || hasPendingRedo))) {
     um.doc.transact(tr => {
+      /** @type {Array<StackItem> | null} */
+      let oldUndo = null
+      /** @type {Array<StackItem> | null} */
+      let oldRedo = null
+      /** @type {IdSet | null} */
+      let recordEvicted = null
       if (clearUndoStack) {
-        um.undoStack.forEach(item => clearUndoManagerStackItem(tr, um, item))
+        oldUndo = um.undoStack
         um.undoStack = []
         for (let i = 0; i < pendingEntries.length; i++) {
           pendingEntries[i].clearUndo = true
         }
       }
       if (clearRedoStack) {
-        const recordEvicted = !clearUndoStack && (um.undoStack.length > 0 || hasPendingUndo) ? um._evictedRedoDeletes : null
-        um.redoStack.forEach(item => setStackItemKeep(tr, um, item, false, recordEvicted))
+        recordEvicted = !clearUndoStack && (um.undoStack.length > 0 || hasPendingUndo) ? um._evictedRedoDeletes : null
+        oldRedo = um.redoStack
         um.redoStack = []
         for (let i = 0; i < pendingEntries.length; i++) {
           pendingEntries[i].clearRedo = true
@@ -745,7 +980,13 @@ const clearStacks = (um, clearUndoStack, clearRedoStack, clearPending) => {
         um._conflictedMapHeads = createIdSet()
         um._conflictedRedoneDeletes = createIdSet()
       }
-      rekeepDocUndoManagers(tr, um.doc)
+      if (oldUndo !== null && oldUndo.length > 0 && oldRedo !== null && oldRedo.length > 0) {
+        releaseStackItems(tr, um, oldUndo.concat(oldRedo), null)
+      } else if (oldUndo !== null && oldUndo.length > 0) {
+        releaseStackItems(tr, um, oldUndo, null)
+      } else if (oldRedo !== null && oldRedo.length > 0) {
+        releaseStackItems(tr, um, oldRedo, recordEvicted)
+      }
     }, clearOrigin)
     um.emit('stack-cleared', [{ undoStackCleared: clearUndoStack, redoStackCleared: clearRedoStack }])
   } else if (clearUndoStack && !um._evictedRedoDeletes.isEmpty()) {
@@ -1637,8 +1878,7 @@ const popStackItem = (undoManager, stack, eventType) => {
               performedChange = true
             }
           }
-          clearUndoManagerStackItem(transaction, undoManager, stackItem)
-          rekeepDocUndoManagers(transaction, doc)
+          releaseStackItems(transaction, undoManager, [stackItem])
           if (performedChange) {
             undoManager.currStackItem = stackItem
             popState.stackItem = stackItem
@@ -1650,8 +1890,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           if (!performedChange && doc.store.getClock(doc.clientID) !== clockBeforeRedo) {
             performedChange = true
           }
-          clearUndoManagerStackItem(transaction, undoManager, activeStackItem)
-          rekeepDocUndoManagers(transaction, doc)
+          releaseStackItems(transaction, undoManager, [activeStackItem])
           if (popState.stackItem === null && performedChange) {
             undoManager.currStackItem = activeStackItem
             popState.stackItem = activeStackItem
@@ -2140,11 +2379,11 @@ export class UndoManager extends ObservableV2 {
     this.currStackItem = null
     if (!this.doc.isDestroyed && (this.undoStack.length > 0 || this.redoStack.length > 0)) {
       this.doc.transact(tr => {
-        this.undoStack.forEach(item => clearUndoManagerStackItem(tr, this, item))
-        this.redoStack.forEach(item => clearUndoManagerStackItem(tr, this, item))
+        const oldUndo = this.undoStack
+        const oldRedo = this.redoStack
         this.undoStack = []
         this.redoStack = []
-        rekeepDocUndoManagers(tr, this.doc)
+        releaseStackItems(tr, this, oldUndo.length > 0 && oldRedo.length > 0 ? oldUndo.concat(oldRedo) : (oldUndo.length > 0 ? oldUndo : oldRedo))
       }, clearOrigin)
     } else {
       this.undoStack = []

@@ -16612,6 +16612,532 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-UM-CLEAR-GC-LEAK',
+    targetPr: 'UNDO-GC-RECLAIM',
+    title: 'UndoManager clear()/destroy()/popStackItem() unkeeps deleted items without running tryGc, leaking deleted content forever under doc.gc=true (plus Audit Bugs 2-4 & 3-peer concurrent undo convergence)',
+    run: () => {
+      /**
+       * Count remaining un-GC'd deleted string characters and kept items in `doc.store`.
+       *
+       * @param {Y.Doc} doc
+       */
+      const inspectStore = doc => {
+        let deletedChars = 0
+        let keptItems = 0
+        for (const structs of doc.store.clients.values()) {
+          for (let i = 0; i < structs.length; i++) {
+            const s = structs[i]
+            if (s.isItem) {
+              const it = /** @type {Y.Item} */ (s)
+              if (it.keep) keptItems++
+              if (it.deleted && typeof it._content === 'string') {
+                deletedChars += it._content.length
+              }
+            }
+          }
+        }
+        return { deletedChars, keptItems }
+      }
+
+      // Part A: clear() & destroy() under doc.gc=true reclaim all deleted strings with 0 wire updates and 0 splits
+      for (const action of ['clear', 'destroy']) {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = action === 'clear' ? 901 : 902
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          const chunk = 'k'.repeat(1024)
+          for (let i = 0; i < 20; i++) {
+            t.insert(0, chunk)
+            um.stopCapturing()
+            t.delete(0, chunk.length)
+            um.stopCapturing()
+          }
+          const before = inspectStore(doc)
+          assertInvariant(before.deletedChars === 20 * 1024 && before.keptItems > 0, `BUG-UM-CLEAR-GC-LEAK(A:${action}): expected 20KB kept before ${action}`)
+          let updates = 0
+          let updatesV2 = 0
+          let splitCalls = 0
+          doc.on('update', () => { updates++ })
+          doc.on('updateV2', () => { updatesV2++ })
+          const origSplit = Y.Item.prototype.split
+          /**
+           * @this {Y.Item}
+           * @param {Y.Transaction | null} tr
+           * @param {number} diff
+           */
+          Y.Item.prototype.split = function (tr, diff) {
+            splitCalls++
+            return origSplit.call(this, tr, diff)
+          }
+          try {
+            if (action === 'clear') {
+              um.clear()
+            } else {
+              um.destroy()
+            }
+          } finally {
+            Y.Item.prototype.split = origSplit
+          }
+          const after = inspectStore(doc)
+          assertInvariant(
+            after.deletedChars === 0 && after.keptItems === 0,
+            `BUG-UM-CLEAR-GC-LEAK(A:${action}): deleted content leaked after ${action}! deletedChars=${after.deletedChars} keptItems=${after.keptItems}`
+          )
+          assertInvariant(updates === 0 && updatesV2 === 0, `BUG-UM-CLEAR-GC-LEAK(A:${action}): emitted spurious wire update (${updates}/${updatesV2})`)
+          assertInvariant(splitCalls === 0, `BUG-UM-CLEAR-GC-LEAK(A:${action}): coalesced ${action} must not split merged deleted string (got ${splitCalls} splits)`)
+          verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-UM-CLEAR-GC-LEAK:A:${action}` })
+        } finally {
+          if (action === 'clear') um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part B: doc.gc=false must NEVER GC deleted items on clear(), destroy(), or undo()
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 903
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          t.insert(0, 'abcdef')
+          um.stopCapturing()
+          t.delete(0, 6)
+          um.stopCapturing()
+          um.undo()
+          assertInvariant(inspectStore(doc).deletedChars === 6, 'BUG-UM-CLEAR-GC-LEAK(B): gc:false GCd item during undo()')
+          um.clear()
+          assertInvariant(inspectStore(doc).deletedChars === 6, 'BUG-UM-CLEAR-GC-LEAK(B): gc:false GCd item during clear()')
+          um.destroy()
+          assertInvariant(inspectStore(doc).deletedChars === 6, 'BUG-UM-CLEAR-GC-LEAK(B): gc:false GCd item during destroy()')
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // Part C: doc.gcFilter returning false protects selected items (direct + inside deleted ContentType)
+      {
+        const doc = new Y.Doc({
+          gc: true,
+          gcFilter: item => !(typeof item._content === 'string' && item._content === 'PROTECT')
+        })
+        doc.clientID = 904
+        const root = doc.get('root')
+        const child = new Y.Node('box')
+        root.insert(0, [child])
+        child.insert(0, 'PROTECT')
+        const other = doc.get('other')
+        other.insert(0, 'DISPOSABLE')
+        const um = new Y.UndoManager(doc, { captureTimeout: 0 })
+        try {
+          other.delete(0, 10)
+          um.stopCapturing()
+          root.delete(0, 1)
+          um.stopCapturing()
+          um.clear()
+          const st = inspectStore(doc)
+          assertInvariant(st.deletedChars === 7, `BUG-UM-CLEAR-GC-LEAK(C): expected only PROTECT (7 chars) preserved by gcFilter, got ${st.deletedChars}`)
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:C' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part D: Sibling overlapping UndoManagers (D1 identical range, D2 partial-overlap merged item)
+      {
+        const d1 = new Y.Doc({ gc: true })
+        d1.clientID = 905
+        const t1 = d1.get('t')
+        t1.insert(0, 'hello')
+        const um1 = new Y.UndoManager(t1, { captureTimeout: 0 })
+        const um2 = new Y.UndoManager(t1, { captureTimeout: 0 })
+        try {
+          t1.delete(0, 5)
+          um1.clear()
+          assertInvariant(inspectStore(d1).deletedChars === 5 && inspectStore(d1).keptItems > 0, 'BUG-UM-CLEAR-GC-LEAK(D1): um1.clear() broke um2 keep protection')
+          um2.undo()
+          assertInvariant(t1.toString() === 'hello', `BUG-UM-CLEAR-GC-LEAK(D1): um2.undo() failed: ${t1.toString()}`)
+          um2.clear()
+          assertInvariant(inspectStore(d1).deletedChars === 0, 'BUG-UM-CLEAR-GC-LEAK(D1): um2.clear() leaked deleted content')
+        } finally {
+          um1.destroy()
+          um2.destroy()
+          d1.destroy()
+        }
+
+        const d2 = new Y.Doc({ gc: true })
+        d2.clientID = 906
+        const t2 = d2.get('t')
+        t2.insert(0, '0123456789')
+        const umA = new Y.UndoManager(t2, { captureTimeout: 10000 })
+        let umB = /** @type {Y.UndoManager | null} */ (null)
+        try {
+          t2.delete(0, 5)
+          umB = new Y.UndoManager(t2, { captureTimeout: 10000 })
+          t2.delete(0, 5)
+          assertInvariant(inspectStore(d2).deletedChars === 10, 'BUG-UM-CLEAR-GC-LEAK(D2): expected 10 kept chars before umA.clear()')
+          umA.clear()
+          assertInvariant(inspectStore(d2).deletedChars === 5, `BUG-UM-CLEAR-GC-LEAK(D2): expected 5 chars left after umA.clear(), got ${inspectStore(d2).deletedChars}`)
+          umB.undo()
+          assertInvariant(t2.toString() === '56789', `BUG-UM-CLEAR-GC-LEAK(D2): umB.undo() failed: ${t2.toString()}`)
+          umB.clear()
+          assertInvariant(inspectStore(d2).deletedChars === 0, `BUG-UM-CLEAR-GC-LEAK(D2): umB.clear() leaked remaining half (${inspectStore(d2).deletedChars})`)
+          verifyDocInvariants(d2, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:D2' })
+        } finally {
+          umA.destroy()
+          if (umB !== null) umB.destroy()
+          d2.destroy()
+        }
+      }
+
+      // Part E: Nested deleted ContentType ancestor kept solely via children (depth 2: gp -> p -> c1, c2)
+      {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 907
+        const root = doc.get('root')
+        const gp = new Y.Node('gp')
+        const p = new Y.Node('p')
+        root.insert(0, [gp])
+        gp.insert(0, [p])
+        p.insert(0, 'AAAA')
+        p.insert(4, 'BBBB')
+        const um1 = new Y.UndoManager(p, { captureTimeout: 0, trackedOrigins: new Set(['o1']) })
+        const um2 = new Y.UndoManager(p, { captureTimeout: 0, trackedOrigins: new Set(['o2']) })
+        try {
+          doc.transact(() => { p.delete(0, 4) }, 'o1')
+          doc.transact(() => { p.delete(0, 4) }, 'o2')
+          doc.transact(() => { root.delete(0, 1) }, 'remote')
+          const gpItem = /** @type {Y.Item} */ (gp._item)
+          const pItem = /** @type {Y.Item} */ (p._item)
+          assertInvariant(gpItem.keep && pItem.keep && gpItem.deleted, 'BUG-UM-CLEAR-GC-LEAK(E1): ancestors must be kept before um1.clear()')
+          um1.clear()
+          assertInvariant(gpItem.keep && pItem.keep, 'BUG-UM-CLEAR-GC-LEAK(E1): ancestor keep lost while sibling child still kept')
+          assertInvariant(inspectStore(doc).deletedChars === 4, `BUG-UM-CLEAR-GC-LEAK(E1): expected c1 GCd and c2 (4 chars) kept, got ${inspectStore(doc).deletedChars}`)
+          um2.clear()
+          assertInvariant(inspectStore(doc).deletedChars === 0 && inspectStore(doc).keptItems === 0, `BUG-UM-CLEAR-GC-LEAK(E2): nested ancestor leaked after um2.clear(): ${JSON.stringify(inspectStore(doc))}`)
+          const gpSlot = doc.store.getRaw(gpItem._client, gpItem._clock)
+          const pSlot = doc.store.getRaw(pItem._client, pItem._clock)
+          assertInvariant(
+            gpSlot.isItem && /** @type {Y.Item} */ (gpSlot).content instanceof Y.ContentDeleted && !pSlot.isItem,
+            'BUG-UM-CLEAR-GC-LEAK(E2): deleted ancestor gpItem must downgrade to ContentDeleted and child pItem must be replaced by GC!'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:E' })
+        } finally {
+          um1.destroy()
+          um2.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part F & G: popStackItem (undo -> redo -> undo) frees redone tombstone payload while preserving .redone,
+      // and branching edit clearing redoStack immediately reclaims evicted redoStack deletes.
+      {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 908
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0 })
+        try {
+          t.insert(0, 'HELLO_WORLD')
+          um.stopCapturing()
+          t.delete(0, 11)
+          um.stopCapturing()
+          assertInvariant(inspectStore(doc).deletedChars === 11, 'BUG-UM-CLEAR-GC-LEAK(F): expected 11 deleted chars kept before undo')
+          um.undo()
+          assertInvariant(t.toString() === 'HELLO_WORLD', 'BUG-UM-CLEAR-GC-LEAK(F): undo text mismatch')
+          assertInvariant(inspectStore(doc).deletedChars === 0, `BUG-UM-CLEAR-GC-LEAK(F): redone tombstone leaked string payload (${inspectStore(doc).deletedChars} chars)`)
+          um.redo()
+          assertInvariant(t.toString() === '' && inspectStore(doc).deletedChars === 11, 'BUG-UM-CLEAR-GC-LEAK(F): redo mismatch')
+          um.undo()
+          assertInvariant(t.toString() === 'HELLO_WORLD' && inspectStore(doc).deletedChars === 0, 'BUG-UM-CLEAR-GC-LEAK(F): second undo failed or leaked')
+          // Part G: fresh doc to test branching edit reclaiming evicted redoStack deletes
+          um.redo() // t='', 11 deleted chars kept on undoStack
+          t.insert(0, 'BRANCH')
+          um.stopCapturing()
+          um.undo() // deletes 'BRANCH' (6 chars kept on redoStack; 11 chars still on undoStack -> 17 total)
+          assertInvariant(inspectStore(doc).deletedChars === 17, `BUG-UM-CLEAR-GC-LEAK(G): expected 17 kept deleted chars (11 undo + 6 redo), got ${inspectStore(doc).deletedChars}`)
+          t.insert(0, 'NEW') // branching edit evicts redoStack -> must immediately GC the 6 deleted chars (17 -> 11)!
+          assertInvariant(inspectStore(doc).deletedChars === 11, `BUG-UM-CLEAR-GC-LEAK(G): branching edit leaked evicted redoStack deletes (${inspectStore(doc).deletedChars})`)
+          um.clear()
+          assertInvariant(inspectStore(doc).deletedChars === 0 && inspectStore(doc).keptItems === 0, 'BUG-UM-CLEAR-GC-LEAK(G): final clear leaked')
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:FG' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part H (Audit Bug 2): directly-unkept ContentType item whose descendant is still kept
+      // must preserve ancestor keep invariant and fully GC subtree once descendant clears!
+      {
+        // H1: Single UndoManager: p.delete -> root.delete -> um.undo() (releases pItem while leaf kept) -> um.clear()
+        const d1 = new Y.Doc({ gc: true })
+        d1.clientID = 909
+        const root1 = d1.get('root')
+        const p1 = new Y.Node('p')
+        root1.insert(0, [p1])
+        p1.insert(0, 'SECRET')
+        const um1 = new Y.UndoManager(root1, { captureTimeout: 0 })
+        try {
+          p1.delete(0, 6)
+          root1.delete(0, 1)
+          const pItem1 = /** @type {Y.Item} */ (p1._item)
+          um1.undo() // pops root.delete (releases pItem1 while leaf still kept in S1)
+          assertInvariant(pItem1.keep, 'BUG-UM-CLEAR-GC-LEAK(H1): pItem1.keep dropped while child still kept!')
+          um1.clear()
+          const pSlot1 = d1.store.getRaw(pItem1._client, pItem1._clock)
+          assertInvariant(
+            pSlot1.isItem && /** @type {Y.Item} */ (pSlot1).content instanceof Y.ContentDeleted && inspectStore(d1).deletedChars === 0,
+            'BUG-UM-CLEAR-GC-LEAK(H1): ContentType(p1) subtree permanently leaked after um1.clear()!'
+          )
+          verifyDocInvariants(d1, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:H1' })
+        } finally {
+          um1.destroy()
+          d1.destroy()
+        }
+
+        // H2: Two UndoManagers (umChild on p, umRoot on root) + depth-2 (gp -> p -> c2)
+        const d2 = new Y.Doc({ gc: true })
+        d2.clientID = 910
+        const root2 = d2.get('root')
+        const gp2 = new Y.Node('gp')
+        const p2 = new Y.Node('p')
+        root2.insert(0, [gp2])
+        gp2.insert(0, [p2])
+        p2.insert(0, 'SECRET2')
+        const umChild = new Y.UndoManager(p2, { captureTimeout: 0, trackedOrigins: new Set(['child']) })
+        const umRoot = new Y.UndoManager(root2, { captureTimeout: 0, trackedOrigins: new Set(['root']) })
+        try {
+          d2.transact(() => { p2.delete(0, 7) }, 'child')
+          d2.transact(() => { root2.delete(0, 1) }, 'root')
+          const gpItem2 = /** @type {Y.Item} */ (gp2._item)
+          const pItem2 = /** @type {Y.Item} */ (p2._item)
+          umRoot.clear()
+          assertInvariant(gpItem2.keep && pItem2.keep && inspectStore(d2).deletedChars === 7, 'BUG-UM-CLEAR-GC-LEAK(H2): umRoot.clear() dropped ancestor keep while umChild still kept leaf!')
+          umChild.clear()
+          const gpSlot2 = d2.store.getRaw(gpItem2._client, gpItem2._clock)
+          const pSlot2 = d2.store.getRaw(pItem2._client, pItem2._clock)
+          assertInvariant(
+            gpSlot2.isItem && /** @type {Y.Item} */ (gpSlot2).content instanceof Y.ContentDeleted && !pSlot2.isItem && inspectStore(d2).deletedChars === 0 && inspectStore(d2).keptItems === 0,
+            'BUG-UM-CLEAR-GC-LEAK(H2): depth-2 ContentType subtree leaked after umChild.clear()!'
+          )
+          verifyDocInvariants(d2, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:H2' })
+        } finally {
+          umChild.destroy()
+          umRoot.destroy()
+          d2.destroy()
+        }
+
+        // H3: Single um.clear() releasing BOTH pItem (clock 0) and child leaf (clock 1..7) together
+        const d3 = new Y.Doc({ gc: true })
+        d3.clientID = 911
+        const root3 = d3.get('root')
+        const p3 = new Y.Node('p')
+        root3.insert(0, [p3])
+        p3.insert(0, 'COUPLED')
+        const um3 = new Y.UndoManager(root3, { captureTimeout: 0 })
+        try {
+          p3.delete(0, 7)
+          root3.delete(0, 1)
+          const pItem3 = /** @type {Y.Item} */ (p3._item)
+          um3.clear()
+          const pSlot3 = d3.store.getRaw(pItem3._client, pItem3._clock)
+          assertInvariant(
+            pSlot3.isItem && /** @type {Y.Item} */ (pSlot3).content instanceof Y.ContentDeleted && inspectStore(d3).deletedChars === 0 && inspectStore(d3).keptItems === 0,
+            'BUG-UM-CLEAR-GC-LEAK(H3): simultaneous clear of parent + child leaked ContentType!'
+          )
+        } finally {
+          um3.destroy()
+          d3.destroy()
+        }
+      }
+
+      // Part I (Audit Bug 3): O(D) nested-chain clear & O(K) live-container undo (no O(D^2) or O(K*N))
+      {
+        const dDeep = new Y.Doc({ gc: true })
+        try {
+          let cur = dDeep.get('root')
+          for (let i = 0; i < 1500; i++) {
+            const child = new Y.Node('n')
+            cur.insert(0, [child])
+            cur = child
+          }
+          cur.insert(0, 'x')
+          const umDeep = new Y.UndoManager(dDeep.get('root'))
+          cur.delete(0, 1)
+          const t0 = performance.now()
+          umDeep.clear()
+          const dtDeep = performance.now() - t0
+          assertInvariant(inspectStore(dDeep).deletedChars === 0 && inspectStore(dDeep).keptItems === 0, 'BUG-UM-CLEAR-GC-LEAK(I1): depth-1500 clear leaked')
+          assertInvariant(dtDeep < 200, `BUG-UM-CLEAR-GC-LEAK(I1): depth-1500 clear regressed to O(D^2) (${dtDeep.toFixed(1)}ms)`)
+          umDeep.destroy()
+        } finally {
+          dDeep.destroy()
+        }
+
+        const dLive = new Y.Doc({ gc: true })
+        try {
+          const rootL = dLive.get('root')
+          const para = new Y.Node('p')
+          rootL.insert(0, [para])
+          dLive.transact(() => {
+            for (let i = 0; i < 2000; i++) para.insert(i, [i])
+          })
+          const umLive = new Y.UndoManager(rootL, { captureTimeout: 0 })
+          const t0 = performance.now()
+          for (let k = 0; k < 200; k++) {
+            para.delete(0, 1)
+            umLive.undo()
+          }
+          const dtLive = performance.now() - t0
+          assertInvariant(dtLive < 500, `BUG-UM-CLEAR-GC-LEAK(I2): 200 undos in 2000-item live container regressed to O(K*N) (${dtLive.toFixed(1)}ms)`)
+          umLive.destroy()
+        } finally {
+          dLive.destroy()
+        }
+      }
+
+      // Part J (Audit Bug 4): merged local keep=true + remote keep=false under dynamic gcFilter
+      // must NOT strand orphaned keep=true on the unowned remote half after um.clear()!
+      {
+        let allowGc = false
+        const doc = new Y.Doc({ gc: true, gcFilter: () => allowGc })
+        doc.clientID = 912
+        const t = doc.get('t')
+        t.insert(0, 'AABB')
+        const um = new Y.UndoManager(t, { trackedOrigins: new Set(['local']) })
+        try {
+          doc.transact(() => t.delete(0, 2), 'local')
+          doc.transact(() => t.delete(0, 2), 'remote')
+          allowGc = true
+          um.clear()
+          const leaked = doc.store.getRaw(912, 2)
+          assertInvariant(
+            leaked.isItem && !(/** @type {Y.Item} */ (leaked)).keep && /** @type {Y.Item} */ (leaked).content instanceof Y.ContentDeleted && inspectStore(doc).deletedChars === 0,
+            'BUG-UM-CLEAR-GC-LEAK(J): orphaned keep=true stranded on unowned merged remote half!'
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:J' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // Part K (3-peer concurrent undo/redo convergence across scrambled delivery orders & gc:true/false)
+      for (const gc of [true, false]) {
+        const docs = [new Y.Doc({ gc }), new Y.Doc({ gc }), new Y.Doc({ gc })]
+        docs[0].clientID = 101
+        docs[1].clientID = 102
+        docs[2].clientID = 103
+        const roots = docs.map(d => d.get('root'))
+        const texts = docs.map(d => d.get('text'))
+        const maps = docs.map(d => d.get('map'))
+        // Seed shared baseline
+        texts[0].insert(0, 'The quick brown fox jumps over the lazy dog.')
+        maps[0].setAttr('title', 'v0')
+        const initState = Y.encodeStateAsUpdate(docs[0])
+        Y.applyUpdate(docs[1], initState, 'sync')
+        Y.applyUpdate(docs[2], initState, 'sync')
+
+        const ums = docs.map(d => new Y.UndoManager([d.get('text'), d.get('map'), d.get('root')], {
+          captureTimeout: 10000,
+          trackedOrigins: new Set(['local'])
+        }))
+        /** @type {Array<Array<Uint8Array>>} */
+        const outboxes = [[], [], []]
+        for (let p = 0; p < 3; p++) {
+          docs[p].on('update', (u, origin) => {
+            if (origin !== 'sync') outboxes[p].push(u)
+          })
+        }
+        const syncAllScrambled = (/** @type {Array<number>} */ order) => {
+          for (let dst = 0; dst < 3; dst++) {
+            for (let oi = 0; oi < order.length; oi++) {
+              const src = order[oi]
+              if (src === dst) continue
+              const batch = outboxes[src]
+              // Apply in reverse-adjacent pairs to scramble arrival order while preserving causal deps via Yjs pending queue
+              for (let k = batch.length - 1; k >= 0; k--) {
+                Y.applyUpdate(docs[dst], batch[k], 'sync')
+              }
+            }
+          }
+          for (let p = 0; p < 3; p++) outboxes[p].length = 0
+        }
+        try {
+          // Round 1: All 3 peers concurrently edit within captureTimeout (including delete->inspect->insert COW path!),
+          // inspect their own StackItem.inserts snapshots, then concurrently undo before syncing!
+          docs[0].transact(() => { texts[0].delete(4, 6) }, 'local')
+          const snap0 = ums[0].undoStack[0].inserts
+          assertInvariant(snap0.isEmpty(), 'BUG-UM-CLEAR-GC-LEAK(K): peer0 empty snapshot failed')
+          docs[0].transact(() => { texts[0].insert(4, 'SLOW '); maps[0].setAttr('title', 'p0') }, 'local')
+          assertInvariant(ums[0].undoStack[0].inserts !== snap0 && snap0.isEmpty(), 'BUG-UM-CLEAR-GC-LEAK(K): peer0 COW violated')
+
+          docs[1].transact(() => { texts[1].insert(0, '[P1]'); texts[1].format(0, 4, { bold: true }); maps[1].setAttr('k1', 1) }, 'local')
+          const child1 = new Y.Node('note')
+          docs[1].transact(() => { roots[1].insert(0, [child1]); child1.insert(0, 'note-1') }, 'local')
+
+          docs[2].transact(() => { texts[2].delete(texts[2].length - 4, 4); texts[2].insert(texts[2].length, 'CAT!') }, 'local')
+          docs[2].transact(() => { maps[2].setAttr('title', 'p2') }, 'local')
+
+          // Sync Round 1 in scrambled order [2, 0, 1]
+          syncAllScrambled([2, 0, 1])
+
+          // Round 2: ALL 3 peers concurrently call undo() BEFORE exchanging updates!
+          ums[0].undo()
+          ums[1].undo()
+          ums[2].undo()
+          syncAllScrambled([1, 2, 0])
+
+          // Verify 3-peer convergence after concurrent undo!
+          for (let p = 1; p < 3; p++) {
+            assertInvariant(texts[p].toDeltaDeep().equals(texts[0].toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r2-text): peer ${p} diverged!`)
+            assertInvariant(maps[p].toDeltaDeep().equals(maps[0].toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r2-map): peer ${p} diverged!`)
+            assertInvariant(roots[p].toDeltaDeep().equals(roots[0].toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r2-root): peer ${p} diverged!`)
+          }
+
+          // Round 3: Peer 0 redoes, Peer 1 edits + branches (clearing redoStack), Peer 2 redoes + undoes again, all concurrently!
+          ums[0].redo()
+          docs[1].transact(() => { texts[1].insert(0, 'HEAD:'); maps[1].setAttr('k1', 2) }, 'local')
+          ums[2].redo()
+          ums[2].undo()
+          syncAllScrambled([0, 2, 1])
+
+          // Verify 3-peer convergence + fresh V1/V2 replay convergence!
+          const freshV1 = new Y.Doc({ gc })
+          const freshV2 = new Y.Doc({ gc })
+          try {
+            Y.applyUpdate(freshV1, Y.encodeStateAsUpdate(docs[0]))
+            Y.applyUpdateV2(freshV2, Y.encodeStateAsUpdateV2(docs[2]))
+            for (let p = 0; p < 3; p++) {
+              assertInvariant(texts[p].toDeltaDeep().equals(freshV1.get('text').toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r3-v1): peer ${p} diverged`)
+              assertInvariant(texts[p].toDeltaDeep().equals(freshV2.get('text').toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r3-v2): peer ${p} diverged`)
+              assertInvariant(maps[p].toDeltaDeep().equals(freshV1.get('map').toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r3-map): peer ${p} diverged`)
+              assertInvariant(roots[p].toDeltaDeep().equals(freshV1.get('root').toDeltaDeep()), `BUG-UM-CLEAR-GC-LEAK(K,gc=${gc},r3-root): peer ${p} diverged`)
+              verifyDocInvariants(docs[p], { expectNoPending: true, label: `BUG-UM-CLEAR-GC-LEAK:K:gc=${gc}:p=${p}` })
+            }
+          } finally {
+            freshV1.destroy()
+            freshV2.destroy()
+          }
+
+          // Clear all 3 UndoManagers: under gc:true, zero leaked deleted characters on all 3 peers!
+          for (let p = 0; p < 3; p++) {
+            ums[p].clear()
+            if (gc) {
+              assertInvariant(inspectStore(docs[p]).deletedChars === 0 && inspectStore(docs[p]).keptItems === 0, `BUG-UM-CLEAR-GC-LEAK(K,gc=true): peer ${p} leaked deleted chars after clear: ${JSON.stringify(inspectStore(docs[p]))}`)
+            }
+          }
+        } finally {
+          for (let p = 0; p < 3; p++) {
+            ums[p].destroy()
+            docs[p].destroy()
+          }
+        }
+      }
+    }
   }
 ]
 

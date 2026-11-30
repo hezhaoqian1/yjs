@@ -41,6 +41,23 @@ if (isDevMode) {
 const _redoneMap = new WeakMap()
 
 /**
+ * Sparse per-`YNode` count of direct child `Item`s with `keep === true`, maintained in O(1)
+ * on `Item#keep` transitions and `Item#mergeWith`. Enables `UndoManager` to release ancestor
+ * `keep` flags in strict O(depth) without scanning `_start`/`_map` chains.
+ *
+ * @type {WeakMap<object, number>}
+ */
+const _keptChildCounts = new WeakMap()
+
+/**
+ * Whether `node` currently has any direct child `Item` with `keep === true`.
+ *
+ * @param {object} node
+ * @return {boolean}
+ */
+export const hasKeptChildren = node => (_keptChildCounts.get(node) || 0) > 0
+
+/**
  * Module-level scratch sets reused by `Item.prototype.integrate` for multi-sibling YATA conflict
  * resolution (non-reentrant synchronous loop; always cleared in `finally` so zero `Item` refs
  * are retained across calls).
@@ -333,8 +350,20 @@ export class Item extends AbstractStruct {
   }
 
   set keep (doKeep) {
-    if (this.keep !== doKeep) {
+    const next = Boolean(doKeep)
+    if (this.keep !== next) {
       this.info ^= binary.BIT1
+      const p = this.parent
+      if (p !== null && typeof p === 'object') {
+        const prev = _keptChildCounts.get(p) || 0
+        if (next) {
+          _keptChildCounts.set(p, prev + 1)
+        } else if (prev <= 1) {
+          _keptChildCounts.delete(p)
+        } else {
+          _keptChildCounts.set(p, prev - 1)
+        }
+      }
     }
   }
 
@@ -655,6 +684,7 @@ export class Item extends AbstractStruct {
         }
       }
       if (right.keep) {
+        right.keep = false
         this.keep = true
       }
       this.right = right.right
