@@ -1775,6 +1775,9 @@ export class ContentFormat {
 
 const maxContentFormatCacheSize = 512
 const maxContentFormatStrLen = 64
+const maxContentFormatObjCacheSize = 256
+const maxContentFormatObjKeys = 4
+const maxContentFormatObjValStrLen = 128
 
 /**
  * Bounded 2-level flyweight cache for primitive `(key, value)` `ContentFormat` instances.
@@ -1785,9 +1788,21 @@ const _contentFormatCache = new Map()
 let _contentFormatCacheSize = 0
 
 /**
+ * Separate bounded 2-level flyweight cache for small flat plain-object `(key, value)`
+ * `ContentFormat` instances (e.g. ProseMirror `{ em: {} }` or link `{ href, target }` marks).
+ * Uses a bijective insertion-order canonical signature so V1/V2 wire property order is
+ * preserved bit-for-bit, and deep-clones + freezes values so caller mutations never corrupt
+ * shared entries.
+ *
+ * @type {Map<string, Map<string, ContentFormat>>}
+ */
+const _contentFormatObjCache = new Map()
+let _contentFormatObjCacheSize = 0
+
+/**
  * Copy a short string into a fresh flat string so global flyweight entries never pin a
  * multi-MB V8 SlicedString parent (e.g. from `UpdateDecoderV2.stringDecoder`).
- * Called at most `maxContentFormatCacheSize` times per process.
+ * Called at most once per unique cached entry.
  *
  * @param {string} s
  * @return {string}
@@ -1804,52 +1819,132 @@ const copyShortString = s => {
 }
 
 /**
- * Return a frozen flyweight `ContentFormat` for bounded primitive `(key, value)` pairs,
- * or a fresh `new ContentFormat(key, value)` for uncacheable values or once the cache cap
- * (`512` total entries) is reached.
+ * Return a frozen flyweight `ContentFormat` for bounded primitive or small flat plain-object
+ * `(key, value)` pairs, or a fresh `new ContentFormat(key, value)` for uncacheable values or
+ * once the respective cache cap (`512` primitives / `256` flat plain objects) is reached.
  *
  * @param {string} key
  * @param {any} value
  * @return {ContentFormat}
  */
 export const createContentFormat = (key, value) => {
-  if (
-    typeof key === 'string' &&
-    key.length <= maxContentFormatStrLen &&
-    (
+  if (typeof key === 'string' && key.length <= maxContentFormatStrLen) {
+    if (
       value === null ||
       typeof value === 'boolean' ||
       (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) ||
       (typeof value === 'string' && value.length <= maxContentFormatStrLen)
-    )
-  ) {
-    let byVal = _contentFormatCache.get(key)
-    if (byVal !== undefined) {
-      const cached = byVal.get(value)
-      if (cached !== undefined) {
-        return cached
+    ) {
+      let byVal = _contentFormatCache.get(key)
+      if (byVal !== undefined) {
+        const cached = byVal.get(value)
+        if (cached !== undefined) {
+          return cached
+        }
+        if (_contentFormatCacheSize < maxContentFormatCacheSize) {
+          const ownedKey = copyShortString(key)
+          const ownedVal = typeof value === 'string' ? copyShortString(value) : value
+          const cf = new ContentFormat(ownedKey, ownedVal)
+          Object.freeze(cf)
+          byVal.set(ownedVal, cf)
+          _contentFormatCacheSize++
+          return cf
+        }
+        return new ContentFormat(key, value)
       }
       if (_contentFormatCacheSize < maxContentFormatCacheSize) {
         const ownedKey = copyShortString(key)
         const ownedVal = typeof value === 'string' ? copyShortString(value) : value
         const cf = new ContentFormat(ownedKey, ownedVal)
         Object.freeze(cf)
+        byVal = new Map()
         byVal.set(ownedVal, cf)
+        _contentFormatCache.set(ownedKey, byVal)
         _contentFormatCacheSize++
         return cf
       }
       return new ContentFormat(key, value)
     }
-    if (_contentFormatCacheSize < maxContentFormatCacheSize) {
-      const ownedKey = copyShortString(key)
-      const ownedVal = typeof value === 'string' ? copyShortString(value) : value
-      const cf = new ContentFormat(ownedKey, ownedVal)
-      Object.freeze(cf)
-      byVal = new Map()
-      byVal.set(ownedVal, cf)
-      _contentFormatCache.set(ownedKey, byVal)
-      _contentFormatCacheSize++
-      return cf
+    if (
+      typeof value === 'object' &&
+      Object.getPrototypeOf(value) === Object.prototype &&
+      Object.getOwnPropertySymbols(value).length === 0
+    ) {
+      const names = Object.getOwnPropertyNames(value)
+      const nLen = names.length
+      if (nLen <= maxContentFormatObjKeys) {
+        let sig = ''
+        let ok = true
+        for (let i = 0; i < nLen; i++) {
+          const k = names[i]
+          if (k === '__proto__' || k.length > maxContentFormatStrLen) {
+            ok = false
+            break
+          }
+          const desc = Object.getOwnPropertyDescriptor(value, k)
+          if (desc === undefined || !desc.enumerable || !('value' in desc)) {
+            ok = false
+            break
+          }
+          const v = desc.value
+          if (v === null) {
+            sig += `${k.length}:${k}u`
+          } else if (typeof v === 'boolean') {
+            sig += `${k.length}:${k}${v ? 't' : 'f'}`
+          } else if (typeof v === 'number' && Number.isFinite(v) && !Object.is(v, -0)) {
+            sig += `${k.length}:${k}n${v};`
+          } else if (typeof v === 'string' && v.length <= maxContentFormatObjValStrLen) {
+            sig += `${k.length}:${k}s${v.length}:${v}`
+          } else {
+            ok = false
+            break
+          }
+        }
+        if (ok) {
+          let bySig = _contentFormatObjCache.get(key)
+          if (bySig !== undefined) {
+            const cached = bySig.get(sig)
+            if (cached !== undefined) {
+              return cached
+            }
+          }
+          if (_contentFormatObjCacheSize < maxContentFormatObjCacheSize) {
+            /** @type {Object<string, any>} */
+            const cloned = {}
+            let ownedSig = ''
+            for (let i = 0; i < nLen; i++) {
+              const k = names[i]
+              const ownedK = copyShortString(k)
+              const v = value[k]
+              if (v === null) {
+                cloned[ownedK] = null
+                ownedSig += `${ownedK.length}:${ownedK}u`
+              } else if (typeof v === 'boolean') {
+                cloned[ownedK] = v
+                ownedSig += `${ownedK.length}:${ownedK}${v ? 't' : 'f'}`
+              } else if (typeof v === 'number') {
+                cloned[ownedK] = v
+                ownedSig += `${ownedK.length}:${ownedK}n${v};`
+              } else {
+                const ownedV = copyShortString(v)
+                cloned[ownedK] = ownedV
+                ownedSig += `${ownedK.length}:${ownedK}s${ownedV.length}:${ownedV}`
+              }
+            }
+            Object.freeze(cloned)
+            const ownedKey = copyShortString(key)
+            const cf = new ContentFormat(ownedKey, cloned)
+            Object.freeze(cf)
+            if (bySig === undefined) {
+              bySig = new Map()
+              _contentFormatObjCache.set(ownedKey, bySig)
+            }
+            bySig.set(ownedSig, cf)
+            _contentFormatObjCacheSize++
+            return cf
+          }
+        }
+      }
     }
   }
   return new ContentFormat(key, value)

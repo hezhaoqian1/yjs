@@ -41,6 +41,7 @@ import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats }
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
+import { UpdateDecoderV1, UpdateDecoderV2 } from './utils/UpdateDecoder.js'
 
 /**
  * @typedef {Object<string,any>|Array<any>|number|null|string|Uint8Array|BigInt|YNode<any>} YValue
@@ -4835,7 +4836,90 @@ export const readContentJSON = decoder => {
  * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
  * @return {ContentFormat}
  */
-export const readContentFormat = decoder => createContentFormat(decoder.readKey(), decoder.readJSON())
+export const readContentFormat = decoder => {
+  const key = decoder.readKey()
+  const isV1 = decoder.readJSON === UpdateDecoderV1.prototype.readJSON
+  const isV2 = !isV1 && decoder.readJSON === UpdateDecoderV2.prototype.readJSON
+  if (isV1 || isV2) {
+    const rest = decoder.restDecoder
+    const startPos = rest.pos
+    const arr = rest.arr
+    const arrLen = arr.length
+    if (startPos < arrLen) {
+      let isObj = false
+      if (isV2) {
+        isObj = arr[startPos] === 118
+      } else {
+        const b0 = arr[startPos]
+        let byteLen = -1
+        let payloadPos = startPos
+        if (b0 < 128) {
+          byteLen = b0
+          payloadPos = startPos + 1
+        } else if (startPos + 1 < arrLen) {
+          const b1 = arr[startPos + 1]
+          if (b1 < 128) {
+            byteLen = (b0 & 0x7f) | (b1 << 7)
+            payloadPos = startPos + 2
+          }
+        }
+        isObj = byteLen >= 2 && byteLen <= 256 && byteLen <= arrLen - payloadPos && arr[payloadPos] === 0x7b
+      }
+      if (isObj) {
+        const dec = /** @type {UpdateDecoderV1 | UpdateDecoderV2} */ (decoder)
+        if (dec._cfObjArr !== arr) {
+          dec._cfObjCache = null
+          dec._cfObjCacheSize = 0
+          dec._cfObjArr = arr
+        }
+        const cache = dec._cfObjCache
+        /** @type {Array<any> | undefined} */
+        let entries
+        if (cache !== null) {
+          entries = cache.get(key)
+          if (entries !== undefined) {
+            for (let i = 0; i < entries.length; i += 3) {
+              const refStart = /** @type {number} */ (entries[i])
+              const len = /** @type {number} */ (entries[i + 1])
+              if (len <= arrLen - startPos) {
+                let match = true
+                for (let j = 0; j < len; j++) {
+                  if (arr[startPos + j] !== arr[refStart + j]) {
+                    match = false
+                    break
+                  }
+                }
+                if (match) {
+                  rest.pos = startPos + len
+                  return /** @type {ContentFormat} */ (entries[i + 2])
+                }
+              }
+            }
+          }
+        }
+        const cf = createContentFormat(key, decoder.readJSON())
+        const len = rest.pos - startPos
+        if (Object.isFrozen(cf) && len > 0 && len <= 256 && dec._cfObjCacheSize < 64) {
+          if (entries === undefined) {
+            let c = dec._cfObjCache
+            if (c === null) {
+              c = new Map()
+              dec._cfObjCache = c
+            }
+            entries = []
+            c.set(key, entries)
+          }
+          if (entries.length < 48) {
+            entries.push(startPos, len, cf)
+            dec._cfObjCacheSize++
+          }
+        }
+        return cf
+      }
+    }
+  }
+  return createContentFormat(key, decoder.readJSON())
+}
 
 /**
  * @private

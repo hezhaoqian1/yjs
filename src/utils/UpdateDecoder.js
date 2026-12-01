@@ -1003,6 +1003,22 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
      * @type {Array<string> | null}
      */
     this._keyCache = null
+    /**
+     * Lazy per-decoder byte-slice cache for frozen plain-object `ContentFormat` flyweights
+     * (keyed by format key -> flat `[start0, len0, cf0, ...]` into `restDecoder.arr`,
+     * capped at 64 entries total and invalidated if `restDecoder.arr` changes).
+     * @type {Map<string, Array<any>> | null}
+     */
+    this._cfObjCache = null
+    /**
+     * @type {number}
+     */
+    this._cfObjCacheSize = 0
+    /**
+     * Backing `Uint8Array` that `_cfObjCache` offsets belong to.
+     * @type {Uint8Array | null}
+     */
+    this._cfObjArr = null
   }
 
   /**
@@ -1248,6 +1264,22 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
      * @type {boolean}
      */
     this._discardKeys = false
+    /**
+     * Lazy per-decoder byte-slice cache for frozen plain-object `ContentFormat` flyweights
+     * (keyed by format key -> flat `[start0, len0, cf0, ...]` into `restDecoder.arr`,
+     * capped at 64 entries total and invalidated if `restDecoder.arr` changes).
+     * @type {Map<string, Array<any>> | null}
+     */
+    this._cfObjCache = null
+    /**
+     * @type {number}
+     */
+    this._cfObjCacheSize = 0
+    /**
+     * Backing `Uint8Array` that `_cfObjCache` offsets belong to.
+     * @type {Uint8Array | null}
+     */
+    this._cfObjArr = null
     readSafeVarUint(decoder) // read feature flag - currently unused
     this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
     this.clientDecoder = new decoding.UintOptRleDecoder(readSubStream(decoder))
@@ -1456,6 +1488,9 @@ export const enableV2KeyDiscard = decoder => {
 export const resetUpdateDecoderV1 = (dec, update) => {
   dec.restDecoder.arr = update
   dec.restDecoder.pos = 0
+  dec._cfObjCache = null
+  dec._cfObjCacheSize = 0
+  dec._cfObjArr = null
 }
 
 const SUBSTREAM_POOL_SLOTS = 9
@@ -1569,6 +1604,9 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null) => {
   dec.keys.length = 0
   dec._keyCount = 0
   dec._discardKeys = false
+  dec._cfObjCache = null
+  dec._cfObjCacheSize = 0
+  dec._cfObjArr = null
   readSafeVarUint(rest) // feature flag - currently unused
   const kc = dec.keyClockDecoder
   kc.arr = readPooledSubStream(rest, subPool, 0); kc.pos = 0; kc.s = 0; kc.count = 0; kc.diff = 0

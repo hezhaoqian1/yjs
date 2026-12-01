@@ -1423,11 +1423,142 @@ const runContentFormatFlyweightOracle = () => {
     }
   }
 
-  // 5d. Non-cacheable edge values (objects, arrays, NaN, -0, undefined, >64 chars) & 512-entry DoS cap
+  // 5d. Plain-object flyweight (HEAP-24), non-cacheable edge values, & independent 512/256 DoS caps
   {
-    const objA = Y.createContentFormat('link', { href: 'https://a' })
-    const objB = Y.createContentFormat('link', { href: 'https://a' })
-    assertInvariant(objA !== objB && !Object.isFrozen(objA), '5d: mutable object format must not be cached')
+    // Flat plain objects ARE cached, deep-cloned, frozen, and isolated from caller mutation
+    const inputLink = { href: 'https://a', target: '_blank' }
+    const objA = Y.createContentFormat('link', inputLink)
+    inputLink.href = 'https://mutated'
+    const objB = Y.createContentFormat('link', { href: 'https://a', target: '_blank' })
+    assertInvariant(objA === objB && Object.isFrozen(objA) && Object.isFrozen(objA.value), '5d: flat plain object format must be cached and frozen')
+    assertInvariant(objA.value !== inputLink && !Object.isFrozen(inputLink) && /** @type {any} */ (objA.value).href === 'https://a', '5d: cached plain object must be isolated from caller input mutation')
+
+    // Empty plain object (ProseMirror marks like { em: {} }) must be cached & distinct from non-empty
+    const emptyA = Y.createContentFormat('em', {})
+    const emptyB = Y.createContentFormat('em', {})
+    assertInvariant(emptyA === emptyB && Object.isFrozen(emptyA) && Object.isFrozen(emptyA.value) && Object.keys(emptyA.value).length === 0, '5d: empty plain object format must be cached')
+
+    // Key insertion order MUST be preserved (V1 JSON.stringify & V2 writeFastAny both depend on key order)
+    const ordAB = Y.createContentFormat('ord', { a: 1, b: 2 })
+    const ordBA = Y.createContentFormat('ord', { b: 2, a: 1 })
+    assertInvariant(ordAB !== ordBA && Object.isFrozen(ordAB) && Object.isFrozen(ordBA), '5d: different key insertion order must not collide in object cache')
+    assertInvariant(JSON.stringify(ordAB.value) === '{"a":1,"b":2}' && JSON.stringify(ordBA.value) === '{"b":2,"a":1}', '5d: key insertion order not preserved')
+
+    // Bijective signature collision resistance (delimiters, types, numeric vs string)
+    const col1 = Y.createContentFormat('col', { a: '1,b=2' })
+    const col2 = Y.createContentFormat('col', { a: '1', b: '2' })
+    const col3 = Y.createContentFormat('col', { a: 0 })
+    const col4 = Y.createContentFormat('col', { a: '0' })
+    const col5 = Y.createContentFormat('col', { a: null })
+    const col6 = Y.createContentFormat('col', { a: 'null' })
+    const col7 = Y.createContentFormat('col', { a: true })
+    const col8 = Y.createContentFormat('col', { a: 'true' })
+    assertInvariant(col1 !== col2 && col3 !== col4 && col5 !== col6 && col7 !== col8, '5d: object signature collision detected')
+
+    // V1/V2 roundtrip with repeated plain-object marks shares identical flyweight across decoded items
+    const dObj1 = new Y.Doc({ gc: false })
+    const dObj2 = new Y.Doc({ gc: false })
+    const dObj3 = new Y.Doc({ gc: false })
+    dObj1.clientID = 505
+    dObj2.clientID = 506
+    dObj3.clientID = 507
+    try {
+      const tObj = dObj1.get('t')
+      tObj.insert(0, 'A', { link: { href: 'https://example.org', target: '_blank' } })
+      tObj.insert(1, 'B')
+      tObj.insert(2, 'C', { link: { href: 'https://example.org', target: '_blank' } })
+      tObj.insert(3, 'D', { ord: { b: 2, a: 1 } })
+      const u1 = Y.encodeStateAsUpdate(dObj1)
+      const u2 = Y.encodeStateAsUpdateV2(dObj1)
+      Y.applyUpdate(dObj2, u1)
+      Y.applyUpdateV2(dObj3, u2)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dObj2), u1), '5d: V1 wire bytes diverged with cached plain object')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dObj3), u2), '5d: V2 wire bytes diverged with cached plain object')
+      /** @param {Y.Doc} doc */
+      const collectLinks = doc => {
+        const out = []
+        for (let cur = doc.get('t')._start; cur !== null; cur = cur.right) {
+          if (!cur.deleted && cur.content instanceof Y.ContentFormat && cur.content.key === 'link' && cur.content.value !== null) {
+            out.push(cur.content)
+          }
+        }
+        return out
+      }
+      const l2 = collectLinks(dObj2)
+      const l3 = collectLinks(dObj3)
+      assertInvariant(l2.length === 2 && l2[0] === l2[1] && l3.length === 2 && l3[0] === l2[0], '5d: V1/V2 decoded repeated object formats must share same frozen flyweight')
+      // Corrupt a V1 '{...}' JSON payload byte to confirm SyntaxError parity on the V1 raw-JSON fast path
+      const corruptU1 = new Uint8Array(u1)
+      let braceIdx = -1
+      for (let i = 0; i < corruptU1.length - 4; i++) {
+        if (corruptU1[i] === 0x7b && corruptU1[i + 1] === 0x22 && corruptU1[i + 2] === 0x68 && corruptU1[i + 3] === 0x72) {
+          braceIdx = i
+          break
+        }
+      }
+      assertInvariant(braceIdx >= 0, '5d: failed to locate {"hr... in V1 update')
+      corruptU1[braceIdx + 1] = 0x78 // '{x...' invalid JSON
+      let threwSyntax = false
+      const dCorrupt = new Y.Doc()
+      try {
+        Y.applyUpdate(dCorrupt, corruptU1)
+      } catch (err) {
+        threwSyntax = err instanceof SyntaxError
+      } finally {
+        dCorrupt.destroy()
+      }
+      assertInvariant(threwSyntax, '5d: corrupted V1 object JSON must still throw SyntaxError')
+      verifyDocInvariants(dObj2, { expectNoPending: true, label: '5d-v1-obj' })
+      verifyDocInvariants(dObj3, { expectNoPending: true, label: '5d-v2-obj' })
+    } finally {
+      dObj1.destroy()
+      dObj2.destroy()
+      dObj3.destroy()
+    }
+
+    // Non-cacheable object shapes must stay uncached & unfrozen
+    const nestedA = Y.createContentFormat('link', { a: { b: 1 } })
+    const nestedB = Y.createContentFormat('link', { a: { b: 1 } })
+    assertInvariant(nestedA !== nestedB && !Object.isFrozen(nestedA), '5d: nested object format must not be cached')
+
+    const nestedArrA = Y.createContentFormat('link', { a: [1] })
+    const nestedArrB = Y.createContentFormat('link', { a: [1] })
+    assertInvariant(nestedArrA !== nestedArrB && !Object.isFrozen(nestedArrA), '5d: object with nested array must not be cached')
+
+    const nullProtoA = Y.createContentFormat('link', Object.assign(Object.create(null), { a: 1 }))
+    const nullProtoB = Y.createContentFormat('link', Object.assign(Object.create(null), { a: 1 }))
+    assertInvariant(nullProtoA !== nullProtoB && !Object.isFrozen(nullProtoA), '5d: null-prototype object must not be cached')
+
+    const protoKeyA = Y.createContentFormat('link', JSON.parse('{"__proto__":1}'))
+    const protoKeyB = Y.createContentFormat('link', JSON.parse('{"__proto__":1}'))
+    assertInvariant(protoKeyA !== protoKeyB && !Object.isFrozen(protoKeyA), '5d: __proto__ own-key object must not be cached')
+
+    const getterObj = { get a () { return 1 } }
+    const getterA = Y.createContentFormat('link', getterObj)
+    assertInvariant(!Object.isFrozen(getterA), '5d: getter object must not be cached')
+
+    const nonEnumToJson = { a: 1 }
+    Object.defineProperty(nonEnumToJson, 'toJSON', { value: () => ({ a: 2 }), enumerable: false })
+    assertInvariant(!Object.isFrozen(Y.createContentFormat('link', nonEnumToJson)), '5d: object with non-enumerable toJSON must not be cached')
+
+    const symObj = { a: 1, [Symbol('s')]: 2 }
+    assertInvariant(!Object.isFrozen(Y.createContentFormat('link', symObj)), '5d: object with symbol property must not be cached')
+
+    const undefPropA = Y.createContentFormat('link', { a: undefined })
+    assertInvariant(!Object.isFrozen(undefPropA), '5d: object with undefined property must not be cached')
+
+    const negZeroProp = Y.createContentFormat('link', { z: -0 })
+    const posZeroProp = Y.createContentFormat('link', { z: 0 })
+    assertInvariant(negZeroProp !== posZeroProp && !Object.isFrozen(negZeroProp) && Object.is(/** @type {any} */ (negZeroProp.value).z, -0), '5d: object with -0 must not alias +0')
+
+    const nanProp = Y.createContentFormat('link', { n: Number.NaN })
+    assertInvariant(!Object.isFrozen(nanProp), '5d: object with NaN must not be cached')
+
+    const fiveKeys = Y.createContentFormat('link', { a: 1, b: 2, c: 3, d: 4, e: 5 })
+    assertInvariant(!Object.isFrozen(fiveKeys), '5d: >4 key object must not be cached')
+
+    const longObjVal = Y.createContentFormat('link', { href: 'x'.repeat(129) })
+    assertInvariant(!Object.isFrozen(longObjVal), '5d: >128 char object value string must not be cached')
 
     const arrA = Y.createContentFormat('tags', [1, 2])
     const arrB = Y.createContentFormat('tags', [1, 2])
@@ -1462,7 +1593,21 @@ const runContentFormatFlyweightOracle = () => {
     const longValB = Y.createContentFormat('s', longVal)
     assertInvariant(longValA !== longValB && !Object.isFrozen(longValA), '5d: >64 char string value must not be cached')
 
-    // Bounded cap: flooding 600 unique entries must stop growing cache at 512
+    // Bounded caps: flooding 300 unique plain objects caps at 256 independently of 512 primitive cap
+    let unfrozenObjAfterCap = 0
+    for (let i = 0; i < 300; i++) {
+      const cf = Y.createContentFormat('dos_obj', { id: i })
+      if (!Object.isFrozen(cf)) {
+        unfrozenObjAfterCap++
+      }
+    }
+    assertInvariant(unfrozenObjAfterCap >= 44, `5d: expected >=44 uncached objects after 256 cap, got ${unfrozenObjAfterCap}`)
+    assertInvariant(Y.createContentFormat('link', { href: 'https://a', target: '_blank' }) === objA, '5d: previously cached object must stay cached after 256 cap')
+    const objOverflow1 = Y.createContentFormat('dos_obj_overflow', { id: 999 })
+    const objOverflow2 = Y.createContentFormat('dos_obj_overflow', { id: 999 })
+    assertInvariant(objOverflow1 !== objOverflow2 && !Object.isFrozen(objOverflow1), '5d: post-cap plain objects must not be cached')
+
+    // Bounded primitive cap: flooding 600 unique entries must stop growing primitive cache at 512
     const cachedBefore = Y.createContentFormat('bold', true)
     let unfrozenAfterCap = 0
     for (let i = 0; i < 600; i++) {
