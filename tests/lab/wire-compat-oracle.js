@@ -17,13 +17,14 @@ import {
 } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
-import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import {
   IdSetEncoderV1,
   IdSetEncoderV2,
   UpdateEncoderV1,
   UpdateEncoderV2,
   createFastUpdateEncoderV2,
+  isStandardUpdateEncoderV1,
   isStandardUpdateEncoderV2,
   writeUintOptRleFast,
   flushUintOptRle,
@@ -14961,6 +14962,1076 @@ const runEncodeV2FastOracle = () => {
 }
 
 /**
+ * Suite 9as (`DIFF-STREAM-1`): Exhaustive byte-for-byte parity oracle for zero-`Item` V1 & V2
+ * streaming `diffUpdate` / `diffUpdateV2` against the legacy `LazyStructReader` -> `Item` ->
+ * `writeStructToLazyStructWriter` path across all 9 `Content*` types, real `GC`, leading &
+ * interior `Skip`s, raw-UTF-8 ASCII/non-ASCII/small string tables, legacy V2 key back-references,
+ * cross-slice split surrogates (`1A-P1-3`), canonicalization/malformed-UTF-8/RLE-DoS parity,
+ * cross-format & subclass fallbacks, and randomized multi-client documents.
+ *
+ * @param {number} seed
+ */
+export const runDiffStream1Oracle = seed => {
+  // Non-vacuous legacy reference subclasses that bypass both fast decoder & fast encoder paths
+  class SlowRefDecV2 extends UpdateDecoderV2 {
+    readString () { return super.readString() }
+  }
+  class SlowRefEncV2 extends UpdateEncoderV2 {
+    /** @param {string} s */
+    writeString (s) { super.writeString(s) }
+  }
+  class SlowRefDecV1 extends UpdateDecoderV1 {
+    readString () { return super.readString() }
+  }
+  class SlowRefEncV1 extends UpdateEncoderV1 {
+    /** @param {string} s */
+    writeString (s) { super.writeString(s) }
+  }
+
+  assertInvariant(!isStandardUpdateEncoderV1(new SlowRefEncV1()), '9as.0: SlowRefEncV1 must bypass fast V1 path')
+  assertInvariant(!isStandardUpdateEncoderV2(new SlowRefEncV2()), '9as.0: SlowRefEncV2 must bypass fast V2 path')
+
+  /**
+   * @param {Uint8Array<ArrayBuffer>} u1
+   * @param {Uint8Array<ArrayBuffer>} u2
+   * @param {Uint8Array<ArrayBuffer>} sv
+   * @param {string} label
+   */
+  const assertDiffParity = (u1, u2, sv, label) => {
+    const fastV2 = Y.diffUpdateV2(u2, sv)
+    const legV2 = Y.diffUpdateV2(u2, sv, SlowRefDecV2, SlowRefEncV2)
+    assertInvariant(equalBytes(fastV2, legV2), `${label}: diffUpdateV2 diverged vs SlowRefV2 (fast=${fastV2.length}, leg=${legV2.length})`)
+    const phase1OnlyV2 = Y.diffUpdateV2(u2, sv, UpdateDecoderV2, SlowRefEncV2)
+    assertInvariant(equalBytes(fastV2, phase1OnlyV2), `${label}: diffUpdateV2 diverged vs StdDec+SlowEncV2`)
+
+    const fastV1 = Y.diffUpdate(u1, sv)
+    const legV1 = Y.diffUpdateV2(u1, sv, SlowRefDecV1, SlowRefEncV1)
+    assertInvariant(equalBytes(fastV1, legV1), `${label}: diffUpdate V1 diverged vs SlowRefV1 (fast=${fastV1.length}, leg=${legV1.length})`)
+    const phase1OnlyV1 = Y.diffUpdateV2(u1, sv, UpdateDecoderV1, SlowRefEncV1)
+    assertInvariant(equalBytes(fastV1, phase1OnlyV1), `${label}: diffUpdate V1 diverged vs StdDec+SlowEncV1`)
+  }
+
+  // 9as.1 Exhaustive Content* (all 9), real Y.GC, leading+interior Skips, uint53/0/Smi clients,
+  // empty root '' & empty parentSub '', across 3 string-table modes:
+  //   (a) small (< 256 B non-raw), (b) large raw pure-ASCII (>= 256 B), (c) large raw non-ASCII (CJK + emoji)
+  for (const mode of ['small', 'raw-ascii', 'raw-unicode']) {
+    const doc = new Y.Doc({ gc: true })
+    const peer = new Y.Doc({ gc: true })
+    try {
+      doc.clientID = 0
+      peer.clientID = 4503599627370573 // uint53 > 2^52
+
+      const pad = mode === 'small'
+        ? 'ab'
+        : (mode === 'raw-ascii' ? 'ascii_payload_'.repeat(30) : ('中文🚀é_'.repeat(30) + 'a😀b'))
+
+      // Root '' (empty root name) & parentSub '' (empty map key) + straddling multi-char text
+      doc.transact(() => {
+        const emptyRoot = doc.get('')
+        emptyRoot.insert(0, (mode === 'raw-ascii' ? 'A_BC' : 'A😀BC') + pad)
+        emptyRoot.setAttr('', 'empty-sub-val')
+        const arr = doc.get('arr')
+        arr.insert(0, [
+          -0,
+          0,
+          42,
+          3.141592653589793,
+          Math.fround(1.25),
+          9007199254740993n,
+          null,
+          undefined,
+          true,
+          false,
+          new Uint8Array([0, 1, 255]),
+          new Uint8Array(0),
+          { a: 1, b: [2, mode === 'raw-unicode' ? '汉字😀' : 'z'] }
+        ])
+        arr.insert(arr.length, [new Uint8Array(0), new Uint8Array([9, 8, 7, 6])])
+        // All 7 ContentType refs (0..6, incl. YXmlElement=3 and YXmlHook=5)
+        const typesMap = doc.get('types')
+        const t0 = new Y.Node()
+        t0._flags = (t0._flags & ~7) | YArrayRefID
+        t0.insert(0, ['arr0', 1])
+        const t1 = new Y.Node()
+        t1._flags = (t1._flags & ~7) | YMapRefID
+        t1.setAttr('k', 'v')
+        const t2 = new Y.Node()
+        t2._flags = (t2._flags & ~7) | YTextRefID
+        t2.insert(0, 'richText', { bold: true })
+        t2.insert(8, 'tail', { link: { href: 'https://yjs.dev', rel: 'noopener' } })
+        const t3 = new Y.Node('div')
+        t3._flags = (t3._flags & ~7) | YXmlElementRefID
+        t3.setAttr('class', 'box')
+        const t4 = new Y.Node()
+        t4._flags = (t4._flags & ~7) | YXmlFragmentRefID
+        const t5 = new Y.Node('hook-name')
+        t5._flags = (t5._flags & ~7) | YXmlHookRefID
+        const t6 = new Y.Node()
+        t6._flags = (t6._flags & ~7) | YXmlTextRefID
+        t6.insert(0, 'xmltext')
+        typesMap.setAttr('t0', t0)
+        typesMap.setAttr('t1', t1)
+        typesMap.setAttr('t2', t2)
+        typesMap.setAttr('t3', t3)
+        typesMap.setAttr('t4', t4)
+        typesMap.setAttr('t5', t5)
+        typesMap.setAttr('t6', t6)
+
+        // ContentEmbed + ContentDoc
+        const txt = doc.get('txt')
+        txt.insert(0, 'hello world')
+        txt.insert(5, [{ img: 'x.png', w: 10 }], { bold: true })
+        const sub = new Y.Doc({ guid: `sub-${mode}`, gc: false, autoLoad: true, meta: { tag: mode } })
+        typesMap.setAttr('subdoc', sub)
+
+        // Nested YNode with children that will be deleted to produce real Y.GC structs
+        const gcTarget = new Y.Node()
+        gcTarget.insert(0, mode === 'small' ? 'gc-child-01' : 'nested-gc-child-text-0123456789')
+        gcTarget.setAttr('nestedKey', 'nestedVal')
+        typesMap.setAttr('toDelete', gcTarget)
+      })
+      // Delete nested YNode + partial text to produce both real Y.GC and ContentDeleted
+      doc.transact(() => {
+        doc.get('types').deleteAttr('toDelete')
+        doc.get('txt').delete(1, 3)
+      })
+      // Verify non-vacuous real Y.GC presence in StructStore
+      let hasRealGC = false
+      doc.store.clients.forEach(structs => {
+        if (structs.some(s => s.constructor === Y.GC)) hasRealGC = true
+      })
+      assertInvariant(hasRealGC, `9as.1(${mode}): expected real Y.GC struct in doc`)
+
+      // Peer concurrent edits + partial-update merge to create BOTH leading & interior Skips
+      Y.applyUpdateV2(peer, Y.encodeStateAsUpdateV2(doc))
+      peer.transact(() => {
+        peer.get('').insert(0, 'P0_skip_me')
+      })
+      const pPart1V2 = Y.encodeStateAsUpdateV2(peer, Y.encodeStateVector(doc))
+      const svAfterP1 = Y.encodeStateVector(peer)
+      peer.transact(() => {
+        peer.get('').insert(0, 'P1_gap_interior')
+      })
+      const svAfterP2 = Y.encodeStateVector(peer)
+      peer.transact(() => {
+        peer.get('').insert(0, 'P2_after_gap_' + (mode === 'raw-unicode' ? '🚀中' : 'ok'))
+        peer.get('arr').insert(0, [100, 200, 300, 400, 500])
+      })
+      const pPart3V2 = Y.encodeStateAsUpdateV2(peer, svAfterP2)
+
+      // Craft update with leading Skip (only pPart3 for peer) + interior Skip (pPart1 + pPart3)
+      const fullV2 = Y.mergeUpdatesV2([Y.encodeStateAsUpdateV2(doc), pPart1V2, pPart3V2])
+      // Non-vacuously verify which raw-UTF-8 decoder mode each fixture actually exercises
+      const probe = new UpdateDecoderV2(decoding.createDecoder(fullV2))
+      resetUpdateDecoderV2(probe, fullV2, null, true, true)
+      if (mode === 'small') {
+        assertInvariant(!probe._rawStrMode, '9as.1(small): expected non-raw mode (< 256 B)')
+      } else if (mode === 'raw-ascii') {
+        assertInvariant(probe._rawStrMode && probe._rawStrAscii, '9as.1(raw-ascii): expected _rawStrMode && _rawStrAscii')
+      } else {
+        assertInvariant(probe._rawStrMode && !probe._rawStrAscii, '9as.1(raw-unicode): expected _rawStrMode && !_rawStrAscii')
+      }
+      const fullV1 = Y.convertUpdateFormatV2ToV1(fullV2)
+      const leadingSkipOnlyV2 = Y.mergeUpdatesV2([Y.encodeStateAsUpdateV2(doc), pPart3V2])
+      const leadingSkipOnlyV1 = Y.convertUpdateFormatV2ToV1(leadingSkipOnlyV2)
+
+      // Check SV boundaries: 0%, straddling mid-surrogate ContentString (clock=2 in 'A😀BC'),
+      // mid-GC, mid-ContentAny, mid-ContentDeleted, svAfterP1, svAfterP2, and 100%
+      const svFullMap = Y.decodeStateVector(Y.encodeStateVectorFromUpdateV2(fullV2))
+      const c0Clock = svFullMap.get(0) || 0
+      const cpClock = svFullMap.get(peer.clientID) || 0
+      const testSvs = [
+        Y.encodeStateVector(new Map()),
+        Y.encodeStateVector(new Map([[0, 2]])), // straddles 'A😀BC' right between high & low surrogate!
+        Y.encodeStateVector(new Map([[0, 3]])),
+        Y.encodeStateVector(new Map([[0, Math.floor(c0Clock * 0.25)], [peer.clientID, 3]])),
+        Y.encodeStateVector(new Map([[0, Math.floor(c0Clock * 0.5)], [peer.clientID, Math.floor(cpClock * 0.5)]])),
+        Y.encodeStateVector(new Map([[0, Math.max(0, c0Clock - 5)], [peer.clientID, Math.max(0, cpClock - 4)]])),
+        svAfterP1,
+        svAfterP2,
+        Y.encodeStateVector(svFullMap)
+      ]
+      // Also locate exact mid-GC & mid-ContentAny & mid-ContentDeleted clock offsets on client 0
+      const c0Structs = doc.store.clients.get(0) || []
+      for (const s of c0Structs) {
+        if (s.length > 1 && (s.constructor === Y.GC || (s instanceof Y.Item && (s.content instanceof Y.ContentAny || s.content instanceof Y.ContentDeleted)))) {
+          testSvs.push(Y.encodeStateVector(new Map([[0, s.id.clock + 1]])))
+        }
+      }
+      for (let k = 0; k < testSvs.length; k++) {
+        assertDiffParity(fullV1, fullV2, testSvs[k], `9as.1(${mode},sv#${k})`)
+      }
+      assertDiffParity(leadingSkipOnlyV1, leadingSkipOnlyV2, Y.encodeStateVector(new Map()), `9as.1(${mode},leadingSkip,0%)`)
+      assertDiffParity(leadingSkipOnlyV1, leadingSkipOnlyV2, svAfterP2, `9as.1(${mode},leadingSkip,svP2)`)
+
+      // Hand-crafted ContentJSON (including `undefined` and non-canonical whitespace) straddle + Phase 2
+      for (const isRaw of [false, true]) {
+        const encJ = new UpdateEncoderV2()
+        encoding.writeVarUint(encJ.restEncoder, 1) // 1 client
+        encoding.writeVarUint(encJ.restEncoder, 2) // 2 structs
+        encJ.writeClient(7)
+        encoding.writeVarUint(encJ.restEncoder, 0)
+        // Struct 0: ContentJSON len=3 (root '', parentSub '') with non-canonical whitespace & 'undefined'
+        encJ.writeInfo(2 | binary.BIT6)
+        encJ.writeParentInfo(true)
+        encJ.writeString('')
+        encJ.writeString('')
+        encJ.writeLen(3)
+        encJ.writeString(' { "z" : 1 , "a" : [ 2 , 3 ] } ')
+        encJ.writeString('undefined')
+        encJ.writeString(isRaw ? JSON.stringify('p'.repeat(300)) : '"ok"')
+        // Struct 1: ContentJSON len=2 in Phase 2
+        encJ.writeInfo(2 | binary.BIT8)
+        encJ.writeLeftID(Y.createID(7, 2))
+        encJ.writeLen(2)
+        encJ.writeString(' [ 1 , true , null ] ')
+        encJ.writeString('undefined')
+        encoding.writeVarUint(encJ.restEncoder, 0) // empty DS
+        const uJsonV2 = encJ.toUint8Array()
+        const uJsonV1 = Y.convertUpdateFormatV2ToV1(uJsonV2)
+        for (const c of [0, 1, 2, 3, 4, 5]) {
+          const sv = Y.encodeStateVector(c === 0 ? new Map() : new Map([[7, c]]))
+          assertDiffParity(uJsonV1, uJsonV2, sv, `9as.1(ContentJSON,raw=${isRaw},sv=${c})`)
+        }
+      }
+    } finally {
+      doc.destroy()
+      peer.destroy()
+    }
+  }
+
+  // 9as.2 Legacy V2 key back-references (`keyClock < keyCount`) across Phase 1 -> Phase 2 & within Phase 2
+  // + diff=0 repeated keyClock stream + malformed keyClock rejection
+  for (const mode of ['small', 'raw-ascii', 'raw-unicode']) {
+    const padKey = mode === 'small' ? '' : (mode === 'raw-ascii' ? '_' + 'k'.repeat(160) : '_' + '键🚀'.repeat(60))
+    const keyDefs = [`bold${padKey}`, `div${padKey}`, `color${padKey}`]
+    // Sequence: Phase 1 defines keys 0,1,2; Phase 2 references 0, 2, 1, 0 (back-refs!) and defines 3
+    const enc = new UpdateEncoderV2()
+    encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+    encoding.writeVarUint(enc.restEncoder, 7) // 7 structs (3 in Phase 1, 4 in Phase 2)
+    enc.writeClient(42)
+    encoding.writeVarUint(enc.restEncoder, 0)
+    let defCount = 0
+    /** @param {number} kc @param {string} [newStr] */
+    const writeRawKeyClock = (kc, newStr) => {
+      enc.keyClockEncoder.write(kc)
+      if (kc === defCount) {
+        enc.stringEncoder.write(newStr !== undefined ? newStr : keyDefs[kc])
+        defCount++
+      }
+    }
+    // Struct 0: ContentFormat keyClock=0 (define bold)
+    enc.writeInfo(6)
+    enc.writeParentInfo(true)
+    enc.writeString('t')
+    writeRawKeyClock(0)
+    enc.writeJSON(true)
+    // Struct 1: ContentType(YXmlElement=3) keyClock=1 (define div)
+    enc.writeInfo(7 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 0))
+    enc.writeTypeRef(YXmlElementRefID)
+    writeRawKeyClock(1)
+    // Struct 2: ContentFormat keyClock=2 (define color)
+    enc.writeInfo(6 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 1))
+    writeRawKeyClock(2)
+    enc.writeJSON('#f00')
+    // Struct 3: ContentFormat back-ref keyClock=0 (bold)
+    enc.writeInfo(6 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 2))
+    writeRawKeyClock(0)
+    enc.writeJSON(null)
+    // Struct 4: ContentType(YXmlHook=5) back-ref keyClock=1 (div)
+    enc.writeInfo(7 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 3))
+    enc.writeTypeRef(YXmlHookRefID)
+    writeRawKeyClock(1)
+    // Struct 5: ContentFormat back-ref keyClock=2 (color)
+    enc.writeInfo(6 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 4))
+    writeRawKeyClock(2)
+    enc.writeJSON('#0f0')
+    // Struct 6: ContentFormat new keyClock=3
+    enc.writeInfo(6 | binary.BIT8)
+    enc.writeLeftID(Y.createID(42, 5))
+    writeRawKeyClock(3, `italic${padKey}`)
+    enc.writeJSON(true)
+    encoding.writeVarUint(enc.restEncoder, 0) // empty DS
+    const backRefV2 = enc.toUint8Array()
+    for (let svC = 0; svC <= 7; svC++) {
+      const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[42, svC]]))
+      const fast = Y.diffUpdateV2(backRefV2, sv)
+      const leg = Y.diffUpdateV2(backRefV2, sv, SlowRefDecV2, SlowRefEncV2)
+      assertInvariant(equalBytes(fast, leg), `9as.2(${mode},backRef,sv=${svC}): byte mismatch vs SlowRefV2`)
+    }
+
+    // diff=0 repeated keyClock stream (0, 0, 0, 0)
+    const encRep = new UpdateEncoderV2()
+    encoding.writeVarUint(encRep.restEncoder, 1)
+    encoding.writeVarUint(encRep.restEncoder, 4)
+    encRep.writeClient(43)
+    encoding.writeVarUint(encRep.restEncoder, 0)
+    for (let i = 0; i < 4; i++) {
+      encRep.writeInfo(i === 0 ? 6 : (6 | binary.BIT8))
+      if (i === 0) {
+        encRep.writeParentInfo(true)
+        encRep.writeString('t')
+      } else {
+        encRep.writeLeftID(Y.createID(43, i - 1))
+      }
+      encRep.keyClockEncoder.write(0)
+      if (i === 0) encRep.stringEncoder.write(keyDefs[0])
+      encRep.writeJSON(i % 2 === 0)
+    }
+    encoding.writeVarUint(encRep.restEncoder, 0)
+    const repV2 = encRep.toUint8Array()
+    for (let svC = 0; svC <= 4; svC++) {
+      const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[43, svC]]))
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(repV2, sv), Y.diffUpdateV2(repV2, sv, SlowRefDecV2, SlowRefEncV2)),
+        `9as.2(${mode},diff0,sv=${svC}): byte mismatch`
+      )
+    }
+  }
+  // Malformed keyClock (< 0 and > keyCount) must throw in both Phase 1 skip and Phase 2 stream
+  for (const badKc of [-1, 1]) {
+    const encBad = new UpdateEncoderV2()
+    encoding.writeVarUint(encBad.restEncoder, 1)
+    encoding.writeVarUint(encBad.restEncoder, 1)
+    encBad.writeClient(9)
+    encoding.writeVarUint(encBad.restEncoder, 0)
+    encBad.writeInfo(6)
+    encBad.writeParentInfo(true)
+    encBad.writeString('t')
+    encBad.keyClockEncoder.write(badKc)
+    encBad.writeJSON(true)
+    encoding.writeVarUint(encBad.restEncoder, 0)
+    const badBuf = encBad.toUint8Array()
+    for (const svC of [0, 1]) {
+      const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[9, svC]]))
+      let threw = false
+      try { Y.diffUpdateV2(badBuf, sv) } catch { threw = true }
+      assertInvariant(threw, `9as.2(badKeyClock=${badKc},sv=${svC}): expected throw`)
+    }
+  }
+
+  // 9as.3 Legacy V2 split surrogate pair across adjacent string slices (1A-P1-3 parity)
+  // Both non-raw (< 256 B) and raw (>= 256 B) modes; Phase 1->2 split, Phase 2->2 split, and straddle
+  for (const rawPadLen of [0, 260]) {
+    const padStr = 'a'.repeat(rawPadLen)
+    // Manually assemble V2 update whose string table is: "root" + padStr + "X😀Y" + "😀Z"
+    // Slice lengths:
+    //   parent: 4 ("root")
+    //   item 0: padStr.length + 2 (padStr + "X" + high-surrogate of 😀)
+    //   item 1: 2 (low-surrogate of 😀 + "Y")
+    //   item 2: 1 (high-surrogate of second 😀)
+    //   item 3: 2 (low-surrogate of second 😀 + "Z")
+    const fullUtf8 = encoding.createEncoder()
+    encoding.writeVarString(fullUtf8, 'root' + padStr + 'X😀Y😀Z')
+    const lensE = new encoding.UintOptRleEncoder()
+    lensE.write(4)
+    lensE.write(rawPadLen + 2)
+    lensE.write(2)
+    lensE.write(1)
+    lensE.write(2)
+    const strSubEnc = encoding.createEncoder()
+    encoding.writeUint8Array(strSubEnc, encoding.toUint8Array(fullUtf8))
+    encoding.writeUint8Array(strSubEnc, lensE.toUint8Array())
+
+    const enc = new UpdateEncoderV2()
+    encoding.writeVarUint(enc.restEncoder, 1) // 1 client
+    encoding.writeVarUint(enc.restEncoder, 4) // 4 ContentString items
+    enc.writeClient(55)
+    encoding.writeVarUint(enc.restEncoder, 0)
+    // Item 0 (clock 0, len rawPadLen + 2)
+    enc.writeInfo(4)
+    enc.writeParentInfo(true)
+    // Item 1 (clock rawPadLen + 2, len 2)
+    enc.writeInfo(4 | binary.BIT8)
+    enc.writeLeftID(Y.createID(55, rawPadLen + 1))
+    // Item 2 (clock rawPadLen + 4, len 1)
+    enc.writeInfo(4 | binary.BIT8)
+    enc.writeLeftID(Y.createID(55, rawPadLen + 3))
+    // Item 3 (clock rawPadLen + 5, len 2)
+    enc.writeInfo(4 | binary.BIT8)
+    enc.writeLeftID(Y.createID(55, rawPadLen + 4))
+    encoding.writeVarUint(enc.restEncoder, 0) // empty DS
+
+    // Assemble raw V2 container replacing stringEncoder substream with strSubEnc
+    const out = encoding.createEncoder()
+    encoding.writeVarUint(out, 0) // feature flag
+    encoding.writeVarUint8Array(out, enc.keyClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.clientEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.leftClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.rightClockEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, encoding.toUint8Array(enc.infoEncoder))
+    encoding.writeVarUint8Array(out, encoding.toUint8Array(strSubEnc))
+    encoding.writeVarUint8Array(out, encoding.toUint8Array(enc.parentInfoEncoder))
+    encoding.writeVarUint8Array(out, enc.typeRefEncoder.toUint8Array())
+    encoding.writeVarUint8Array(out, enc.lenEncoder.toUint8Array())
+    encoding.writeUint8Array(out, encoding.toUint8Array(enc.restEncoder))
+    const splitSurrV2 = encoding.toUint8Array(out)
+
+    // Test every clock boundary: 0 (all Phase 2), straddling item 0, between item 0 & 1 (Phase 1->2 split!),
+    // straddling item 1, between item 1 & 2, between item 2 & 3 (Phase 1->2 split!), and 100%
+    const clocks = [0, rawPadLen + 1, rawPadLen + 2, rawPadLen + 3, rawPadLen + 4, rawPadLen + 5, rawPadLen + 7]
+    for (const c of clocks) {
+      const sv = Y.encodeStateVector(c === 0 ? new Map() : new Map([[55, c]]))
+      const fast = Y.diffUpdateV2(splitSurrV2, sv)
+      const leg = Y.diffUpdateV2(splitSurrV2, sv, SlowRefDecV2, SlowRefEncV2)
+      assertInvariant(
+        equalBytes(fast, leg),
+        `9as.3(rawPad=${rawPadLen},sv=${c}): split-surrogate diffUpdateV2 diverged vs SlowRefV2`
+      )
+    }
+  }
+
+  // 9as.4 Canonicalization & malformed input parity
+  {
+    // (a) Non-canonical BIT6 on item with origin + high bits on GC (0x80) & Skip (0x8A) +
+    // non-canonical Any (float64-encoded integer 42.0 & duplicate object keys) + overlong V1 varUint string length
+    const encV2 = new UpdateEncoderV2()
+    encoding.writeVarUint(encV2.restEncoder, 2) // 2 clients (client 1 has 0 structs -> dropped!)
+    encoding.writeVarUint(encV2.restEncoder, 0)
+    encV2.writeClient(1)
+    encoding.writeVarUint(encV2.restEncoder, 0)
+    encoding.writeVarUint(encV2.restEncoder, 5)
+    encV2.writeClient(2)
+    encoding.writeVarUint(encV2.restEncoder, 0)
+    // Struct 0: ContentString
+    encV2.writeInfo(4)
+    encV2.writeParentInfo(true)
+    encV2.writeString('r')
+    encV2.writeString('hi')
+    // Struct 1: ContentAny with BIT6 erroneously set alongside BIT8 + non-canonical Any float64(42.0) & dup obj keys
+    encV2.writeInfo(8 | binary.BIT8 | binary.BIT6)
+    encV2.writeLeftID(Y.createID(2, 1))
+    encV2.writeLen(2)
+    encoding.write(encV2.restEncoder, 123) // float64 tag
+    encoding.writeFloat64(encV2.restEncoder, 42.0) // re-encoded canonically as varInt 42!
+    encoding.write(encV2.restEncoder, 118) // object tag with duplicate key 'x'
+    encoding.writeVarUint(encV2.restEncoder, 2)
+    encoding.writeVarString(encV2.restEncoder, 'x')
+    encoding.writeAny(encV2.restEncoder, 1)
+    encoding.writeVarString(encV2.restEncoder, 'x')
+    encoding.writeAny(encV2.restEncoder, 2)
+    // Struct 2: GC with high bit 0x80 set
+    encV2.writeInfo(0x80)
+    encV2.writeLen(3)
+    // Struct 3: Skip with high bit 0x80 set (0x8A)
+    encV2.writeInfo(0x8A)
+    encoding.writeVarUint(encV2.restEncoder, 2)
+    // Struct 4: ContentString after Skip
+    encV2.writeInfo(4 | binary.BIT8)
+    encV2.writeLeftID(Y.createID(2, 8))
+    encV2.writeString('end')
+    encoding.writeVarUint(encV2.restEncoder, 0) // empty DS
+    const nonCanonV2 = encV2.toUint8Array()
+    for (const c of [0, 1, 2, 4, 8, 12]) {
+      const sv = Y.encodeStateVector(c === 0 ? new Map() : new Map([[2, c]]))
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(nonCanonV2, sv), Y.diffUpdateV2(nonCanonV2, sv, SlowRefDecV2, SlowRefEncV2)),
+        `9as.4a(V2,sv=${c}): non-canonical V2 diff diverged`
+      )
+    }
+
+    // Same non-canonical V1 update + overlong varUint string length [0x82, 0x00] for "hi"
+    const encV1 = new UpdateEncoderV1()
+    encoding.writeVarUint(encV1.restEncoder, 2)
+    encoding.writeVarUint(encV1.restEncoder, 0)
+    encoding.writeVarUint(encV1.restEncoder, 1)
+    encoding.writeVarUint(encV1.restEncoder, 0)
+    encoding.writeVarUint(encV1.restEncoder, 4)
+    encoding.writeVarUint(encV1.restEncoder, 2)
+    encoding.writeVarUint(encV1.restEncoder, 0)
+    // Struct 0: ContentString with overlong varUint length [0x82, 0x00] for "hi"
+    encoding.write(encV1.restEncoder, 4)
+    encoding.writeVarUint(encV1.restEncoder, 1)
+    encoding.writeVarString(encV1.restEncoder, 'r')
+    encoding.write(encV1.restEncoder, 0x82)
+    encoding.write(encV1.restEncoder, 0x00)
+    encoding.write(encV1.restEncoder, 104) // 'h'
+    encoding.write(encV1.restEncoder, 105) // 'i'
+    // Struct 1: ContentAny with BIT6+BIT8 & float64(42.0)
+    encoding.write(encV1.restEncoder, 8 | binary.BIT8 | binary.BIT6)
+    encoding.writeVarUint(encV1.restEncoder, 2)
+    encoding.writeVarUint(encV1.restEncoder, 1)
+    encoding.writeVarUint(encV1.restEncoder, 1)
+    encoding.write(encV1.restEncoder, 123)
+    encoding.writeFloat64(encV1.restEncoder, 42.0)
+    // Struct 2: GC with high bit 0x80
+    encoding.write(encV1.restEncoder, 0x80)
+    encoding.writeVarUint(encV1.restEncoder, 2)
+    // Struct 3: Skip with high bit 0x8A
+    encoding.write(encV1.restEncoder, 0x8A)
+    encoding.writeVarUint(encV1.restEncoder, 2)
+    encoding.writeVarUint(encV1.restEncoder, 0) // empty DS
+    const nonCanonV1 = encV1.toUint8Array()
+    for (const c of [0, 1, 2, 3, 7]) {
+      const sv = Y.encodeStateVector(c === 0 ? new Map() : new Map([[2, c]]))
+      assertInvariant(
+        equalBytes(Y.diffUpdate(nonCanonV1, sv), Y.diffUpdateV2(nonCanonV1, sv, SlowRefDecV1, SlowRefEncV1)),
+        `9as.4a(V1,sv=${c}): non-canonical V1 diff diverged`
+      )
+    }
+
+    // (b) Malformed UTF-8 in skipped Phase 1 string, emitted Phase 2 string, AND unread trailing raw bytes
+    for (const where of ['phase1', 'phase2', 'trailing']) {
+      const rawBytes = new Uint8Array(300)
+      rawBytes.fill(97) // 'a'
+      if (where === 'phase1') {
+        rawBytes[10] = 0xFF
+      } else if (where === 'phase2') {
+        rawBytes[150] = 0xFF
+      } else {
+        rawBytes[295] = 0xFF
+      }
+      const strSub = encoding.createEncoder()
+      encoding.writeVarUint(strSub, rawBytes.length)
+      encoding.writeUint8Array(strSub, rawBytes)
+      const le = new encoding.UintOptRleEncoder()
+      le.write(4) // root name
+      le.write(100) // item 0 (Phase 1 when sv=100)
+      le.write(100) // item 1 (Phase 2 when sv=100; trailing bytes [204..299] unread!)
+      encoding.writeUint8Array(strSub, le.toUint8Array())
+
+      const ev = new UpdateEncoderV2()
+      encoding.writeVarUint(ev.restEncoder, 1)
+      encoding.writeVarUint(ev.restEncoder, 2)
+      ev.writeClient(8)
+      encoding.writeVarUint(ev.restEncoder, 0)
+      ev.writeInfo(4)
+      ev.writeParentInfo(true)
+      ev.writeInfo(4 | binary.BIT8)
+      ev.writeLeftID(Y.createID(8, 99))
+      encoding.writeVarUint(ev.restEncoder, 0)
+
+      const out = encoding.createEncoder()
+      encoding.writeVarUint(out, 0)
+      encoding.writeVarUint8Array(out, ev.keyClockEncoder.toUint8Array())
+      encoding.writeVarUint8Array(out, ev.clientEncoder.toUint8Array())
+      encoding.writeVarUint8Array(out, ev.leftClockEncoder.toUint8Array())
+      encoding.writeVarUint8Array(out, ev.rightClockEncoder.toUint8Array())
+      encoding.writeVarUint8Array(out, encoding.toUint8Array(ev.infoEncoder))
+      encoding.writeVarUint8Array(out, encoding.toUint8Array(strSub))
+      encoding.writeVarUint8Array(out, encoding.toUint8Array(ev.parentInfoEncoder))
+      encoding.writeVarUint8Array(out, ev.typeRefEncoder.toUint8Array())
+      encoding.writeVarUint8Array(out, ev.lenEncoder.toUint8Array())
+      encoding.writeUint8Array(out, encoding.toUint8Array(ev.restEncoder))
+      const badUtf8V2 = encoding.toUint8Array(out)
+
+      for (const svC of [0, 100, 200]) {
+        const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[8, svC]]))
+        let threwTypeError = false
+        try {
+          Y.diffUpdateV2(badUtf8V2, sv)
+        } catch (e) {
+          threwTypeError = e instanceof TypeError
+        }
+        assertInvariant(threwTypeError, `9as.4b(V2,${where},sv=${svC}): expected fatal TypeError`)
+      }
+    }
+
+    // (c) Non-vacuous V2 RLE DoS sliding-window bombs: prepend 64 KiB ContentBinary so
+    // maxStructs (~1,572,864) > totalStructs (600,001), forcing execution into the Phase 1,
+    // Phase 1->2 v2State handoff, and Phase 2 sliding-window budget loops (+ ContentType extra cost).
+    {
+      const pad64k = new Uint8Array(65536)
+      const bombCount = 600000
+      const eb = new UpdateEncoderV2()
+      encoding.writeVarUint(eb.restEncoder, 1)
+      encoding.writeVarUint(eb.restEncoder, bombCount + 1)
+      eb.writeClient(1)
+      encoding.writeVarUint(eb.restEncoder, 0)
+      // Struct 0: 64 KiB ContentBinary so client-header totalStructs <= maxStructs check passes
+      eb.writeInfo(3)
+      eb.writeParentInfo(true)
+      eb.writeString('b')
+      eb.writeBuf(pad64k)
+      // Structs 1..600000: zero-byte RLE GC run
+      for (let i = 0; i < bombCount; i++) {
+        eb.infoEncoder.write(0)
+        eb.lenEncoder.write(1)
+      }
+      encoding.writeVarUint(eb.restEncoder, 0)
+      const bombV2 = eb.toUint8Array()
+      // svC=0 (Phase 2 only), svC=300000 (Phase 1 -> Phase 2 v2State handoff), svC=600001 (Phase 1 only)
+      for (const svC of [0, 300000, bombCount + 1]) {
+        const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[1, svC]]))
+        let errMsg = ''
+        try { Y.diffUpdateV2(bombV2, sv) } catch (e) { errMsg = e instanceof Error ? e.message : String(e) }
+        assertInvariant(
+          errMsg.includes('Update exceeds maximum block limit'),
+          `9as.4c(gc-sliding-bomb,sv=${svC}): expected block limit error, got '${errMsg}'`
+        )
+      }
+
+      // ContentType extra-cost bomb: 180,000 ContentTypes (< 524,288 base, but 180,000 * 4 = 720,000 > base)
+      const ctCount = 180000
+      const ect = new UpdateEncoderV2()
+      encoding.writeVarUint(ect.restEncoder, 1)
+      encoding.writeVarUint(ect.restEncoder, ctCount + 1)
+      ect.writeClient(2)
+      encoding.writeVarUint(ect.restEncoder, 0)
+      ect.writeInfo(3)
+      ect.writeParentInfo(true)
+      ect.writeString('b')
+      ect.writeBuf(pad64k)
+      for (let i = 0; i < ctCount; i++) {
+        ect.infoEncoder.write(7 | binary.BIT8)
+        ect.writeLeftID(Y.createID(2, i))
+        ect.typeRefEncoder.write(0)
+      }
+      encoding.writeVarUint(ect.restEncoder, 0)
+      const ctBombV2 = ect.toUint8Array()
+      for (const svC of [0, 90000, ctCount + 1]) {
+        const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[2, svC]]))
+        let errMsg = ''
+        try { Y.diffUpdateV2(ctBombV2, sv) } catch (e) { errMsg = e instanceof Error ? e.message : String(e) }
+        assertInvariant(
+          errMsg.includes('Update exceeds maximum block limit'),
+          `9as.4c(ct-extra-cost-bomb,sv=${svC}): expected block limit error, got '${errMsg}'`
+        )
+      }
+      // Control: same 64 KiB padding + 180,000 GCs (no extra cost) must succeed
+      const eCtrl = new UpdateEncoderV2()
+      encoding.writeVarUint(eCtrl.restEncoder, 1)
+      encoding.writeVarUint(eCtrl.restEncoder, ctCount + 1)
+      eCtrl.writeClient(3)
+      encoding.writeVarUint(eCtrl.restEncoder, 0)
+      eCtrl.writeInfo(3)
+      eCtrl.writeParentInfo(true)
+      eCtrl.writeString('b')
+      eCtrl.writeBuf(pad64k)
+      for (let i = 0; i < ctCount; i++) {
+        eCtrl.infoEncoder.write(0)
+        eCtrl.lenEncoder.write(1)
+      }
+      encoding.writeVarUint(eCtrl.restEncoder, 0)
+      const ctrlV2 = eCtrl.toUint8Array()
+      const ctrlOut = Y.diffUpdateV2(ctrlV2, Y.encodeStateVector(new Map([[3, ctCount + 1]])))
+      assertInvariant(ctrlOut.length > 0, '9as.4c(control): 180k padded GCs must pass sliding budget')
+    }
+
+    // (d) Strict RFC 3629 invalid UTF-8 sequences in V1 (Phase 1 skip & Phase 2 copyV1StringDirect)
+    // and V2 raw mode (Phase 1 skip & Phase 2 copyV2StringToV2) + UTF-8 BOM preservation parity
+    {
+      const badSeqs = [
+        [0x80], // bare continuation
+        [0xC0, 0x80], // overlong 2B
+        [0xE0, 0x80, 0x80], // overlong 3B low
+        [0xE0, 0x9F, 0xBF], // overlong 3B high
+        [0xED, 0xA0, 0x80], // UTF-16 high surrogate
+        [0xF0, 0x80, 0x80, 0x80], // overlong 4B
+        [0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
+        [0xC2], // truncated 2B
+        [0xE1, 0x80], // truncated 3B
+        [0xF1, 0x80, 0x80] // truncated 4B
+      ]
+      for (let idx = 0; idx < badSeqs.length; idx++) {
+        const bad = badSeqs[idx]
+        // V1: Struct 0 (len=5 valid or invalid) + Struct 1 (valid or invalid)
+        for (const inFirst of [true, false]) {
+          const e1 = new UpdateEncoderV1()
+          encoding.writeVarUint(e1.restEncoder, 1)
+          encoding.writeVarUint(e1.restEncoder, 2)
+          encoding.writeVarUint(e1.restEncoder, 5)
+          encoding.writeVarUint(e1.restEncoder, 0)
+          // Struct 0
+          encoding.write(e1.restEncoder, 4)
+          encoding.writeVarUint(e1.restEncoder, 1)
+          encoding.writeVarString(e1.restEncoder, 'r')
+          if (inFirst) {
+            encoding.writeVarUint(e1.restEncoder, 2 + bad.length)
+            encoding.write(e1.restEncoder, 97)
+            for (const b of bad) encoding.write(e1.restEncoder, b)
+            encoding.write(e1.restEncoder, 98)
+          } else {
+            encoding.writeVarString(e1.restEncoder, 'abcde')
+          }
+          // Struct 1
+          encoding.write(e1.restEncoder, 4 | binary.BIT8)
+          encoding.writeVarUint(e1.restEncoder, 5)
+          encoding.writeVarUint(e1.restEncoder, 4)
+          if (!inFirst) {
+            encoding.writeVarUint(e1.restEncoder, 2 + bad.length)
+            encoding.write(e1.restEncoder, 97)
+            for (const b of bad) encoding.write(e1.restEncoder, b)
+            encoding.write(e1.restEncoder, 98)
+          } else {
+            encoding.writeVarString(e1.restEncoder, 'vwxyz')
+          }
+          encoding.writeVarUint(e1.restEncoder, 0)
+          const badV1 = e1.toUint8Array()
+          // sv=0 hits Phase 2 copyV1StringDirect; sv=5 hits Phase 1 skipVarStringV1 on Struct 0 + Phase 2 on Struct 1
+          for (const svC of [0, 5, 20]) {
+            const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[5, svC]]))
+            let threwTypeErr = false
+            try { Y.diffUpdate(badV1, sv) } catch (e) { threwTypeErr = e instanceof TypeError }
+            assertInvariant(threwTypeErr, `9as.4d(V1,seq#${idx},first=${inFirst},sv=${svC}): expected TypeError`)
+          }
+        }
+
+        // V2 raw mode (>= 256 B): invalid sequence inside Struct 0 (Phase 1) or Struct 1 (Phase 2)
+        for (const inFirst of [true, false]) {
+          const payload0 = new Uint8Array(140)
+          const payload1 = new Uint8Array(140)
+          payload0.fill(97)
+          payload1.fill(98)
+          const target = inFirst ? payload0 : payload1
+          const offset = bad.length === 1 || bad[0] >= 0xC2 ? (target.length - bad.length) : 10
+          for (let b = 0; b < bad.length; b++) target[offset + b] = bad[b]
+          const strBuf = new Uint8Array(1 + payload0.length + payload1.length)
+          strBuf[0] = 114 // 'r'
+          strBuf.set(payload0, 1)
+          strBuf.set(payload1, 1 + payload0.length)
+          const strSub = encoding.createEncoder()
+          encoding.writeVarUint(strSub, strBuf.length)
+          encoding.writeUint8Array(strSub, strBuf)
+          const le = new encoding.UintOptRleEncoder()
+          le.write(1)
+          le.write(payload0.length)
+          le.write(payload1.length)
+          encoding.writeUint8Array(strSub, le.toUint8Array())
+
+          const e2 = new UpdateEncoderV2()
+          encoding.writeVarUint(e2.restEncoder, 1)
+          encoding.writeVarUint(e2.restEncoder, 2)
+          e2.writeClient(6)
+          encoding.writeVarUint(e2.restEncoder, 0)
+          e2.writeInfo(4)
+          e2.writeParentInfo(true)
+          e2.writeInfo(4 | binary.BIT8)
+          e2.writeLeftID(Y.createID(6, payload0.length - 1))
+          encoding.writeVarUint(e2.restEncoder, 0)
+          const out = encoding.createEncoder()
+          encoding.writeVarUint(out, 0)
+          encoding.writeVarUint8Array(out, e2.keyClockEncoder.toUint8Array())
+          encoding.writeVarUint8Array(out, e2.clientEncoder.toUint8Array())
+          encoding.writeVarUint8Array(out, e2.leftClockEncoder.toUint8Array())
+          encoding.writeVarUint8Array(out, e2.rightClockEncoder.toUint8Array())
+          encoding.writeVarUint8Array(out, encoding.toUint8Array(e2.infoEncoder))
+          encoding.writeVarUint8Array(out, encoding.toUint8Array(strSub))
+          encoding.writeVarUint8Array(out, encoding.toUint8Array(e2.parentInfoEncoder))
+          encoding.writeVarUint8Array(out, e2.typeRefEncoder.toUint8Array())
+          encoding.writeVarUint8Array(out, e2.lenEncoder.toUint8Array())
+          encoding.writeUint8Array(out, encoding.toUint8Array(e2.restEncoder))
+          const badV2 = encoding.toUint8Array(out)
+          for (const svC of [0, payload0.length, payload0.length * 2]) {
+            const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[6, svC]]))
+            let threwTypeErr = false
+            try { Y.diffUpdateV2(badV2, sv) } catch (e) { threwTypeErr = e instanceof TypeError }
+            assertInvariant(threwTypeErr, `9as.4d(V2,seq#${idx},first=${inFirst},sv=${svC}): expected TypeError`)
+          }
+        }
+      }
+
+      // UTF-8 BOM (U+FEFF) preservation parity across small & raw V1/V2
+      for (const bomStr of ['\uFEFFhello\uFEFF', '\uFEFF' + 'a'.repeat(300) + '\uFEFF中🚀']) {
+        const dBom = new Y.Doc({ gc: true })
+        try {
+          dBom.clientID = 77
+          dBom.get('t').insert(0, bomStr)
+          const bV1 = Y.encodeStateAsUpdate(dBom)
+          const bV2 = Y.encodeStateAsUpdateV2(dBom)
+          for (const c of [0, 1, 5, bomStr.length]) {
+            const sv = Y.encodeStateVector(c === 0 ? new Map() : new Map([[77, c]]))
+            assertDiffParity(bV1, bV2, sv, `9as.4d(BOM,len=${bomStr.length},sv=${c})`)
+          }
+        } finally {
+          dBom.destroy()
+        }
+      }
+    }
+
+    // (e) Direct codec parity for readIntDiffOptRleRefill (1/2/3/4+B signed varInts, -0, overlong,
+    // truncated) & writeSignedVarIntSlow (0x1fff..0x7fffffff..0x80000000..MAX_SAFE_INTEGER) + E2E V2 diff
+    {
+      // 1. IntDiffOptRle write & read parity across all signed varInt byte-width boundaries
+      const seq = [
+        0, 63, 127, 0, 4095, 0, 4096, 0, 8191, 0, 8192, 0,
+        500000, 0, 1048575, 0, 1048576, 0, 0x3fffffff, 0,
+        0x7fffffff, 0, 0x80000000, 0, 1000000, 1000064, 1000128, 1000192, // RLE count > 1 with 2B diff
+        5000000, 5500000, 6000000, 6500000, // RLE count > 1 with 3B diff
+        5000000, 4500000, 4000000 // negative 3B diff RLE
+      ]
+      const fastEnc = new encoding.IntDiffOptRleEncoder()
+      const refEnc = new encoding.IntDiffOptRleEncoder()
+      for (const v of seq) {
+        writeIntDiffOptRleFast(fastEnc, v)
+        refEnc.write(v)
+      }
+      flushIntDiffOptRle(fastEnc)
+      const fastBytes = encoding.toUint8Array(fastEnc.encoder)
+      const refBytes = refEnc.toUint8Array()
+      assertInvariant(equalBytes(fastBytes, refBytes), '9as.4e: writeIntDiffOptRleFast diverged across 2B/3B/32-bit boundaries')
+
+      const dFast = new decoding.IntDiffOptRleDecoder(refBytes)
+      const dRef = new decoding.IntDiffOptRleDecoder(refBytes)
+      for (let i = 0; i < seq.length; i++) {
+        const a = readIntDiffOptRle(dFast)
+        const b = dRef.read()
+        assertInvariant(a === b && a === seq[i], `9as.4e(readIntDiffOptRle)[${i}]: fast=${a} ref=${b} exp=${seq[i]}`)
+      }
+
+      // 2. writeUintOptRleFast boundaries around 0x1fff, 0x2000, 0x7fffffff, 0x80000000, MAX_SAFE_INTEGER
+      const uSeq = [
+        0, 0, 0, 0x1fff, 0x1fff, 0x2000, 0x2000, 0x7fffffff, 0x7fffffff,
+        0x80000000, 0x80000000, 0xffffffff, 0xffffffff, 4503599627370573, 4503599627370573,
+        Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER
+      ]
+      const uFast = new encoding.UintOptRleEncoder()
+      const uRef = new encoding.UintOptRleEncoder()
+      for (const v of uSeq) {
+        writeUintOptRleFast(uFast, v)
+        uRef.write(v)
+      }
+      flushUintOptRle(uFast)
+      assertInvariant(
+        equalBytes(encoding.toUint8Array(uFast.encoder), uRef.toUint8Array()),
+        '9as.4e: writeUintOptRleFast diverged on writeSignedVarIntSlow 0x7fffffff/0x80000000 boundaries'
+      )
+
+      // 3. Special wire encodings in readIntDiffOptRle: -0 ([0x40]), overlong 2B/3B zero, truncated 2B/3B
+      for (const raw of [[0x40], [0x80, 0x00], [0xC0, 0x00], [0x80, 0x80, 0x00]]) {
+        const bytes = new Uint8Array(raw)
+        const df = new decoding.IntDiffOptRleDecoder(bytes)
+        const dr = new decoding.IntDiffOptRleDecoder(bytes)
+        const vf = readIntDiffOptRle(df)
+        const vr = dr.read()
+        assertInvariant(vf === vr && df.pos === dr.pos && df.count === dr.count, `9as.4e(special ${raw}): mismatch`)
+      }
+      for (const trunc of [[0x80], [0x80, 0x80]]) {
+        const dt = new decoding.IntDiffOptRleDecoder(new Uint8Array(trunc))
+        let threw = false
+        try { readIntDiffOptRle(dt) } catch { threw = true }
+        assertInvariant(threw, `9as.4e(trunc ${trunc}): expected throw`)
+      }
+
+      // 4. End-to-end diffUpdateV2 with 2B/3B leftClock jumps
+      const eJump = new UpdateEncoderV2()
+      encoding.writeVarUint(eJump.restEncoder, 1)
+      encoding.writeVarUint(eJump.restEncoder, 4)
+      eJump.writeClient(12)
+      encoding.writeVarUint(eJump.restEncoder, 0)
+      eJump.writeInfo(4)
+      eJump.writeParentInfo(true)
+      eJump.writeString('t')
+      eJump.writeString('a')
+      eJump.writeInfo(0) // GC len=5000 (creates 2B jump)
+      eJump.writeLen(5000)
+      eJump.writeInfo(0) // GC len=500000 (creates 3B jump)
+      eJump.writeLen(500000)
+      eJump.writeInfo(4 | binary.BIT8)
+      eJump.writeLeftID(Y.createID(12, 505000))
+      eJump.writeString('z')
+      encoding.writeVarUint(eJump.restEncoder, 0)
+      const jumpV2 = eJump.toUint8Array()
+      for (const svC of [0, 1, 5001, 505001, 505002]) {
+        const sv = Y.encodeStateVector(svC === 0 ? new Map() : new Map([[12, svC]]))
+        assertInvariant(
+          equalBytes(Y.diffUpdateV2(jumpV2, sv), Y.diffUpdateV2(jumpV2, sv, SlowRefDecV2, SlowRefEncV2)),
+          `9as.4e(jumpV2,sv=${svC}): diverged`
+        )
+      }
+    }
+  }
+
+  // 9as.5 Cross-format, pre-populated outEnc.keyMap (incl. pure-ASCII raw mode -> outStrBytes===null),
+  // & custom UpdateEncoderV1 method overrides
+  {
+    const doc = new Y.Doc({ gc: true })
+    const docAscii = new Y.Doc({ gc: true })
+    try {
+      doc.clientID = 11
+      doc.transact(() => {
+        const t = doc.get('t')
+        t.insert(0, 'hello_world_'.repeat(30), { bold: true, italic: true })
+        t.insert(5, '中🚀', { bold: null, color: '#09f' })
+      })
+      docAscii.clientID = 12
+      docAscii.transact(() => {
+        const t = docAscii.get('t')
+        t.insert(0, 'pure_ascii_payload_'.repeat(25), { bold: true, italic: true })
+        t.insert(5, 'more_ascii', { bold: null, color: '#09f' })
+      })
+      const u2 = Y.encodeStateAsUpdateV2(doc)
+      const u1 = Y.encodeStateAsUpdate(doc)
+      const u2Ascii = Y.encodeStateAsUpdateV2(docAscii)
+      const probeAscii = new UpdateDecoderV2(decoding.createDecoder(u2Ascii))
+      resetUpdateDecoderV2(probeAscii, u2Ascii, null, true, true)
+      assertInvariant(probeAscii._rawStrMode && probeAscii._rawStrAscii, '9as.5: docAscii must enter _rawStrAscii mode')
+      const svMid = Y.encodeStateVector(new Map([[11, 20]]))
+      const svMidAscii = Y.encodeStateVector(new Map([[12, 20]]))
+
+      // V2 -> V1 & V1 -> V2 cross-format diffs
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(u2, svMid, UpdateDecoderV2, UpdateEncoderV1), Y.diffUpdateV2(u2, svMid, SlowRefDecV2, SlowRefEncV1)),
+        '9as.5: V2->V1 cross-format diff diverged'
+      )
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(u1, svMid, UpdateDecoderV1, UpdateEncoderV2), Y.diffUpdateV2(u1, svMid, SlowRefDecV1, SlowRefEncV2)),
+        '9as.5: V1->V2 cross-format diff diverged'
+      )
+
+      // Pre-populated outEnc.keyMap subclass (outStrBytes === null, isStandardUpdateEncoderV2 === true)
+      class PrePopKeyMapEncV2 extends UpdateEncoderV2 {
+        constructor () {
+          super()
+          this.keyMap.set('bold', 0)
+          this.keyClock = 1
+        }
+      }
+      assertInvariant(
+        isStandardUpdateEncoderV2(new PrePopKeyMapEncV2()) && new PrePopKeyMapEncV2()._strBytes === null,
+        '9as.5: PrePopKeyMapEncV2 must exercise standard V2 path with outStrBytes===null'
+      )
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(u2, svMid, UpdateDecoderV2, PrePopKeyMapEncV2), Y.diffUpdateV2(u2, svMid, SlowRefDecV2, PrePopKeyMapEncV2)),
+        '9as.5: pre-populated keyMap UpdateEncoderV2 (unicode) diverged'
+      )
+      assertInvariant(
+        equalBytes(Y.diffUpdateV2(u2Ascii, svMidAscii, UpdateDecoderV2, PrePopKeyMapEncV2), Y.diffUpdateV2(u2Ascii, svMidAscii, SlowRefDecV2, PrePopKeyMapEncV2)),
+        '9as.5: pre-populated keyMap UpdateEncoderV2 (raw-ascii, outStrBytes===null) diverged'
+      )
+
+      // Every single one of UpdateEncoderV1's 12 write* methods overridden must bypass isStandardUpdateEncoderV1
+      const v1Methods = [
+        'writeLeftID', 'writeRightID', 'writeClient', 'writeInfo', 'writeString',
+        'writeParentInfo', 'writeTypeRef', 'writeLen', 'writeAny', 'writeBuf',
+        'writeJSON', 'writeKey'
+      ]
+      for (const m of v1Methods) {
+        const encInst = new UpdateEncoderV1()
+        const protoAny = /** @type {any} */ (UpdateEncoderV1.prototype)
+        const encAny = /** @type {any} */ (encInst)
+        encAny[m] = function (/** @type {Array<any>} */ ...args) { return protoAny[m].apply(this, args) }
+        assertInvariant(!isStandardUpdateEncoderV1(encInst), `9as.5: overriding V1.${m} must disable isStandardUpdateEncoderV1`)
+      }
+      assertInvariant(isStandardUpdateEncoderV1(new UpdateEncoderV1()), '9as.5: plain UpdateEncoderV1 must pass isStandardUpdateEncoderV1')
+    } finally {
+      doc.destroy()
+      docAscii.destroy()
+    }
+  }
+
+  // 9as.6 Randomized multi-client fuzz oracle (12 seeded docs x 5 StateVectors each, V1 & V2)
+  {
+    const gen = prng.create(seed ^ 0x517cc1b7)
+    const vocab = ['a', 'hello', 'xyz_123', '中文测试', '😀🚀', 'éñü', 'line\nbreak', '']
+    for (let dIdx = 0; dIdx < 12; dIdx++) {
+      const numClients = 2 + prng.uint32(gen, 0, 3)
+      const docs = []
+      const asciiOnly = (dIdx % 3) === 1
+      const largeStr = (dIdx % 3) !== 0
+      try {
+        for (let c = 0; c < numClients; c++) {
+          const d = new Y.Doc({ gc: (dIdx % 2) === 0 })
+          d.clientID = c === 0 ? 0 : (c === 1 ? 4503599627370497 + dIdx : prng.uint32(gen, 1, 1000000))
+          docs.push(d)
+        }
+        const rounds = largeStr ? 28 : 10
+        for (let r = 0; r < rounds; r++) {
+          const d = docs[prng.uint32(gen, 0, numClients - 1)]
+          const op = prng.uint32(gen, 0, 7)
+          d.transact(() => {
+            if (op <= 2) {
+              const txt = d.get('txt')
+              const pos = prng.uint32(gen, 0, txt.length)
+              const piece = asciiOnly
+                ? ('tok' + prng.uint32(gen, 0, 999) + (largeStr ? '_abcdefghij' : ''))
+                : (vocab[prng.uint32(gen, 0, vocab.length - 1)] + (largeStr ? '_中😀abc' : 'x'))
+              const fmt = prng.uint32(gen, 0, 2) === 0 ? { bold: prng.bool(gen) ? true : null } : undefined
+              txt.insert(pos, piece.length > 0 ? piece : 'q', fmt)
+            } else if (op === 3) {
+              const txt = d.get('txt')
+              if (txt.length > 0) {
+                const pos = prng.uint32(gen, 0, txt.length - 1)
+                const del = prng.uint32(gen, 1, Math.min(8, txt.length - pos))
+                txt.delete(pos, del)
+              }
+            } else if (op === 4) {
+              const arr = d.get('arr')
+              const pos = prng.uint32(gen, 0, arr.length)
+              arr.insert(pos, [
+                prng.uint32(gen, 0, 5000),
+                prng.bool(gen) ? -0 : 1.5,
+                { k: r, s: asciiOnly ? 'v' : '值😀' },
+                new Uint8Array([r & 255, (r * 7) & 255])
+              ])
+            } else if (op === 5) {
+              const m = d.get('map')
+              const k = `k${prng.uint32(gen, 0, 6)}`
+              if (prng.bool(gen)) {
+                const child = new Y.Node()
+                child.insert(0, asciiOnly ? 'child_payload_1234' : '子🚀节点')
+                m.setAttr(k, child)
+              } else {
+                m.deleteAttr(k)
+              }
+            } else if (op === 6) {
+              const xml = d.get('xml')
+              const el = new Y.Node(prng.bool(gen) ? 'p' : 'span')
+              el._flags = (el._flags & ~7) | YXmlElementRefID
+              el.setAttr('id', `n${r}`)
+              xml.insert(prng.uint32(gen, 0, xml.length), [el])
+            } else {
+              const sub = new Y.Doc({ guid: `g-${dIdx}-${r}`, gc: prng.bool(gen) })
+              d.get('subs').setAttr(`s${r % 3}`, sub)
+            }
+          })
+          // Occasional cross-sync between random peers
+          if (prng.uint32(gen, 0, 3) === 0) {
+            const target = docs[prng.uint32(gen, 0, numClients - 1)]
+            if (target !== d) {
+              Y.applyUpdateV2(target, Y.encodeStateAsUpdateV2(d, Y.encodeStateVector(target)))
+            }
+          }
+        }
+        // Merge all docs into a single multi-client V2 & V1 update (occasionally dropping an early delta to exercise Skips)
+        const v2Parts = docs.map(d => Y.encodeStateAsUpdateV2(d))
+        const mergedV2 = Y.mergeUpdatesV2(v2Parts)
+        const mergedV1 = Y.convertUpdateFormatV2ToV1(mergedV2)
+        const fullSv = Y.decodeStateVector(Y.encodeStateVectorFromUpdateV2(mergedV2))
+
+        // Test 0%, 3 random partial SVs, and 100%
+        const svList = [Y.encodeStateVector(new Map())]
+        for (let p = 0; p < 3; p++) {
+          const m = new Map()
+          fullSv.forEach((clock, cid) => {
+            if (prng.uint32(gen, 0, 4) > 0) {
+              m.set(cid, prng.uint32(gen, 0, clock))
+            }
+          })
+          svList.push(Y.encodeStateVector(m))
+        }
+        svList.push(Y.encodeStateVector(fullSv))
+
+        for (let sIdx = 0; sIdx < svList.length; sIdx++) {
+          assertDiffParity(mergedV1, mergedV2, svList[sIdx], `9as.6(doc#${dIdx},sv#${sIdx})`)
+        }
+
+        // Roundtrip convergence & invariants check on 0% diffed payload
+        const rt2 = new Y.Doc({ gc: (dIdx % 2) === 0 })
+        const rt1 = new Y.Doc({ gc: (dIdx % 2) === 0 })
+        try {
+          Y.applyUpdateV2(rt2, Y.diffUpdateV2(mergedV2, Y.encodeStateVector(new Map())))
+          Y.applyUpdate(rt1, Y.diffUpdate(mergedV1, Y.encodeStateVector(new Map())))
+          verifyDocInvariants(rt2, { label: `9as.6(doc#${dIdx},rt2)` })
+          verifyDocInvariants(rt1, { label: `9as.6(doc#${dIdx},rt1)` })
+          compareStructStores(rt1.store, rt2.store, `9as.6(doc#${dIdx},v1vsV2)`)
+        } finally {
+          rt2.destroy()
+          rt1.destroy()
+        }
+      } finally {
+        for (const d of docs) d.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -15043,7 +16114,8 @@ if (isMain) {
     { name: 'cold-2-deleteset-gc-trymerge-gallop-oracle', fn: () => runCold2DeleteSetGcTryMergeOracle() },
     { name: 'cold-3-btree-fused-getmissing-and-anchor-index-oracle', fn: () => runCold3BTreeFusedGetMissingAndAnchorOracle(args.seed) },
     { name: 'cold-4-unobserved-skipChanged-and-batch-presize-oracle', fn: () => runCold4SkipChangedAndPresizeOracle() },
-    { name: 'encode-v2-fast-direct-utf8-and-monomorphic-oracle', fn: () => runEncodeV2FastOracle() }
+    { name: 'encode-v2-fast-direct-utf8-and-monomorphic-oracle', fn: () => runEncodeV2FastOracle() },
+    { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

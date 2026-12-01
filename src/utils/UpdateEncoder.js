@@ -201,12 +201,40 @@ const copyUtf8StreamToBuf = (out, pos, stream) => {
 }
 
 /**
+ * Copy pre-validated UTF-8 bytes directly from `srcArr[srcPos .. srcPos + byteLen)` into
+ * `stream` with zero UTF-16 decode/encode roundtrip.
+ *
+ * @param {Utf8ByteStream} stream
+ * @param {Uint8Array} srcArr
+ * @param {number} srcPos
+ * @param {number} byteLen
+ *
+ * @private
+ */
+export const writeRawUtf8Bytes = (stream, srcArr, srcPos, byteLen) => {
+  if (byteLen === 0) return
+  ensureStrBufCap(stream, byteLen)
+  const cbuf = stream.cbuf
+  const cpos = stream.cpos
+  if (byteLen <= 64) {
+    for (let i = 0; i < byteLen; i++) {
+      cbuf[cpos + i] = srcArr[srcPos + i]
+    }
+  } else {
+    cbuf.set(srcArr.subarray(srcPos, srcPos + byteLen), cpos)
+  }
+  stream.cpos = cpos + byteLen
+}
+
+/**
  * Write a single byte directly into `enc` without `lib0/encoding.write` call overhead.
  *
  * @param {encoding.Encoder} enc
  * @param {number} b
+ *
+ * @private
  */
-const writeByteFast = (enc, b) => {
+export const writeByteFast = (enc, b) => {
   let cbuf = enc.cbuf
   let cpos = enc.cpos
   if (cpos === cbuf.length) {
@@ -300,12 +328,21 @@ const writeSignedVarIntSlow = (enc, absNum, isNeg) => {
   const cbuf = enc.cbuf
   let cpos = enc.cpos
   cbuf[cpos++] = 0x80 | (isNeg ? 0x40 : 0) | (absNum & 0x3f)
-  let rem = Math.floor(absNum / 64)
-  while (rem > 0x7f) {
-    cbuf[cpos++] = 0x80 | (rem & 0x7f)
-    rem = Math.floor(rem / 128)
+  if (absNum <= 0x7fffffff) {
+    let rem = absNum >>> 6
+    while (rem > 0x7f) {
+      cbuf[cpos++] = 0x80 | (rem & 0x7f)
+      rem >>>= 7
+    }
+    cbuf[cpos++] = rem
+  } else {
+    let rem = Math.floor(absNum / 64)
+    while (rem > 0x7f) {
+      cbuf[cpos++] = 0x80 | (rem & 0x7f)
+      rem = Math.floor(rem / 128)
+    }
+    cbuf[cpos++] = rem & 0x7f
   }
-  cbuf[cpos++] = rem & 0x7f
   enc.cpos = cpos
 }
 
@@ -485,7 +522,7 @@ const writeFastVarStringUtf8 = (encoder, str) => {
  * @param {encoding.Encoder} encoder
  * @param {string} str
  */
-const writeFastVarString = (encoder, str) => {
+export const writeFastVarString = (encoder, str) => {
   const len = str.length
   if (len === 0) {
     writeByteFast(encoder, 0)
@@ -537,7 +574,7 @@ const writeFastVarString = (encoder, str) => {
  * @param {encoding.Encoder} encoder
  * @param {any} embed
  */
-const writeFastJSONV1 = (encoder, embed) => {
+export const writeFastJSONV1 = (encoder, embed) => {
   if (embed === null) {
     encoding.verifyLen(encoder, 5)
     const p = encoder.cpos
@@ -1453,6 +1490,35 @@ export const createFastUpdateEncoderV2 = (largeHint = false) => {
 }
 
 /**
+ * Check whether `encoder` is a stock `UpdateEncoderV1` with unmodified `write*` methods
+ * and a stock `lib0/encoding.Encoder` `restEncoder`.
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @return {boolean}
+ *
+ * @private
+ */
+export const isStandardUpdateEncoderV1 = encoder => {
+  if (!(encoder instanceof UpdateEncoderV1)) return false
+  const proto = UpdateEncoderV1.prototype
+  return (
+    encoder.writeLeftID === proto.writeLeftID &&
+    encoder.writeRightID === proto.writeRightID &&
+    encoder.writeClient === proto.writeClient &&
+    encoder.writeInfo === proto.writeInfo &&
+    encoder.writeString === proto.writeString &&
+    encoder.writeParentInfo === proto.writeParentInfo &&
+    encoder.writeTypeRef === proto.writeTypeRef &&
+    encoder.writeLen === proto.writeLen &&
+    encoder.writeAny === proto.writeAny &&
+    encoder.writeBuf === proto.writeBuf &&
+    encoder.writeJSON === proto.writeJSON &&
+    encoder.writeKey === proto.writeKey &&
+    encoder.restEncoder.constructor === encoding.Encoder
+  )
+}
+
+/**
  * Check whether `encoder` is a stock `UpdateEncoderV2` with unmodified `write*` methods
  * and stock `lib0` sub-encoders (safe for direct monomorphic V2 struct serialization).
  *
@@ -1528,6 +1594,50 @@ export const writeV2StringDirect = (strBytes, strEnc, strLensEnc, s) => {
       strEnc.s = ''
     }
     writeUintOptRleFast(strLensEnc, safe.length)
+  }
+}
+
+/**
+ * Write a substring `str[spos .. spos + len)` directly into V2's string substream without
+ * `copyFlatStringSlice` (and without `str.slice()` when `len <= 64` and `strBytes !== null`),
+ * encoding any boundary lone surrogates as `U+FFFD` to preserve `1A-P1-3` parity.
+ *
+ * @param {Utf8ByteStream | null} strBytes
+ * @param {encoding.StringEncoder} strEnc
+ * @param {encoding.UintOptRleEncoder} strLensEnc
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ *
+ * @private
+ */
+export const writeV2StringSliceDirect = (strBytes, strEnc, strLensEnc, str, spos, len) => {
+  if (strBytes !== null) {
+    if (len === 0) {
+      writeUintOptRleFast(strLensEnc, 0)
+      return
+    }
+    if (len <= 64) {
+      ensureStrBufCap(strBytes, len * 3)
+      const cbuf = strBytes.cbuf
+      const start = strBytes.cpos
+      for (let i = 0; i < len; i++) {
+        const c = str.charCodeAt(spos + i)
+        if (c >= 0x80) {
+          strBytes.cpos = writeUtf8Inline(cbuf, start + i, str, spos + i, spos + len)
+          writeUintOptRleFast(strLensEnc, len)
+          return
+        }
+        cbuf[start + i] = c
+      }
+      strBytes.cpos = start + len
+      writeUintOptRleFast(strLensEnc, len)
+      return
+    }
+    writeUtf8String(strBytes, str.slice(spos, spos + len))
+    writeUintOptRleFast(strLensEnc, len)
+  } else {
+    writeV2StringDirect(null, strEnc, strLensEnc, str.slice(spos, spos + len))
   }
 }
 

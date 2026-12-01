@@ -1187,9 +1187,15 @@ export const diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = 
   const state = decodeStateVector(sv)
   const encoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(update.length >= 4096) : new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
-  const decoder = new YDecoder(decoding.createDecoder(update))
+  /** @type {UpdateDecoderV1 | UpdateDecoderV2} */
+  let decoder
   if (YDecoder === UpdateDecoderV2) {
-    enableV2KeyDiscard(/** @type {UpdateDecoderV2} */ (decoder))
+    const rawDec = new UpdateDecoderV2(decoding.createDecoder(_v2EmptyShell))
+    resetUpdateDecoderV2(rawDec, update, null, true, true)
+    enableV2KeyDiscard(rawDec)
+    decoder = rawDec
+  } else {
+    decoder = new YDecoder(decoding.createDecoder(update))
   }
   if (!diffStructsToWriter(decoder, state, lazyStructWriter)) {
     const reader = new LazyStructReader(decoder, false)
@@ -1221,6 +1227,9 @@ export const diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = 
   // write ds
   const ds = readIdSet(decoder)
   writeIdSet(encoder, ds)
+  if (YDecoder === UpdateDecoderV2) {
+    validateRemainingRawUtf8(/** @type {UpdateDecoderV2} */ (decoder))
+  }
   return encoder.toUint8Array()
 }
 
