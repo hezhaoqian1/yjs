@@ -27,7 +27,7 @@
      - `tests/lab/wire-compat-oracle.js`：新增 Suite `9ao`（刚修完 `9ao.2`：`ContentType#delete` 会删除子节点属性，改用 `YNode.name === 'keep_p'` 验证 `gcFilter`）。
    - **做到哪一步**：代码编写、大文档初测（6/6 SHA-256 `OK`）、`9ao.2` 修复均已完成；**待做**：重跑完整 8 步验证链 → 静默 `perf-gate.js` → 看 `DiffReviewer` 审查结论（见下）并修复任何意见 → 提交 `COLD-2` → 红队审计。
 2. **后台子代理状态**：
-   - `DiffReviewer`（`7c5915c7-67b9-494c-b17d-d2123105367a`）正在对工作区 `COLD-2` 的上述 5 个文件做只读 diff 审查（其余子代理均 `idle`）；新会话可直接重审 `git diff`（顺便确认 `findIndexSSFrom`/`Backward` 中 `step <<= 1` 建议改为 `step *= 2` 防大数组位移溢出）。
+   - 全部子代理已 `idle`：`DiffReviewer`（`7c5915c7`）已对工作区 `COLD-2` 的 5 个文件返回 **`VERDICT: APPROVE`**（零阻塞缺陷；附 3 条可选打磨：将 `findIndexSSFrom`/`Backward` 的 `step <<= 1` 改为 `step *= 2`、复用导出 `getTxFirstInsertedClock` 与 `Transaction.js` 的 `getFirstInsertedClock`、在 Suite `9ao` 补一个 `10..63` ranges 触发 Tier 1→2 溢出的用例）。新会话可直接跑 8 步验证链 + 静默 `perf-gate` 后提交 `COLD-2`。
 3. **Git Stash**：
    - `stash@{0}`（`wip: ENCODE-SV-FAST`）：已完成代码但未补测试的 `encodeStateVectorFromUpdateV2` / `createContentIdsFromUpdateV2` 零字符串解码与池化扫描（`src/utils/UpdateDecoder.js`, `src/utils/updates.js`，初测分配 `-70%..-95.5%`），等 `COLD-1..4` 完成后再弹出收尾。
 4. **已缓存的大文档冷加载基准与二进制样本**（直接秒级复测，无需重花 3 分钟构建）：
