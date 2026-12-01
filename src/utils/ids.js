@@ -86,6 +86,138 @@ export class MaybeIdRange {
  */
 export const createMaybeIdRange = (clock, len, exists) => new MaybeIdRange(clock, len, exists)
 
+/**
+ * Sift down a flat `(clock, len)` pair at `root` within max-heap `[base .. base + size - 1]`.
+ *
+ * @param {Array<number>} arr
+ * @param {number} base
+ * @param {number} root
+ * @param {number} size
+ */
+const siftDownFlatPair = (arr, base, root, size) => {
+  const rootC = arr[(base + root) * 2]
+  const rootL = arr[(base + root) * 2 + 1]
+  while (true) {
+    let child = (root << 1) + 1
+    if (child >= size) break
+    let child2 = (base + child) * 2
+    if (child + 1 < size && arr[child2 + 2] > arr[child2]) {
+      child++
+      child2 += 2
+    }
+    if (arr[child2] <= rootC) break
+    const root2 = (base + root) * 2
+    arr[root2] = arr[child2]
+    arr[root2 + 1] = arr[child2 + 1]
+    root = child
+  }
+  const final2 = (base + root) * 2
+  arr[final2] = rootC
+  arr[final2 + 1] = rootL
+}
+
+/**
+ * In-place heapsort fallback on flat `(clock, len)` pairs `[lo .. hi]` guaranteeing O(N log N)
+ * worst-case time even on adversarial pivot patterns.
+ *
+ * @param {Array<number>} arr
+ * @param {number} lo
+ * @param {number} hi
+ */
+const heapsortFlatPairs = (arr, lo, hi) => {
+  const size = hi - lo + 1
+  for (let i = (size >>> 1) - 1; i >= 0; i--) {
+    siftDownFlatPair(arr, lo, i, size)
+  }
+  for (let end = size - 1; end > 0; end--) {
+    const lo2 = lo * 2
+    const end2 = (lo + end) * 2
+    const tc = arr[lo2]
+    const tl = arr[lo2 + 1]
+    arr[lo2] = arr[end2]
+    arr[lo2 + 1] = arr[end2 + 1]
+    arr[end2] = tc
+    arr[end2 + 1] = tl
+    siftDownFlatPair(arr, lo, 0, end)
+  }
+}
+
+/**
+ * In-place introsort (median-of-3 Hoare quicksort + insertion sort `<= 16` + heapsort depth guard)
+ * on flat `[clock0, len0, clock1, len1, ...]` pairs. Eliminates per-range `IdRange` allocations
+ * and JS comparator callbacks on large unsorted `IdSet#add` storms.
+ *
+ * @param {Array<number>} arr
+ * @param {number} nPairs
+ */
+const sortFlatIdPairs = (arr, nPairs) => {
+  if (nPairs <= 1) return
+  /** @type {Array<number>} */
+  const stack = []
+  let lo = 0
+  let hi = nPairs - 1
+  let depth = 2 * (31 - Math.clz32(nPairs))
+  while (true) {
+    while (hi - lo > 16) {
+      if (depth === 0) {
+        heapsortFlatPairs(arr, lo, hi)
+        lo = hi
+        break
+      }
+      depth--
+      const mid = (lo + hi) >>> 1
+      const cLo = arr[lo * 2]
+      const cMid = arr[mid * 2]
+      const cHi = arr[hi * 2]
+      const pivot = cLo < cMid
+        ? (cMid < cHi ? cMid : (cLo < cHi ? cHi : cLo))
+        : (cLo < cHi ? cLo : (cMid < cHi ? cHi : cMid))
+      let i = lo - 1
+      let j = hi + 1
+      while (true) {
+        do { i++ } while (arr[i * 2] < pivot)
+        do { j-- } while (arr[j * 2] > pivot)
+        if (i >= j) break
+        const i2 = i * 2
+        const j2 = j * 2
+        const tc = arr[i2]
+        const tl = arr[i2 + 1]
+        arr[i2] = arr[j2]
+        arr[i2 + 1] = arr[j2 + 1]
+        arr[j2] = tc
+        arr[j2 + 1] = tl
+      }
+      // Push larger partition onto explicit stack, iterate on smaller (bounded O(log N) stack)
+      if (j - lo < hi - (j + 1)) {
+        stack.push(j + 1, hi, depth)
+        hi = j
+      } else {
+        stack.push(lo, j, depth)
+        lo = j + 1
+      }
+    }
+    // Insertion sort on small slice [lo .. hi]
+    for (let i = lo + 1; i <= hi; i++) {
+      const c = arr[i * 2]
+      const l = arr[i * 2 + 1]
+      let j = i - 1
+      while (j >= lo && arr[j * 2] > c) {
+        const j2 = j * 2
+        arr[j2 + 2] = arr[j2]
+        arr[j2 + 3] = arr[j2 + 1]
+        j--
+      }
+      const dst2 = (j + 1) * 2
+      arr[dst2] = c
+      arr[dst2 + 1] = l
+    }
+    if (stack.length === 0) break
+    depth = /** @type {number} */ (stack.pop())
+    hi = /** @type {number} */ (stack.pop())
+    lo = /** @type {number} */ (stack.pop())
+  }
+}
+
 export class IdRanges {
   /**
    * @param {Array<IdRange>} ids
@@ -106,9 +238,62 @@ export class IdRanges {
      */
     this._hasAttrs = false
     /**
+     * Lazy flat `[clock0, len0, ...]` spill buffer used only when unsorted pure `IdRanges#add`
+     * storms exceed 16 unmerged ranges, avoiding hundreds of thousands of throwaway `IdRange`
+     * allocations before `getIds()` collapses them.
+     * @type {Array<number> | null}
+     */
+    this._pending = null
+    /**
      * @private
      */
     this._ids = ids
+  }
+
+  /**
+   * Flush `this._pending` flat `[clock, len, ...]` pairs together with any existing `this._ids`
+   * into sorted, maximally merged minimal `IdRange` objects.
+   */
+  _flushPending () {
+    const pending = /** @type {Array<number>} */ (this._pending)
+    this._pending = null
+    const ids = this._ids
+    const oldLen = ids.length
+    for (let i = 0; i < oldLen; i++) {
+      const r = ids[i]
+      pending.push(r.clock, r.len)
+    }
+    ids.length = 0
+    const nPairs = pending.length >>> 1
+    if (nPairs > 1) {
+      sortFlatIdPairs(pending, nPairs)
+    }
+    if (nPairs > 0) {
+      let curClock = pending[0]
+      let curLen = pending[1]
+      for (let i = 1; i < nPairs; i++) {
+        const c = pending[i * 2]
+        const l = pending[i * 2 + 1]
+        if (curClock + curLen >= c) {
+          const r = c + l - curClock
+          if (curLen < r) {
+            curLen = r
+          }
+        } else if (curLen === 0) {
+          curClock = c
+          curLen = l
+        } else {
+          ids.push(new IdRange(curClock, curLen))
+          curClock = c
+          curLen = l
+        }
+      }
+      if (curLen !== 0) {
+        ids.push(new IdRange(curClock, curLen))
+      }
+    }
+    this.sorted = true
+    this._lastIsUsed = true
   }
 
   copy () {
@@ -117,6 +302,7 @@ export class IdRanges {
     this._lastIsUsed = true
     cpy._lastIsUsed = true
     cpy._hasAttrs = this._hasAttrs
+    cpy._pending = this._pending !== null ? this._pending.slice() : null
     return cpy
   }
 
@@ -131,27 +317,58 @@ export class IdRanges {
       this._ids.push(new IdRange(clock, length))
       return
     }
-    const last = this._ids[this._ids.length - 1]
-    if (last == null) {
-      this._ids.push(new IdRange(clock, length))
+    const pending = this._pending
+    if (pending !== null) {
+      const pLen = pending.length
+      if (pLen >= 2) {
+        const lastC = pending[pLen - 2]
+        const lastL = pending[pLen - 1]
+        if (lastC + lastL === clock) {
+          pending[pLen - 1] = lastL + length
+          return
+        }
+        if (length > 0 && clock + length === lastC) {
+          pending[pLen - 2] = clock
+          pending[pLen - 1] = lastL + length
+          return
+        }
+      }
+      pending.push(clock, length)
+      return
+    }
+    const ids = this._ids
+    const len = ids.length
+    if (len === 0) {
+      ids.push(new IdRange(clock, length))
       this.sorted = length > 0
       this._lastIsUsed = false
-    } else if (last.clock + last.len === clock) {
+      return
+    }
+    const last = ids[len - 1]
+    if (last.clock + last.len === clock) {
       if (this._lastIsUsed) {
-        this._ids[this._ids.length - 1] = new IdRange(last.clock, last.len + length)
+        ids[len - 1] = new IdRange(last.clock, last.len + length)
         this._lastIsUsed = false
       } else {
-        this._ids[this._ids.length - 1].len += length
+        last.len += length
       }
       if (length <= 0) {
         this.sorted = false
       }
+    } else if (!this._lastIsUsed && length > 0 && clock + length === last.clock) {
+      last.clock = clock
+      last.len += length
+      this.sorted = false
     } else {
       if (!(this.sorted && last.clock + last.len < clock && length > 0)) {
         this.sorted = false
       }
-      this._ids.push(new IdRange(clock, length))
-      this._lastIsUsed = false
+      if (!this.sorted && len >= 16) {
+        this._pending = [clock, length]
+      } else {
+        ids.push(new IdRange(clock, length))
+        this._lastIsUsed = false
+      }
     }
   }
 
@@ -165,6 +382,9 @@ export class IdRanges {
    */
   addAttrRange (clock, length, attrs) {
     if (length === 0) return
+    if (this._pending !== null) {
+      this._flushPending()
+    }
     this._hasAttrs = true
     this.sorted = false
     this._lastIsUsed = true
@@ -179,6 +399,9 @@ export class IdRanges {
    */
   appendAttrRanges (ranges) {
     if (ranges.length === 0) return
+    if (this._pending !== null) {
+      this._flushPending()
+    }
     this._hasAttrs = true
     this.sorted = false
     this._lastIsUsed = true
@@ -197,6 +420,14 @@ export class IdRanges {
   appendIds (srcIds, isPureSorted = false) {
     const srcLen = srcIds.length
     if (srcLen === 0) return
+    if (this._pending !== null) {
+      const pending = this._pending
+      for (let i = 0; i < srcLen; i++) {
+        const r = srcIds[i]
+        pending.push(r.clock, r.len)
+      }
+      return
+    }
     const ids = this._ids
     if (isPureSorted && this.sorted && !this._hasAttrs) {
       if (ids.length === 0) {
@@ -246,6 +477,10 @@ export class IdRanges {
    * Return the list of immutable id ranges, sorted and merged.
    */
   getIds () {
+    if (this._pending !== null) {
+      this._flushPending()
+      return this._ids
+    }
     const ids = this._ids
     this._lastIsUsed = true
     if (!this.sorted) {
@@ -716,38 +951,462 @@ export const findRangeStartInIdRanges = (dis, clock) => {
 }
 
 /**
+ * Collapse a single sorted range array (which may contain `AttrRange`s with adjacent clocks)
+ * into a fresh, maximally merged array of pure `IdRange` instances.
+ *
+ * @param {Array<IdRange>} src
+ * @return {Array<IdRange>}
+ */
+const collapseToPureIdRanges = src => {
+  const n = src.length
+  /** @type {Array<IdRange>} */
+  const out = []
+  let hasCur = false
+  let curClock = 0
+  let curEnd = 0
+  for (let i = 0; i < n; i++) {
+    const r = src[i]
+    if (r.len <= 0) continue
+    const c = r.clock
+    const e = c + r.len
+    if (!hasCur) {
+      curClock = c
+      curEnd = e
+      hasCur = true
+    } else if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(new IdRange(curClock, curEnd - curClock))
+      curClock = c
+      curEnd = e
+    }
+  }
+  if (hasCur) {
+    out.push(new IdRange(curClock, curEnd - curClock))
+  }
+  return out
+}
+
+/**
+ * Linear O(|a| + |b|) 2-way merge of two sorted range lists into strictly sorted, maximally
+ * merged pure `IdRange`s, reusing immutable input `IdRange` instances whenever unmerged.
+ *
+ * @param {Array<IdRange>} a
+ * @param {Array<IdRange>} b
+ * @param {boolean} bothPure
+ * @return {Array<IdRange>}
+ */
+const mergeTwoSortedIdRanges = (a, b, bothPure) => {
+  const aLen = a.length
+  const bLen = b.length
+  if (aLen === 0) return bothPure ? (bLen === 1 ? [b[0]] : b.slice()) : collapseToPureIdRanges(b)
+  if (bLen === 0) return bothPure ? (aLen === 1 ? [a[0]] : a.slice()) : collapseToPureIdRanges(a)
+  if (bothPure) {
+    const aLast = a[aLen - 1]
+    if (aLast.clock + aLast.len < b[0].clock) {
+      return a.concat(b)
+    }
+    const bLast = b[bLen - 1]
+    if (bLast.clock + bLast.len < a[0].clock) {
+      return b.concat(a)
+    }
+  }
+  /** @type {Array<IdRange>} */
+  const out = []
+  let ia = 0
+  let ib = 0
+  let hasCur = false
+  let curClock = 0
+  let curEnd = 0
+  /** @type {IdRange | null} */
+  let curOrig = null
+  while (ia < aLen || ib < bLen) {
+    /** @type {IdRange} */
+    let next
+    if (ia < aLen && (ib >= bLen || a[ia].clock <= b[ib].clock)) {
+      next = a[ia++]
+    } else {
+      next = b[ib++]
+    }
+    if (next.len <= 0) continue
+    const c = next.clock
+    const e = c + next.len
+    if (!hasCur) {
+      curClock = c
+      curEnd = e
+      curOrig = next
+      hasCur = true
+    } else if (c <= curEnd) {
+      if (e > curEnd) {
+        curEnd = e
+        curOrig = null
+      }
+    } else {
+      out.push((curOrig !== null && curOrig.constructor === IdRange) ? curOrig : new IdRange(curClock, curEnd - curClock))
+      curClock = c
+      curEnd = e
+      curOrig = next
+    }
+  }
+  if (hasCur) {
+    out.push((curOrig !== null && curOrig.constructor === IdRange) ? curOrig : new IdRange(curClock, curEnd - curClock))
+  }
+  return out
+}
+
+/**
+ * Merge two sorted `Array<IdRange>` lists into a flat `[clock0, end0, clock1, end1, ...]`
+ * numeric array (zero intermediate `IdRange` object allocations).
+ *
+ * @param {Array<IdRange>} a
+ * @param {Array<IdRange>} b
+ * @return {Array<number>}
+ */
+const mergeTwoRangesToFlat = (a, b) => {
+  const aLen = a.length
+  const bLen = b.length
+  /** @type {Array<number>} */
+  const out = []
+  let ia = 0
+  let ib = 0
+  let hasCur = false
+  let curClock = 0
+  let curEnd = 0
+  while (ia < aLen || ib < bLen) {
+    const next = (ia < aLen && (ib >= bLen || a[ia].clock <= b[ib].clock)) ? a[ia++] : b[ib++]
+    if (next.len <= 0) continue
+    const c = next.clock
+    const e = c + next.len
+    if (!hasCur) {
+      curClock = c
+      curEnd = e
+      hasCur = true
+    } else if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(curClock, curEnd)
+      curClock = c
+      curEnd = e
+    }
+  }
+  if (hasCur) {
+    out.push(curClock, curEnd)
+  }
+  return out
+}
+
+/**
+ * Convert a single sorted `Array<IdRange>` into flat merged `[clock, end, ...]` pairs.
+ *
+ * @param {Array<IdRange>} src
+ * @return {Array<number>}
+ */
+const rangesToFlat = src => {
+  const n = src.length
+  /** @type {Array<number>} */
+  const out = []
+  let hasCur = false
+  let curClock = 0
+  let curEnd = 0
+  for (let i = 0; i < n; i++) {
+    const r = src[i]
+    if (r.len <= 0) continue
+    const c = r.clock
+    const e = c + r.len
+    if (!hasCur) {
+      curClock = c
+      curEnd = e
+      hasCur = true
+    } else if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(curClock, curEnd)
+      curClock = c
+      curEnd = e
+    }
+  }
+  if (hasCur) {
+    out.push(curClock, curEnd)
+  }
+  return out
+}
+
+/**
+ * Merge two flat sorted `[clock, end, ...]` numeric arrays into a flat merged array.
+ *
+ * @param {Array<number>} a
+ * @param {Array<number>} b
+ * @return {Array<number>}
+ */
+const mergeTwoFlatToFlat = (a, b) => {
+  const aLen = a.length
+  const bLen = b.length
+  if (aLen === 0) return b
+  if (bLen === 0) return a
+  if (a[aLen - 1] < b[0]) {
+    return a.concat(b)
+  }
+  if (b[bLen - 1] < a[0]) {
+    return b.concat(a)
+  }
+  /** @type {Array<number>} */
+  const out = []
+  let ia = 0
+  let ib = 0
+  let curClock
+  let curEnd
+  if (a[0] <= b[0]) {
+    curClock = a[0]
+    curEnd = a[1]
+    ia = 2
+  } else {
+    curClock = b[0]
+    curEnd = b[1]
+    ib = 2
+  }
+  while (ia < aLen && ib < bLen) {
+    let c
+    let e
+    if (a[ia] <= b[ib]) {
+      c = a[ia]
+      e = a[ia + 1]
+      ia += 2
+    } else {
+      c = b[ib]
+      e = b[ib + 1]
+      ib += 2
+    }
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(curClock, curEnd)
+      curClock = c
+      curEnd = e
+    }
+  }
+  while (ia < aLen) {
+    const c = a[ia]
+    const e = a[ia + 1]
+    ia += 2
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(curClock, curEnd)
+      curClock = c
+      curEnd = e
+    }
+  }
+  while (ib < bLen) {
+    const c = b[ib]
+    const e = b[ib + 1]
+    ib += 2
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(curClock, curEnd)
+      curClock = c
+      curEnd = e
+    }
+  }
+  out.push(curClock, curEnd)
+  return out
+}
+
+/**
+ * Final tournament round: merge two flat sorted `[clock, end, ...]` arrays directly into
+ * minimal `IdRange` objects.
+ *
+ * @param {Array<number>} a
+ * @param {Array<number>} b
+ * @return {Array<IdRange>}
+ */
+const mergeTwoFlatToRanges = (a, b) => {
+  const aLen = a.length
+  const bLen = b.length
+  /** @type {Array<IdRange>} */
+  const out = []
+  if (aLen === 0) {
+    for (let i = 0; i < bLen; i += 2) out.push(new IdRange(b[i], b[i + 1] - b[i]))
+    return out
+  }
+  if (bLen === 0) {
+    for (let i = 0; i < aLen; i += 2) out.push(new IdRange(a[i], a[i + 1] - a[i]))
+    return out
+  }
+  let ia = 0
+  let ib = 0
+  let curClock
+  let curEnd
+  if (a[0] <= b[0]) {
+    curClock = a[0]
+    curEnd = a[1]
+    ia = 2
+  } else {
+    curClock = b[0]
+    curEnd = b[1]
+    ib = 2
+  }
+  while (ia < aLen && ib < bLen) {
+    let c
+    let e
+    if (a[ia] <= b[ib]) {
+      c = a[ia]
+      e = a[ia + 1]
+      ia += 2
+    } else {
+      c = b[ib]
+      e = b[ib + 1]
+      ib += 2
+    }
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(new IdRange(curClock, curEnd - curClock))
+      curClock = c
+      curEnd = e
+    }
+  }
+  while (ia < aLen) {
+    const c = a[ia]
+    const e = a[ia + 1]
+    ia += 2
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(new IdRange(curClock, curEnd - curClock))
+      curClock = c
+      curEnd = e
+    }
+  }
+  while (ib < bLen) {
+    const c = b[ib]
+    const e = b[ib + 1]
+    ib += 2
+    if (c <= curEnd) {
+      if (e > curEnd) curEnd = e
+    } else {
+      out.push(new IdRange(curClock, curEnd - curClock))
+      curClock = c
+      curEnd = e
+    }
+  }
+  out.push(new IdRange(curClock, curEnd - curClock))
+  return out
+}
+
+/**
+ * Bottom-up pairwise 2-way tournament merge over `K >= 3` already-sorted range lists using
+ * flat `[clock, end, ...]` numeric arrays for all intermediate rounds (zero intermediate
+ * `IdRange` allocations), materializing minimal pure `IdRange`s only on the final round.
+ *
+ * @param {Array<Array<IdRange>>} lists
+ * @return {Array<IdRange>}
+ */
+const mergeKWaySortedIdRanges = lists => {
+  const len0 = lists.length
+  const flatLen = (len0 + 1) >>> 1
+  /** @type {Array<Array<number>>} */
+  let cur = new Array(flatLen)
+  let outIdx = 0
+  for (let i = 0; i < len0; i += 2) {
+    if (i + 1 < len0) {
+      cur[outIdx++] = mergeTwoRangesToFlat(lists[i], lists[i + 1])
+    } else {
+      cur[outIdx++] = rangesToFlat(lists[i])
+    }
+  }
+  let len = flatLen
+  while (len > 2) {
+    const nextLen = (len + 1) >>> 1
+    /** @type {Array<Array<number>>} */
+    const next = new Array(nextLen)
+    let ni = 0
+    for (let i = 0; i < len; i += 2) {
+      if (i + 1 < len) {
+        next[ni++] = mergeTwoFlatToFlat(cur[i], cur[i + 1])
+      } else {
+        next[ni++] = cur[i]
+      }
+    }
+    cur = next
+    len = nextLen
+  }
+  return mergeTwoFlatToRanges(cur[0], cur[1])
+}
+
+/**
  * @param {Array<IdSet>} idSets
  * @return {IdSet} A fresh IdSet
  */
 export const mergeIdSets = idSets => {
   const merged = new IdSet()
-  for (let dssI = 0; dssI < idSets.length; dssI++) {
+  const nSets = idSets.length
+  if (nSets === 0) return merged
+  if (nSets === 1) {
+    for (const [client, rangesLeft] of idSets[0].clients) {
+      const srcIds = rangesLeft.getIds()
+      const isPure = rangesLeft instanceof IdRanges && !rangesLeft._hasAttrs
+      const out = isPure
+        ? (srcIds.length === 1 ? [srcIds[0]] : srcIds.slice())
+        : collapseToPureIdRanges(srcIds)
+      const mergedRanges = new IdRanges(out)
+      mergedRanges.sorted = true
+      mergedRanges._lastIsUsed = true
+      merged.clients.set(client, mergedRanges)
+    }
+    return merged
+  }
+  /** @type {Map<number, Array<IdRange>>} */
+  const firstByClient = new Map()
+  /** @type {Map<number, boolean>} */
+  const firstPureByClient = new Map()
+  /** @type {Map<number, Array<Array<IdRange>>> | null} */
+  let multiByClient = null
+  for (let dssI = 0; dssI < nSets; dssI++) {
     const clients = idSets[dssI].clients
     if (clients.size === 0) continue
     for (const [client, rangesLeft] of clients) {
       const srcIds = rangesLeft.getIds()
-      const isPureIdRanges = rangesLeft instanceof IdRanges && !rangesLeft._hasAttrs
-      /** @type {Array<IdRange>} */
-      let cleanIds
-      if (isPureIdRanges) {
-        cleanIds = srcIds
+      const isPure = rangesLeft instanceof IdRanges && !rangesLeft._hasAttrs
+      const first = firstByClient.get(client)
+      if (first === undefined) {
+        firstByClient.set(client, srcIds)
+        firstPureByClient.set(client, isPure)
       } else {
-        cleanIds = new Array(srcIds.length)
-        for (let i = 0; i < srcIds.length; i++) {
-          const r = srcIds[i]
-          cleanIds[i] = new IdRange(r.clock, r.len)
+        if (multiByClient === null) {
+          multiByClient = new Map()
+        }
+        let arr = multiByClient.get(client)
+        if (arr === undefined) {
+          arr = [first, srcIds]
+          multiByClient.set(client, arr)
+        } else {
+          arr.push(srcIds)
+        }
+        if (!isPure) {
+          firstPureByClient.set(client, false)
         }
       }
-      const existing = merged.clients.get(client)
-      if (existing === undefined) {
-        const mergedRanges = new IdRanges(isPureIdRanges ? (cleanIds.length === 1 ? [cleanIds[0]] : cleanIds.slice()) : cleanIds)
-        mergedRanges.sorted = isPureIdRanges
-        mergedRanges._lastIsUsed = true
-        merged.clients.set(client, mergedRanges)
-      } else {
-        existing.appendIds(cleanIds, isPureIdRanges)
-      }
     }
+  }
+  for (const [client, first] of firstByClient) {
+    const multi = multiByClient !== null ? multiByClient.get(client) : undefined
+    /** @type {Array<IdRange>} */
+    let out
+    if (multi === undefined) {
+      const isPure = firstPureByClient.get(client) === true
+      out = isPure
+        ? (first.length === 1 ? [first[0]] : first.slice())
+        : collapseToPureIdRanges(first)
+    } else if (multi.length === 2) {
+      out = mergeTwoSortedIdRanges(multi[0], multi[1], firstPureByClient.get(client) === true)
+    } else {
+      out = mergeKWaySortedIdRanges(multi)
+    }
+    const mergedRanges = new IdRanges(out)
+    mergedRanges.sorted = true
+    mergedRanges._lastIsUsed = true
+    merged.clients.set(client, mergedRanges)
   }
   return merged
 }
@@ -868,30 +1527,122 @@ export const _diffSet = (set, exclude) => {
    * @type {Set}
    */
   const res = /** @type {any} */ (isSet ? new IdSet() : new IdMap())
-  set.clients.forEach((_setRanges, client) => {
-    /**
-     * @type {Array<IdRange | AttrRange<any>>}
-     */
-    let resRanges = []
+  const resSet = isSet ? /** @type {IdSet} */ (res) : null
+  const resMap = isSet ? null : /** @type {IdMap<any>} */ (res)
+  for (const [client, _setRanges] of set.clients) {
     const _excludedRanges = exclude.clients.get(client)
+    /** @type {Array<IdRange | AttrRange<any>>} */
     const setRanges = _setRanges.getIds()
+    const setLen = setRanges.length
+    if (setLen === 0) continue
+    const isPureSet = isSet && _setRanges instanceof IdRanges && !_setRanges._hasAttrs
     if (_excludedRanges == null) {
-      resRanges = setRanges.slice()
-    } else {
-      const excludedRanges = _excludedRanges.getIds()
-      let i = 0; let j = 0
-      /**
-       * @type {IdRange | AttrRange<any> | undefined}
-       */
-      let currRange = setRanges[0]
-      while (i < setRanges.length && j < excludedRanges.length && currRange != null) {
+      if (resSet !== null) {
+        const ranges = new IdRanges(/** @type {Array<IdRange>} */ (setRanges.slice()))
+        ranges._lastIsUsed = true
+        if (isPureSet) {
+          ranges.sorted = true
+        }
+        resSet.clients.set(client, ranges)
+      } else if (resMap !== null) {
+        const attrRanges = setRanges.map(r => r instanceof AttrRange ? r : new AttrRange(r.clock, r.len, r.attrs))
+        resMap.clients.set(client, new AttrRanges(attrRanges))
+      }
+      continue
+    }
+    const excludedRanges = _excludedRanges.getIds()
+    const exLen = excludedRanges.length
+    if (isPureSet) {
+      /** @type {Array<IdRange>} */
+      const resRanges = []
+      let i = 0
+      let j = 0
+      const firstR = /** @type {IdRange} */ (setRanges[0])
+      /** @type {IdRange | null} */
+      let orig = firstR
+      let currClock = firstR.clock
+      let currLen = firstR.len
+      while (i < setLen && j < exLen) {
         const e = excludedRanges[j]
-        if (currRange.clock + currRange.len <= e.clock) { // no overlapping, use next range item
+        const eClock = e.clock
+        const eEnd = eClock + e.len
+        const currEnd = currClock + currLen
+        if (currEnd <= eClock) {
+          if (currLen > 0) {
+            resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
+          }
+          i++
+          if (i < setLen) {
+            orig = setRanges[i]
+            currClock = orig.clock
+            currLen = orig.len
+          }
+        } else if (eEnd <= currClock) {
+          j++
+        } else if (eClock <= currClock) {
+          const newLen = currEnd - eEnd
+          if (newLen > 0) {
+            currClock = eEnd
+            currLen = newLen
+            orig = null
+            j++
+          } else {
+            i++
+            if (i < setLen) {
+              orig = setRanges[i]
+              currClock = orig.clock
+              currLen = orig.len
+            }
+          }
+        } else {
+          // currClock < eClock: emit left prefix, keep remaining right tail (if any) in scalars
+          resRanges.push(new IdRange(currClock, eClock - currClock))
+          const remLen = currEnd - eEnd
+          if (remLen > 0) {
+            currClock = eEnd
+            currLen = remLen
+            orig = null
+            j++
+          } else {
+            i++
+            if (i < setLen) {
+              orig = setRanges[i]
+              currClock = orig.clock
+              currLen = orig.len
+            }
+          }
+        }
+      }
+      if (i < setLen) {
+        if (currLen > 0) {
+          resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
+        }
+        i++
+        while (i < setLen) {
+          resRanges.push(setRanges[i++])
+        }
+      }
+      if (resRanges.length > 0 && resSet !== null) {
+        const ranges = new IdRanges(resRanges)
+        ranges.sorted = true
+        ranges._lastIsUsed = true
+        resSet.clients.set(client, ranges)
+      }
+    } else {
+      /** @type {Array<IdRange | AttrRange<any>>} */
+      const resRanges = []
+      let i = 0
+      let j = 0
+      /** @type {IdRange | AttrRange<any> | undefined} */
+      let currRange = setRanges[0]
+      while (i < setLen && j < exLen && currRange != null) {
+        const e = excludedRanges[j]
+        if (currRange.clock + currRange.len <= e.clock) {
           if (currRange.len > 0) resRanges.push(currRange)
           currRange = setRanges[++i]
-        } else if (e.clock + e.len <= currRange.clock) { // no overlapping, use next excluded item
+        } else if (e.clock + e.len <= currRange.clock) {
           j++
-        } else if (e.clock <= currRange.clock) { // exclude laps into range (we already know that the ranges somehow collide)
+        } else if (e.clock <= currRange.clock) {
           const newClock = e.clock + e.len
           /** @type {number} */
           const newLen = currRange.clock + currRange.len - newClock
@@ -899,44 +1650,41 @@ export const _diffSet = (set, exclude) => {
             currRange = currRange.copyWith(newClock, newLen)
             j++
           } else {
-            // this item is completely overwritten. len=0. We can jump to the next range
             currRange = setRanges[++i]
           }
-        } else { // currRange.clock < e.clock -- range laps into exclude => adjust len
-          // beginning can't be empty, add it to the result
+        } else {
           /** @type {number} */
           const nextLen = e.clock - currRange.clock
           resRanges.push(currRange.copyWith(currRange.clock, nextLen))
-          // retain the remaining length after exclude in currRange
-          currRange = currRange.copyWith(currRange.clock + e.len + nextLen, math.max(currRange.len - e.len - nextLen, 0))
-          if (currRange.len === 0) currRange = setRanges[++i]
-          else j++
+          /** @type {number} */
+          const remLen = currRange.len - e.len - nextLen
+          if (remLen > 0) {
+            currRange = currRange.copyWith(currRange.clock + e.len + nextLen, remLen)
+            j++
+          } else {
+            currRange = setRanges[++i]
+          }
         }
       }
       if (currRange != null) {
         resRanges.push(currRange)
       }
       i++
-      while (i < setRanges.length) {
+      while (i < setLen) {
         resRanges.push(setRanges[i++])
       }
-    }
-    if (resRanges.length > 0) {
-      if (isSet) {
-        const ranges = new IdRanges(/** @type {Array<IdRange>} */ (resRanges))
-        ranges._lastIsUsed = true
-        if (!(/** @type {IdRanges} */ (_setRanges)._hasAttrs)) {
-          ranges.sorted = true
+      if (resRanges.length > 0) {
+        if (resSet !== null) {
+          const ranges = new IdRanges(/** @type {Array<IdRange>} */ (resRanges))
+          ranges._lastIsUsed = true
+          resSet.clients.set(client, ranges)
+        } else if (resMap !== null) {
+          const attrRanges = resRanges.map(r => r instanceof AttrRange ? r : new AttrRange(r.clock, r.len, r.attrs))
+          resMap.clients.set(client, new AttrRanges(attrRanges))
         }
-        const resSet = /** @type {IdSet} */ (res)
-        resSet.clients.set(client, ranges)
-      } else {
-        const attrRanges = resRanges.map(r => r instanceof AttrRange ? r : new AttrRange(r.clock, r.len, r.attrs))
-        const resMap = /** @type {IdMap<any>} */ (res)
-        resMap.clients.set(client, new AttrRanges(attrRanges))
       }
     }
-  })
+  }
   return res
 }
 
@@ -968,56 +1716,79 @@ export const _intersectSets = (setA, setB) => {
    * @type {Map<ContentAttribute<any>, ContentAttribute<any>> | null}
    */
   const attrMapper = isSet ? null : new Map()
-  setA.clients.forEach((_aRanges, client) => {
+  for (const [client, _aRanges] of setA.clients) {
     const _bRanges = setB.clients.get(client)
-    if (_bRanges == null) return
+    if (_bRanges == null) continue
     const aRanges = _aRanges.getIds()
     const bRanges = _bRanges.getIds()
+    const aLen = aRanges.length
+    const bLen = bRanges.length
+    if (aLen === 0 || bLen === 0) continue
     if (isSet) {
-      /**
-       * @type {Array<IdRange>}
-       */
+      /** @type {Array<IdRange>} */
       const resRanges = []
-      for (let a = 0, b = 0; a < aRanges.length && b < bRanges.length;) {
+      const aPure = _aRanges instanceof IdRanges && !_aRanges._hasAttrs
+      const bPure = _bRanges instanceof IdRanges && !_bRanges._hasAttrs
+      let a = 0
+      let b = 0
+      while (a < aLen && b < bLen) {
         const aRange = aRanges[a]
         const bRange = bRanges[b]
-        // construct overlap
-        const clock = math.max(aRange.clock, bRange.clock)
-        const len = math.min(aRange.len - (clock - aRange.clock), bRange.len - (clock - bRange.clock))
-        if (len > 0) {
-          resRanges.push(new IdRange(clock, len))
+        const aClock = aRange.clock
+        const aEnd = aClock + aRange.len
+        const bClock = bRange.clock
+        const bEnd = bClock + bRange.len
+        const clock = aClock > bClock ? aClock : bClock
+        const end = aEnd < bEnd ? aEnd : bEnd
+        if (end > clock) {
+          if (aPure && clock === aClock && end === aEnd) {
+            resRanges.push(aRange)
+          } else if (bPure && clock === bClock && end === bEnd) {
+            resRanges.push(bRange)
+          } else {
+            resRanges.push(new IdRange(clock, end - clock))
+          }
         }
-        if (aRange.clock + aRange.len < bRange.clock + bRange.len) {
+        if (aEnd < bEnd) {
           a++
         } else {
           b++
         }
       }
       if (resRanges.length > 0) {
-        /** @type {IdSet} */ (res).clients.set(client, new IdRanges(resRanges))
+        const outRanges = new IdRanges(resRanges)
+        if (aPure && bPure) {
+          outRanges.sorted = true
+        }
+        outRanges._lastIsUsed = true
+        const resSet = /** @type {IdSet} */ (res)
+        resSet.clients.set(client, outRanges)
       }
     } else {
       const resMap = /** @type {IdMap<any>} */ (res)
       const mapper = /** @type {Map<ContentAttribute<any>, ContentAttribute<any>>} */ (attrMapper)
-      /**
-       * @type {Array<AttrRange<any>>}
-       */
+      /** @type {Array<AttrRange<any>>} */
       const resRanges = []
-      for (let a = 0, b = 0; a < aRanges.length && b < bRanges.length;) {
+      let a = 0
+      let b = 0
+      while (a < aLen && b < bLen) {
         const aRange = aRanges[a]
         const bRange = bRanges[b]
-        // construct overlap
-        const clock = math.max(aRange.clock, bRange.clock)
-        const len = math.min(aRange.len - (clock - aRange.clock), bRange.len - (clock - bRange.clock))
-        if (len > 0) {
+        const aClock = aRange.clock
+        const aEnd = aClock + aRange.len
+        const bClock = bRange.clock
+        const bEnd = bClock + bRange.len
+        const clock = aClock > bClock ? aClock : bClock
+        const end = aEnd < bEnd ? aEnd : bEnd
+        if (end > clock) {
           const aAttrs = aRange.attrs
           const bAttrs = bRange.attrs
           const joined = (aAttrs.length === 0 && bAttrs.length === 0)
             ? []
             : mapAttrsWithCache(resMap, mapper, bAttrs.length === 0 ? aAttrs : (aAttrs.length === 0 ? bAttrs : aAttrs.concat(bAttrs)))
-          resRanges.push(new AttrRange(clock, len, joined))
+          resRanges.push(new AttrRange(clock, end - clock, joined))
         }
-        if (aRange.clock + aRange.len < bRange.clock + bRange.len) {
+        if (aEnd < bEnd) {
           a++
         } else {
           b++
@@ -1027,7 +1798,7 @@ export const _intersectSets = (setA, setB) => {
         resMap.clients.set(client, new AttrRanges(resRanges))
       }
     }
-  })
+  }
   return /** @type {any} */ (res)
 }
 

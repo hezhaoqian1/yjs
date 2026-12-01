@@ -7,8 +7,18 @@ import * as set from 'lib0/set'
 import * as env from 'lib0/environment'
 
 import { createID } from './ID.js'
+import { GC, createGCRaw } from '../structs/GC.js'
 
 const isDevMode = env.getVariable('node_env') === 'development'
+
+/**
+ * Default garbage-collection filter allowing every deleted non-kept `Item` to be GC'd.
+ * Exported from `transaction-helpers.js` (and re-exported by `Doc.js`) so `Item#gc` and
+ * `tryGcDeleteSet` can skip indirect filter calls on the default filter with zero circular deps.
+ *
+ * @return {boolean}
+ */
+export const defaultGcFilter = () => true
 
 /**
  * Shared read-only 1-element `Set([null])` passed internally to `YNode._callObserver` / `YEvent`
@@ -477,17 +487,36 @@ export const tryToMergeWithLefts = (structs, pos, capKeptMerge = false) => {
  */
 export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false, endIdx = structs.length - 1) => {
   const oldLen = structs.length
-  if (oldLen <= 1) {
+  if (oldLen === 0) {
+    return false
+  }
+  if (oldLen === 1) {
+    const s0 = structs[0]
+    if (s0.isItem && (/** @type {Item} */ (s0).info & binary.BIT11) !== 0) {
+      structs[0] = createGCRaw(s0._client, s0._clock, s0.length)
+    }
     return false
   }
   let writeIdx = math.max(firstIdx - 1, 0)
   const limit = endIdx < oldLen - 1 ? endIdx : oldLen - 1
+  let left = structs[writeIdx]
+  if (left.isItem && (/** @type {Item} */ (left).info & binary.BIT11) !== 0) {
+    left = createGCRaw(left._client, left._clock, left.length)
+    structs[writeIdx] = left
+  }
   if (writeIdx >= limit) {
     return false
   }
-  let left = structs[writeIdx]
   for (let readIdx = writeIdx + 1; readIdx <= limit; readIdx++) {
-    const right = structs[readIdx]
+    let right = structs[readIdx]
+    const wasDeferredGc = right.isItem && (/** @type {Item} */ (right).info & binary.BIT11) !== 0
+    if (wasDeferredGc) {
+      if (left.constructor === GC && left._clock + left.length === right._clock) {
+        left.length += right.length
+        continue
+      }
+      right = createGCRaw(right._client, right._clock, right.length)
+    }
     if (
       left.deleted === right.deleted &&
       left.constructor === right.constructor &&
@@ -503,7 +532,7 @@ export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false, endIdx
       }
     } else {
       writeIdx++
-      if (writeIdx !== readIdx) {
+      if (writeIdx !== readIdx || wasDeferredGc) {
         structs[writeIdx] = right
       }
       left = right
@@ -521,11 +550,76 @@ export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false, endIdx
 }
 
 /**
+ * Record a GC'd `[clock, endClock)` range for `client` on `tr._gcMergeRanges` so
+ * `cleanupTransactions` / `tryMerge` can merge all GC'd subtree structs in a single
+ * bounded `mergeStructsFrom` pass without pushing every GC struct into `tr._mergeStructs`.
+ *
+ * @param {Transaction} tr
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} endClock
+ */
+export const recordGcMergeRange = (tr, client, clock, endClock) => {
+  let ranges = tr._gcMergeRanges
+  if (ranges === null) {
+    ranges = new Map()
+    tr._gcMergeRanges = ranges
+  }
+  const existing = ranges.get(client)
+  if (existing === undefined) {
+    ranges.set(client, { min: clock, maxEnd: endClock })
+  } else {
+    if (clock < existing.min) existing.min = clock
+    if (endClock > existing.maxEnd) existing.maxEnd = endClock
+  }
+}
+
+/**
+ * Flush remaining per-client GC merge ranges (`tr._gcMergeRanges`) in bounded single-pass
+ * `mergeStructsFrom` sweeps, skipping any client fully covered by `skipCoveredByTx`'s insert range.
+ *
+ * @param {Map<number, { min: number, maxEnd: number }>} gcMergeRanges
+ * @param {StructStore} store
+ * @param {boolean} capKeptMerge
+ * @param {Transaction | null} skipCoveredByTx
+ */
+export const flushGcMergeRanges = (gcMergeRanges, store, capKeptMerge, skipCoveredByTx) => {
+  for (const [client, r] of gcMergeRanges) {
+    const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
+    if (structs == null || structs.length === 0) continue
+    if (structs.length === 1) {
+      const s0 = structs[0]
+      if (s0.isItem && (/** @type {Item} */ (s0).info & binary.BIT11) !== 0) {
+        structs[0] = createGCRaw(s0._client, s0._clock, s0.length)
+      }
+      continue
+    }
+    if (skipCoveredByTx !== null && getTxFirstInsertedClock(skipCoveredByTx, client) <= r.min) {
+      continue
+    }
+    const oldLen = structs.length
+    const firstClock = structs[0]._clock
+    const lastStruct = structs[oldLen - 1]
+    const nextClock = lastStruct._clock + lastStruct.length
+    const startClock = math.max(r.min, firstClock)
+    const endClock = math.min(r.maxEnd, nextClock)
+    if (startClock >= endClock) continue
+    const firstIdx = findIndexSS(structs, startClock)
+    const endIdx = math.min(oldLen - 1, 1 + findIndexSS(structs, endClock - 1))
+    if (mergeStructsFrom(structs, firstIdx, capKeptMerge, endIdx)) {
+      store.clients.set(client, structs.slice())
+    }
+  }
+  gcMergeRanges.clear()
+}
+
+/**
  * @param {Transaction} tr
  * @param {IdSet} ds
  * @param {function(Item):boolean} gcFilter
  */
 export const tryGcDeleteSet = (tr, ds, gcFilter) => {
+  const isDefaultFilter = gcFilter === defaultGcFilter
   /**
    * Lazily allocated memo of YNodes proven to have a protected descendant in this pass,
    * preventing O(depth^2) rescans on deeply nested deleted ContentType chains.
@@ -553,12 +647,12 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
         si < structs.length && struct._clock < endDeleteItemClock;
         struct = structs[++si]
       ) {
-        if (struct.isItem && struct.deleted && !(struct).keep) {
+        if (struct.isItem && (struct.info & (binary.BIT3 | binary.BIT1 | binary.BIT11)) === binary.BIT3) {
           const c = /** @type {Item} */ (struct)._content
           if (protectedTypes === null && typeof c !== 'string' && c.getRef() === 7) {
             protectedTypes = new Set()
           }
-          /** @type {Item} */ (struct).gc(tr, false, gcFilter, protectedTypes)
+          /** @type {Item} */ (struct).gc(tr, false, gcFilter, protectedTypes, isDefaultFilter, true)
         }
       }
     }
@@ -588,8 +682,9 @@ export const getTxFirstInsertedClock = (tr, client) => {
  * @param {StructStore} store
  * @param {boolean} [capKeptMerge=false]
  * @param {Transaction | null} [skipCoveredByTx=null]
+ * @param {Map<number, { min: number, maxEnd: number }> | null} [gcMergeRanges=null]
  */
-export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null) => {
+export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null, gcMergeRanges = null) => {
   // try to merge deleted / gc'd items
   // merge from right to left for small delete sets, switching to single-pass O(N) range
   // compaction (`mergeStructsFrom`) on bulk deletes or high splice shift cost.
@@ -597,16 +692,49 @@ export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null
     const deleteItems = _deleteItems.getIds()
     if (deleteItems.length === 0) continue
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
-    if (structs == null || structs.length <= 1) continue
-    if (skipCoveredByTx !== null && getTxFirstInsertedClock(skipCoveredByTx, client) <= deleteItems[0].clock) {
+    if (structs == null || structs.length === 0) continue
+    const gcRange = gcMergeRanges !== null ? gcMergeRanges.get(client) : undefined
+    if (structs.length === 1) {
+      if (gcRange !== undefined && gcMergeRanges !== null) {
+        gcMergeRanges.delete(client)
+        const s0 = structs[0]
+        if (s0.isItem && (/** @type {Item} */ (s0).info & binary.BIT11) !== 0) {
+          structs[0] = createGCRaw(s0._client, s0._clock, s0.length)
+        }
+      }
+      continue
+    }
+    const minNeededClock = gcRange !== undefined && gcRange.min < deleteItems[0].clock
+      ? gcRange.min
+      : deleteItems[0].clock
+    if (skipCoveredByTx !== null && getTxFirstInsertedClock(skipCoveredByTx, client) <= minNeededClock) {
       // cleanupTransactions will immediately run `mergeStructsFrom(structs, firstChangePos)`
-      // starting at `max(firstChangePos - 1, 0)`, which is a strict superset of all ranges in `ds`.
+      // starting at `max(firstChangePos - 1, 0)`, which is a strict superset of all ranges in `ds`
+      // and `gcRange`.
+      if (gcRange !== undefined && gcMergeRanges !== null) {
+        gcMergeRanges.delete(client)
+      }
       continue
     }
     const oldLen = structs.length
     const firstClock = structs[0]._clock
     const lastStruct = structs[oldLen - 1]
     const nextClock = lastStruct._clock + lastStruct.length
+    if (gcRange !== undefined && gcMergeRanges !== null) {
+      gcMergeRanges.delete(client)
+      const lastDi = deleteItems[deleteItems.length - 1]
+      const dsEnd = lastDi.clock + lastDi.len
+      const startClock = math.max(minNeededClock, firstClock)
+      const endClock = math.min(gcRange.maxEnd > dsEnd ? gcRange.maxEnd : dsEnd, nextClock)
+      if (startClock < endClock) {
+        const firstIdx = findIndexSS(structs, startClock)
+        const endIdx = math.min(oldLen - 1, 1 + findIndexSS(structs, endClock - 1))
+        if (mergeStructsFrom(structs, firstIdx, capKeptMerge, endIdx)) {
+          store.clients.set(client, structs.slice())
+        }
+      }
+      continue
+    }
     const firstStartClock = math.max(deleteItems[0].clock, firstClock)
     if (firstStartClock >= nextClock) continue
     if (deleteItems.length >= 64) {
@@ -669,8 +797,15 @@ export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null
  * @param {function(Item):boolean} gcFilter
  */
 export const tryGc = (tr, idset, gcFilter) => {
-  tryGcDeleteSet(tr, idset, gcFilter)
-  tryMerge(idset, tr.doc.store)
+  try {
+    tryGcDeleteSet(tr, idset, gcFilter)
+    tryMerge(idset, tr.doc.store, false, null, tr._gcMergeRanges)
+  } finally {
+    const gcRanges = tr._gcMergeRanges
+    if (gcRanges !== null && gcRanges.size > 0) {
+      flushGcMergeRanges(gcRanges, tr.doc.store, false, null)
+    }
+  }
 }
 
 /**

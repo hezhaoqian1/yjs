@@ -10,6 +10,7 @@ import * as promise from 'lib0/promise'
 
 import { StructStore } from './StructStore.js'
 import { transact, generateNewClientId } from './Transaction.js'
+import { defaultGcFilter } from './transaction-helpers.js'
 import { ContentDoc } from '../structs/Item.js'
 import { YNode } from '../ynode.js'
 import { $doc } from './schemas.js'
@@ -44,12 +45,7 @@ import { $doc } from './schemas.js'
  * @property {function({ loaded: Set<Doc>, added: Set<Doc>, removed: Set<Doc> }, Doc, Transaction):void} DocEvents.subdocs
  */
 
-/**
- * Default garbage-collection filter allowing every deleted non-kept `Item` to be GC'd.
- *
- * @return {boolean}
- */
-export const defaultGcFilter = () => true
+export { defaultGcFilter }
 
 /**
  * A Yjs instance handles the state of shared data.

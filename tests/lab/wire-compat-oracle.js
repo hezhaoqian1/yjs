@@ -36,7 +36,7 @@ import {
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet } from '../../src/utils/ids.js'
 import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -16032,6 +16032,649 @@ export const runDiffStream1Oracle = seed => {
 }
 
 /**
+ * Suite 9at (`GC-MERGE-1`): Exhaustive oracle for `BIT11` deferred-GC coalescing, zero-closure
+ * subtree delete/GC + re-entrancy/exception safety, `IdRanges` `_pending` flat-pair introsort
+ * spill & backward coalescing, flat pairwise tournament `mergeIdSets`, zero-trash `_diffSet` /
+ * `_intersectSets`, and 100% V1/V2 DeleteSet & wire backward compatibility.
+ *
+ * @param {number} seed
+ */
+export const runGcMerge1Oracle = seed => {
+  /**
+   * Assert no `BIT11` (`GC_PENDING`) bit ever escapes a transaction on any struct in `doc`.
+   *
+   * @param {Y.Doc} doc
+   * @param {string} label
+   */
+  const assertNoLeakedBit11 = (doc, label) => {
+    doc.store.clients.forEach((structs, cid) => {
+      for (let i = 0; i < structs.length; i++) {
+        const s = structs[i]
+        if (s.isItem) {
+          assertInvariant((/** @type {Y.Item} */ (s).info & binary.BIT11) === 0, `${label}: leaked BIT11 on client=${cid} clock=${s._clock}`)
+        }
+      }
+    })
+  }
+
+  /**
+   * Naive reference sort-and-merge oracle for pure `Array<{ clock: number, len: number }>`.
+   *
+   * @param {Array<{ clock: number, len: number }>} pairs
+   * @return {Array<{ clock: number, len: number }>}
+   */
+  const naiveMergePairs = pairs => {
+    const sorted = pairs.slice().sort((a, b) => a.clock - b.clock)
+    /** @type {Array<{ clock: number, len: number }>} */
+    const out = []
+    for (let i = 0; i < sorted.length; i++) {
+      const p = sorted[i]
+      if (out.length === 0) {
+        if (p.len !== 0) out.push({ clock: p.clock, len: p.len })
+        continue
+      }
+      const last = out[out.length - 1]
+      if (last.clock + last.len >= p.clock) {
+        const end = Math.max(last.clock + last.len, p.clock + p.len)
+        last.len = end - last.clock
+      } else if (p.len !== 0) {
+        out.push({ clock: p.clock, len: p.len })
+      }
+    }
+    return out
+  }
+
+  /**
+   * Encode an `IdSet` via both V1 and V2 `IdSetEncoder`s and verify exact roundtrip + parity.
+   *
+   * @param {Y.IdSet} a
+   * @param {Y.IdSet} b
+   * @param {string} label
+   */
+  const assertIdSetWireParity = (a, b, label) => {
+    assertInvariant(Y.equalIdSets(a, b), `${label}: equalIdSets mismatch`)
+    const e1a = new IdSetEncoderV1()
+    writeIdSet(e1a, a)
+    const e1b = new IdSetEncoderV1()
+    writeIdSet(e1b, b)
+    assertInvariant(equalBytes(e1a.toUint8Array(), e1b.toUint8Array()), `${label}: V1 DeleteSet bytes diverged`)
+
+    const e2a = new IdSetEncoderV2()
+    writeIdSet(e2a, a)
+    const e2b = new IdSetEncoderV2()
+    writeIdSet(e2b, b)
+    assertInvariant(equalBytes(e2a.toUint8Array(), e2b.toUint8Array()), `${label}: V2 DeleteSet bytes diverged`)
+    assertInvariant(equalBytes(Y.encodeIdSet(a), Y.encodeIdSet(b)), `${label}: encodeIdSet bytes diverged`)
+  }
+
+  // 9at.1 BIT11 deferred-GC coalescing, single-struct client edge case (incl. insSet cover),
+  // custom gcFilter + throw exception safety + re-entrancy, direct item.gc(tr, false), & gcIdSet
+  {
+    // (a) Multi-client 4-level deep subtree + single-struct client (client 99 has ONLY 1 struct,
+    // living inside client 1's nested YNode, AND client 88 inserts 1 struct inside the same tx that deletes parent!)
+    const docFast = new Y.Doc({ gc: true })
+    const docRef = new Y.Doc({ gc: false })
+    const peer99 = new Y.Doc({ gc: true })
+    try {
+      docFast.clientID = 1
+      docRef.clientID = 1
+      peer99.clientID = 99
+      docFast.transact(() => {
+        const root = docFast.get('root')
+        for (let i = 0; i < 12; i++) {
+          const n1 = new Y.Node()
+          n1.insert(0, `level1_${i}_`, { bold: true })
+          n1.setAttr('k', 'v1')
+          n1.setAttr('k', 'v2') // map overwrite chain
+          const n2 = new Y.Node()
+          n2.insert(0, 'level2_abc', { italic: true })
+          const n3 = new Y.Node()
+          n3.insert(0, ['any', 42, new Uint8Array([1, 2, 3])])
+          const n4 = new Y.Node()
+          n4.insert(0, 'deep_leaf_text')
+          n4.setAttr('sub', new Y.Doc({ guid: `sub-9at-${i}` }))
+          n3.setAttr('n4', n4)
+          n2.setAttr('n3', n3)
+          n1.setAttr('n2', n2)
+          root.insert(root.length, [n1])
+        }
+      })
+      Y.applyUpdateV2(peer99, Y.encodeStateAsUpdateV2(docFast))
+      // Client 99 creates ONLY ONE struct total, right inside root[0]'s child node
+      peer99.transact(() => {
+        const firstChild = /** @type {Y.Node} */ (peer99.get('root').get(0))
+        firstChild.insert(0, 'X')
+      })
+      const p99Delta = Y.encodeStateAsUpdateV2(peer99, Y.encodeStateVector(docFast))
+      Y.applyUpdateV2(docFast, p99Delta)
+      assertInvariant((docFast.store.clients.get(99) || []).length === 1, '9at.1a: client 99 must have exactly 1 struct')
+
+      // Sync exact pre-delete state to docRef (gc: false)
+      Y.applyUpdateV2(docRef, Y.encodeStateAsUpdateV2(docFast))
+
+      // Delete first 8 nested YNodes in docFast (deferred BIT11 GC), testing BOTH:
+      //  - client 88: single-struct same-tx insert + delete (structs.length === 1)
+      //  - client 87: multi-struct (>= 2 structs) same-tx insert + subtree delete (hits skipCoveredByTx -> insSet mergeStructsFrom BIT11 materialization!)
+      docFast.clientID = 88
+      docFast.transact(() => {
+        const firstChild = /** @type {Y.Node} */ (docFast.get('root').get(0))
+        firstChild.insert(0, 'Y') // client 88 has ONLY 1 struct, inserted & GC'd in SAME tx!
+        docFast.get('root').delete(0, 4)
+      })
+      docFast.clientID = 87
+      docFast.transact(() => {
+        const nextChild = /** @type {Y.Node} */ (docFast.get('root').get(0))
+        nextChild.insert(0, 'A') // struct 0 of client 87 inside deleted subtree
+        nextChild.setAttr('multi', 1) // struct 1 of client 87 (separate map struct, >= 2 structs in same tx!)
+        docFast.get('root').delete(0, 4)
+      })
+      assertNoLeakedBit11(docFast, '9at.1a(docFast)')
+      // Verify client 99 & client 88 length-1 arrays and client 87 multi-struct same-tx array materialized to real Y.GC
+      const s99 = docFast.store.clients.get(99) || []
+      const s88 = docFast.store.clients.get(88) || []
+      const s87 = docFast.store.clients.get(87) || []
+      assertInvariant(s99.length === 1 && s99[0].constructor === Y.GC, '9at.1a: client 99 len-1 struct must materialize to Y.GC')
+      assertInvariant(s88.length === 1 && s88[0].constructor === Y.GC, '9at.1a: client 88 same-tx len-1 struct must materialize to Y.GC')
+      assertInvariant(s87.length === 1 && s87[0].constructor === Y.GC && s87[0].length === 2, '9at.1a: client 87 multi-struct same-tx subtree must coalesce via insSet mergeStructsFrom to single Y.GC(len=2)')
+      // Verify client 1 has coalesced real Y.GC structs
+      const s1 = docFast.store.clients.get(1) || []
+      assertInvariant(s1.some(s => s.constructor === Y.GC), '9at.1a: client 1 must contain coalesced Y.GC structs')
+
+      // Apply exact same edit on docRef (gc: false), then manually GC via gcIdSet (which exercises tryGc)
+      docRef.clientID = 88
+      docRef.transact(() => {
+        const firstChild = /** @type {Y.Node} */ (docRef.get('root').get(0))
+        firstChild.insert(0, 'Y')
+        docRef.get('root').delete(0, 4)
+      })
+      docRef.clientID = 87
+      docRef.transact(() => {
+        const nextChild = /** @type {Y.Node} */ (docRef.get('root').get(0))
+        nextChild.insert(0, 'A')
+        nextChild.setAttr('multi', 1)
+        docRef.get('root').delete(0, 4)
+      })
+      gcIdSet(docRef, createDeleteSetFromStructStore(docRef.store))
+      assertNoLeakedBit11(docRef, '9at.1a(docRef)')
+
+      // Exact wire parity (V1, V2, and DeleteSet) between deferred-GC docFast and gcIdSet docRef!
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(docFast), Y.encodeStateAsUpdate(docRef)), '9at.1a: V1 update diverged vs gcIdSet ref')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(docFast), Y.encodeStateAsUpdateV2(docRef)), '9at.1a: V2 update diverged vs gcIdSet ref')
+      assertIdSetWireParity(createDeleteSetFromStructStore(docFast.store), createDeleteSetFromStructStore(docRef.store), '9at.1a(DS)')
+      verifyDocInvariants(docFast, { label: '9at.1a(docFast)' })
+      verifyDocInvariants(docRef, { label: '9at.1a(docRef)' })
+    } finally {
+      docFast.destroy()
+      docRef.destroy()
+      peer99.destroy()
+    }
+
+    // (b) Hostile custom gcFilter throwing mid-pass + re-entrant nested transact inside gcFilter
+    {
+      let calls = 0
+      const throwDoc = new Y.Doc({
+        gc: true,
+        gcFilter: () => {
+          calls++
+          if (calls === 25) throw new Error('hostile-gcFilter-abort')
+          return true
+        }
+      })
+      try {
+        throwDoc.clientID = 5
+        throwDoc.transact(() => {
+          const r = throwDoc.get('r')
+          for (let i = 0; i < 15; i++) {
+            const n = new Y.Node()
+            n.insert(0, `payload_${i}`)
+            n.setAttr('a', i)
+            r.insert(r.length, [n])
+          }
+        })
+        let caught = false
+        try {
+          throwDoc.transact(() => {
+            throwDoc.get('r').delete(0, 15)
+          })
+        } catch (e) {
+          caught = e instanceof Error && e.message === 'hostile-gcFilter-abort'
+        }
+        assertInvariant(caught, '9at.1b(throw): expected gcFilter throw to propagate')
+        // CRITICAL: even after mid-pass throw, ZERO BIT11 items may escape cleanupTransactions!
+        assertNoLeakedBit11(throwDoc, '9at.1b(after-throw)')
+        verifyDocInvariants(throwDoc, { label: '9at.1b(after-throw)' })
+        const rt = new Y.Doc({ gc: true })
+        try {
+          Y.applyUpdateV2(rt, Y.encodeStateAsUpdateV2(throwDoc))
+          verifyDocInvariants(rt, { label: '9at.1b(rt)' })
+        } finally {
+          rt.destroy()
+        }
+      } finally {
+        throwDoc.destroy()
+      }
+
+      // Direct Y.tryGc(tr, ds, throwingFilter) caught INSIDE doc.transact -> ZERO BIT11 may leak
+      // immediately after Y.tryGc unwinds (before cleanupTransactions even runs!)
+      {
+        const tryGcDoc = new Y.Doc({ gc: false })
+        try {
+          tryGcDoc.clientID = 15
+          tryGcDoc.transact(() => {
+            const r = tryGcDoc.get('r')
+            for (let i = 0; i < 12; i++) {
+              const n = new Y.Node()
+              n.insert(0, `trygc_payload_${i}`)
+              n.setAttr('v', i)
+              r.insert(r.length, [n])
+            }
+          })
+          tryGcDoc.transact(() => {
+            tryGcDoc.get('r').delete(0, 12)
+          })
+          const ds = createDeleteSetFromStructStore(tryGcDoc.store)
+          let tryGcCalls = 0
+          let tryGcCaught = false
+          tryGcDoc.transact(tr => {
+            try {
+              Y.tryGc(tr, ds, () => {
+                tryGcCalls++
+                if (tryGcCalls === 18) throw new Error('direct-tryGc-abort')
+                return true
+              })
+            } catch (e) {
+              tryGcCaught = e instanceof Error && e.message === 'direct-tryGc-abort'
+            }
+            // Check IMMEDIATELY inside the transaction, before cleanupTransactions runs!
+            assertNoLeakedBit11(tryGcDoc, '9at.1b(tryGc-caught-in-tx)')
+            const s15 = tryGcDoc.store.clients.get(15) || []
+            assertInvariant(s15.some(s => s.constructor === Y.GC), '9at.1b(tryGc-caught-in-tx): already-marked BIT11 items must be materialized to Y.GC')
+          })
+          assertInvariant(tryGcCaught, '9at.1b(tryGc-caught-in-tx): expected direct Y.tryGc throw to be caught')
+          assertNoLeakedBit11(tryGcDoc, '9at.1b(tryGc-post-tx)')
+          verifyDocInvariants(tryGcDoc, { label: '9at.1b(tryGc-post-tx)' })
+        } finally {
+          tryGcDoc.destroy()
+        }
+      }
+
+      // Re-entrant nested delete + GC triggered from inside custom gcFilter
+      let didReenter = false
+      const reentDoc = new Y.Doc({
+        gc: true,
+        gcFilter: item => {
+          if (!didReenter && item.parent !== reentDoc.get('side')) {
+            didReenter = true
+            reentDoc.transact(() => {
+              reentDoc.get('side').delete(0, 2)
+            })
+          }
+          return true
+        }
+      })
+      try {
+        reentDoc.clientID = 6
+        reentDoc.transact(() => {
+          for (const rootName of ['main', 'side']) {
+            const r = reentDoc.get(rootName)
+            for (let i = 0; i < 4; i++) {
+              const n = new Y.Node()
+              const inner = new Y.Node()
+              inner.insert(0, `inner_${rootName}_${i}`)
+              n.setAttr('inner', inner)
+              r.insert(r.length, [n])
+            }
+          }
+        })
+        reentDoc.transact(() => {
+          reentDoc.get('main').delete(0, 4)
+        })
+        assertInvariant(didReenter, '9at.1b(reentrant): gcFilter must have re-entered')
+        assertNoLeakedBit11(reentDoc, '9at.1b(reentrant)')
+        verifyDocInvariants(reentDoc, { label: '9at.1b(reentrant)' })
+      } finally {
+        reentDoc.destroy()
+      }
+    }
+
+    // (c) Direct item.gc(tr, false) outside tryGcDeleteSet (deferGc=false immediate materialization)
+    // + bounded range merge when deleting 1 tiny YNode at clock 0 in a 500-struct client
+    {
+      const d = new Y.Doc({ gc: false })
+      try {
+        d.clientID = 10
+        d.transact(() => {
+          const n = new Y.Node()
+          n.insert(0, 'direct-gc-child')
+          d.get('r').insert(0, [n])
+          for (let i = 0; i < 200; i++) {
+            d.get('tail').insert(d.get('tail').length, 'x', { k: i })
+          }
+        })
+        d.transact(tr => {
+          d.get('r').delete(0, 1)
+          const structs = d.store.clients.get(10) || []
+          const ctItem = /** @type {Y.Item} */ (structs[0])
+          ctItem.gc(tr, false)
+          // With deferGc=false, child must ALREADY be a real Y.GC immediately inside the tx!
+          assertInvariant(structs[1].constructor === Y.GC, '9at.1c: direct item.gc(tr, false) must materialize GC immediately')
+        })
+        assertNoLeakedBit11(d, '9at.1c')
+        verifyDocInvariants(d, { label: '9at.1c' })
+      } finally {
+        d.destroy()
+      }
+    }
+  }
+
+  // 9at.2 IdRanges _pending flat-pair introsort spill, backward coalescing, copy() isolation,
+  // adversarial pivot inputs (heapsort guard), addAttrRange/appendIds flush, & V1/V2 wire parity
+  {
+    // (a) Exceed spill threshold (>= 16 unsorted) with reverse, duplicate, zero-len, & uint53 clocks
+    const ranges = new IdRanges([])
+    /** @type {Array<{ clock: number, len: number }>} */
+    const rawPairs = []
+    const gen = prng.create(seed ^ 0x9e3779b9)
+    // Reverse-ordered contiguous pairs (exercises backward coalescing before AND after spill!)
+    for (let c = 100; c >= 0; c -= 2) {
+      ranges.add(c, 2)
+      rawPairs.push({ clock: c, len: 2 })
+    }
+    // Scattered random + duplicate + zero-len + uint53 pairs (definitely spills to _pending)
+    for (let i = 0; i < 500; i++) {
+      const base = (i % 50 === 0) ? 4503599627370000 : 0
+      const c = base + prng.uint32(gen, 0, 800)
+      const l = (i % 25 === 0) ? 0 : prng.uint32(gen, 1, 7)
+      ranges.add(c, l)
+      rawPairs.push({ clock: c, len: l })
+    }
+    // Non-vacuously verify _pending spill buffer is active before getIds()!
+    assertInvariant(ranges._pending !== null, '9at.2a: IdRanges._pending spill buffer must be active')
+
+    // copy() before getIds() must isolate _pending mutations in both directions
+    const copied = ranges.copy()
+    assertInvariant(copied._pending !== null && copied._pending !== ranges._pending, '9at.2a: copy() must clone _pending independently')
+    copied.add(999999, 5)
+    ranges.add(888888, 3)
+    rawPairs.push({ clock: 888888, len: 3 })
+
+    const got = ranges.getIds()
+    assertInvariant(ranges._pending === null && ranges.sorted === true, '9at.2a: getIds() must flush _pending and set sorted=true')
+    const expected = naiveMergePairs(rawPairs)
+    assertInvariant(got.length === expected.length, `9at.2a: len mismatch got=${got.length} exp=${expected.length}`)
+    for (let i = 0; i < expected.length; i++) {
+      assertInvariant(got[i].clock === expected[i].clock && got[i].len === expected[i].len, `9at.2a[${i}]: mismatch`)
+    }
+    const copiedGot = copied.getIds()
+    assertInvariant(copiedGot.some(r => r.clock === 999999 && r.len === 5), '9at.2a: copied range missing its own add')
+    assertInvariant(!copiedGot.some(r => r.clock === 888888), '9at.2a: copied range leaked original add')
+
+    // (b) Adversarial introsort inputs (N=2048: organ-pipe, sawtooth, all-equal, reverse-sorted)
+    for (const pattern of ['organ-pipe', 'sawtooth', 'all-equal', 'reverse']) {
+      const rAdv = new IdRanges([])
+      /** @type {Array<{ clock: number, len: number }>} */
+      const pAdv = []
+      const N = 2048
+      for (let i = 0; i < N; i++) {
+        let c
+        if (pattern === 'organ-pipe') c = i < N / 2 ? i * 4 : (N - 1 - i) * 4
+        else if (pattern === 'sawtooth') c = (i % 64) * 5 + Math.floor(i / 64)
+        else if (pattern === 'all-equal') c = 42
+        else c = (N - i) * 3
+        const l = 1 + (i % 3)
+        rAdv.add(c, l)
+        pAdv.push({ clock: c, len: l })
+      }
+      assertInvariant(rAdv._pending !== null, `9at.2b(${pattern}): must spill to _pending`)
+      const outAdv = rAdv.getIds()
+      const expAdv = naiveMergePairs(pAdv)
+      assertInvariant(outAdv.length === expAdv.length, `9at.2b(${pattern}): len mismatch`)
+      for (let i = 0; i < expAdv.length; i++) {
+        assertInvariant(outAdv[i].clock === expAdv[i].clock && outAdv[i].len === expAdv[i].len, `9at.2b(${pattern})[${i}]: mismatch`)
+      }
+    }
+
+    // (c) addAttrRange / appendIds called while _pending !== null
+    const rMix = new IdRanges([])
+    for (let i = 40; i >= 0; i -= 2) rMix.add(i * 3, 2)
+    assertInvariant(rMix._pending !== null, '9at.2c: must spill before appendIds/addAttrRange')
+    rMix.appendIds([new IdRange(5, 10), new IdRange(200, 3)], true)
+    rMix.addAttrRange(10, 4, [])
+    assertInvariant(rMix._pending === null && rMix._hasAttrs, '9at.2c: addAttrRange must flush _pending')
+    const mixIds = rMix.getIds()
+    assertInvariant(mixIds.length > 0 && mixIds[mixIds.length - 1].clock === 200, '9at.2c: appendIds range lost on _pending flush')
+  }
+
+  // 9at.3 mergeIdSets K-way flat tournament (K=0,1,2,3,4,5,17,65) + _diffSet & _intersectSets
+  {
+    const gen = prng.create(seed ^ 0x243f6a88)
+    for (const K of [0, 1, 2, 3, 4, 5, 17, 65]) {
+      /** @type {Array<Y.IdSet>} */
+      const sets = []
+      /** @type {Map<number, Array<{ clock: number, len: number }>>} */
+      const refMap = new Map()
+      /** @param {number} cid @param {number} clock @param {number} len */
+      const pushRef = (cid, clock, len) => {
+        let arr = refMap.get(cid)
+        if (arr === undefined) {
+          arr = []
+          refMap.set(cid, arr)
+        }
+        arr.push({ clock, len })
+      }
+      for (let k = 0; k < K; k++) {
+        const s = Y.createIdSet()
+        // Client 1: dense overlapping ranges; Client 2: disjoint ascending; Client 3: disjoint descending;
+        // Client 4: uint53 clocks; Client 5: empty IdRanges (k===0)
+        for (let r = 0; r < 12; r++) {
+          const c1 = r * 10 + (k % 6)
+          const l1 = 1 + (k % 5)
+          s.add(1, c1, l1)
+          pushRef(1, c1, l1)
+        }
+        const c2 = k * 100 + 5
+        s.add(2, c2, 4)
+        pushRef(2, c2, 4)
+
+        const c3 = (100 - k) * 100 + 5
+        s.add(3, c3, 4)
+        pushRef(3, c3, 4)
+
+        const c4 = 4503599627370500 + (k % 8) * 3
+        s.add(4, c4, 5)
+        pushRef(4, c4, 5)
+
+        if (k === 0) {
+          s.clients.set(5, new IdRanges([]))
+          if (!refMap.has(5)) refMap.set(5, [])
+        }
+        sets.push(s)
+      }
+      // Snapshot input clocks/lens before merge to prove immutability
+      const snapBefore = sets.map(s => Y.encodeIdSet(s))
+      const merged = Y.mergeIdSets(sets)
+      for (let k = 0; k < K; k++) {
+        assertInvariant(equalBytes(Y.encodeIdSet(sets[k]), snapBefore[k]), `9at.3(K=${K},k=${k}): input IdSet mutated!`)
+      }
+      // Build naive reference IdSet
+      const refSet = Y.createIdSet()
+      refMap.forEach((pairs, cid) => {
+        const exp = naiveMergePairs(pairs)
+        const r = new IdRanges(exp.map(p => new IdRange(p.clock, p.len)))
+        r.sorted = true
+        refSet.clients.set(cid, r)
+      })
+      assertIdSetWireParity(merged, refSet, `9at.3(mergeIdSets,K=${K})`)
+      merged.clients.forEach((rs, cid) => {
+        assertInvariant(rs.sorted === true && rs._lastIsUsed === true, `9at.3(K=${K},c=${cid}): merged must be sorted & immutable`)
+        const ids = rs.getIds()
+        for (let i = 0; i < ids.length; i++) {
+          assertInvariant(ids[i].constructor === IdRange, `9at.3(K=${K},c=${cid}): output must be pure IdRange`)
+        }
+      })
+    }
+
+    // Mixed IdMap (AttrRanges) + IdSet passed into mergeIdSets -> must produce pure IdRanges
+    const m1 = Y.createIdMap()
+    m1.add(1, 0, 5, [Y.createContentAttribute('a', 1)])
+    m1.add(1, 5, 5, [Y.createContentAttribute('a', 2)]) // adjacent with different attrs -> must merge into [0,10)!
+    const s2 = Y.createIdSet()
+    s2.add(1, 10, 5)
+    const m3 = Y.createIdMap()
+    m3.add(1, 15, 5, [Y.createContentAttribute('b', 3)])
+    const m1AsSet = /** @type {any} */ (m1)
+    const m3AsSet = /** @type {any} */ (m3)
+    const mixedMerged = Y.mergeIdSets([m1AsSet, s2, m3AsSet])
+    const mixedIds = (mixedMerged.clients.get(1) || new IdRanges([])).getIds()
+    assertInvariant(
+      mixedIds.length === 1 && mixedIds[0].constructor === IdRange && !(mixedIds[0] instanceof AttrRange) && mixedIds[0].clock === 0 && mixedIds[0].len === 20,
+      '9at.3(mixed IdMap+IdSet): expected single pure IdRange(0, 20)'
+    )
+
+    // IdSet populated via Y.insertIntoIdSet(s, idMap) holds AttrRanges in s.clients!
+    // Verify diffIdSet(s, empty), diffIdSet(s, partial), and intersectSets(idSet, idMap)
+    // collapse adjacent differing-attr ranges canonically instead of stamping sorted=true on unmerged AttrRanges.
+    {
+      const attrSrc = Y.createIdMap()
+      attrSrc.add(1, 0, 5, [Y.createContentAttribute('a', 1)])
+      attrSrc.add(1, 5, 5, [Y.createContentAttribute('a', 2)])
+      const sFromMap = Y.createIdSet()
+      Y.insertIntoIdSet(sFromMap, /** @type {any} */ (attrSrc))
+
+      const dEmpty = Y.diffIdSet(sFromMap, Y.createIdSet())
+      const dEmptyIds = (dEmpty.clients.get(1) || new IdRanges([])).getIds()
+      assertInvariant(
+        dEmpty.covers(1, 0, 10) && dEmptyIds.length === 1 && dEmptyIds[0].clock === 0 && dEmptyIds[0].len === 10,
+        `9at.3(diffIdSet-from-IdMap-empty): expected single merged [0,10), got len=${dEmptyIds.length}`
+      )
+      const refTen = Y.createIdSet()
+      refTen.add(1, 0, 10)
+      assertIdSetWireParity(dEmpty, refTen, '9at.3(diffIdSet-from-IdMap-empty)')
+
+      const partialEx = Y.createIdSet()
+      partialEx.add(1, 0, 2)
+      const dPartial = Y.diffIdSet(sFromMap, partialEx)
+      const dPartialIds = (dPartial.clients.get(1) || new IdRanges([])).getIds()
+      assertInvariant(
+        dPartial.covers(1, 2, 8) && dPartialIds.length === 1 && dPartialIds[0].clock === 2 && dPartialIds[0].len === 8,
+        `9at.3(diffIdSet-from-IdMap-partial): expected single merged [2,10), got len=${dPartialIds.length}`
+      )
+      const refEight = Y.createIdSet()
+      refEight.add(1, 2, 8)
+      assertIdSetWireParity(dPartial, refEight, '9at.3(diffIdSet-from-IdMap-partial)')
+
+      const wideSet = Y.createIdSet()
+      wideSet.add(1, 0, 12)
+      const interMap = Y.intersectSets(wideSet, attrSrc)
+      const interMapIds = (interMap.clients.get(1) || new IdRanges([])).getIds()
+      assertInvariant(
+        interMap.covers(1, 0, 10) && interMapIds.length === 1 && interMapIds[0].clock === 0 && interMapIds[0].len === 10,
+        `9at.3(intersectSets-IdSet-IdMap): expected single merged [0,10), got len=${interMapIds.length}`
+      )
+      assertIdSetWireParity(interMap, refTen, '9at.3(intersectSets-IdSet-IdMap)')
+    }
+
+    // diffIdSet & intersectSets algebraic laws + sorted=true check + multi-split single range
+    for (let trial = 0; trial < 10; trial++) {
+      const A = Y.createIdSet()
+      const B = Y.createIdSet()
+      // Include a single wide range [1000, 1100) split by 5 exclusions inside B
+      A.add(1, 1000, 100)
+      B.add(1, 1010, 5)
+      B.add(1, 1025, 10)
+      B.add(1, 1050, 1)
+      B.add(1, 1070, 20)
+      B.add(1, 1095, 10)
+      // Random multi-client ranges + uint53 client
+      for (const cid of [1, 2, 4503599627370555]) {
+        for (let r = 0; r < 60; r++) {
+          A.add(cid, prng.uint32(gen, 0, 400), prng.uint32(gen, 1, 12))
+          B.add(cid, prng.uint32(gen, 0, 400), prng.uint32(gen, 1, 12))
+        }
+      }
+      const encA = Y.encodeIdSet(A)
+      const encB = Y.encodeIdSet(B)
+      const diffAB = Y.diffIdSet(A, B)
+      const interAB = Y.intersectSets(A, B)
+      // Verify immutability + sorted=true on both results
+      assertInvariant(equalBytes(Y.encodeIdSet(A), encA) && equalBytes(Y.encodeIdSet(B), encB), `9at.3(diff/inter#${trial}): inputs mutated`)
+      diffAB.clients.forEach(rs => assertInvariant(rs.sorted === true && rs._lastIsUsed === true, `9at.3(diff#${trial}): sorted must be true`))
+      interAB.clients.forEach(rs => assertInvariant(rs.sorted === true && rs._lastIsUsed === true, `9at.3(inter#${trial}): sorted must be true`))
+      // Algebraic laws: (A \ B) U (A ∩ B) === A, and (A \ B) ∩ B === empty
+      assertIdSetWireParity(Y.mergeIdSets([diffAB, interAB]), A, `9at.3(law-union#${trial})`)
+      assertInvariant(Y.intersectSets(diffAB, B).isEmpty(), `9at.3(law-disjoint#${trial}): (A\\B) ∩ B must be empty`)
+    }
+  }
+
+  // 9at.4 Randomized multi-client delete/GC/UndoManager/DeleteSet wire-compat fuzz (10 docs)
+  {
+    const gen = prng.create(seed ^ 0x6a09e667)
+    for (let dIdx = 0; dIdx < 10; dIdx++) {
+      const d1 = new Y.Doc({ gc: true })
+      const d2 = new Y.Doc({ gc: true })
+      d1.clientID = 100 + dIdx * 2
+      d2.clientID = 101 + dIdx * 2
+      const um = new Y.UndoManager(d1.get('root'), { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+      try {
+        // Populate nested YNodes + text + formats on both peers
+        for (let r = 0; r < 25; r++) {
+          const active = (r & 1) === 0 ? d1 : d2
+          active.transact(() => {
+            const root = active.get('root')
+            const node = new Y.Node()
+            node.insert(0, `n_${dIdx}_${r}_`, { bold: (r & 1) === 0 ? true : null })
+            node.setAttr('k', r)
+            if ((r % 3) === 0) {
+              const sub = new Y.Node()
+              sub.insert(0, `child_${r}`)
+              node.setAttr('sub', sub)
+            }
+            root.insert(prng.uint32(gen, 0, root.length), [node])
+          }, 'u')
+        }
+        // Cross-sync both peers
+        Y.applyUpdateV2(d1, Y.encodeStateAsUpdateV2(d2))
+        Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1))
+
+        // Heavy interleaved deletes on both peers (with UndoManager keeping d1's deletes, then clear!)
+        for (let step = 0; step < 8; step++) {
+          const active = (step & 1) === 0 ? d1 : d2
+          active.transact(() => {
+            const root = active.get('root')
+            if (root.length > 0) {
+              const pos = prng.uint32(gen, 0, root.length - 1)
+              const del = prng.uint32(gen, 1, Math.min(4, root.length - pos))
+              root.delete(pos, del)
+            }
+          }, 'u')
+        }
+        um.undo()
+        um.redo()
+        um.clear() // triggers bulk tryGc on kept deleted nested YNodes
+
+        // Final full sync & convergence + V1/V2 wire & DeleteSet bijection check
+        const u1V2 = Y.encodeStateAsUpdateV2(d1)
+        const u2V2 = Y.encodeStateAsUpdateV2(d2)
+        Y.applyUpdateV2(d1, u2V2)
+        Y.applyUpdateV2(d2, u1V2)
+        assertNoLeakedBit11(d1, `9at.4(doc#${dIdx},d1)`)
+        assertNoLeakedBit11(d2, `9at.4(doc#${dIdx},d2)`)
+        verifyDocInvariants(d1, { label: `9at.4(doc#${dIdx},d1)` })
+        verifyDocInvariants(d2, { label: `9at.4(doc#${dIdx},d2)` })
+        assertIdSetWireParity(createDeleteSetFromStructStore(d1.store), createDeleteSetFromStructStore(d2.store), `9at.4(doc#${dIdx},DS)`)
+        const mergedV2 = Y.mergeUpdatesV2([u1V2, u2V2])
+        const mergedV1 = Y.mergeUpdates([Y.convertUpdateFormatV2ToV1(u1V2), Y.convertUpdateFormatV2ToV1(u2V2)])
+        assertInvariant(equalBytes(Y.convertUpdateFormatV1ToV2(mergedV1), mergedV2), `9at.4(doc#${dIdx}): V1<->V2 merge diverged`)
+      } finally {
+        um.destroy()
+        d1.destroy()
+        d2.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -16115,7 +16758,8 @@ if (isMain) {
     { name: 'cold-3-btree-fused-getmissing-and-anchor-index-oracle', fn: () => runCold3BTreeFusedGetMissingAndAnchorOracle(args.seed) },
     { name: 'cold-4-unobserved-skipChanged-and-batch-presize-oracle', fn: () => runCold4SkipChangedAndPresizeOracle() },
     { name: 'encode-v2-fast-direct-utf8-and-monomorphic-oracle', fn: () => runEncodeV2FastOracle() },
-    { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) }
+    { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) },
+    { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

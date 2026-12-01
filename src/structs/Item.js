@@ -10,6 +10,8 @@ import { createGCRaw } from '../structs/GC.js'
 import { writeLeftIDRaw, writeRightIDRaw } from '../utils/UpdateEncoder.js'
 
 import {
+  defaultGcFilter,
+  recordGcMergeRange,
   replaceStruct,
   findIndexSS,
   findIndexSSFrom,
@@ -269,6 +271,7 @@ export class Item extends AbstractStruct {
      * bit8: hasOrigin - `_originClient`/`_originClock` are valid
      * bit9: keptBoundary - bounded-UndoManager StackItem delete boundary (prevents cross-StackItem tombstone merge; cleared on unkeep/gc)
      * bit10: hasParentSub - item has an entry in `_parentSubMap`
+     * bit11: gcPending - transient deferred-GC mark set by `ContentType#gc(..., deferGc=true)` and materialized into `GC` during `mergeStructsFrom`/`flushGcMergeRanges` before transaction cleanup completes
      * @type {number}
      */
     this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
@@ -792,8 +795,10 @@ export class Item extends AbstractStruct {
    * @param {boolean} parentGCd
    * @param {function(Item):boolean} [gcFilter]
    * @param {Set<YNode>|null} [protectedTypes]
+   * @param {boolean} [isDefaultFilter]
+   * @param {boolean} [deferGc]
    */
-  gc (tr, parentGCd, gcFilter = tr.doc.gcFilter, protectedTypes = null) {
+  gc (tr, parentGCd, gcFilter = tr.doc.gcFilter, protectedTypes = null, isDefaultFilter = gcFilter === defaultGcFilter, deferGc = false) {
     if (!this.deleted) {
       throw error.unexpectedCase()
     }
@@ -802,11 +807,19 @@ export class Item extends AbstractStruct {
     if ((!parentGCd || (this.info & binary.BIT5) !== 0) && !isStr && c.constructor === ContentDeleted) {
       return
     }
-    if (this.keep || ((isStr || c.constructor !== ContentDeleted) && !gcFilter(this)) || (!isStr && c.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (c).type, gcFilter, protectedTypes))) {
+    if (
+      this.keep ||
+      (!isDefaultFilter && (isStr || c.constructor !== ContentDeleted) && !gcFilter(this)) ||
+      (!isStr && c.constructor === ContentType && hasProtectedDescendant(tr, /** @type {ContentType} */ (c).type, gcFilter, protectedTypes, isDefaultFilter))
+    ) {
       return
     }
     if (!isStr) {
-      c.gc(tr)
+      if (c.constructor === ContentType) {
+        /** @type {ContentType} */ (c).gc(tr, deferGc)
+      } else {
+        c.gc(tr)
+      }
     }
     if (this.marker && this.parent !== null) {
       clearParentSearchMarkers(/** @type {YNode} */ (this.parent))
@@ -2229,9 +2242,103 @@ export const YXmlHookRefID = 5
 export const YXmlTextRefID = 6
 
 /**
- * Iteratively check whether any descendant Item inside `rootType` must be protected
- * from being replaced with a `GC` struct (`keep === true`, `redone !== null`, or
- * uncollected content rejected by `gcFilter`). When a non-kept, `gcFilter`-approved
+ * Module-level reusable stacks for iterative subtree traversal in `hasProtectedDescendant`,
+ * `ContentType#delete`, and `ContentType#gc`. Every caller saves `base = stack.length`, nulls
+ * slots on pop and in `finally`, and restores `stack.length = base` so traversals are 100%
+ * re-entrancy-safe, exception-safe, and never pin any `YNode` after returning.
+ *
+ * @type {Array<import('../ynode.js').YNode | null>}
+ */
+const _gcCheckStack = []
+/** @type {Array<import('../ynode.js').YNode | null>} */
+const _deleteStack = []
+/** @type {Array<import('../ynode.js').YNode | null>} */
+const _gcStack = []
+
+/**
+ * Mark `type` and its ancestors up to `rootType` as protected so sibling/nested
+ * `Item.gc` checks in the same pass run in O(1) instead of O(depth^2).
+ *
+ * @param {import('../ynode.js').YNode} type
+ * @param {import('../ynode.js').YNode} rootType
+ * @param {Set<import('../ynode.js').YNode>|null} protectedTypes
+ */
+const markProtectedAncestors = (type, rootType, protectedTypes) => {
+  if (protectedTypes === null) {
+    return
+  }
+  /** @type {import('../ynode.js').YNode} */
+  let cur = type
+  while (true) {
+    if (protectedTypes.has(cur)) {
+      break
+    }
+    protectedTypes.add(cur)
+    if (cur === rootType || cur._item === null || cur._item.parent === null) {
+      break
+    }
+    cur = /** @type {import('../ynode.js').YNode} */ (cur._item.parent)
+  }
+}
+
+/**
+ * Inspect a single descendant item inside `hasProtectedDescendant`, returning `true` when
+ * protected and pushing any descended child `YNode` onto `_gcCheckStack`.
+ *
+ * @param {Transaction} tr
+ * @param {Item} item
+ * @param {import('../ynode.js').YNode} type
+ * @param {import('../ynode.js').YNode} rootType
+ * @param {function(Item):boolean} gcFilter
+ * @param {Set<import('../ynode.js').YNode>|null} protectedTypes
+ * @param {boolean} isDefaultFilter
+ * @return {boolean}
+ */
+const inspectDescendantForGc = (tr, item, type, rootType, gcFilter, protectedTypes, isDefaultFilter) => {
+  const c = item._content
+  const isStr = typeof c === 'string'
+  const isContentType = !isStr && c.constructor === ContentType
+  if (isContentType) {
+    const childType = /** @type {ContentType} */ (c).type
+    if (protectedTypes !== null && protectedTypes.has(childType)) {
+      markProtectedAncestors(type, rootType, protectedTypes)
+      return true
+    }
+  }
+  let itemProtected = false
+  let descendRedoneType = false
+  const info = item.info
+  if ((info & binary.BIT1) !== 0) { // item.keep
+    itemProtected = true
+  } else if ((info & binary.BIT5) !== 0) { // item.redone !== null
+    if ((info & binary.BIT3) !== 0 && (isStr || c.constructor !== ContentDeleted) && (isDefaultFilter || gcFilter(item))) {
+      if (isContentType) {
+        descendRedoneType = true
+      } else {
+        if (!isStr) c.gc(tr)
+        if ((info & binary.BIT4) !== 0) {
+          clearParentSearchMarkers(type)
+        }
+        item._content = createContentDeleted(item.length)
+        item.info &= ~(binary.BIT2 | binary.BIT6 | binary.BIT9)
+      }
+    }
+    itemProtected = true
+  } else if (!isDefaultFilter && (isStr || c.constructor !== ContentDeleted) && !gcFilter(item)) {
+    itemProtected = true
+  }
+  if (itemProtected) {
+    markProtectedAncestors(type, rootType, protectedTypes)
+  }
+  if (isContentType && (!itemProtected || descendRedoneType)) {
+    _gcCheckStack.push(/** @type {ContentType} */ (c).type)
+  }
+  return itemProtected
+}
+
+/**
+ * Determine whether any descendant of `rootType` is protected from GC (kept, `redone`, or
+ * uncollected content rejected by `gcFilter`). When a non-kept, `gcFilter`-approved `redone`
  * leaf item is retained solely for its `redone` pointer, its payload is downgraded to
  * `ContentDeleted` so deleted data is not leaked in memory.
  *
@@ -2239,104 +2346,47 @@ export const YXmlTextRefID = 6
  * @param {import('../ynode.js').YNode} rootType
  * @param {function(Item):boolean} gcFilter
  * @param {Set<import('../ynode.js').YNode>|null} [protectedTypes]
+ * @param {boolean} [isDefaultFilter]
  * @return {boolean}
  */
-const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) => {
+const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null, isDefaultFilter = gcFilter === defaultGcFilter) => {
   if (protectedTypes !== null && protectedTypes.has(rootType)) {
     return true
   }
   let hasProtected = false
-  /**
-   * Mark `type` and its ancestors up to `rootType` as protected so sibling/nested
-   * `Item.gc` checks in the same pass run in O(1) instead of O(depth^2).
-   *
-   * @param {import('../ynode.js').YNode} type
-   */
-  const markProtectedAncestors = type => {
-    if (protectedTypes === null) {
-      return
-    }
-    /** @type {import('../ynode.js').YNode} */
-    let cur = type
-    while (true) {
-      if (protectedTypes.has(cur)) {
-        break
+  const base = _gcCheckStack.length
+  _gcCheckStack.push(rootType)
+  try {
+    while (_gcCheckStack.length > base) {
+      const top = _gcCheckStack.length - 1
+      const type = /** @type {import('../ynode.js').YNode} */ (_gcCheckStack[top])
+      _gcCheckStack[top] = null
+      _gcCheckStack.length = top
+      let item = type._start
+      while (item !== null) {
+        if (inspectDescendantForGc(tr, item, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
+          hasProtected = true
+        }
+        item = item.right
       }
-      protectedTypes.add(cur)
-      if (cur === rootType || cur._item === null || cur._item.parent === null) {
-        break
-      }
-      cur = /** @type {import('../ynode.js').YNode} */ (cur._item.parent)
-    }
-  }
-  /**
-   * @type {Array<import('../ynode.js').YNode>}
-   */
-  const stack = [rootType]
-  /**
-   * @param {Item} item
-   * @param {import('../ynode.js').YNode} type
-   */
-  const inspectItem = (item, type) => {
-    const c = item._content
-    const isStr = typeof c === 'string'
-    const isContentType = !isStr && c.constructor === ContentType
-    if (isContentType) {
-      const childType = /** @type {ContentType} */ (c).type
-      if (protectedTypes !== null && protectedTypes.has(childType)) {
-        hasProtected = true
-        markProtectedAncestors(type)
-        return
-      }
-    }
-    let itemProtected = false
-    let descendRedoneType = false
-    if (item.keep) {
-      itemProtected = true
-    } else if ((item.info & binary.BIT5) !== 0) {
-      if (item.deleted && (isStr || c.constructor !== ContentDeleted) && gcFilter(item)) {
-        if (isContentType) {
-          descendRedoneType = true
-        } else {
-          if (!isStr) c.gc(tr)
-          if (item.marker) {
-            clearParentSearchMarkers(type)
+      if (type._map.size > 0) {
+        for (const mapHead of type._map.values()) {
+          /** @type {Item | null} */
+          let mItem = mapHead
+          while (mItem !== null) {
+            if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
+              hasProtected = true
+            }
+            mItem = mItem.left
           }
-          item._content = createContentDeleted(item.length)
-          item.info &= ~(binary.BIT2 | binary.BIT6 | binary.BIT9)
-        }
-      }
-      itemProtected = true
-    } else if ((isStr || c.constructor !== ContentDeleted) && !gcFilter(item)) {
-      itemProtected = true
-    }
-    if (itemProtected) {
-      hasProtected = true
-      markProtectedAncestors(type)
-    }
-    if (isContentType && (!itemProtected || descendRedoneType)) {
-      stack.push(/** @type {ContentType} */ (c).type)
-    }
-  }
-  while (stack.length > 0) {
-    const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())
-    let item = type._start
-    while (item !== null) {
-      inspectItem(item, type)
-      item = item.right
-    }
-    if (type._map.size > 0) {
-      for (const mapHead of type._map.values()) {
-        /**
-         * @type {Item | null}
-         */
-        let mItem = mapHead
-        while (mItem !== null) {
-          inspectItem(mItem, type)
-          mItem = mItem.left
         }
       }
     }
+  } finally {
+    for (let k = base; k < _gcCheckStack.length; k++) {
+      _gcCheckStack[k] = null
+    }
+    _gcCheckStack.length = base
   }
   return hasProtected
 }
@@ -2417,136 +2467,353 @@ export class ContentType {
    * @param {Transaction} transaction
    */
   delete (transaction) {
-    /**
-     * @type {Array<import('../ynode.js').YNode>}
-     */
-    const stack = [this.type]
-    /**
-     * @param {Item} item
-     */
-    const visitChild = item => {
-      if (!item.deleted) {
-        const c = item._content
-        if (typeof c !== 'string' && c.constructor === ContentType) {
-          const parent = /** @type {import('../ynode.js').YNode} */ (item.parent)
-          const itemParentSub = (item.info & binary.BIT10) !== 0 ? (_parentSubMap.get(item) ?? null) : null
-          if (item.countable && itemParentSub === null) {
-            parent._length -= item.length
+    const base = _deleteStack.length
+    _deleteStack.push(this.type)
+    const ds = transaction.deleteSet
+    const dsClients = ds.clients
+    const batchActive = transaction.doc.store._batchActive
+    let lastDsClient = -1
+    /** @type {import('../utils/ids.js').IdRanges | null} */
+    let lastDsRanges = null
+    /** @type {Array<AbstractStruct> | null} */
+    let mergeStructs = transaction._mergeStructsArr
+    try {
+      while (_deleteStack.length > base) {
+        const top = _deleteStack.length - 1
+        const type = /** @type {import('../ynode.js').YNode} */ (_deleteStack[top])
+        _deleteStack[top] = null
+        _deleteStack.length = top
+        clearParentSearchMarkers(type)
+        let addedListChanged = false
+        let item = type._start
+        while (item !== null) {
+          if ((item.info & binary.BIT3) === 0) {
+            if ((item.info & binary.BIT2) !== 0) {
+              type._length -= item.length
+            }
+            item.markDeleted()
+            const client = item._client
+            if (client === lastDsClient && lastDsRanges !== null) {
+              lastDsRanges.add(item._clock, item.length)
+            } else {
+              ds.add(client, item._clock, item.length)
+              lastDsClient = client
+              lastDsRanges = dsClients.get(client) ?? null
+            }
+            if (!addedListChanged) {
+              addedListChanged = true
+              addChangedTypeToTransaction(transaction, type, null)
+            }
+            const c = item._content
+            if (typeof c !== 'string') {
+              if (c.constructor === ContentType) {
+                _deleteStack.push(/** @type {ContentType} */ (c).type)
+              } else {
+                c.delete(transaction)
+              }
+            }
+          } else if (batchActive || !transaction._hasInsert(item._client, item._clock)) {
+            // This will be gc'd later and we want to merge it if possible.
+            // It is not in transaction.ds, so record it in transaction._mergeStructs.
+            if (mergeStructs === null) {
+              mergeStructs = transaction._mergeStructs
+            }
+            mergeStructs.push(item)
           }
-          item.markDeleted()
-          transaction.deleteSet.add(item._client, item._clock, item.length)
-          addChangedTypeToTransaction(transaction, parent, itemParentSub)
-          stack.push(/** @type {ContentType} */ (c).type)
-        } else {
-          item.delete(transaction)
+          item = item.right
         }
-      } else if (transaction.doc.store._batchActive || !transaction._hasInsert(item._client, item._clock)) {
-        // This will be gc'd later and we want to merge it if possible
-        // We try to merge all deleted items after each transaction,
-        // but we have no knowledge about that this needs to be merged
-        // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
-        transaction._mergeStructs.push(item)
-      }
-    }
-    while (stack.length > 0) {
-      const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())
-      clearParentSearchMarkers(type)
-      let item = type._start
-      while (item !== null) {
-        visitChild(item)
-        item = item.right
-      }
-      type._map.forEach(head => {
-        visitChild(head)
-        let mItem = head.left
-        while (mItem !== null) {
-          if (!mItem.deleted) {
-            visitChild(mItem)
+        if (type._map.size > 0) {
+          for (const head of type._map.values()) {
+            if ((head.info & binary.BIT3) === 0) {
+              const itemParentSub = (head.info & binary.BIT10) !== 0 ? (_parentSubMap.get(head) ?? null) : null
+              head.markDeleted()
+              const client = head._client
+              if (client === lastDsClient && lastDsRanges !== null) {
+                lastDsRanges.add(head._clock, head.length)
+              } else {
+                ds.add(client, head._clock, head.length)
+                lastDsClient = client
+                lastDsRanges = dsClients.get(client) ?? null
+              }
+              addChangedTypeToTransaction(transaction, type, itemParentSub)
+              const c = head._content
+              if (typeof c !== 'string') {
+                if (c.constructor === ContentType) {
+                  _deleteStack.push(/** @type {ContentType} */ (c).type)
+                } else {
+                  c.delete(transaction)
+                }
+              }
+            } else if (batchActive || !transaction._hasInsert(head._client, head._clock)) {
+              if (mergeStructs === null) {
+                mergeStructs = transaction._mergeStructs
+              }
+              mergeStructs.push(head)
+            }
+            let mItem = head.left
+            while (mItem !== null) {
+              if ((mItem.info & binary.BIT3) === 0) {
+                const itemParentSub = (mItem.info & binary.BIT10) !== 0 ? (_parentSubMap.get(mItem) ?? null) : null
+                mItem.markDeleted()
+                const client = mItem._client
+                if (client === lastDsClient && lastDsRanges !== null) {
+                  lastDsRanges.add(mItem._clock, mItem.length)
+                } else {
+                  ds.add(client, mItem._clock, mItem.length)
+                  lastDsClient = client
+                  lastDsRanges = dsClients.get(client) ?? null
+                }
+                addChangedTypeToTransaction(transaction, type, itemParentSub)
+                const c = mItem._content
+                if (typeof c !== 'string') {
+                  if (c.constructor === ContentType) {
+                    _deleteStack.push(/** @type {ContentType} */ (c).type)
+                  } else {
+                    c.delete(transaction)
+                  }
+                }
+              }
+              mItem = mItem.left
+            }
           }
-          mItem = mItem.left
         }
-      })
+      }
+    } finally {
+      for (let k = base; k < _deleteStack.length; k++) {
+        _deleteStack[k] = null
+      }
+      _deleteStack.length = base
     }
   }
 
   /**
    * @param {Transaction} tr
+   * @param {boolean} [deferGc=false] When `true` (inside `tryGcDeleteSet`), marks dead subtree
+   *   items with `BIT11` (`GC_PENDING`) and records per-client `[min, maxEnd)` spans on
+   *   `tr._gcMergeRanges` so the upcoming `mergeStructsFrom` sweep materializes and coalesces
+   *   entire contiguous runs into a single `GC` struct with zero binary searches and zero
+   *   throwaway per-item `GC` allocations.
    */
-  gc (tr) {
-    /**
-     * @type {Array<import('../ynode.js').YNode>}
-     */
-    const stack = [this.type]
-    const clients = tr.doc.store.clients
-    /** @type {Array<AbstractStruct> | null} */
-    let mergeStructs = tr._mergeStructsArr
+  gc (tr, deferGc = false) {
+    const base = _gcStack.length
+    _gcStack.push(this.type)
     let lastClient = -1
+    let lastMinClock = 0
+    let lastMaxEnd = 0
+    if (deferGc) {
+      try {
+        while (_gcStack.length > base) {
+          const top = _gcStack.length - 1
+          const type = /** @type {import('../ynode.js').YNode} */ (_gcStack[top])
+          _gcStack[top] = null
+          _gcStack.length = top
+          let item = type._start
+          while (item !== null) {
+            if ((item.info & binary.BIT3) === 0) {
+              throw error.unexpectedCase()
+            }
+            const c = item._content
+            if (typeof c !== 'string') {
+              if (c.constructor === ContentType) {
+                _gcStack.push(/** @type {ContentType} */ (c).type)
+              } else {
+                c.gc(tr)
+              }
+            }
+            item.info |= binary.BIT11
+            const client = item._client
+            const clock = item._clock
+            const endClock = clock + item.length
+            if (client === lastClient) {
+              if (clock < lastMinClock) lastMinClock = clock
+              if (endClock > lastMaxEnd) lastMaxEnd = endClock
+            } else {
+              if (lastClient !== -1) {
+                recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+              }
+              lastClient = client
+              lastMinClock = clock
+              lastMaxEnd = endClock
+            }
+            item = item.right
+          }
+          type._start = null
+          clearParentSearchMarkers(type)
+          if (type._map.size > 0) {
+            for (const head of type._map.values()) {
+              /** @type {Item | null} */
+              let mItem = head
+              while (mItem !== null) {
+                if ((mItem.info & binary.BIT3) === 0) {
+                  throw error.unexpectedCase()
+                }
+                const c = mItem._content
+                if (typeof c !== 'string') {
+                  if (c.constructor === ContentType) {
+                    _gcStack.push(/** @type {ContentType} */ (c).type)
+                  } else {
+                    c.gc(tr)
+                  }
+                }
+                mItem.info |= binary.BIT11
+                const client = mItem._client
+                const clock = mItem._clock
+                const endClock = clock + mItem.length
+                if (client === lastClient) {
+                  if (clock < lastMinClock) lastMinClock = clock
+                  if (endClock > lastMaxEnd) lastMaxEnd = endClock
+                } else {
+                  if (lastClient !== -1) {
+                    recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+                  }
+                  lastClient = client
+                  lastMinClock = clock
+                  lastMaxEnd = endClock
+                }
+                mItem = mItem.left
+              }
+            }
+            type._map = EMPTY_YMAP
+          }
+        }
+      } finally {
+        if (lastClient !== -1) {
+          recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+        }
+        for (let k = base; k < _gcStack.length; k++) {
+          _gcStack[k] = null
+        }
+        _gcStack.length = base
+      }
+      return
+    }
+    const clients = tr.doc.store.clients
     /** @type {Array<GC | Item> | null} */
     let lastStructs = null
     let lastIdx = 0
-    /**
-     * @param {Item} item
-     */
-    const gcChild = item => {
-      if (!item.deleted) {
-        throw error.unexpectedCase()
-      }
-      const c = item._content
-      if (typeof c !== 'string') {
-        if (c.constructor === ContentType) {
-          stack.push(/** @type {ContentType} */ (c).type)
-        } else {
-          c.gc(tr)
-        }
-      }
-      const client = item._client
-      const clock = item._clock
-      /** @type {Array<GC | Item>} */
-      let structs
-      let idx
-      if (client === lastClient && lastStructs !== null) {
-        structs = lastStructs
-        if (lastIdx + 1 < structs.length && structs[lastIdx + 1] === item) {
-          idx = lastIdx + 1
-        } else if (lastIdx > 0 && structs[lastIdx - 1] === item) {
-          idx = lastIdx - 1
-        } else if (clock >= structs[lastIdx]._clock) {
-          idx = findIndexSSFrom(structs, clock, lastIdx)
-        } else {
-          idx = findIndexSSBackward(structs, clock, lastIdx)
-        }
-      } else {
-        structs = /** @type {Array<GC | Item>} */ (clients.get(client))
-        idx = findIndexSS(structs, clock)
-        lastClient = client
-        lastStructs = structs
-      }
-      lastIdx = idx
-      const gcStruct = createGCRaw(client, clock, item.length)
-      structs[idx] = gcStruct
-      if (mergeStructs === null) {
-        mergeStructs = tr._mergeStructs
-      }
-      mergeStructs.push(gcStruct)
-    }
-    while (stack.length > 0) {
-      const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())
-      let item = type._start
-      while (item !== null) {
-        gcChild(item)
-        item = item.right
-      }
-      type._start = null
-      clearParentSearchMarkers(type)
-      if (type._map.size > 0) {
-        type._map.forEach(/** @param {Item | null} mItem */ mItem => {
-          while (mItem !== null) {
-            gcChild(mItem)
-            mItem = mItem.left
+    try {
+      while (_gcStack.length > base) {
+        const top = _gcStack.length - 1
+        const type = /** @type {import('../ynode.js').YNode} */ (_gcStack[top])
+        _gcStack[top] = null
+        _gcStack.length = top
+        let item = type._start
+        while (item !== null) {
+          if ((item.info & binary.BIT3) === 0) {
+            throw error.unexpectedCase()
           }
-        })
-        type._map = EMPTY_YMAP
+          const c = item._content
+          if (typeof c !== 'string') {
+            if (c.constructor === ContentType) {
+              _gcStack.push(/** @type {ContentType} */ (c).type)
+            } else {
+              c.gc(tr)
+            }
+          }
+          const client = item._client
+          const clock = item._clock
+          const len = item.length
+          const endClock = clock + len
+          /** @type {Array<GC | Item>} */
+          let structs
+          let idx
+          if (client === lastClient && lastStructs !== null) {
+            structs = lastStructs
+            const li = lastIdx < structs.length ? lastIdx : structs.length - 1
+            if (li + 1 < structs.length && structs[li + 1] === item) {
+              idx = li + 1
+            } else if (li > 0 && structs[li - 1] === item) {
+              idx = li - 1
+            } else if (clock >= structs[li]._clock) {
+              idx = findIndexSSFrom(structs, clock, li)
+            } else {
+              idx = findIndexSSBackward(structs, clock, li)
+            }
+            lastIdx = idx
+            if (clock < lastMinClock) lastMinClock = clock
+            if (endClock > lastMaxEnd) lastMaxEnd = endClock
+          } else {
+            if (lastClient !== -1) {
+              recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+            }
+            structs = /** @type {Array<GC | Item>} */ (clients.get(client))
+            idx = findIndexSS(structs, clock)
+            lastClient = client
+            lastStructs = structs
+            lastIdx = idx
+            lastMinClock = clock
+            lastMaxEnd = endClock
+          }
+          structs[idx] = createGCRaw(client, clock, len)
+          item = item.right
+        }
+        type._start = null
+        clearParentSearchMarkers(type)
+        if (type._map.size > 0) {
+          for (const head of type._map.values()) {
+            /** @type {Item | null} */
+            let mItem = head
+            while (mItem !== null) {
+              if ((mItem.info & binary.BIT3) === 0) {
+                throw error.unexpectedCase()
+              }
+              const c = mItem._content
+              if (typeof c !== 'string') {
+                if (c.constructor === ContentType) {
+                  _gcStack.push(/** @type {ContentType} */ (c).type)
+                } else {
+                  c.gc(tr)
+                }
+              }
+              const client = mItem._client
+              const clock = mItem._clock
+              const len = mItem.length
+              const endClock = clock + len
+              /** @type {Array<GC | Item>} */
+              let structs
+              let idx
+              if (client === lastClient && lastStructs !== null) {
+                structs = lastStructs
+                const li = lastIdx < structs.length ? lastIdx : structs.length - 1
+                if (li + 1 < structs.length && structs[li + 1] === mItem) {
+                  idx = li + 1
+                } else if (li > 0 && structs[li - 1] === mItem) {
+                  idx = li - 1
+                } else if (clock >= structs[li]._clock) {
+                  idx = findIndexSSFrom(structs, clock, li)
+                } else {
+                  idx = findIndexSSBackward(structs, clock, li)
+                }
+                lastIdx = idx
+                if (clock < lastMinClock) lastMinClock = clock
+                if (endClock > lastMaxEnd) lastMaxEnd = endClock
+              } else {
+                if (lastClient !== -1) {
+                  recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+                }
+                structs = /** @type {Array<GC | Item>} */ (clients.get(client))
+                idx = findIndexSS(structs, clock)
+                lastClient = client
+                lastStructs = structs
+                lastIdx = idx
+                lastMinClock = clock
+                lastMaxEnd = endClock
+              }
+              structs[idx] = createGCRaw(client, clock, len)
+              mItem = mItem.left
+            }
+          }
+          type._map = EMPTY_YMAP
+        }
       }
+    } finally {
+      if (lastClient !== -1) {
+        recordGcMergeRange(tr, lastClient, lastMinClock, lastMaxEnd)
+      }
+      for (let k = base; k < _gcStack.length; k++) {
+        _gcStack[k] = null
+      }
+      _gcStack.length = base
     }
   }
 

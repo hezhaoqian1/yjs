@@ -10,7 +10,7 @@ import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { UpdateEncoderV1, createFastUpdateEncoderV2 } from './UpdateEncoder.js'
-import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
+import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, flushGcMergeRanges, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
 export const generateNewClientId = random.uint53
@@ -123,6 +123,13 @@ export class Transaction {
      * @type {Array<AbstractStruct> | null}
      */
     this._mergeStructsArr = null
+    /**
+     * Lazy per-client `[min, maxEnd)` clock spans of structs replaced with `GC` inside
+     * `ContentType#gc`, folded into `tryMerge` so bulk subtree GC runs a single bounded
+     * `mergeStructsFrom` pass without pushing O(N) `GC` structs into `_mergeStructs`.
+     * @type {Map<number, { min: number, maxEnd: number }> | null}
+     */
+    this._gcMergeRanges = null
     /**
      * @type {any}
      */
@@ -960,11 +967,15 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       }
       try {
         const capKeptMerge = doc.gc
+        const gcMergeRanges = transaction._gcMergeRanges
         if (ds !== null && !ds.isEmpty()) {
-          tryMerge(ds, store, capKeptMerge, transaction)
+          tryMerge(ds, store, capKeptMerge, transaction, gcMergeRanges)
         }
         if (gcIds !== null && !gcIds.isEmpty()) {
-          tryMerge(gcIds, store, capKeptMerge, transaction)
+          tryMerge(gcIds, store, capKeptMerge, transaction, gcMergeRanges)
+        }
+        if (gcMergeRanges !== null && gcMergeRanges.size > 0) {
+          flushGcMergeRanges(gcMergeRanges, store, capKeptMerge, transaction)
         }
 
         // on all affected store.clients props, try to merge
