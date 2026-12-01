@@ -1,7 +1,7 @@
 import * as Y from '../../src/index.js'
 import { writeStructsFromIdSet } from '../../src/utils/encoding-helpers.js'
 import { iterateStructsByIdSetWithoutSplits } from '../../src/utils/ids.js'
-import { iterateStructsWithoutSplits } from '../../src/utils/transaction-helpers.js'
+import { iterateStructsWithoutSplits, tryGc } from '../../src/utils/transaction-helpers.js'
 import { BlockSet } from '../../src/utils/BlockSet.js'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
@@ -16999,8 +16999,9 @@ export const REPRODUCERS = [
         }
       }
 
-      // Part J (Audit Bug 4): merged local keep=true + remote keep=false under dynamic gcFilter
-      // must NOT strand orphaned keep=true on the unowned remote half after um.clear()!
+      // Part J (Audit Bug 4 + FIX-GC-1-KEEP): local keep=true + remote keep=false under dynamic gcFilter
+      // must NOT merge or strand orphaned keep=true on the unowned remote half after um.clear();
+      // and legitimately merged keep=true + keep=true across two UndoManagers must unkeep cleanly too.
       {
         let allowGc = false
         const doc = new Y.Doc({ gc: true, gcFilter: () => allowGc })
@@ -17013,10 +17014,26 @@ export const REPRODUCERS = [
           doc.transact(() => t.delete(0, 2), 'remote')
           allowGc = true
           um.clear()
-          const leaked = doc.store.getRaw(912, 2)
+          const owned = doc.store.getRaw(912, 0)
+          const remoteHalf = doc.store.getRaw(912, 2)
           assertInvariant(
-            leaked.isItem && !(/** @type {Y.Item} */ (leaked)).keep && /** @type {Y.Item} */ (leaked).content instanceof Y.ContentDeleted && inspectStore(doc).deletedChars === 0,
-            'BUG-UM-CLEAR-GC-LEAK(J): orphaned keep=true stranded on unowned merged remote half!'
+            owned.isItem && !(/** @type {Y.Item} */ (owned)).keep && /** @type {Y.Item} */ (owned).content instanceof Y.ContentDeleted && owned.length === 2,
+            'BUG-UM-CLEAR-GC-LEAK(J): owned local half failed to GC on um.clear()'
+          )
+          assertInvariant(
+            remoteHalf.isItem && !(/** @type {Y.Item} */ (remoteHalf)).keep && inspectStore(doc).keptItems === 0,
+            'BUG-UM-CLEAR-GC-LEAK(J): orphaned keep=true stranded on unowned remote half!'
+          )
+          // Prove remoteHalf is completely unblocked for GC once allowGc === true
+          const remoteDs = Y.createIdSet()
+          remoteDs.add(912, 2, 2)
+          doc.transact(tr => {
+            tryGc(tr, remoteDs, doc.gcFilter)
+          })
+          const remoteAfterGc = doc.store.getRaw(912, 2)
+          assertInvariant(
+            remoteAfterGc.isItem && /** @type {Y.Item} */ (remoteAfterGc).content instanceof Y.ContentDeleted && inspectStore(doc).deletedChars === 0,
+            'BUG-UM-CLEAR-GC-LEAK(J): unowned remote half failed to GC after allowGc=true!'
           )
           verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-UM-CLEAR-GC-LEAK:J' })
         } finally {
@@ -17656,6 +17673,202 @@ export const REPRODUCERS = [
 
       if (failures.length > 0) {
         throw new InvariantError(`BUG-V2-AUDIT failed (${failures.length}/4 parts): ${failures.join(' | ')}`)
+      }
+    }
+  },
+  {
+    id: 'BUG-GC-KEEP',
+    title: 'Item#mergeWith ignores keep (BIT1), wiping gcFilter-protected tombstones on UndoManager release and leaking keep on undo',
+    targetPr: 'FIX-GC-1-KEEP',
+    run: () => {
+      /** @type {Array<'clear' | 'destroy' | 'maxStackSize'>} */
+      const releaseModes = ['clear', 'destroy', 'maxStackSize']
+
+      // T1a-exact: gcFilter matching exact 'SSSSS' must NOT wipe 'SSSSS' when adjacent 'AAAAA' (keep=true) releases
+      for (let mi = 0; mi < releaseModes.length; mi++) {
+        const mode = releaseModes[mi]
+        for (const sFirst of [false, true]) {
+          const doc = new Y.Doc({
+            gc: true,
+            gcFilter: item => {
+              const c = item.content
+              return !(c instanceof Y.ContentString && c.str === 'SSSSS')
+            }
+          })
+          const cid = 500 + mi * 2 + (sFirst ? 1 : 0)
+          doc.clientID = cid
+          const t = doc.get('t')
+          const um = new Y.UndoManager(t, {
+            captureTimeout: 0,
+            trackedOrigins: new Set(['tracked']),
+            maxStackSize: mode === 'maxStackSize' ? 1 : Infinity
+          })
+          try {
+            if (sFirst) {
+              t.insert(0, 'SSSSS')
+              t.insert(5, 'AAAAA')
+            } else {
+              t.insert(0, 'AAAAA')
+              t.insert(5, 'SSSSS')
+            }
+            if (mode === 'maxStackSize') {
+              t.insert(10, 'ZZZZZ')
+            }
+            if (sFirst) {
+              doc.transact(() => t.delete(0, 5), 'untracked')
+              doc.transact(() => t.delete(0, 5), 'tracked')
+            } else {
+              doc.transact(() => t.delete(0, 5), 'tracked')
+              doc.transact(() => t.delete(0, 5), 'untracked')
+            }
+
+            if (mode === 'clear') {
+              um.clear()
+            } else if (mode === 'destroy') {
+              um.destroy()
+            } else {
+              // Evict first StackItem ('AAAAA') via maxStackSize: 1
+              doc.transact(() => t.delete(0, 5), 'tracked')
+            }
+
+            const clockA = sFirst ? 5 : 0
+            const clockS = sFirst ? 0 : 5
+            const slotA = doc.store.getRaw(cid, clockA)
+            const slotS = doc.store.getRaw(cid, clockS)
+            assertInvariant(
+              slotA instanceof Y.Item && slotA.content instanceof Y.ContentDeleted && slotA.length === 5 && !slotA.keep && !slotA.countable,
+              `T1a-exact(${mode},sFirst=${sFirst}): expected 'AAAAA' GC'd to ContentDeleted(5, countable=false), got ${slotA instanceof Y.Item ? `${slotA.content.constructor.name}(len=${slotA.length},keep=${slotA.keep},countable=${slotA.countable})` : slotA.constructor.name}`
+            )
+            assertInvariant(
+              slotS instanceof Y.Item && slotS.content instanceof Y.ContentString && slotS.content.str === 'SSSSS' && !slotS.keep,
+              `T1a-exact(${mode},sFirst=${sFirst}): gcFilter-protected 'SSSSS' was wiped or leaked keep! got ${slotS instanceof Y.Item ? `${slotS.content.constructor.name}(len=${slotS.length},keep=${slotS.keep})` : slotS.constructor.name}`
+            )
+            verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-GC-KEEP:T1a-exact:${mode}:${sFirst}` })
+          } finally {
+            if (mode !== 'destroy') um.destroy()
+            doc.destroy()
+          }
+        }
+      }
+
+      // T1a-includes: gcFilter using includes('SSSSS') must still allow 'AAAAA' to GC while preserving 'SSSSS'
+      for (const sFirst of [false, true]) {
+        const doc = new Y.Doc({
+          gc: true,
+          gcFilter: item => {
+            const c = item.content
+            return !(c instanceof Y.ContentString && c.str.includes('SSSSS'))
+          }
+        })
+        const cid = sFirst ? 511 : 510
+        doc.clientID = cid
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0, trackedOrigins: new Set(['tracked']) })
+        try {
+          if (sFirst) {
+            t.insert(0, 'SSSSS')
+            t.insert(5, 'AAAAA')
+            doc.transact(() => t.delete(0, 5), 'untracked')
+            doc.transact(() => t.delete(0, 5), 'tracked')
+          } else {
+            t.insert(0, 'AAAAA')
+            t.insert(5, 'SSSSS')
+            doc.transact(() => t.delete(0, 5), 'tracked')
+            doc.transact(() => t.delete(0, 5), 'untracked')
+          }
+          um.clear()
+          const clockA = sFirst ? 5 : 0
+          const clockS = sFirst ? 0 : 5
+          const slotA = doc.store.getRaw(cid, clockA)
+          const slotS = doc.store.getRaw(cid, clockS)
+          assertInvariant(
+            slotA instanceof Y.Item && slotA.content instanceof Y.ContentDeleted && slotA.length === 5 && !slotA.keep && !slotA.countable,
+            `T1a-includes(sFirst=${sFirst}): 'AAAAA' failed to GC (merged with 'SSSSS'!), got ${slotA instanceof Y.Item ? `${slotA.content.constructor.name}(len=${slotA.length},keep=${slotA.keep},countable=${slotA.countable})` : slotA.constructor.name}`
+          )
+          assertInvariant(
+            slotS instanceof Y.Item && slotS.content instanceof Y.ContentString && slotS.content.str === 'SSSSS' && !slotS.keep,
+            `T1a-includes(sFirst=${sFirst}): 'SSSSS' corrupted or leaked keep`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-GC-KEEP:T1a-includes:${sFirst}` })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // T1b: um.undo() restores 'AAAAA' without leaking keep=true onto adjacent gcFilter-protected 'SSSSS'
+      for (const sFirst of [false, true]) {
+        const doc = new Y.Doc({
+          gc: true,
+          gcFilter: item => {
+            const c = item.content
+            return !(c instanceof Y.ContentString && c.str.includes('SSSSS'))
+          }
+        })
+        const cid = sFirst ? 521 : 520
+        doc.clientID = cid
+        const t = doc.get('t')
+        const um = new Y.UndoManager(t, { captureTimeout: 0, trackedOrigins: new Set(['tracked']) })
+        try {
+          if (sFirst) {
+            t.insert(0, 'SSSSS')
+            t.insert(5, 'AAAAA')
+            doc.transact(() => t.delete(0, 5), 'untracked')
+            doc.transact(() => t.delete(0, 5), 'tracked')
+          } else {
+            t.insert(0, 'AAAAA')
+            t.insert(5, 'SSSSS')
+            doc.transact(() => t.delete(0, 5), 'tracked')
+            doc.transact(() => t.delete(0, 5), 'untracked')
+          }
+          um.undo()
+          assertInvariant(t.toString() === 'AAAAA', `T1b(sFirst=${sFirst}): expected 'AAAAA' after undo, got ${JSON.stringify(t.toString())}`)
+          const clockS = sFirst ? 0 : 5
+          const slotS = doc.store.getRaw(cid, clockS)
+          assertInvariant(
+            slotS instanceof Y.Item && slotS.content instanceof Y.ContentString && slotS.content.str === 'SSSSS' && !slotS.keep,
+            `T1b(sFirst=${sFirst}): keep=true leaked onto 'SSSSS' after undo! keep=${slotS instanceof Y.Item ? String(slotS.keep) : 'non-item'}`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-GC-KEEP:T1b:${sFirst}` })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
+      }
+
+      // T1c: two adjacent keep=true items still merge cleanly AND release _keptChildCounts to 0 on unkeep
+      {
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 530
+        const root = doc.get('root')
+        const box = new Y.Node('box')
+        root.insert(0, [box])
+        box.insert(0, 'AAAAABBBBB')
+        const boxItem = /** @type {Y.Item} */ (box._item)
+        const um = new Y.UndoManager(box, { captureTimeout: 0, trackedOrigins: new Set(['tracked']) })
+        try {
+          doc.transact(() => box.delete(0, 5), 'tracked')
+          doc.transact(() => box.delete(0, 5), 'tracked')
+          const merged = doc.store.getRaw(530, 1)
+          assertInvariant(
+            merged instanceof Y.Item && merged.length === 10 && merged.keep === true && merged.deleted,
+            `T1c: expected adjacent keep=true items to merge to length 10, got ${merged instanceof Y.Item ? `len=${merged.length},keep=${merged.keep}` : merged.constructor.name}`
+          )
+          // Delete parent box untracked so boxItem is kept strictly by _keptChildCounts
+          doc.transact(() => root.delete(0, 1), 'untracked')
+          assertInvariant(boxItem.deleted && boxItem.keep, 'T1c: expected deleted parent boxItem kept by children')
+          um.clear()
+          const boxSlot = doc.store.getRaw(boxItem._client, boxItem._clock)
+          const childSlot = doc.store.getRaw(530, 1)
+          assertInvariant(
+            boxSlot instanceof Y.Item && boxSlot.content instanceof Y.ContentDeleted && !boxSlot.keep && !boxSlot.countable && childSlot instanceof Y.GC,
+            `T1c: deleted parent box failed to GC after clear (_keptChildCounts stuck? box=${boxSlot instanceof Y.Item ? `${boxSlot.content.constructor.name},keep=${boxSlot.keep},countable=${boxSlot.countable}` : boxSlot.constructor.name}, child=${childSlot.constructor.name})`
+          )
+          verifyDocInvariants(doc, { expectNoPending: true, label: 'BUG-GC-KEEP:T1c' })
+        } finally {
+          um.destroy()
+          doc.destroy()
+        }
       }
     }
   }

@@ -688,11 +688,11 @@ export class Item extends AbstractStruct {
       (right.info & binary.BIT8) !== 0 &&
       right._originClient === this._client &&
       right._originClock === this._clock + this.length - 1 &&
-      ((this.info ^ right.info) & (binary.BIT3 | binary.BIT7)) === 0 &&
+      ((this.info ^ right.info) & (binary.BIT1 | binary.BIT3 | binary.BIT7)) === 0 &&
       ((this.info & binary.BIT7) === 0 || (this._rightOriginClient === right._rightOriginClient && this._rightOriginClock === right._rightOriginClock)) &&
       ((this.info | right.info) & binary.BIT5) === 0 &&
       (right.info & binary.BIT9) === 0 &&
-      (!capKeptMerge || (this.info & binary.BIT3) === 0 || ((this.info | right.info) & binary.BIT1) === 0 || isDeletedContent || this.length + right.length <= 4096) &&
+      (!capKeptMerge || (this.info & binary.BIT3) === 0 || (this.info & binary.BIT1) === 0 || isDeletedContent || this.length + right.length <= 4096) &&
       (isStringContent
         ? typeof rc === 'string'
         : (typeof rc !== 'string' && lc.constructor === rc.constructor && (isDeletedContent || lc.mergeWith(rc))))
@@ -737,7 +737,6 @@ export class Item extends AbstractStruct {
       }
       if (right.keep) {
         right.keep = false
-        this.keep = true
       }
       this.right = right.right
       if (this.right !== null) {
@@ -807,7 +806,7 @@ export class Item extends AbstractStruct {
       replaceStruct(tr, this, createGCRaw(this._client, this._clock, this.length))
     } else {
       this._content = createContentDeleted(this.length)
-      this.info &= ~(binary.BIT6 | binary.BIT9)
+      this.info &= ~(binary.BIT2 | binary.BIT6 | binary.BIT9)
     }
   }
 
@@ -2292,7 +2291,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null) =
             clearParentSearchMarkers(type)
           }
           item._content = createContentDeleted(item.length)
-          item.info &= ~binary.BIT6
+          item.info &= ~(binary.BIT2 | binary.BIT6 | binary.BIT9)
         }
       }
       itemProtected = true
