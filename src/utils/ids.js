@@ -1465,6 +1465,9 @@ export const applyDeleteSet = (ds, transaction, store) => {
               shiftWork += tail
               // increment index, we now want to use the next struct
               structs.splice(++index, 0, right)
+              if (store._exactFitArrs !== null) {
+                store._exactFitArrs.delete(client)
+              }
             }
           }
           if (out === null) {
@@ -1485,6 +1488,9 @@ export const applyDeleteSet = (ds, transaction, store) => {
                       } else {
                         shiftWork += tail
                         structs.splice(index + 1, 0, right)
+                        if (store._exactFitArrs !== null) {
+                          store._exactFitArrs.delete(client)
+                        }
                         cursor = index + 1
                       }
                       break

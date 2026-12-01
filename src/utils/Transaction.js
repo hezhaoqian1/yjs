@@ -208,6 +208,13 @@ export class Transaction {
      */
     this._observersSkipped = false
     /**
+     * Set by `applyDecodedUpdate` on provably unobserved top-level cold-loads into an empty
+     * `StructStore` to skip populating `changed` and `_insertedTypes`.
+     *
+     * @type {boolean}
+     */
+    this._skipChanged = false
+    /**
      * Deferred single-event slot for `changedParentTypes` when a single observed node has no
      * deep/delta/after-transaction consumers; lazily materialized if `changedParentTypes` is read
      * or if a shallow observer dynamically attaches a deep/delta consumer.
@@ -830,6 +837,13 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                 obsErr = err
                 hasObsErr = true
               }
+            }
+          }
+        } else if (transaction._skipChanged && transaction._hasFormatChange && !transaction.local) {
+          for (const rootType of doc.share.values()) {
+            if ((rootType._flags & 16) !== 0) {
+              transaction._needFormattingCleanup = true
+              break
             }
           }
         }

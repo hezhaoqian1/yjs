@@ -33,7 +33,7 @@ import { BlockSet, createSingleClientBlockSet, readBlockSetIntoRuns, readUpdateS
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
-import { Doc } from './Doc.js'
+import { Doc, defaultGcFilter } from './Doc.js'
 import { writeStructs } from './encoding-helpers.js'
 
 /**
@@ -98,12 +98,13 @@ export const writeClientsStructs = (encoder, store, _sm) => {
  * @param {StructStore} store
  * @param {BlockSet} clientsStructRefs
  * @param {Set<number> | null} [integratedClients=null]
+ * @param {boolean} [trackExactFit=false]
  * @return { null | { update: Uint8Array<ArrayBuffer>, missing: Map<number,number> } }
  *
  * @private
  * @function
  */
-const integrateStructs = (transaction, store, clientsStructRefs, integratedClients = null) => {
+const integrateStructs = (transaction, store, clientsStructRefs, integratedClients = null, trackExactFit = false) => {
   // sort them so that we take the higher id first, in case of conflicts the lower id will probably not conflict with the id from the higher user.
   const clientsStructRefsIds = array.from(clientsStructRefs.clients.keys()).sort((a, b) => a - b)
   if (clientsStructRefsIds.length === 0) {
@@ -326,7 +327,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
   let stackHead = nextMainStruct()
   const startedBatch = !store._batchActive
   if (startedBatch) {
-    store.beginBatch()
+    store.beginBatch(clientsStructRefs.clients)
   }
   try {
     // iterate over all struct readers until we are done
@@ -424,7 +425,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
     }
   } finally {
     if (startedBatch) {
-      store.endBatch()
+      store.endBatch(trackExactFit)
     }
   }
   if (deferred !== null && deferred.size > 0 && missingSV !== null) {
@@ -513,6 +514,56 @@ const validateLamportItem = (item, client) => {
 }
 
 /**
+ * Check whether `doc` has any registered listener on any of the 9 transaction-bearing Doc
+ * events (`'load'`, `'sync'`, and `'destroy'` cannot fire during `applyUpdate`).
+ *
+ * @param {Doc} doc
+ * @return {boolean}
+ */
+const hasAnyDocTxObservers = doc => {
+  const obs = doc._observers
+  if (obs.size === 0) {
+    return false
+  }
+  /** @type {{ size: number } | undefined} */
+  let s
+  return (
+    ((s = obs.get('beforeAllTransactions')) !== undefined && s.size > 0) ||
+    ((s = obs.get('beforeTransaction')) !== undefined && s.size > 0) ||
+    ((s = obs.get('beforeObserverCalls')) !== undefined && s.size > 0) ||
+    ((s = obs.get('afterTransaction')) !== undefined && s.size > 0) ||
+    ((s = obs.get('afterTransactionCleanup')) !== undefined && s.size > 0) ||
+    ((s = obs.get('update')) !== undefined && s.size > 0) ||
+    ((s = obs.get('updateV2')) !== undefined && s.size > 0) ||
+    ((s = obs.get('subdocs')) !== undefined && s.size > 0) ||
+    ((s = obs.get('afterAllTransactions')) !== undefined && s.size > 0)
+  )
+}
+
+/**
+ * Check whether any pre-existing root `YNode` in `doc.share` has observers, a live `.delta`
+ * cache, a custom renderer, `'delta'` listeners, or active search markers.
+ *
+ * @param {Doc} doc
+ * @return {boolean}
+ */
+const hasAnyRootNodeObservers = doc => {
+  if (doc.share.size === 0) {
+    return false
+  }
+  for (const node of doc.share.values()) {
+    if (
+      node._aux !== null ||
+      node._observers.size > 0 ||
+      (node._searchMarker !== null && node._searchMarker.length > 0)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Apply already-decoded update structs and optional delete set to `ydoc`, preserving exact
  * atomicity, Lamport validation, `clientID` collision detection, `pendingStructs`/`pendingDs`
  * retry semantics, and `wasEmptyStore` compaction while avoiding `BlockSet`/`IdSet`/`Map`/`Set`
@@ -548,154 +599,219 @@ const applyDecodedUpdate = (ydoc, decoded, ds, transactionOrigin) => {
       }
     }
   }
-  let wasEmptyStore = false
-  ydoc.transact(transaction => {
-    // force that transaction.local is set to non-local
-    transaction.local = false
-    let retry = false
-    const doc = transaction.doc
-    const store = doc.store
-    wasEmptyStore = store.clients.size === 0 && store.pendingStructs === null
-    const pending = store.pendingStructs
+  const isTopLevelTx = ydoc._transaction === null && ydoc._transactionCleanups.length === 0
+  const txSeqBefore = ydoc._txSeq
+  let wasEmptyStore = ydoc.store.clients.size === 0 && ydoc.store.pendingStructs === null
+  const canSkipChanged = isTopLevelTx && wasEmptyStore && ydoc.constructor === Doc && ydoc.transact === Doc.prototype.transact && ydoc.get === Doc.prototype.get && (!ydoc.gc || ydoc.gcFilter === defaultGcFilter) && !hasAnyDocTxObservers(ydoc) && !hasAnyRootNodeObservers(ydoc)
+  try {
+    ydoc.transact(transaction => {
+      // force that transaction.local is set to non-local
+      transaction.local = false
+      if (canSkipChanged) {
+        transaction._skipChanged = true
+      }
+      let retry = false
+      const doc = transaction.doc
+      const store = doc.store
+      if (!canSkipChanged) {
+        wasEmptyStore = store.clients.size === 0 && store.pendingStructs === null
+      }
+      const pending = store.pendingStructs
 
-    if (decoded !== null) {
-      /** @type {BlockSet | null} */
-      let bs = decoded.constructor === BlockSet ? /** @type {BlockSet} */ (decoded) : null
-      if (bs === null) {
-        /** @type {Item | GC | null} */
-        let singleBlock = Array.isArray(decoded) ? null : /** @type {Item | GC} */ (decoded)
-        /** @type {Array<GC | Item | Skip> | null} */
-        let singleRefs = Array.isArray(decoded) ? /** @type {Array<GC | Item | Skip>} */ (decoded) : null
-        const client = singleBlock !== null ? singleBlock._client : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._client
-        // Zero-knownState overlap check & in-place prefix trim when `!store.skips.clients.has(client)`
-        if (!wasEmptyStore) {
-          const storeStructs = store.clients.get(client)
-          if (storeStructs !== undefined && storeStructs.length > 0) {
-            const last = storeStructs[storeStructs.length - 1]
-            const storeClock = last._clock + last.length
-            const firstClock = singleBlock !== null ? singleBlock._clock : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._clock
-            if (firstClock < storeClock) {
-              if (!store.skips.clients.has(client)) {
-                if (singleBlock !== null) {
-                  if (singleBlock._clock + singleBlock.length <= storeClock) {
-                    singleBlock = null
-                  } else {
-                    singleBlock = /** @type {Item | GC} */ (splitStruct(null, singleBlock, storeClock - singleBlock._clock))
-                  }
-                } else {
-                  const refs = /** @type {Array<GC | Item | Skip>} */ (singleRefs)
-                  const len = refs.length
-                  let idx = 0
-                  while (idx < len && refs[idx]._clock + refs[idx].length <= storeClock) {
-                    idx++
-                  }
-                  if (idx < len && refs[idx]._clock < storeClock) {
-                    if (refs[idx].constructor === Skip) {
-                      idx++
+      if (decoded !== null) {
+        /** @type {BlockSet | null} */
+        let bs = decoded.constructor === BlockSet ? /** @type {BlockSet} */ (decoded) : null
+        if (bs === null) {
+          /** @type {Item | GC | null} */
+          let singleBlock = Array.isArray(decoded) ? null : /** @type {Item | GC} */ (decoded)
+          /** @type {Array<GC | Item | Skip> | null} */
+          let singleRefs = Array.isArray(decoded) ? /** @type {Array<GC | Item | Skip>} */ (decoded) : null
+          const client = singleBlock !== null ? singleBlock._client : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._client
+          // Zero-knownState overlap check & in-place prefix trim when `!store.skips.clients.has(client)`
+          if (!wasEmptyStore) {
+            const storeStructs = store.clients.get(client)
+            if (storeStructs !== undefined && storeStructs.length > 0) {
+              const last = storeStructs[storeStructs.length - 1]
+              const storeClock = last._clock + last.length
+              const firstClock = singleBlock !== null ? singleBlock._clock : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._clock
+              if (firstClock < storeClock) {
+                if (!store.skips.clients.has(client)) {
+                  if (singleBlock !== null) {
+                    if (singleBlock._clock + singleBlock.length <= storeClock) {
+                      singleBlock = null
                     } else {
-                      refs[idx] = splitStruct(null, refs[idx], storeClock - refs[idx]._clock)
+                      singleBlock = /** @type {Item | GC} */ (splitStruct(null, singleBlock, storeClock - singleBlock._clock))
+                    }
+                  } else {
+                    const refs = /** @type {Array<GC | Item | Skip>} */ (singleRefs)
+                    const len = refs.length
+                    let idx = 0
+                    while (idx < len && refs[idx]._clock + refs[idx].length <= storeClock) {
+                      idx++
+                    }
+                    if (idx < len && refs[idx]._clock < storeClock) {
+                      if (refs[idx].constructor === Skip) {
+                        idx++
+                      } else {
+                        refs[idx] = splitStruct(null, refs[idx], storeClock - refs[idx]._clock)
+                      }
+                    }
+                    while (idx < len && refs[idx].constructor === Skip) {
+                      idx++
+                    }
+                    if (idx >= len) {
+                      singleRefs = null
+                    } else if (idx === len - 1) {
+                      singleBlock = /** @type {Item | GC} */ (refs[idx])
+                      singleRefs = null
+                    } else if (idx > 0) {
+                      singleRefs = refs.slice(idx)
                     }
                   }
-                  while (idx < len && refs[idx].constructor === Skip) {
-                    idx++
+                } else {
+                  // Client has Skip holes in store: delegate overlap exclusion to BlockSet#exclude
+                  bs = createSingleClientBlockSet(client, singleBlock !== null ? [singleBlock] : /** @type {Array<GC | Item | Skip>} */ (singleRefs))
+                  singleBlock = null
+                  singleRefs = null
+                }
+              }
+            }
+          }
+          if (bs === null) {
+            let didIntegrate = false
+            /** @type {{ missing: Map<number, number>, update: Uint8Array<ArrayBuffer> } | null} */
+            let restStructs = null
+            /** @type {Set<number> | null} */
+            let integratedClients = null
+            if (singleBlock !== null) {
+              if (client === doc.clientID) {
+                transaction._clientIdCollision = true
+              }
+              if (getMissing(/** @type {any} */ (singleBlock), transaction, store, _scratchMissingId)) {
+                integratedClients = pending !== null ? new Set() : null
+                restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, [singleBlock]), integratedClients, false)
+              } else {
+                const localClock = store.getClock(client)
+                if (localClock < singleBlock._clock) {
+                  createSkipRaw(client, localClock, singleBlock._clock - localClock).integrate(transaction, 0)
+                }
+                singleBlock.integrate(transaction, 0)
+                didIntegrate = true
+              }
+            } else if (singleRefs !== null) {
+              if (client === doc.clientID) {
+                transaction._clientIdCollision = true
+              }
+              let localClock = store.getClock(client)
+              let fallbackIdx = -1
+              const startedBatch = !store._batchActive
+              if (startedBatch) {
+                store.beginBatch(null, client, singleRefs.length)
+              }
+              try {
+                for (let i = 0; i < singleRefs.length; i++) {
+                  const s = singleRefs[i]
+                  if (s.constructor === Skip) {
+                    continue
                   }
-                  if (idx >= len) {
-                    singleRefs = null
-                  } else if (idx === len - 1) {
-                    singleBlock = /** @type {Item | GC} */ (refs[idx])
-                    singleRefs = null
-                  } else if (idx > 0) {
-                    singleRefs = refs.slice(idx)
+                  if (getMissing(/** @type {any} */ (s), transaction, store, _scratchMissingId)) {
+                    fallbackIdx = i
+                    break
+                  }
+                  if (localClock < s._clock) {
+                    createSkipRaw(client, localClock, s._clock - localClock).integrate(transaction, 0)
+                  }
+                  s.integrate(transaction, 0)
+                  const endClock = s._clock + s.length
+                  if (endClock > localClock) {
+                    localClock = endClock
+                  }
+                  didIntegrate = true
+                }
+              } finally {
+                if (startedBatch) {
+                  store.endBatch(canSkipChanged && fallbackIdx < 0)
+                }
+              }
+              if (fallbackIdx >= 0) {
+                integratedClients = pending !== null ? new Set() : null
+                if (didIntegrate && integratedClients !== null) {
+                  integratedClients.add(client)
+                }
+                restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, singleRefs.slice(fallbackIdx)), integratedClients, canSkipChanged && pending === null)
+              }
+            }
+            if (pending !== null) {
+              for (const [mClient, mClock] of pending.missing) {
+                if (
+                  (integratedClients !== null ? integratedClients.has(mClient) : (didIntegrate && mClient === client)) ||
+                  (mClock < store.getClock(mClient) && !store.skips.has(mClient, mClock))
+                ) {
+                  retry = true
+                  break
+                }
+              }
+              if (restStructs !== null) {
+                for (const [mClient, mClock] of restStructs.missing) {
+                  const prevClock = pending.missing.get(mClient)
+                  if (prevClock == null || prevClock > mClock) {
+                    pending.missing.set(mClient, mClock)
                   }
                 }
-              } else {
-                // Client has Skip holes in store: delegate overlap exclusion to BlockSet#exclude
-                bs = createSingleClientBlockSet(client, singleBlock !== null ? [singleBlock] : /** @type {Array<GC | Item | Skip>} */ (singleRefs))
-                singleBlock = null
-                singleRefs = null
+                pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
               }
+            } else {
+              store.pendingStructs = restStructs
             }
           }
         }
-        if (bs === null) {
-          let didIntegrate = false
-          /** @type {{ missing: Map<number, number>, update: Uint8Array<ArrayBuffer> } | null} */
-          let restStructs = null
-          /** @type {Set<number> | null} */
-          let integratedClients = null
-          if (singleBlock !== null) {
-            if (client === doc.clientID) {
-              transaction._clientIdCollision = true
-            }
-            if (getMissing(/** @type {any} */ (singleBlock), transaction, store, _scratchMissingId)) {
-              integratedClients = pending !== null ? new Set() : null
-              restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, [singleBlock]), integratedClients)
-            } else {
-              const localClock = store.getClock(client)
-              if (localClock < singleBlock._clock) {
-                createSkipRaw(client, localClock, singleBlock._clock - localClock).integrate(transaction, 0)
-              }
-              singleBlock.integrate(transaction, 0)
-              didIntegrate = true
-            }
-          } else if (singleRefs !== null) {
-            if (client === doc.clientID) {
-              transaction._clientIdCollision = true
-            }
-            let localClock = store.getClock(client)
-            let fallbackIdx = -1
-            const startedBatch = !store._batchActive
-            if (startedBatch) {
-              store.beginBatch()
-            }
-            try {
-              for (let i = 0; i < singleRefs.length; i++) {
-                const s = singleRefs[i]
-                if (s.constructor === Skip) {
-                  continue
+        if (bs !== null) {
+          if (!wasEmptyStore) {
+            /** @type {import('./ids.js').IdSet | null} */
+            let knownState = null
+            for (const [client, blockRange] of bs.clients) {
+              const storeStructs = store.clients.get(client)
+              if (storeStructs !== undefined && storeStructs.length > 0 && blockRange.refs.length > 0) {
+                const last = storeStructs[storeStructs.length - 1]
+                const storeClock = last._clock + last.length
+                if (blockRange.refs[0]._clock < storeClock) {
+                  if (knownState === null) {
+                    knownState = createIdSet()
+                  }
+                  knownState.add(client, 0, storeClock)
+                  const skipsForClient = store.skips.clients.get(client)
+                  if (skipsForClient !== undefined) {
+                    const skipRanges = skipsForClient.getIds()
+                    for (let k = 0; k < skipRanges.length; k++) {
+                      const idrange = skipRanges[k]
+                      knownState.delete(client, idrange.clock, idrange.len)
+                    }
+                  }
                 }
-                if (getMissing(/** @type {any} */ (s), transaction, store, _scratchMissingId)) {
-                  fallbackIdx = i
-                  break
-                }
-                if (localClock < s._clock) {
-                  createSkipRaw(client, localClock, s._clock - localClock).integrate(transaction, 0)
-                }
-                s.integrate(transaction, 0)
-                const endClock = s._clock + s.length
-                if (endClock > localClock) {
-                  localClock = endClock
-                }
-                didIntegrate = true
-              }
-            } finally {
-              if (startedBatch) {
-                store.endBatch()
               }
             }
-            if (fallbackIdx >= 0) {
-              integratedClients = pending !== null ? new Set() : null
-              if (didIntegrate && integratedClients !== null) {
-                integratedClients.add(client)
-              }
-              restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, singleRefs.slice(fallbackIdx)), integratedClients)
+            if (knownState !== null) {
+              bs.exclude(knownState)
             }
           }
+          /** @type {Set<number> | null} */
+          const integratedClients = pending !== null ? new Set() : null
+          const restStructs = integrateStructs(transaction, store, bs, integratedClients, canSkipChanged && pending === null)
           if (pending !== null) {
-            for (const [mClient, mClock] of pending.missing) {
+            for (const [client, clock] of pending.missing) {
               if (
-                (integratedClients !== null ? integratedClients.has(mClient) : (didIntegrate && mClient === client)) ||
-                (mClock < store.getClock(mClient) && !store.skips.has(mClient, mClock))
+                /** @type {Set<number>} */ (integratedClients).has(client) ||
+                (clock < store.getClock(client) && !store.skips.has(client, clock))
               ) {
                 retry = true
                 break
               }
             }
-            if (restStructs !== null) {
-              for (const [mClient, mClock] of restStructs.missing) {
-                const prevClock = pending.missing.get(mClient)
-                if (prevClock == null || prevClock > mClock) {
-                  pending.missing.set(mClient, mClock)
+            if (restStructs) {
+              for (const [client, clock] of restStructs.missing) {
+                const mclock = pending.missing.get(client)
+                if (mclock == null || mclock > clock) {
+                  pending.missing.set(client, clock)
                 }
               }
               pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
@@ -705,95 +821,55 @@ const applyDecodedUpdate = (ydoc, decoded, ds, transactionOrigin) => {
           }
         }
       }
-      if (bs !== null) {
-        if (!wasEmptyStore) {
-          /** @type {import('./ids.js').IdSet | null} */
-          let knownState = null
-          for (const [client, blockRange] of bs.clients) {
-            const storeStructs = store.clients.get(client)
-            if (storeStructs !== undefined && storeStructs.length > 0 && blockRange.refs.length > 0) {
-              const last = storeStructs[storeStructs.length - 1]
-              const storeClock = last._clock + last.length
-              if (blockRange.refs[0]._clock < storeClock) {
-                if (knownState === null) {
-                  knownState = createIdSet()
-                }
-                knownState.add(client, 0, storeClock)
-                const skipsForClient = store.skips.clients.get(client)
-                if (skipsForClient !== undefined) {
-                  const skipRanges = skipsForClient.getIds()
-                  for (let k = 0; k < skipRanges.length; k++) {
-                    const idrange = skipRanges[k]
-                    knownState.delete(client, idrange.clock, idrange.len)
-                  }
-                }
-              }
-            }
-          }
-          if (knownState !== null) {
-            bs.exclude(knownState)
-          }
-        }
-        /** @type {Set<number> | null} */
-        const integratedClients = pending !== null ? new Set() : null
-        const restStructs = integrateStructs(transaction, store, bs, integratedClients)
-        if (pending !== null) {
-          for (const [client, clock] of pending.missing) {
-            if (
-              /** @type {Set<number>} */ (integratedClients).has(client) ||
-              (clock < store.getClock(client) && !store.skips.has(client, clock))
-            ) {
-              retry = true
-              break
-            }
-          }
-          if (restStructs) {
-            for (const [client, clock] of restStructs.missing) {
-              const mclock = pending.missing.get(client)
-              if (mclock == null || mclock > clock) {
-                pending.missing.set(client, clock)
-              }
-            }
-            pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
-          }
+
+      const dsRest = ds !== null ? applyDeleteSet(ds, transaction, store) : null
+      if (store.pendingDs) {
+        // @todo we could make a lower-bound state-vector check as we do above
+        const pendingDSUpdate = new UpdateDecoderV2(decoding.createDecoder(store.pendingDs))
+        readSafeVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
+        const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store)
+        if (dsRest && dsRest2) {
+          // case 1: ds1 != null && ds2 != null
+          store.pendingDs = mergeUpdatesV2([dsRest, dsRest2])
         } else {
-          store.pendingStructs = restStructs
+          // case 2: ds1 != null
+          // case 3: ds2 != null
+          // case 4: ds1 == null && ds2 == null
+          store.pendingDs = dsRest || dsRest2
         }
-      }
-    }
-
-    const dsRest = ds !== null ? applyDeleteSet(ds, transaction, store) : null
-    if (store.pendingDs) {
-      // @todo we could make a lower-bound state-vector check as we do above
-      const pendingDSUpdate = new UpdateDecoderV2(decoding.createDecoder(store.pendingDs))
-      readSafeVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
-      const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store)
-      if (dsRest && dsRest2) {
-        // case 1: ds1 != null && ds2 != null
-        store.pendingDs = mergeUpdatesV2([dsRest, dsRest2])
       } else {
-        // case 2: ds1 != null
-        // case 3: ds2 != null
-        // case 4: ds1 == null && ds2 == null
-        store.pendingDs = dsRest || dsRest2
+        // Either dsRest == null && pendingDs == null OR dsRest != null
+        store.pendingDs = dsRest
       }
-    } else {
-      // Either dsRest == null && pendingDs == null OR dsRest != null
-      store.pendingDs = dsRest
-    }
 
-    if (retry) {
-      const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
-      store.pendingStructs = null
-      applyUpdateV2(transaction.doc, update, undefined, TrustedUpdateDecoderV2)
-    }
-  }, transactionOrigin, false)
-  if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
-    ydoc.store.clients.forEach((structs, client) => {
-      if (structs.length >= 64) {
-        ydoc.store.clients.set(client, structs.slice())
+      if (retry) {
+        const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
+        store.pendingStructs = null
+        applyUpdateV2(transaction.doc, update, undefined, TrustedUpdateDecoderV2)
       }
-    })
+    }, transactionOrigin, false)
+    if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
+      const exactArrs = ydoc._txSeq === txSeqBefore + 1 ? ydoc.store._exactFitArrs : null
+      const exactLens = exactArrs !== null ? ydoc.store._exactFitLens : null
+      ydoc.store.clients.forEach((structs, client) => {
+        if (structs.length >= 64) {
+          if (
+            exactArrs !== null &&
+            exactArrs.get(client) === structs &&
+            exactLens !== null &&
+            exactLens.get(client) === structs.length
+          ) {
+            return
+          }
+          ydoc.store.clients.set(client, structs.slice())
+        }
+      })
+    }
+  } finally {
+    if (isTopLevelTx) {
+      ydoc.store._exactFitArrs = null
+      ydoc.store._exactFitLens = null
+    }
   }
 }
 

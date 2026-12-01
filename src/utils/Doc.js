@@ -45,6 +45,13 @@ import { $doc } from './schemas.js'
  */
 
 /**
+ * Default garbage-collection filter allowing every deleted non-kept `Item` to be GC'd.
+ *
+ * @return {boolean}
+ */
+export const defaultGcFilter = () => true
+
+/**
  * A Yjs instance handles the state of shared data.
  * @extends ObservableV2<DocEvents>
  */
@@ -52,7 +59,7 @@ export class Doc extends ObservableV2 {
   /**
    * @param {DocOpts} opts configuration
    */
-  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = () => true, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false } = {}) {
+  constructor ({ guid = random.uuidv4(), collectionid = null, gc = true, gcFilter = defaultGcFilter, meta = null, autoLoad = false, shouldLoad = true, isSuggestionDoc = false } = {}) {
     super()
     this.gc = gc
     this.gcFilter = gcFilter

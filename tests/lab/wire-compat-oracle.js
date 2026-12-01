@@ -12883,6 +12883,1057 @@ const runCold3BTreeFusedGetMissingAndAnchorOracle = seed => {
 }
 
 /**
+ * Suite 9aq: `COLD-4` unobserved cold-load `_skipChanged = true` + `StructStore` unified
+ * `ClientBatchIndex` `PACKED_ELEMENTS` pre-sizing + exact-fit shrink-skip oracle.
+ */
+const runCold4SkipChangedAndPresizeOracle = () => {
+  /**
+   * Encode explicit client struct arrays and an optional `IdSet` delete set into a valid V2 update.
+   *
+   * @param {Array<{ client: number, structs: Array<Y.Item | Y.GC | Y.Skip> }>} entries
+   * @param {Y.IdSet | null} [ds=null]
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const encodeRawClientsV2 = (entries, ds = null) => {
+    const enc = new UpdateEncoderV2()
+    encoding.writeVarUint(enc.restEncoder, entries.length)
+    for (let i = 0; i < entries.length; i++) {
+      const { client, structs } = entries[i]
+      encoding.writeVarUint(enc.restEncoder, structs.length)
+      enc.writeClient(client)
+      encoding.writeVarUint(enc.restEncoder, structs[0]._clock)
+      for (let j = 0; j < structs.length; j++) {
+        structs[j].write(enc, 0, 0)
+      }
+    }
+    if (ds !== null) {
+      writeIdSet(enc, ds)
+    } else {
+      encoding.writeVarUint(enc.restEncoder, 0)
+    }
+    return enc.toUint8Array()
+  }
+
+  /**
+   * Assert that `store` has zero `null`/`undefined` entries in any client array and zero retained
+   * batch / pre-sizing / exact-fit tracking state.
+   *
+   * @param {import('../../src/utils/StructStore.js').StructStore} store
+   * @param {string} label
+   */
+  const assertCleanStoreNoNulls = (store, label) => {
+    assertInvariant(store._batchActive === false, `${label}: _batchActive must be false`)
+    assertInvariant(store._trees === null, `${label}: _trees must be null`)
+    assertInvariant(store._shiftWork === null, `${label}: _shiftWork must be null`)
+    assertInvariant(store._skipDirtyClients === null, `${label}: _skipDirtyClients must be null`)
+    assertInvariant(store._batchIdx === null, `${label}: _batchIdx must be null`)
+    assertInvariant(store._lastIdx === null, `${label}: _lastIdx must be null`)
+    assertInvariant(store._batchBlockRanges === null, `${label}: _batchBlockRanges must be null`)
+    assertInvariant(store._singleCapClient === -1, `${label}: _singleCapClient must be -1`)
+    assertInvariant(store._singleCapLen === 0, `${label}: _singleCapLen must be 0`)
+    assertInvariant(store._hasPreSized === false, `${label}: _hasPreSized must be false`)
+    assertInvariant(store._exactFitArrs === null, `${label}: _exactFitArrs must be null`)
+    assertInvariant(store._exactFitLens === null, `${label}: _exactFitLens must be null`)
+    assertInvariant(_originPair.left === null && _originPair.right === null, `${label}: _originPair must be null`)
+    for (const [client, structs] of store.clients) {
+      assertInvariant(structs.length > 0, `${label}: empty client array for client ${client}`)
+      for (let i = 0; i < structs.length; i++) {
+        assertInvariant(structs[i] != null, `${label}: null/undefined slot at client ${client}[${i}]`)
+      }
+    }
+  }
+
+  // 9aq.1: Hermetic `_skipChanged` gates across all 9 Doc tx events (incl. self-removing `once('beforeTransaction')`),
+  // all 5 pre-existing root YNode hooks, nested transact, custom gcFilter attaching afterTransactionCleanup,
+  // custom Doc subclass + ContentDoc, and positive unobserved case
+  {
+    const seedSrc = new Y.Doc({ gc: false })
+    seedSrc.clientID = 1000
+    seedSrc.get('t').insert(0, 'hello cold4 world')
+    const nestedP = new Y.Node('p')
+    nestedP.setAttr('role', 'intro')
+    nestedP.insert(0, 'nested-body')
+    const subdoc = new Y.Doc({ guid: 'cold4-subdoc-guid' })
+    seedSrc.get('a').insert(0, [nestedP, subdoc])
+    const uInsertPart = Y.encodeStateAsUpdateV2(seedSrc)
+    const svBeforeDel = Y.encodeStateVector(seedSrc)
+    seedSrc.get('t').delete(0, 6)
+    const uDelPart = Y.encodeStateAsUpdateV2(seedSrc, svBeforeDel)
+    // Merge live inserts + deleteSet so `applyUpdateV2` integrates live strings and then triggers `gcFilter`!
+    const uSeedV2 = Y.mergeUpdatesV2([uInsertPart, uDelPart])
+
+    const dRef = new Y.Doc({ gc: true })
+    dRef.on('afterTransaction', () => {})
+    Y.applyUpdateV2(dRef, uSeedV2)
+    const refV1 = Y.encodeStateAsUpdate(dRef)
+    const refV2 = Y.encodeStateAsUpdateV2(dRef)
+
+    try {
+      // 9aq.1a: ALL 9 transaction-bearing Doc events must disable `_skipChanged`
+      /** @type {Array<'beforeAllTransactions' | 'beforeTransaction' | 'beforeObserverCalls' | 'afterTransaction' | 'afterTransactionCleanup' | 'update' | 'updateV2' | 'subdocs' | 'afterAllTransactions'>} */
+      const txEvents = [
+        'beforeAllTransactions',
+        'beforeTransaction',
+        'beforeObserverCalls',
+        'afterTransaction',
+        'afterTransactionCleanup',
+        'update',
+        'updateV2',
+        'subdocs',
+        'afterAllTransactions'
+      ]
+      for (let i = 0; i < txEvents.length; i++) {
+        const evName = txEvents[i]
+        const d = new Y.Doc({ gc: true })
+        let fired = false
+        let sawSkipChanged = false
+        let sawChangedNonEmpty = true
+        try {
+          if (evName === 'beforeAllTransactions') {
+            let afterFired = false
+            d.on('beforeAllTransactions', () => {
+              fired = true
+              d.on('afterTransaction', tr2 => {
+                afterFired = true
+                sawSkipChanged = tr2._skipChanged
+                sawChangedNonEmpty = tr2.changed.size > 0
+              })
+            })
+            Y.applyUpdateV2(d, uSeedV2)
+            assertInvariant(afterFired, '9aq.1a(beforeAllTransactions): dynamic afterTransaction did not fire')
+          } else if (evName === 'beforeTransaction') {
+            let afterFired = false
+            d.on('beforeTransaction', tr => {
+              fired = true
+              d.on('afterTransaction', tr2 => {
+                afterFired = true
+                sawSkipChanged = tr2._skipChanged || tr._skipChanged
+                sawChangedNonEmpty = tr2.changed.size > 0
+              })
+            })
+            Y.applyUpdateV2(d, uSeedV2)
+            assertInvariant(afterFired, '9aq.1a(beforeTransaction): dynamic afterTransaction did not fire')
+          } else {
+            if (evName === 'beforeObserverCalls') {
+              d.on('beforeObserverCalls', tr => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else if (evName === 'afterTransaction') {
+              d.on('afterTransaction', tr => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else if (evName === 'afterTransactionCleanup') {
+              d.on('afterTransactionCleanup', tr => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else if (evName === 'update') {
+              d.on('update', (_u, _o, _doc, tr) => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else if (evName === 'updateV2') {
+              d.on('updateV2', (_u, _o, _doc, tr) => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else if (evName === 'subdocs') {
+              d.on('subdocs', (_ev, _doc, tr) => {
+                fired = true
+                sawSkipChanged = tr._skipChanged
+                sawChangedNonEmpty = tr.changed.size > 0
+              })
+            } else {
+              d.on('afterAllTransactions', (_doc, trs) => {
+                fired = true
+                sawSkipChanged = trs[0]._skipChanged
+                sawChangedNonEmpty = trs[0].changed.size > 0
+              })
+            }
+            Y.applyUpdateV2(d, uSeedV2)
+          }
+          assertInvariant(fired, `9aq.1a(${evName}): listener did not fire`)
+          assertInvariant(!sawSkipChanged, `9aq.1a(${evName}): _skipChanged must be false`)
+          assertInvariant(sawChangedNonEmpty, `9aq.1a(${evName}): tr.changed must be populated`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(d), refV1), `9aq.1a(${evName}): V1 mismatch`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d), refV2), `9aq.1a(${evName}): V2 mismatch`)
+        } finally {
+          d.destroy()
+        }
+      }
+
+      // Self-removing `once('beforeTransaction')` dynamically attaching `afterTransaction`
+      {
+        const dOnce = new Y.Doc({ gc: true })
+        let onceFired = false
+        let afterFired = false
+        let afterChangedSize = 0
+        let onceSkip = true
+        try {
+          dOnce.once('beforeTransaction', tr => {
+            onceFired = true
+            onceSkip = tr._skipChanged
+            dOnce.on('afterTransaction', tr2 => {
+              afterFired = true
+              afterChangedSize = tr2.changed.size
+            })
+          })
+          Y.applyUpdateV2(dOnce, uSeedV2)
+          assertInvariant(onceFired && !onceSkip && afterFired && afterChangedSize > 0, '9aq.1a(once:beforeTransaction): gate failed')
+        } finally {
+          dOnce.destroy()
+        }
+      }
+
+      // 9aq.1b: ALL 5 pre-existing root YNode hooks (`observe`, `observeDeep`, `on('delta')`, `.delta`, `useRenderer`)
+      {
+        const dObs = new Y.Doc({ gc: true })
+        const dDeep = new Y.Doc({ gc: true })
+        const dDeltaEv = new Y.Doc({ gc: true })
+        const dLiveCache = new Y.Doc({ gc: true })
+        const dRend = new Y.Doc({ gc: true })
+        const rend = Y.createAttributionsRenderer(Y.createContentMap())
+        try {
+          let obsCount = 0
+          let deepCount = 0
+          let deltaEvCount = 0
+          dObs.get('t').observe(() => { obsCount++ })
+          dDeep.get('a').observeDeep(() => { deepCount++ })
+          dDeltaEv.get('t').on('delta', () => { deltaEvCount++ })
+          const liveDelta = dLiveCache.get('t').delta
+          dRend.get('t').useRenderer(rend)
+
+          Y.applyUpdateV2(dObs, uSeedV2)
+          Y.applyUpdateV2(dDeep, uSeedV2)
+          Y.applyUpdateV2(dDeltaEv, uSeedV2)
+          Y.applyUpdateV2(dLiveCache, uSeedV2)
+          let rendSawSkip = true
+          let rendSawChanged = false
+          const origCtInt = Y.ContentType.prototype.integrate
+          try {
+            /**
+             * @this {Y.ContentType}
+             * @param {Transaction} tr
+             * @param {Y.Item} item
+             */
+            Y.ContentType.prototype.integrate = function (tr, item) {
+              origCtInt.call(this, tr, item)
+              if (tr.doc === dRend) {
+                rendSawSkip = tr._skipChanged
+                if (tr._changed !== null || tr._changedType !== null) {
+                  rendSawChanged = true
+                }
+              }
+            }
+            Y.applyUpdateV2(dRend, uSeedV2)
+          } finally {
+            Y.ContentType.prototype.integrate = origCtInt
+          }
+
+          assertInvariant(obsCount === 1, `9aq.1b(observe): expected 1 call, got ${obsCount}`)
+          assertInvariant(deepCount === 1, `9aq.1b(observeDeep): expected 1 call, got ${deepCount}`)
+          assertInvariant(deltaEvCount === 1, `9aq.1b(on:delta): expected 1 call, got ${deltaEvCount}`)
+          assertInvariant(liveDelta.equals(dLiveCache.get('t').toDeltaDeep()) && !liveDelta.isEmpty(), '9aq.1b(.delta): live cache drifted')
+          assertInvariant(!rendSawSkip && rendSawChanged, '9aq.1b(useRenderer): _skipChanged must be false and changed populated')
+          assertInvariant(dRend.get('t').toString() === 'cold4 world', '9aq.1b(useRenderer): text mismatch')
+          for (const [lbl, doc] of /** @type {Array<[string, Y.Doc]>} */ ([['obs', dObs], ['deep', dDeep], ['deltaEv', dDeltaEv], ['liveCache', dLiveCache], ['rend', dRend]])) {
+            assertInvariant(equalBytes(Y.encodeStateAsUpdate(doc), refV1), `9aq.1b(${lbl}): V1 mismatch`)
+            assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(doc), refV2), `9aq.1b(${lbl}): V2 mismatch`)
+          }
+        } finally {
+          rend.destroy()
+          dObs.destroy(); dDeep.destroy(); dDeltaEv.destroy(); dLiveCache.destroy(); dRend.destroy()
+        }
+      }
+
+      // 9aq.1c: Nested `doc.transact(() => applyUpdateV2(...))`
+      {
+        const dNested = new Y.Doc({ gc: true })
+        let outerSkip = true
+        let outerChanged = 0
+        try {
+          dNested.transact(tr => {
+            Y.applyUpdateV2(dNested, uSeedV2)
+            outerSkip = tr._skipChanged
+            outerChanged = tr.changed.size
+          })
+          assertInvariant(!outerSkip && outerChanged > 0, '9aq.1c(nested): outer transaction must not set _skipChanged')
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dNested), refV1), '9aq.1c(nested): V1 mismatch')
+        } finally {
+          dNested.destroy()
+        }
+      }
+
+      // 9aq.1d: Custom `gcFilter` dynamically attaching `'afterTransactionCleanup'`
+      {
+        let attached = false
+        let sawCleanup = false
+        let sawChanged = false
+        let sawSkip = true
+        /** @type {Y.Doc} */
+        const dGc = new Y.Doc({
+          gc: true,
+          gcFilter: () => {
+            if (!attached) {
+              attached = true
+              dGc.on('afterTransactionCleanup', tr => {
+                sawCleanup = true
+                sawChanged = tr.changed.size > 0
+                sawSkip = tr._skipChanged
+              })
+            }
+            return true
+          }
+        })
+        try {
+          Y.applyUpdateV2(dGc, uSeedV2)
+          assertInvariant(attached && sawCleanup && sawChanged && !sawSkip, '9aq.1d(gcFilter): custom gcFilter must disable _skipChanged')
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dGc), refV1), '9aq.1d(gcFilter): V1 mismatch')
+        } finally {
+          dGc.destroy()
+        }
+      }
+
+      // 9aq.1e: Custom `Doc` subclass + `ContentDoc`
+      {
+        /** @type {Y.Doc | null} */
+        let parentRef = null
+        let subdocConstructed = false
+        let sawSubdocParentSkip = true
+        let sawSubdocParentChanged = false
+        class CustomDoc extends Y.Doc {
+          /**
+           * @param {import('../../src/utils/Doc.js').DocOpts} [opts]
+           */
+          constructor (opts) {
+            super(opts)
+            if (opts && opts.guid === 'cold4-subdoc-guid' && parentRef !== null && parentRef._transaction !== null) {
+              subdocConstructed = true
+              sawSubdocParentSkip = parentRef._transaction._skipChanged
+              sawSubdocParentChanged = parentRef._transaction._changed !== null || parentRef._transaction._changedType !== null
+            }
+          }
+        }
+        const dSub = new CustomDoc({ gc: true })
+        parentRef = dSub
+        try {
+          Y.applyUpdateV2(dSub, uSeedV2)
+          assertInvariant(subdocConstructed && !sawSubdocParentSkip && sawSubdocParentChanged, '9aq.1e(DocSubclass): subclass must disable _skipChanged')
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dSub), refV1), '9aq.1e(DocSubclass): V1 mismatch')
+        } finally {
+          parentRef = null
+          dSub.destroy()
+        }
+      }
+
+      // 9aq.1f: Positive unobserved case (default 'load'/'sync' + 'destroy' + unobserved pre-created root `doc.get('t')`)
+      {
+        const dUnobs = new Y.Doc({ gc: true })
+        dUnobs.on('destroy', () => {})
+        dUnobs.get('t') // pre-create unobserved root YNode
+        const origCtIntegrate = Y.ContentType.prototype.integrate
+        let sawSkipTrue = false
+        let sawNullInsertedTypes = false
+        let sawNullChanged = false
+        try {
+          /**
+           * @this {Y.ContentType}
+           * @param {Transaction} tr
+           * @param {Y.Item} item
+           */
+          Y.ContentType.prototype.integrate = function (tr, item) {
+            origCtIntegrate.call(this, tr, item)
+            if (tr.doc === dUnobs) {
+              sawSkipTrue = tr._skipChanged === true
+              sawNullInsertedTypes = tr._insertedTypes === null
+              sawNullChanged = tr._changed === null && tr._changedType === null
+            }
+          }
+          Y.applyUpdateV2(dUnobs, uSeedV2)
+        } finally {
+          Y.ContentType.prototype.integrate = origCtIntegrate
+        }
+        try {
+          assertInvariant(sawSkipTrue, '9aq.1f(unobserved): expected _skipChanged === true')
+          assertInvariant(sawNullInsertedTypes, '9aq.1f(unobserved): expected _insertedTypes === null')
+          assertInvariant(sawNullChanged, '9aq.1f(unobserved): expected _changed & _changedType === null')
+          assertCleanStoreNoNulls(dUnobs.store, '9aq.1f:dUnobs')
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dUnobs), refV1), '9aq.1f(unobserved): V1 mismatch')
+          assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dUnobs), refV2), '9aq.1f(unobserved): V2 mismatch')
+          compareStructStores(dUnobs.store, dRef.store, '9aq.1f:dUnobs', '9aq.1f:dRef')
+          verifyDocInvariants(dUnobs, { expectNoPending: true, label: '9aq.1f:dUnobs' })
+        } finally {
+          dUnobs.destroy()
+        }
+      }
+
+      // 9aq.1g: Audit R26 P2 #3 reproducer — instance-wrapped `doc.transact` / `doc.get` on stock `new Y.Doc()`
+      {
+        const dWrapTx = new Y.Doc({ gc: true })
+        const dWrapGet = new Y.Doc({ gc: true })
+        try {
+          const origTx = dWrapTx.transact
+          let wrapChangedSize = 0
+          let wrapSawSkip = true
+          /**
+           * @template T
+           * @param {function(Transaction):T} f
+           * @param {any} [origin]
+           * @param {boolean} [local]
+           * @return {T}
+           */
+          dWrapTx.transact = function (f, origin, local) {
+            return /** @type {T} */ (origTx.call(this, tr => {
+              const r = f(tr)
+              wrapSawSkip = tr._skipChanged
+              wrapChangedSize += tr.changed.size
+              return r
+            }, origin, local))
+          }
+          Y.applyUpdateV2(dWrapTx, uSeedV2)
+          assertInvariant(!wrapSawSkip && wrapChangedSize > 0, `9aq.1g(wrap:transact): expected _skipChanged=false & changed.size>0, got skip=${wrapSawSkip}, size=${wrapChangedSize}`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dWrapTx), refV1), '9aq.1g(wrap:transact): V1 mismatch')
+
+          const origGet = dWrapGet.get
+          let getCalls = 0
+          let getSawSkip = true
+          dWrapGet.get = function (name, typeConstructor) {
+            getCalls++
+            if (dWrapGet._transaction !== null) {
+              getSawSkip = dWrapGet._transaction._skipChanged
+            }
+            return origGet.call(this, name, typeConstructor)
+          }
+          Y.applyUpdateV2(dWrapGet, uSeedV2)
+          assertInvariant(getCalls > 0 && !getSawSkip, `9aq.1g(wrap:get): expected _skipChanged=false on instance-wrapped doc.get (calls=${getCalls}, skip=${getSawSkip})`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(dWrapGet), refV1), '9aq.1g(wrap:get): V1 mismatch')
+        } finally {
+          dWrapTx.destroy(); dWrapGet.destroy()
+        }
+      }
+    } finally {
+      subdoc.destroy()
+      seedSrc.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9aq.2: Root `YNode` formatting cleanup under `_skipChanged = true` (overlapping concurrent
+  // ContentFormat markers directly on root `doc.get('t')` AND nested paragraphs)
+  {
+    const a = new Y.Doc({ gc: true })
+    const b = new Y.Doc({ gc: true })
+    a.clientID = 1001
+    b.clientID = 1002
+    const dUnobs = new Y.Doc({ gc: true })
+    const dObs = new Y.Doc({ gc: true })
+    const dSugg = new Y.Doc({ gc: true, isSuggestionDoc: true })
+    try {
+      a.get('t').insert(0, 'Hello formatting world!')
+      const pNode = new Y.Node('p')
+      pNode.insert(0, 'Nested formatted paragraph!')
+      a.get('blocks').insert(0, [pNode])
+      const uBase = Y.encodeStateAsUpdateV2(a)
+      Y.applyUpdateV2(b, uBase)
+
+      const svA = Y.encodeStateVector(a)
+      const svB = Y.encodeStateVector(b)
+      // Concurrent overlapping bold/italic formats + partial deletes on BOTH root 't' and nested 'p'
+      a.get('t').format(0, 16, { bold: true })
+      a.get('t').format(4, 10, { italic: true })
+      a.get('t').delete(5, 5)
+      const aBlk = /** @type {Y.Node<any>} */ (a.get('blocks').toArray()[0])
+      aBlk.format(0, 18, { bold: true })
+      aBlk.delete(6, 5)
+
+      b.get('t').format(0, 16, { bold: true })
+      b.get('t').format(0, 12, { italic: true })
+      const bBlk = /** @type {Y.Node<any>} */ (b.get('blocks').toArray()[0])
+      bBlk.format(0, 18, { bold: true })
+
+      const uFmt = Y.mergeUpdatesV2([uBase, Y.encodeStateAsUpdateV2(a, svA), Y.encodeStateAsUpdateV2(b, svB)])
+      dObs.on('afterTransaction', () => {})
+      Y.applyUpdateV2(dUnobs, uFmt)
+      Y.applyUpdateV2(dObs, uFmt)
+      Y.applyUpdateV2(dSugg, uFmt)
+
+      assertCleanStoreNoNulls(dUnobs.store, '9aq.2:dUnobs')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dUnobs), Y.encodeStateAsUpdate(dObs)), '9aq.2: unobserved root formatting cleanup V1 diverged from observed')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dUnobs), Y.encodeStateAsUpdateV2(dObs)), '9aq.2: unobserved root formatting cleanup V2 diverged from observed')
+      assertInvariant(!equalBytes(Y.encodeStateAsUpdateV2(dUnobs), Y.encodeStateAsUpdateV2(dSugg)), '9aq.2: expected formatting cleanup to run and differ from isSuggestionDoc')
+      compareStructStores(dUnobs.store, dObs.store, '9aq.2:dUnobs', '9aq.2:dObs')
+      verifyDocInvariants(dUnobs, { expectNoPending: true, label: '9aq.2:dUnobs' })
+
+      // 9aq.2b: Negative half of biconditional — overlapping formats ONLY inside nested YNode, ZERO formats on any root YNode
+      const na = new Y.Doc({ gc: true })
+      const nb = new Y.Doc({ gc: true })
+      na.clientID = 1003
+      nb.clientID = 1004
+      const dNestedUnobs = new Y.Doc({ gc: true })
+      const dNestedObs = new Y.Doc({ gc: true })
+      try {
+        const np = new Y.Node('p')
+        np.insert(0, 'Only nested formatting here!')
+        na.get('blocks').insert(0, [np])
+        const uNBase = Y.encodeStateAsUpdateV2(na)
+        Y.applyUpdateV2(nb, uNBase)
+        const svNA = Y.encodeStateVector(na)
+        const svNB = Y.encodeStateVector(nb)
+        const naBlk = /** @type {Y.Node<any>} */ (na.get('blocks').toArray()[0])
+        const nbBlk = /** @type {Y.Node<any>} */ (nb.get('blocks').toArray()[0])
+        naBlk.format(0, 12, { bold: true })
+        nbBlk.format(0, 12, { bold: true })
+        const uNFmt = Y.mergeUpdatesV2([uNBase, Y.encodeStateAsUpdateV2(na, svNA), Y.encodeStateAsUpdateV2(nb, svNB)])
+        dNestedObs.on('afterTransaction', () => {})
+        Y.applyUpdateV2(dNestedUnobs, uNFmt)
+        Y.applyUpdateV2(dNestedObs, uNFmt)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dNestedUnobs), Y.encodeStateAsUpdate(dNestedObs)), '9aq.2b: nested-only format V1 mismatch')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dNestedUnobs), Y.encodeStateAsUpdateV2(dNestedObs)), '9aq.2b: nested-only format V2 mismatch')
+        compareStructStores(dNestedUnobs.store, dNestedObs.store, '9aq.2b:dNestedUnobs', '9aq.2b:dNestedObs')
+      } finally {
+        na.destroy(); nb.destroy(); dNestedUnobs.destroy(); dNestedObs.destroy()
+      }
+    } finally {
+      a.destroy(); b.destroy(); dUnobs.destroy(); dObs.destroy(); dSugg.destroy()
+    }
+  }
+
+  // 9aq.3: Pre-sized batch arrays (single-client >16k, leading Skip, multi-client >65k, uint53 clients)
+  {
+    const cSingle = 0x20000001001
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const single17k = []
+    for (let i = 0; i < 17000; i++) {
+      single17k.push(new Y.Item(Y.createID(cSingle, i), null, null, null, null, i % 2 === 0 ? 's0' : 's1', null, 'a'))
+    }
+    const uSingle17k = encodeRawClientsV2([{ client: cSingle, structs: single17k }])
+
+    const cLeadSkip = 0x20000001002
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const leadSkip200 = []
+    for (let i = 0; i < 200; i++) {
+      leadSkip200.push(new Y.Item(Y.createID(cLeadSkip, 500 + i), null, null, null, null, i % 2 === 0 ? 'l0' : 'l1', null, 'b'))
+    }
+    const uLeadSkip = encodeRawClientsV2([{ client: cLeadSkip, structs: leadSkip200 }])
+
+    const multiClients = [0x20000001011, 0x20000001012, 0x20000001013, 0x20000001014]
+    /** @type {Array<{ client: number, structs: Array<Y.Item | Y.GC | Y.Skip> }>} */
+    const multi66kEntries = []
+    for (let m = 0; m < multiClients.length; m++) {
+      const cid = multiClients[m]
+      const baseClock = m === 0 ? 128 : 0 // client 0 has a leading Skip!
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const arr = []
+      for (let i = 0; i < 16500; i++) {
+        arr.push(new Y.Item(Y.createID(cid, baseClock + i), null, null, null, null, i % 2 === 0 ? 'm0' : 'm1', null, 'x'))
+      }
+      multi66kEntries.push({ client: cid, structs: arr })
+    }
+    const uMulti66k = encodeRawClientsV2(multi66kEntries)
+
+    const dSUnobs = new Y.Doc({ gc: true })
+    const dSObs = new Y.Doc({ gc: true })
+    const dLUnobs = new Y.Doc({ gc: true })
+    const dLObs = new Y.Doc({ gc: true })
+    const dMUnobs = new Y.Doc({ gc: true })
+    const dMObs = new Y.Doc({ gc: true })
+    try {
+      dSObs.on('afterTransaction', () => {})
+      dLObs.on('afterTransaction', () => {})
+      dMObs.on('afterTransaction', () => {})
+
+      Y.applyUpdateV2(dSUnobs, uSingle17k)
+      Y.applyUpdateV2(dSObs, uSingle17k)
+      assertCleanStoreNoNulls(dSUnobs.store, '9aq.3:single17k')
+      assertInvariant((dSUnobs.store.clients.get(cSingle) || []).length === 17000, '9aq.3: expected 17000 structs')
+      const single17kV1 = Y.encodeStateAsUpdate(dSObs)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dSUnobs), single17kV1), '9aq.3: single17k V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dSUnobs), Y.encodeStateAsUpdateV2(dSObs)), '9aq.3: single17k V2 mismatch')
+      verifyDocInvariants(dSUnobs, { expectNoPending: true, label: '9aq.3:dSUnobs' })
+      // Also apply V1 single-client >16k update to exercise `singleRefs` pre-sizing directly (V2 >=1024 uses BlockSet)
+      const dSUnobsV1 = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdate(dSUnobsV1, single17kV1)
+        assertCleanStoreNoNulls(dSUnobsV1.store, '9aq.3:single17kV1')
+        assertInvariant((dSUnobsV1.store.clients.get(cSingle) || []).length === 17000, '9aq.3(V1): expected 17000 structs')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dSUnobsV1), single17kV1), '9aq.3(V1): single17k V1 mismatch')
+        verifyDocInvariants(dSUnobsV1, { expectNoPending: true, label: '9aq.3:dSUnobsV1' })
+      } finally {
+        dSUnobsV1.destroy()
+      }
+
+      Y.applyUpdateV2(dLUnobs, uLeadSkip)
+      Y.applyUpdateV2(dLObs, uLeadSkip)
+      assertCleanStoreNoNulls(dLUnobs.store, '9aq.3:leadSkip')
+      assertInvariant((dLUnobs.store.clients.get(cLeadSkip) || []).length === 201, '9aq.3: expected 201 structs (leading Skip + 200 items)')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dLUnobs), Y.encodeStateAsUpdate(dLObs)), '9aq.3: leadSkip V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dLUnobs), Y.encodeStateAsUpdateV2(dLObs)), '9aq.3: leadSkip V2 mismatch')
+      verifyDocInvariants(dLUnobs, { expectNoPending: true, label: '9aq.3:dLUnobs' })
+
+      Y.applyUpdateV2(dMUnobs, uMulti66k)
+      Y.applyUpdateV2(dMObs, uMulti66k)
+      assertCleanStoreNoNulls(dMUnobs.store, '9aq.3:multi66k')
+      let multiCount = 0
+      dMUnobs.store.clients.forEach(arr => { multiCount += arr.length })
+      assertInvariant(multiCount === 66001, `9aq.3: expected 66001 structs (4*16500 + 1 leading Skip), got ${multiCount}`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dMUnobs), Y.encodeStateAsUpdate(dMObs)), '9aq.3: multi66k V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dMUnobs), Y.encodeStateAsUpdateV2(dMObs)), '9aq.3: multi66k V2 mismatch')
+      verifyDocInvariants(dMUnobs, { expectNoPending: true, label: '9aq.3:dMUnobs' })
+    } finally {
+      dSUnobs.destroy(); dSObs.destroy(); dLUnobs.destroy(); dLObs.destroy(); dMUnobs.destroy(); dMObs.destroy()
+    }
+  }
+
+  // 9aq.4: Pre-sized array mutations while `len < cap` (mid-array split, tail split at `index + 1 === len`,
+  // `replaceFlatSkipRangeBounded` with delta = +2, 0, -1, overflow `len + delta > cap`, and mid-batch
+  // `StructBTree` promotion while `len < cap`)
+  {
+    // 9aq.4a: Mid-array split + tail split while `len < cap`
+    const dSplit = new Y.Doc({ gc: true })
+    try {
+      dSplit.transact(tr => {
+        const st = dSplit.store
+        const r0 = dSplit.get('r0')
+        const r1 = dSplit.get('r1')
+        st.beginBatch(null, 1010, 120)
+        try {
+          for (let i = 0; i < 70; i++) {
+            const it = new Y.Item(Y.createID(1010, i * 4), null, null, null, null, i % 2 === 0 ? r0 : r1, null, 'abcd')
+            st.add(it)
+          }
+          const bidx = st._batchIdx !== null ? st._batchIdx.get(1010) : undefined
+          if (bidx === undefined) throw new Error('9aq.4a: expected ClientBatchIndex')
+          assertInvariant(bidx.len === 70 && bidx.structs.length === 120 && bidx.exactFit, '9aq.4a: expected pre-sized len=70 < cap=120')
+          // Mid-array split at index 10 (clock 41)
+          const midRes = st._resolveCleanEndRaw(tr, 1010, 41)
+          assertInvariant(midRes !== null && midRes._clock === 40 && midRes.length === 2, '9aq.4a: mid-array split failed')
+          assertInvariant(bidx.len === 71 && bidx.structs.length === 120 && bidx.exactFit, '9aq.4a: mid-array split must stay bounded inside cap=120')
+          // Tail split at index 70 (index + 1 === len = 71, clock = 69*4 + 1 = 277)
+          const tailRes = st._resolveCleanEndRaw(tr, 1010, 277)
+          assertInvariant(tailRes !== null && tailRes._clock === 276 && tailRes.length === 2, '9aq.4a: tail split failed')
+          assertInvariant(bidx.len === 72 && bidx.structs.length === 120 && bidx.exactFit, '9aq.4a: tail split must stay bounded inside cap=120')
+          assertInvariant(st.getClock(1010) === 280, `9aq.4a: expected getClock === 280, got ${st.getClock(1010)}`)
+        } finally {
+          st.endBatch(true)
+        }
+        const arrPreCleanup = dSplit.store.clients.get(1010) || []
+        assertInvariant(arrPreCleanup.length === 72, `9aq.4a: expected trimmed length 72 right after endBatch, got ${arrPreCleanup.length}`)
+        for (let i = 0; i < arrPreCleanup.length; i++) {
+          assertInvariant(arrPreCleanup[i] != null, `9aq.4a: null entry at ${i} right after endBatch`)
+          if (i > 0) {
+            assertInvariant(arrPreCleanup[i - 1]._clock + arrPreCleanup[i - 1].length === arrPreCleanup[i]._clock, `9aq.4a: contiguity broken at ${i}`)
+          }
+        }
+      })
+      const arr = dSplit.store.clients.get(1010) || []
+      assertInvariant(arr.length === 70, `9aq.4a: expected post-cleanup merged length 70, got ${arr.length}`)
+      dSplit.store._exactFitArrs = null
+      dSplit.store._exactFitLens = null
+      assertCleanStoreNoNulls(dSplit.store, '9aq.4a:dSplit')
+    } finally {
+      dSplit.destroy()
+    }
+
+    // 9aq.4b: `replaceFlatSkipRangeBounded` with delta = +2, 0, -1, AND overflow `len + delta > cap`
+    const dBounded = new Y.Doc({ gc: true })
+    try {
+      const st = dBounded.store
+      const root = dBounded.get('r')
+      st.beginBatch(null, 1015, 80)
+      try {
+        for (let i = 0; i < 30; i++) {
+          st.add(new Y.Item(Y.createID(1015, i * 2), null, null, null, null, root, null, 'aa'))
+        }
+        st.add(new Y.Skip(Y.createID(1015, 60), 10)) // idx 30
+        st.add(new Y.Skip(Y.createID(1015, 70), 10)) // idx 31
+        st.add(new Y.Skip(Y.createID(1015, 80), 10)) // idx 32
+        st.add(new Y.Skip(Y.createID(1015, 90), 20)) // idx 33
+        for (let i = 0; i < 40; i++) {
+          st.add(new Y.Item(Y.createID(1015, 110 + i * 2), null, null, null, null, root, null, 'bb'))
+        }
+        const bidx = st._batchIdx !== null ? st._batchIdx.get(1015) : undefined
+        if (bidx === undefined) throw new Error('9aq.4b: expected ClientBatchIndex')
+        assertInvariant(bidx.len === 74 && bidx.structs.length === 80 && bidx.exactFit, '9aq.4b: expected len=74 < cap=80')
+
+        // delta = +2: split Skip(90, 20) into [Skip(90,5), Item(95,5), Skip(100,10)]
+        st.add(new Y.Item(Y.createID(1015, 95), null, null, null, null, root, null, 'xxxxx'))
+        assertInvariant(bidx.len === 76 && bidx.structs.length === 80 && bidx.exactFit, `9aq.4b(delta=+2): expected len=76, got ${bidx.len}`)
+
+        // delta = 0: replace [Skip(60,10), Skip(70,10)] with [Item(60,14), Skip(74,6)]
+        st.add(new Y.Item(Y.createID(1015, 60), null, null, null, null, root, null, 'y'.repeat(14)))
+        assertInvariant(bidx.len === 76 && bidx.structs.length === 80 && bidx.exactFit, `9aq.4b(delta=0): expected len=76, got ${bidx.len}`)
+
+        // delta = -1: replace [Skip(74,6), Skip(80,10)] with [Item(74,16)] -> vacates slot 75 (nulled!)
+        st.add(new Y.Item(Y.createID(1015, 74), null, null, null, null, root, null, 'z'.repeat(16)))
+        assertInvariant(bidx.len === 75 && bidx.structs.length === 80 && bidx.exactFit, `9aq.4b(delta=-1): expected len=75, got ${bidx.len}`)
+        assertInvariant(/** @type {Array<unknown>} */ (bidx.structs)[75] === null, '9aq.4b(delta=-1): vacated slot must be nulled')
+
+        // Append 4 items so len = 79 < cap = 80, then split Skip(100,10) with delta = +2 -> 79 + 2 = 81 > 80 (overflow!)
+        for (let i = 0; i < 4; i++) {
+          st.add(new Y.Item(Y.createID(1015, 190 + i * 2), null, null, null, null, root, null, 'cc'))
+        }
+        assertInvariant(bidx.len === 79 && bidx.structs.length === 80 && bidx.exactFit, '9aq.4b(pre-overflow): expected len=79')
+        st.add(new Y.Item(Y.createID(1015, 102), null, null, null, null, root, null, 'qqqq'))
+        assertInvariant(bidx.len === 81 && bidx.structs.length === 81 && !bidx.exactFit, `9aq.4b(overflow): expected len=81 & exactFit=false, got len=${bidx.len}, exactFit=${bidx.exactFit}`)
+      } finally {
+        st.endBatch(true)
+      }
+      const arr = st.clients.get(1015) || []
+      assertInvariant(arr.length === 81, `9aq.4b: expected 81 structs, got ${arr.length}`)
+      for (let i = 1; i < arr.length; i++) {
+        assertInvariant(arr[i - 1]._clock + arr[i - 1].length === arr[i]._clock, `9aq.4b: contiguity broken at ${i}`)
+      }
+      st._exactFitArrs = null
+      st._exactFitLens = null
+      assertCleanStoreNoNulls(st, '9aq.4b:dBounded')
+    } finally {
+      dBounded.destroy()
+    }
+
+    // 9aq.4c: Mid-batch `StructBTree` promotion while `len < cap` (100 of 300 structs integrated, 200 trailing nulls)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c1011 = [new Y.Item(Y.createID(1011, 0), null, null, null, null, 'bt', null, 'ab')]
+    for (let i = 1; i < 300; i++) {
+      const clk = i * 2
+      c1011.push(new Y.Item(Y.createID(1011, clk), null, Y.createID(1011, clk - 1), null, null, null, null, 'ab'))
+    }
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c1012 = [new Y.Item(Y.createID(1012, 0), null, Y.createID(1011, 199), null, null, null, null, '!')]
+    for (let k = 0; k < 8; k++) {
+      const target = k * 2
+      c1012.push(new Y.Item(Y.createID(1012, 1 + k), null, Y.createID(1011, target), null, Y.createID(1011, target + 1), null, null, 'P'))
+    }
+    const uPromoteMid = encodeRawClientsV2([
+      { client: 1011, structs: c1011 },
+      { client: 1012, structs: c1012 }
+    ])
+    const dTree = new Y.Doc({ gc: true })
+    const dTreeRef = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dTree, uPromoteMid)
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 1011, structs: c1011 }]))
+      for (let i = 0; i < c1012.length; i++) {
+        Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 1012, structs: [c1012[i]] }]))
+      }
+      assertCleanStoreNoNulls(dTree.store, '9aq.4c:dTree')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dTree), Y.encodeStateAsUpdate(dTreeRef)), '9aq.4c: promote while len<cap V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dTree), Y.encodeStateAsUpdateV2(dTreeRef)), '9aq.4c: promote while len<cap V2 mismatch')
+      compareStructStores(dTree.store, dTreeRef.store, '9aq.4c:dTree', '9aq.4c:dTreeRef')
+      verifyDocInvariants(dTree, { expectNoPending: true, label: '9aq.4c:dTree' })
+    } finally {
+      dTree.destroy(); dTreeRef.destroy()
+    }
+  }
+
+  // 9aq.5: Deferral & mid-batch exception safety:
+  // (a) 100%-deferred client (cap=200 -> len=0, absent from store.clients & StateVector clean)
+  // (b) partial 80/200 deferred (trimmed to exact 80, 0 nulls)
+  // (c) throwing Doc subclass on ContentDoc#integrate mid-batch at 50/300 (trimmed to 50, 0 nulls, follow-up converges)
+  {
+    // 9aq.5a: 100%-deferred client (cap = 200 -> len = 0)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cDef200 = [new Y.Item(Y.createID(1020, 0), null, Y.createID(1099, 0), null, null, null, null, 'a')]
+    for (let i = 1; i < 200; i++) {
+      cDef200.push(new Y.Item(Y.createID(1020, i), null, Y.createID(1020, i - 1), null, null, null, null, 'a'))
+    }
+    const cUnlock1099 = [new Y.Item(Y.createID(1099, 0), null, null, null, null, 'def', null, '0')]
+    const dDef = new Y.Doc({ gc: true })
+    const dDefRef = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dDef, encodeRawClientsV2([{ client: 1020, structs: cDef200 }]))
+      assertCleanStoreNoNulls(dDef.store, '9aq.5a:deferred')
+      assertInvariant(!dDef.store.clients.has(1020), '9aq.5a: 100%-deferred client must NOT exist in store.clients')
+      assertInvariant(Y.decodeStateVector(Y.encodeStateVector(dDef)).size === 0, '9aq.5a: StateVector must be empty for 100%-deferred doc')
+      assertInvariant(dDef.store.pendingStructs !== null && dDef.store.pendingStructs.missing.get(1099) === 0, '9aq.5a: expected missing(1099) === 0')
+
+      Y.applyUpdateV2(dDef, encodeRawClientsV2([{ client: 1099, structs: cUnlock1099 }]))
+      Y.applyUpdateV2(dDefRef, encodeRawClientsV2([
+        { client: 1099, structs: cUnlock1099 },
+        { client: 1020, structs: cDef200 }
+      ]))
+      assertCleanStoreNoNulls(dDef.store, '9aq.5a:completed')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dDef), Y.encodeStateAsUpdate(dDefRef)), '9aq.5a: V1 convergence mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dDef), Y.encodeStateAsUpdateV2(dDefRef)), '9aq.5a: V2 convergence mismatch')
+      verifyDocInvariants(dDef, { expectNoPending: true, label: '9aq.5a:dDef' })
+    } finally {
+      dDef.destroy(); dDefRef.destroy()
+    }
+
+    // 9aq.5b: Partial 80/200 deferred (trimmed to exact 80, 0 nulls)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cPart200 = []
+    for (let i = 0; i < 80; i++) {
+      cPart200.push(new Y.Item(Y.createID(1021, i * 2), null, null, null, null, i % 2 === 0 ? 'p0' : 'p1', null, 'xy'))
+    }
+    cPart200.push(new Y.Item(Y.createID(1021, 160), null, Y.createID(1098, 0), null, null, null, null, 'z'))
+    for (let i = 1; i < 120; i++) {
+      cPart200.push(new Y.Item(Y.createID(1021, 160 + i), null, Y.createID(1021, 159 + i), null, null, null, null, 'z'))
+    }
+    const cUnlock1098 = [new Y.Item(Y.createID(1098, 0), null, null, null, null, 'p2', null, 'u')]
+    const dPart = new Y.Doc({ gc: true })
+    const dPartRef = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dPart, encodeRawClientsV2([{ client: 1021, structs: cPart200 }]))
+      assertCleanStoreNoNulls(dPart.store, '9aq.5b:partial')
+      const arr80 = dPart.store.clients.get(1021) || []
+      assertInvariant(arr80.length === 80, `9aq.5b: expected trimmed length 80, got ${arr80.length}`)
+      assertInvariant(dPart.store.pendingStructs !== null && dPart.store.pendingStructs.missing.get(1098) === 0, '9aq.5b: expected missing(1098) === 0')
+
+      Y.applyUpdateV2(dPart, encodeRawClientsV2([{ client: 1098, structs: cUnlock1098 }]))
+      Y.applyUpdateV2(dPartRef, encodeRawClientsV2([
+        { client: 1098, structs: cUnlock1098 },
+        { client: 1021, structs: cPart200 }
+      ]))
+      assertCleanStoreNoNulls(dPart.store, '9aq.5b:completed')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dPart), Y.encodeStateAsUpdate(dPartRef)), '9aq.5b: V1 convergence mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dPart), Y.encodeStateAsUpdateV2(dPartRef)), '9aq.5b: V2 convergence mismatch')
+      verifyDocInvariants(dPart, { expectNoPending: true, label: '9aq.5b:dPart' })
+    } finally {
+      dPart.destroy(); dPartRef.destroy()
+    }
+
+    // 9aq.5c: Throwing `Doc` subclass on `ContentDoc#integrate` mid-batch at 50/300
+    let shouldThrowSubdoc = true
+    class ThrowingSubdocDoc extends Y.Doc {
+      /**
+       * @param {import('../../src/utils/Doc.js').DocOpts} [opts]
+       */
+      constructor (opts) {
+        super(opts)
+        if (shouldThrowSubdoc && opts && opts.guid === 'cold4-boom-subdoc') {
+          throw new Error('forced-cold4-contentdoc-throw')
+        }
+      }
+    }
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cBoom300 = []
+    let bClk = 0
+    for (let i = 0; i < 49; i++) {
+      cBoom300.push(new Y.Item(Y.createID(1022, bClk), null, null, null, null, i % 2 === 0 ? 'e0' : 'e1', null, 'ab'))
+      bClk += 2
+    }
+    // Struct #49 (the 50th struct added to store before ContentDoc#integrate throws!)
+    cBoom300.push(new Y.Item(Y.createID(1022, bClk), null, null, null, null, 'sub', null, new Y.ContentDoc('cold4-boom-subdoc', {})))
+    bClk += 1
+    for (let i = 0; i < 250; i++) {
+      cBoom300.push(new Y.Item(Y.createID(1022, bClk), null, null, null, null, i % 2 === 0 ? 'e0' : 'e1', null, 'cd'))
+      bClk += 2
+    }
+    const uBoom300 = encodeRawClientsV2([{ client: 1022, structs: cBoom300 }])
+
+    const dBoom = new ThrowingSubdocDoc({ gc: true })
+    const dBoomRef = new Y.Doc({ gc: true })
+    try {
+      let threw = false
+      try {
+        Y.applyUpdateV2(dBoom, uBoom300)
+      } catch (err) {
+        threw = err instanceof Error && err.message === 'forced-cold4-contentdoc-throw'
+      }
+      assertInvariant(threw, '9aq.5c: expected forced ContentDoc constructor throw')
+      assertCleanStoreNoNulls(dBoom.store, '9aq.5c:post-throw')
+      const arr50 = dBoom.store.clients.get(1022) || []
+      assertInvariant(arr50.length === 50, `9aq.5c: expected pre-sized array trimmed to exact 50, got ${arr50.length}`)
+
+      // Disable throw and re-apply update -> remaining 250 structs integrate & converge bit-identically
+      shouldThrowSubdoc = false
+      Y.applyUpdateV2(dBoom, uBoom300)
+      Y.applyUpdateV2(dBoomRef, uBoom300)
+      assertCleanStoreNoNulls(dBoom.store, '9aq.5c:post-recovery')
+      assertInvariant((dBoom.store.clients.get(1022) || []).length === 300, '9aq.5c: expected all 300 structs after follow-up applyUpdateV2')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dBoom), Y.encodeStateAsUpdate(dBoomRef)), '9aq.5c: V1 recovery mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dBoom), Y.encodeStateAsUpdateV2(dBoomRef)), '9aq.5c: V2 recovery mismatch')
+      verifyDocInvariants(dBoom, { expectNoPending: true, label: '9aq.5c:dBoom' })
+    } finally {
+      shouldThrowSubdoc = false
+      dBoom.destroy(); dBoomRef.destroy()
+    }
+
+    // 9aq.5d: Audit R26 P1 #2 reproducer — `endBatch` MUST reallocate (not just `.length = len`) when
+    // pre-sized array finishes with `len <= 0.75 * cap`, releasing V8 `LO_SPACE` backing stores even on
+    // `!wasEmptyStore` or `len < 64` (covers both `1/200` deferred amplification and `120/200` V8 LO_SPACE zone)
+    const dLo = new Y.Doc({ gc: true })
+    try {
+      dLo.get('seed').insert(0, 'non-empty-store')
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const c1of200 = [
+        new Y.Item(Y.createID(1025, 0), null, null, null, null, 'lo0', null, 'a'),
+        new Y.Item(Y.createID(1025, 1), null, Y.createID(1097, 0), null, null, null, null, 'b')
+      ]
+      for (let i = 2; i < 200; i++) {
+        c1of200.push(new Y.Item(Y.createID(1025, i), null, Y.createID(1025, i - 1), null, null, null, null, 'c'))
+      }
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const c120of200 = []
+      for (let i = 0; i < 120; i++) {
+        c120of200.push(new Y.Item(Y.createID(1026, i * 2), null, null, null, null, i % 2 === 0 ? 'lo1' : 'lo2', null, 'xy'))
+      }
+      c120of200.push(new Y.Item(Y.createID(1026, 240), null, Y.createID(1096, 0), null, null, null, null, 'd'))
+      for (let i = 1; i < 80; i++) {
+        c120of200.push(new Y.Item(Y.createID(1026, 240 + i), null, Y.createID(1026, 239 + i), null, null, null, null, 'd'))
+      }
+
+      /** @type {Array<Y.Item | Y.GC | Y.Skip> | undefined} */
+      let preSized1025
+      /** @type {Array<Y.Item | Y.GC | Y.Skip> | undefined} */
+      let preSized1026
+      const origEndBatchLo = dLo.store.endBatch
+      dLo.store.endBatch = (trackExactFit = false) => {
+        preSized1025 = dLo.store.clients.get(1025)
+        preSized1026 = dLo.store.clients.get(1026)
+        origEndBatchLo.call(dLo.store, trackExactFit)
+      }
+      try {
+        Y.applyUpdateV2(dLo, encodeRawClientsV2([
+          { client: 1025, structs: c1of200 },
+          { client: 1026, structs: c120of200 }
+        ]))
+      } finally {
+        dLo.store.endBatch = origEndBatchLo
+      }
+      const after1025 = dLo.store.clients.get(1025)
+      const after1026 = dLo.store.clients.get(1026)
+      assertInvariant(preSized1025 !== undefined && after1025 !== undefined && after1025.length === 1, '9aq.5d(1025): expected len 1')
+      assertInvariant(after1025 !== preSized1025, '9aq.5d(1025): endBatch MUST reallocate 1/200 pre-sized array to release backing store')
+      assertInvariant(preSized1026 !== undefined && after1026 !== undefined && after1026.length === 120, '9aq.5d(1026): expected len 120')
+      assertInvariant(after1026 !== preSized1026, '9aq.5d(1026): endBatch MUST reallocate 120/200 (<=0.75) pre-sized array to release LO_SPACE backing store')
+      assertCleanStoreNoNulls(dLo.store, '9aq.5d:dLo')
+    } finally {
+      dLo.destroy()
+    }
+  }
+
+  // 9aq.6: Post-batch `exactFit` invalidation:
+  // (a) positive exact-fit skip keeps the pre-sized Array reference without redundant slice()
+  // (b) `applyDeleteSet` `+1/-1` split+merge clears `_exactFitArrs` even though length returns to exactLen
+  // (c) `mergeStructsFrom` 15% shrink (100 -> 85, > 0.75) forces post-transact `structs.slice()`
+  {
+    // 9aq.6a: Positive exact-fit skip (80 unmergeable structs, no deletes -> keeps exact-fit array reference)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cExact80 = []
+    for (let i = 0; i < 80; i++) {
+      cExact80.push(new Y.Item(Y.createID(1031, i * 2), null, null, null, null, i % 2 === 0 ? 'k0' : 'k1', null, 'aa'))
+    }
+    const uExact80 = encodeRawClientsV2([{ client: 1031, structs: cExact80 }])
+    const dExact = new Y.Doc({ gc: true })
+    try {
+      /** @type {Array<Y.Item | Y.GC | Y.Skip> | undefined} */
+      let arrAfterEndBatch
+      let wasTrackedExact = false
+      const origEndBatch = dExact.store.endBatch
+      dExact.store.endBatch = (trackExactFit = false) => {
+        origEndBatch.call(dExact.store, trackExactFit)
+        arrAfterEndBatch = dExact.store.clients.get(1031)
+        wasTrackedExact = dExact.store._exactFitArrs !== null && dExact.store._exactFitArrs.get(1031) === arrAfterEndBatch
+      }
+      try {
+        Y.applyUpdateV2(dExact, uExact80)
+      } finally {
+        dExact.store.endBatch = origEndBatch
+      }
+      assertInvariant(wasTrackedExact, '9aq.6a: expected exact-fit tracking on unobserved cold load')
+      assertInvariant(dExact.store.clients.get(1031) === arrAfterEndBatch, '9aq.6a: exact-fit array should skip redundant post-transact slice()')
+      assertCleanStoreNoNulls(dExact.store, '9aq.6a:dExact')
+    } finally {
+      dExact.destroy()
+    }
+
+    // 9aq.6b: `applyDeleteSet` +1/-1 split+merge restores `structs.length === 80 === exactLen`
+    // yet MUST invalidate `_exactFitArrs` and run post-transact `structs.slice()`
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cDel80 = [
+      new Y.Item(Y.createID(1030, 0), null, null, null, null, 'm', null, 'aaaa'),
+      new Y.Item(Y.createID(1030, 4), null, Y.createID(1030, 3), null, null, null, null, 'bbbb')
+    ]
+    for (let i = 0; i < 78; i++) {
+      cDel80.push(new Y.Item(Y.createID(1030, 8 + i * 2), null, null, null, null, i % 2 === 0 ? 'x0' : 'x1', null, 'cc'))
+    }
+    const dsDel = Y.createIdSet()
+    dsDel.add(1030, 2, 6) // splits Item(0..4) at 2 (+1) and deletes Item(4..8); GC+merge brings 81 -> 80 (-1)!
+    const uDel80 = encodeRawClientsV2([{ client: 1030, structs: cDel80 }], dsDel)
+
+    const dDel = new Y.Doc({ gc: true })
+    const dDelRef = new Y.Doc({ gc: true })
+    try {
+      dDelRef.on('afterTransaction', () => {})
+      /** @type {Array<Y.Item | Y.GC | Y.Skip> | undefined} */
+      let arrAfterEndBatch
+      let wasTrackedExact = false
+      const origEndBatch = dDel.store.endBatch
+      dDel.store.endBatch = (trackExactFit = false) => {
+        origEndBatch.call(dDel.store, trackExactFit)
+        arrAfterEndBatch = dDel.store.clients.get(1030)
+        wasTrackedExact = dDel.store._exactFitArrs !== null && dDel.store._exactFitArrs.get(1030) === arrAfterEndBatch
+      }
+      try {
+        Y.applyUpdateV2(dDel, uDel80)
+      } finally {
+        dDel.store.endBatch = origEndBatch
+      }
+      Y.applyUpdateV2(dDelRef, uDel80)
+      const finalArr = dDel.store.clients.get(1030)
+      assertInvariant(wasTrackedExact, '9aq.6b: expected initial exact-fit tracking before applyDeleteSet')
+      assertInvariant(finalArr !== undefined && finalArr.length === 80, `9aq.6b: expected +1/-1 length back to 80, got ${finalArr?.length}`)
+      assertInvariant(finalArr !== arrAfterEndBatch, '9aq.6b: applyDeleteSet +1/-1 splice MUST clear _exactFitArrs and force post-transact slice()')
+      assertCleanStoreNoNulls(dDel.store, '9aq.6b:dDel')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dDel), Y.encodeStateAsUpdate(dDelRef)), '9aq.6b: V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dDel), Y.encodeStateAsUpdateV2(dDelRef)), '9aq.6b: V2 mismatch')
+      verifyDocInvariants(dDel, { expectNoPending: true, label: '9aq.6b:dDel' })
+    } finally {
+      dDel.destroy(); dDelRef.destroy()
+    }
+
+    // 9aq.6c: `mergeStructsFrom` 15% shrink (100 -> 85, > 0.75 threshold) forces post-transact `structs.slice()`
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const cShrink100 = [new Y.Item(Y.createID(1032, 0), null, null, null, null, 'sm', null, 'ab')]
+    for (let i = 1; i < 16; i++) {
+      cShrink100.push(new Y.Item(Y.createID(1032, i * 2), null, Y.createID(1032, i * 2 - 1), null, null, null, null, 'ab'))
+    }
+    for (let i = 0; i < 84; i++) {
+      cShrink100.push(new Y.Item(Y.createID(1032, 32 + i * 2), null, null, null, null, i % 2 === 0 ? 'y0' : 'y1', null, 'cd'))
+    }
+    const uShrink100 = encodeRawClientsV2([{ client: 1032, structs: cShrink100 }])
+    const dShrink = new Y.Doc({ gc: true })
+    const dShrinkRef = new Y.Doc({ gc: true })
+    try {
+      dShrinkRef.on('afterTransaction', () => {})
+      /** @type {Array<Y.Item | Y.GC | Y.Skip> | undefined} */
+      let arrAfterEndBatch
+      let wasTrackedExact = false
+      const origEndBatch = dShrink.store.endBatch
+      dShrink.store.endBatch = (trackExactFit = false) => {
+        origEndBatch.call(dShrink.store, trackExactFit)
+        arrAfterEndBatch = dShrink.store.clients.get(1032)
+        wasTrackedExact = dShrink.store._exactFitArrs !== null && dShrink.store._exactFitArrs.get(1032) === arrAfterEndBatch
+      }
+      try {
+        Y.applyUpdateV2(dShrink, uShrink100)
+      } finally {
+        dShrink.store.endBatch = origEndBatch
+      }
+      Y.applyUpdateV2(dShrinkRef, uShrink100)
+      const finalArr = dShrink.store.clients.get(1032)
+      assertInvariant(wasTrackedExact, '9aq.6c: expected initial exact-fit tracking at length 100')
+      assertInvariant(finalArr !== undefined && finalArr.length === 85, `9aq.6c: expected 15% shrink 100 -> 85, got ${finalArr?.length}`)
+      assertInvariant(finalArr !== arrAfterEndBatch, '9aq.6c: 15% mergeStructsFrom shrink MUST trigger post-transact slice()')
+      assertCleanStoreNoNulls(dShrink.store, '9aq.6c:dShrink')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dShrink), Y.encodeStateAsUpdate(dShrinkRef)), '9aq.6c: V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dShrink), Y.encodeStateAsUpdateV2(dShrinkRef)), '9aq.6c: V2 mismatch')
+      verifyDocInvariants(dShrink, { expectNoPending: true, label: '9aq.6c:dShrink' })
+    } finally {
+      dShrink.destroy(); dShrinkRef.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -12963,7 +14014,8 @@ if (isMain) {
     { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() },
     { name: 'cold-1-v2-raw-utf8-streaming-oracle', fn: () => runCold1V2RawUtf8StreamingOracle() },
     { name: 'cold-2-deleteset-gc-trymerge-gallop-oracle', fn: () => runCold2DeleteSetGcTryMergeOracle() },
-    { name: 'cold-3-btree-fused-getmissing-and-anchor-index-oracle', fn: () => runCold3BTreeFusedGetMissingAndAnchorOracle(args.seed) }
+    { name: 'cold-3-btree-fused-getmissing-and-anchor-index-oracle', fn: () => runCold3BTreeFusedGetMissingAndAnchorOracle(args.seed) },
+    { name: 'cold-4-unobserved-skipChanged-and-batch-presize-oracle', fn: () => runCold4SkipChangedAndPresizeOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

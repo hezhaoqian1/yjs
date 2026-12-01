@@ -404,6 +404,7 @@ export const nextID = transaction => {
  * @param {string|null} parentSub
  */
 export const addChangedTypeToTransaction = (transaction, type, parentSub) => {
+  if (transaction._skipChanged) return
   if (type._item === null || transaction._insertedTypes === null || !transaction._insertedTypes.has(type)) {
     const ch = transaction._changed
     if (ch !== null) {
