@@ -75,7 +75,7 @@ export const relativePositionToJSON = rpos => {
   if (rpos.type) {
     json.type = rpos.type
   }
-  if (rpos.tname) {
+  if (rpos.tname != null) {
     json.tname = rpos.tname
   }
   if (rpos.item) {

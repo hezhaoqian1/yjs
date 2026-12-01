@@ -18834,6 +18834,49 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-GC-ROOTJSON',
+    title: 'relativePositionToJSON drops empty default root name tname === "" causing JSON roundtrip corruption',
+    targetPr: 'FIX-GC-6-ROOTJSON',
+    run: () => {
+      const emptyDoc = new Y.Doc()
+      emptyDoc.clientID = 1
+      const filledDoc = new Y.Doc()
+      filledDoc.clientID = 2
+      filledDoc.get().insert(0, 'abc')
+      try {
+        /** @type {Array<{ label: string, doc: Y.Doc, pos: Y.RelativePosition, expectedIndex: number }>} */
+        const cases = [
+          { label: 'empty(0,0)', doc: emptyDoc, pos: Y.createRelativePositionFromTypeIndex(emptyDoc.get(), 0, 0), expectedIndex: 0 },
+          { label: 'empty(0,-1)', doc: emptyDoc, pos: Y.createRelativePositionFromTypeIndex(emptyDoc.get(), 0, -1), expectedIndex: 0 },
+          { label: 'filled(3,0)', doc: filledDoc, pos: Y.createRelativePositionFromTypeIndex(filledDoc.get(), 3, 0), expectedIndex: 3 },
+          { label: 'filled(0,-1)', doc: filledDoc, pos: Y.createRelativePositionFromTypeIndex(filledDoc.get(), 0, -1), expectedIndex: 0 }
+        ]
+        for (let i = 0; i < cases.length; i++) {
+          const { label, doc, pos, expectedIndex } = cases[i]
+          assertInvariant(pos.item === null && pos.tname === '', `T6(${label}): setup expected item===null and tname===''`)
+          const json = Y.relativePositionToJSON(pos)
+          assertInvariant(json.tname === '', `T6(${label}): relativePositionToJSON dropped empty tname: ${JSON.stringify(json)}`)
+          const rt = Y.createRelativePositionFromJSON(JSON.parse(JSON.stringify(json)))
+          assertInvariant(
+            Y.compareRelativePositions(rt, pos) === true,
+            `T6(${label}): JSON roundtrip RelativePosition mismatch: ${JSON.stringify(rt)} vs ${JSON.stringify(pos)}`
+          )
+          const abs = Y.createAbsolutePositionFromRelativePosition(rt, doc)
+          assertInvariant(
+            abs !== null && abs.type === doc.get() && abs.index === expectedIndex && abs.assoc === pos.assoc,
+            `T6(${label}): resolved AbsolutePosition mismatch: ${String(abs?.index)} (expected ${expectedIndex})`
+          )
+          // Also verify binary encode/decode parity for empty tname === ''
+          const binRt = Y.decodeRelativePosition(Y.encodeRelativePosition(rt))
+          assertInvariant(Y.compareRelativePositions(binRt, pos) === true, `T6(${label}): binary roundtrip mismatch`)
+        }
+      } finally {
+        emptyDoc.destroy()
+        filledDoc.destroy()
+      }
+    }
   }
 ]
 
