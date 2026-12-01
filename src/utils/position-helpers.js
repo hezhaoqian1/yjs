@@ -1,7 +1,7 @@
 import * as dpos from 'lib0/delta/position'
 import * as map from 'lib0/map'
 
-import { createRelativePosition, createAbsolutePositionFromRelativePosition } from './RelativePosition.js'
+import { createRelativePosition, createAbsolutePositionFromRelativePosition, resolveRenderedItemClock } from './RelativePosition.js'
 import { rendererContentLength, rendererMode } from './renderer-helpers.js'
 import { getPathTo } from './YEvent.js'
 import { isParentOf } from './isParentOf.js'
@@ -170,7 +170,7 @@ export const createRelativePositionsFromDeltaPositions = (root, positions, opts 
           if (item !== null) {
             const offset = eff - cum
             if (isLast) {
-              results[task.posIdx] = createRelativePosition(node, createID(item._client, item._clock + offset), task.pos.assoc === -1 ? -1 : 0)
+              results[task.posIdx] = createRelativePosition(node, createID(item._client, resolveRenderedItemClock(renderer, item, offset)), task.pos.assoc === -1 ? -1 : 0)
             } else {
               const child = contentTypeChild(item)
               if (child !== null) {
@@ -188,19 +188,6 @@ export const createRelativePositionsFromDeltaPositions = (root, positions, opts 
     layer = nextLayer
   }
   return results
-}
-
-/**
- * @param {YNode<any>} node
- * @param {AbstractRenderer|null} renderer
- * @return {number}
- */
-const renderedLength = (node, renderer) => {
-  let len = 0
-  for (let item = node._start; item !== null; item = item.right) {
-    len += rendererContentLength(renderer, item)
-  }
-  return len
 }
 
 /**
@@ -250,10 +237,6 @@ export const createDeltaPositionsFromRelativePositions = (root, rposs, opts = {}
    * @type {Map<YNode<any>, Array<string|number>|null>}
    */
   const pathCache = new Map()
-  /**
-   * @type {Map<YNode<any>, number>}
-   */
-  const renderedLenCache = new Map()
   for (let i = 0; i < rposs.length; i++) {
     const rpos = rposs[i]
     if (rpos == null) continue
@@ -285,11 +268,7 @@ export const createDeltaPositionsFromRelativePositions = (root, rposs, opts = {}
       const apos = createAbsolutePositionFromRelativePosition(rpos, doc, followUndoneDeletions, renderer)
       if (apos === null) continue
       node = apos.type
-      // the end-of-type index of createAbsolutePositionFromRelativePosition is the raw length —
-      // a delta position must index the rendered tree
-      terminal = renderer !== null && rpos.assoc >= 0
-        ? map.setIfUndefined(renderedLenCache, node, () => renderedLength(apos.type, renderer))
-        : apos.index
+      terminal = apos.index
     }
     const prefix = map.setIfUndefined(pathCache, node, () => pathFromRoot(/** @type {YNode<any>} */ (node)))
     if (prefix === null) continue

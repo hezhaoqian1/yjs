@@ -4,7 +4,7 @@ import * as error from 'lib0/error'
 
 import { Item, followRedone, ContentType } from '../structs/Item.js'
 import { writeID, readID, compareIDs, findRootTypeKey, createID } from './ID.js'
-import { rendererContentLength } from './renderer-helpers.js'
+import { rendererContentLength, rendererMode } from './renderer-helpers.js'
 import { readSafeVarUint, readSafeVarInt, readFastVarString } from './UpdateDecoder.js'
 
 /**
@@ -159,6 +159,37 @@ const findMarkerForItem = (searchMarker, item) => {
 }
 
 /**
+ * Map a rendered intra-item character offset `offset` inside `item` to its exact CRDT clock
+ * under `renderer` (skipping unrendered/non-countable prefixes such as GC'd `ContentFormat`
+ * markers or excluded `renderedContent` ranges). Falls back to `item._clock + offset` when
+ * `renderer === null` or `rendererMode(renderer, item) !== 1`.
+ *
+ * @param {AbstractRenderer|null} renderer
+ * @param {Item} item
+ * @param {number} offset
+ * @return {number}
+ */
+export const resolveRenderedItemClock = (renderer, item, offset) => {
+  if (offset >= 0 && renderer !== null && rendererMode(renderer, item) === 1) {
+    /** @type {Array<import('./renderer-helpers.js').AttributedContent<any>>} */
+    const cs = []
+    renderer.readContent(cs, item._client, item._clock, item.deleted, item.content, 0)
+    let rem = offset
+    for (let i = 0; i < cs.length; i++) {
+      const c = cs[i]
+      if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+        const clen = c.content.getLength()
+        if (rem < clen) {
+          return c.clock + rem
+        }
+        rem -= clen
+      }
+    }
+  }
+  return item._clock + offset
+}
+
+/**
  * Create a relativePosition based on a absolute position.
  *
  * @param {YNode} type The base type (e.g. YText or YArray).
@@ -271,7 +302,7 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
     const len = rendererContentLength(renderer, t)
     if (len > index) {
       // case 1: found position somewhere in the linked list
-      return createRelativePosition(type, createID(t._client, t._clock + index), assoc)
+      return createRelativePosition(type, createID(t._client, resolveRenderedItemClock(renderer, t, index)), assoc)
     }
     index -= len
     if (t.right === null && assoc < 0) {
@@ -486,7 +517,24 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
         }
         index = baseOffset + leftLen
       } else {
-        index = rendererContentLength(renderer, right) === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1)) // adjust position based on left association if necessary
+        if (renderer !== null && rendererMode(renderer, right) === 1) {
+          /** @type {Array<import('./renderer-helpers.js').AttributedContent<any>>} */
+          const cs = []
+          renderer.readContent(cs, right._client, right._clock, right.deleted, right.content, 0)
+          const cutoff = right._clock + res.diff + (assoc >= 0 ? 0 : 1)
+          let offset = 0
+          for (let i = 0; i < cs.length; i++) {
+            const c = cs[i]
+            if (c.clock >= cutoff) break
+            if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+              const cEnd = c.clock + c.content.getLength()
+              offset += (cEnd < cutoff ? cEnd : cutoff) - c.clock
+            }
+          }
+          index = offset
+        } else {
+          index = rendererContentLength(renderer, right) === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1)) // adjust position based on left association if necessary
+        }
         let n = right.left
         while (n !== null) {
           index += rendererContentLength(renderer, n)
@@ -513,7 +561,16 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
       throw error.unexpectedCase()
     }
     if (assoc >= 0) {
-      index = type._length
+      if (renderer === null) {
+        index = type._length
+      } else {
+        index = 0
+        let n = type._start
+        while (n !== null) {
+          index += rendererContentLength(renderer, n)
+          n = n.right
+        }
+      }
     } else {
       index = 0
     }

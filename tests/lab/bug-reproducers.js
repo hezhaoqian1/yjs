@@ -18544,6 +18544,175 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-GC-RELPOS',
+    title: 'createAbsolutePositionFromRelativePosition & createRelativePositionFromTypeIndex miscompute intra-item offset on merged ContentDeleted / partial renderedContent under renderers',
+    targetPr: 'FIX-GC-4-RELPOS',
+    run: () => {
+      // Case 1: <b>hello</b> world with 'hello' deleted under gc:true -> merged ContentDeleted(7)
+      {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        prevDoc.get('t').applyDelta(delta.create().insert('hello', { bold: true }).insert(' world').done())
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const t2 = nextDoc.get('t')
+        t2.delete(0, 5)
+
+        const merged = nextDoc.store.getRaw(1, 0)
+        assertInvariant(
+          merged instanceof Y.Item && merged.length === 7 && merged.content instanceof Y.ContentDeleted,
+          `T4-Case1: expected merged ContentDeleted(7), got ${merged instanceof Y.Item ? `${merged.content.constructor.name}(${merged.length})` : merged.constructor.name}`
+        )
+
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          const absFmt0 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 0), 0), nextDoc, true, diff)
+          const absFmt0Neg = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 0), -1), nextDoc, true, diff)
+          const absH = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 1), 0), nextDoc, true, diff)
+          const absFmt6 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 6), 0), nextDoc, true, diff)
+          const absFmt6Neg = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 6), -1), nextDoc, true, diff)
+          assertInvariant(absFmt0 !== null && absFmt0.index === 0, `T4-Case1: Format@0 assoc=0 expected 0, got ${String(absFmt0?.index)}`)
+          assertInvariant(absFmt0Neg !== null && absFmt0Neg.index === 0, `T4-Case1: Format@0 assoc=-1 expected 0, got ${String(absFmt0Neg?.index)}`)
+          assertInvariant(absH !== null && absH.index === 0, `T4-Case1: 'h'@1 assoc=0 expected 0, got ${String(absH?.index)}`)
+          assertInvariant(absFmt6 !== null && absFmt6.index === 5, `T4-Case1: Format@6 assoc=0 expected 5, got ${String(absFmt6?.index)}`)
+          assertInvariant(absFmt6Neg !== null && absFmt6Neg.index === 5, `T4-Case1: Format@6 assoc=-1 expected 5, got ${String(absFmt6Neg?.index)}`)
+
+          for (let i = 0; i <= 11; i++) {
+            for (const assoc of [0, -1]) {
+              const rel = Y.createRelativePositionFromTypeIndex(t2, i, assoc, diff)
+              const abs = Y.createAbsolutePositionFromRelativePosition(rel, nextDoc, true, diff)
+              assertInvariant(
+                abs !== null && abs.type === t2 && abs.index === i && abs.assoc === assoc,
+                `T4-Case1 roundtrip(i=${i},assoc=${assoc}): expected index ${i}, got ${String(abs?.index)} (rel.item=${rel.item ? `(${rel.item.client},${rel.item.clock})` : 'null'})`
+              )
+            }
+          }
+          const dPositions1 = []
+          for (let i = 0; i <= 11; i++) {
+            dPositions1.push(dpos.create([i], 1), dpos.create([i], -1))
+          }
+          const rPositions1 = Y.createRelativePositionsFromDeltaPositions(t2, dPositions1, { renderer: diff })
+          const backPositions1 = Y.createDeltaPositionsFromRelativePositions(t2, rPositions1, { renderer: diff })
+          for (let k = 0; k < dPositions1.length; k++) {
+            const back = backPositions1[k]
+            assertInvariant(
+              back !== null && back.path.length === 1 && back.path[0] === dPositions1[k].path[0] && back.assoc === dPositions1[k].assoc,
+              `T4-Case1 dpos roundtrip(${JSON.stringify(dPositions1[k])}): got ${JSON.stringify(back)}`
+            )
+          }
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Case 2: Merged [preDeleted@0..2, newlyDeleted@2..6] -> ContentDeleted(6)
+      {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        prevDoc.get('t').insert(0, 'abcdef')
+        prevDoc.get('t').delete(0, 2)
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const t2 = nextDoc.get('t')
+        t2.delete(0, 4)
+
+        const merged = nextDoc.store.getRaw(1, 0)
+        assertInvariant(
+          merged instanceof Y.Item && merged.length === 6 && merged.content instanceof Y.ContentDeleted,
+          `T4-Case2: expected merged ContentDeleted(6), got ${merged instanceof Y.Item ? `${merged.content.constructor.name}(${merged.length})` : merged.constructor.name}`
+        )
+
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          const absPre0 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 0), 0), nextDoc, true, diff)
+          const absClk2 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 2), 0), nextDoc, true, diff)
+          const absClk5 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 5), 0), nextDoc, true, diff)
+          assertInvariant(absPre0 !== null && absPre0.index === 0, `T4-Case2: preDeleted@0 expected 0, got ${String(absPre0?.index)}`)
+          assertInvariant(absClk2 !== null && absClk2.index === 0, `T4-Case2: newlyDeleted@2 expected 0 (NOT 2!), got ${String(absClk2?.index)}`)
+          assertInvariant(absClk5 !== null && absClk5.index === 3, `T4-Case2: newlyDeleted@5 expected 3 (NOT 5!), got ${String(absClk5?.index)}`)
+
+          for (let i = 0; i <= 4; i++) {
+            for (const assoc of [0, -1]) {
+              const rel = Y.createRelativePositionFromTypeIndex(t2, i, assoc, diff)
+              const abs = Y.createAbsolutePositionFromRelativePosition(rel, nextDoc, true, diff)
+              assertInvariant(
+                abs !== null && abs.type === t2 && abs.index === i && abs.assoc === assoc,
+                `T4-Case2 roundtrip(i=${i},assoc=${assoc}): expected index ${i}, got ${String(abs?.index)} (rel.item=${rel.item ? `(${rel.item.client},${rel.item.clock})` : 'null'})`
+              )
+            }
+          }
+          const dPositions2 = []
+          for (let i = 0; i <= 4; i++) {
+            dPositions2.push(dpos.create([i], 1), dpos.create([i], -1))
+          }
+          const rPositions2 = Y.createRelativePositionsFromDeltaPositions(t2, dPositions2, { renderer: diff })
+          const backPositions2 = Y.createDeltaPositionsFromRelativePositions(t2, rPositions2, { renderer: diff })
+          for (let k = 0; k < dPositions2.length; k++) {
+            const back = backPositions2[k]
+            assertInvariant(
+              back !== null && back.path.length === 1 && back.path[0] === dPositions2[k].path[0] && back.assoc === dPositions2[k].assoc,
+              `T4-Case2 dpos roundtrip(${JSON.stringify(dPositions2[k])}): got ${JSON.stringify(back)}`
+            )
+          }
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+      }
+
+      // Case 3: AttributionsRenderer with partial custom renderedContent (clocks 2..5 of 6-char live item 'abcdef')
+      {
+        const doc = new Y.Doc({ gc: false })
+        doc.clientID = 1
+        const t = doc.get('t')
+        t.insert(0, 'abcdef')
+        const rc = Y.createIdSet()
+        rc.add(1, 2, 4) // renders only 'cdef'
+        const attrs = Y.createContentMap()
+        const r = Y.createAttributionsRenderer(attrs, { renderedContent: rc })
+        try {
+          const absClk2 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 2), 0), doc, true, r)
+          const absClk5 = Y.createAbsolutePositionFromRelativePosition(new Y.RelativePosition(null, 't', Y.createID(1, 5), 0), doc, true, r)
+          assertInvariant(absClk2 !== null && absClk2.index === 0, `T4-Case3: renderedContent@2 expected 0, got ${String(absClk2?.index)}`)
+          assertInvariant(absClk5 !== null && absClk5.index === 3, `T4-Case3: renderedContent@5 expected 3, got ${String(absClk5?.index)}`)
+          for (let i = 0; i <= 4; i++) {
+            for (const assoc of [0, -1]) {
+              const rel = Y.createRelativePositionFromTypeIndex(t, i, assoc, r)
+              const abs = Y.createAbsolutePositionFromRelativePosition(rel, doc, true, r)
+              assertInvariant(
+                abs !== null && abs.type === t && abs.index === i && abs.assoc === assoc,
+                `T4-Case3 roundtrip(i=${i},assoc=${assoc}): expected index ${i}, got ${String(abs?.index)}`
+              )
+            }
+          }
+          const dPositions3 = []
+          for (let i = 0; i <= 4; i++) {
+            dPositions3.push(dpos.create([i], 1), dpos.create([i], -1))
+          }
+          const rPositions3 = Y.createRelativePositionsFromDeltaPositions(t, dPositions3, { renderer: r })
+          const backPositions3 = Y.createDeltaPositionsFromRelativePositions(t, rPositions3, { renderer: r })
+          for (let k = 0; k < dPositions3.length; k++) {
+            const back = backPositions3[k]
+            assertInvariant(
+              back !== null && back.path.length === 1 && back.path[0] === dPositions3[k].path[0] && back.assoc === dPositions3[k].assoc,
+              `T4-Case3 dpos roundtrip(${JSON.stringify(dPositions3[k])}): got ${JSON.stringify(back)}`
+            )
+          }
+        } finally {
+          r.destroy()
+          doc.destroy()
+        }
+      }
+    }
   }
 ]
 
