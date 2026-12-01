@@ -17138,6 +17138,526 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-V2-AUDIT',
+    title: 'Legacy V2 codec audit: lone high surrogate split, V2 StringEncoder cross-entry surrogate fusion, custom encoder subclass pending drops, non-zero V2 featureFlag acceptance',
+    targetPr: 'FIX-V2-CODEC-AUDIT',
+    run: () => {
+      /**
+       * @param {string} str
+       * @return {boolean}
+       */
+      const hasLoneSurrogate = str => {
+        for (let i = 0; i < str.length; i++) {
+          const c = str.charCodeAt(i)
+          if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 >= str.length) return true
+            const next = str.charCodeAt(i + 1)
+            if (next < 0xDC00 || next > 0xDFFF) return true
+            i++
+          } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            return true
+          }
+        }
+        return false
+      }
+
+      /**
+       * @param {Y.Doc} doc
+       * @param {string} label
+       */
+      const assertNoLoneSurrogatesInDoc = (doc, label) => {
+        for (const rootKey of doc.share.keys()) {
+          assertInvariant(!hasLoneSurrogate(rootKey), `${label}: lone surrogate in root key ${JSON.stringify(rootKey)}`)
+        }
+        doc.store.clients.forEach(structs => {
+          for (let i = 0; i < structs.length; i++) {
+            const s = structs[i]
+            if (s instanceof Y.Item) {
+              if (typeof s._content === 'string') {
+                assertInvariant(!hasLoneSurrogate(s._content), `${label}: lone surrogate in Item string ${JSON.stringify(s._content)}`)
+              } else if (s._content instanceof Y.ContentFormat) {
+                assertInvariant(!hasLoneSurrogate(s._content.key), `${label}: lone surrogate in ContentFormat key ${JSON.stringify(s._content.key)}`)
+              } else if (s._content instanceof Y.ContentType) {
+                const nodeName = s._content.type.name
+                if (typeof nodeName === 'string') {
+                  assertInvariant(!hasLoneSurrogate(nodeName), `${label}: lone surrogate in ContentType name ${JSON.stringify(nodeName)}`)
+                }
+              }
+              if (typeof s.parent === 'string') {
+                assertInvariant(!hasLoneSurrogate(s.parent), `${label}: lone surrogate in Item parent ${JSON.stringify(s.parent)}`)
+              }
+              const sub = s.parentSub
+              if (typeof sub === 'string') {
+                assertInvariant(!hasLoneSurrogate(sub), `${label}: lone surrogate in Item parentSub ${JSON.stringify(sub)}`)
+              }
+            }
+          }
+        })
+      }
+
+      /**
+       * @param {() => void} fn
+       * @param {string} label
+       */
+      const assertThrows = (fn, label) => {
+        /** @type {unknown} */
+        let caught = null
+        try {
+          fn()
+        } catch (err) {
+          caught = err ?? new Error('thrown')
+        }
+        assertInvariant(caught !== null, `${label}: expected to throw, but succeeded`)
+      }
+
+      /** @type {Array<string>} */
+      const failures = []
+
+      // Part A (1A-P1-4): splitStringRight & ContentString#splice lone high surrogate + valid char
+      try {
+        // A.1: '\uD800A' synced via V1/V2, then delete index 0 (len 1) -> all peers must have 'A'
+        const runA1 = () => {
+          const d1 = new Y.Doc()
+          const d2 = new Y.Doc()
+          const d3 = new Y.Doc()
+          d1.clientID = 11
+          d2.clientID = 12
+          d3.clientID = 13
+          try {
+            d1.get('t').insert(0, '\uD800A')
+            Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+            Y.applyUpdateV2(d3, Y.encodeStateAsUpdateV2(d1))
+            const sv2 = Y.encodeStateVector(d2)
+            const sv3 = Y.encodeStateVector(d3)
+            d1.get('t').delete(0, 1)
+            Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1, sv2))
+            Y.applyUpdateV2(d3, Y.encodeStateAsUpdateV2(d1, sv3))
+            assertInvariant(d1.get('t').toString() === 'A', `A.1 d1 expected 'A', got ${JSON.stringify(d1.get('t').toString())}`)
+            assertInvariant(d2.get('t').toString() === 'A', `A.1 d2 (V1) expected 'A', got ${JSON.stringify(d2.get('t').toString())}`)
+            assertInvariant(d3.get('t').toString() === 'A', `A.1 d3 (V2) expected 'A', got ${JSON.stringify(d3.get('t').toString())}`)
+            verifyDocInvariants(d1, { expectNoPending: true, label: 'BUG-V2-AUDIT:A1:d1' })
+            verifyDocInvariants(d2, { expectNoPending: true, label: 'BUG-V2-AUDIT:A1:d2' })
+            verifyDocInvariants(d3, { expectNoPending: true, label: 'BUG-V2-AUDIT:A1:d3' })
+          } finally {
+            d1.destroy()
+            d2.destroy()
+            d3.destroy()
+          }
+        }
+        runA1()
+
+        // A.2: '\uD800\uD83D\uDE00' delete index 0 (len 1) -> remaining must be '\uD83D\uDE00' (valid emoji)
+        const runA2 = () => {
+          const d1 = new Y.Doc()
+          d1.clientID = 14
+          try {
+            d1.get('t').insert(0, '\uD800\uD83D\uDE00')
+            d1.get('t').delete(0, 1)
+            const actual = d1.get('t').toString()
+            assertInvariant(actual === '\uD83D\uDE00', `A.2 expected '\\uD83D\\uDE00', got ${JSON.stringify(actual)}`)
+            assertInvariant(!hasLoneSurrogate(actual), `A.2 remaining text contains lone surrogate: ${JSON.stringify(actual)}`)
+            verifyDocInvariants(d1, { expectNoPending: true, label: 'BUG-V2-AUDIT:A2' })
+          } finally {
+            d1.destroy()
+          }
+        }
+        runA2()
+
+        // A.3: Valid surrogate pair '\uD83D\uDE00' split at index 1 must still yield '\uFFFD' (Yjs #248)
+        const runA3 = () => {
+          const d1 = new Y.Doc()
+          d1.clientID = 15
+          try {
+            d1.get('t').insert(0, '\uD83D\uDE00')
+            d1.get('t').delete(0, 1)
+            const actual = d1.get('t').toString()
+            assertInvariant(actual === '\uFFFD', `A.3 expected '\\uFFFD', got ${JSON.stringify(actual)}`)
+            assertInvariant(!hasLoneSurrogate(actual), `A.3 remaining text contains lone surrogate: ${JSON.stringify(actual)}`)
+            verifyDocInvariants(d1, { expectNoPending: true, label: 'BUG-V2-AUDIT:A3' })
+          } finally {
+            d1.destroy()
+          }
+        }
+        runA3()
+
+        // A.4: Direct ContentString#splice checks
+        const runA4 = () => {
+          const cs1 = new Y.ContentString('\uD800A')
+          const cs1Right = cs1.splice(1)
+          assertInvariant(cs1.str === '\uFFFD', `A.4 cs1 left expected '\\uFFFD', got ${JSON.stringify(cs1.str)}`)
+          assertInvariant(cs1Right.str === 'A', `A.4 cs1 right expected 'A', got ${JSON.stringify(cs1Right.str)}`)
+
+          const cs2 = new Y.ContentString('\uD800\uD83D\uDE00')
+          const cs2Right = cs2.splice(1)
+          assertInvariant(cs2.str === '\uFFFD', `A.4 cs2 left expected '\\uFFFD', got ${JSON.stringify(cs2.str)}`)
+          assertInvariant(cs2Right.str === '\uD83D\uDE00', `A.4 cs2 right expected '\\uD83D\\uDE00', got ${JSON.stringify(cs2Right.str)}`)
+
+          const cs3 = new Y.ContentString('\uD83D\uDE00')
+          const cs3Right = cs3.splice(1)
+          assertInvariant(cs3.str === '\uFFFD', `A.4 cs3 left expected '\\uFFFD', got ${JSON.stringify(cs3.str)}`)
+          assertInvariant(cs3Right.str === '\uFFFD', `A.4 cs3 right expected '\\uFFFD', got ${JSON.stringify(cs3Right.str)}`)
+        }
+        runA4()
+
+        // A.5: State-vector partial-slice encode (sliceStringSafe) at clock 1
+        const runA5 = () => {
+          const dSrc = new Y.Doc()
+          const dPair = new Y.Doc()
+          dSrc.clientID = 16
+          dPair.clientID = 17
+          try {
+            dSrc.get('t').insert(0, '\uD800A')
+            const svEnc1 = encoding.createEncoder()
+            encoding.writeVarUint(svEnc1, 1)
+            encoding.writeVarUint(svEnc1, 16)
+            encoding.writeVarUint(svEnc1, 1)
+            const svAt1 = encoding.toUint8Array(svEnc1)
+            const decV1 = Y.decodeUpdate(Y.encodeStateAsUpdate(dSrc, svAt1))
+            const decV2 = Y.decodeUpdateV2(Y.encodeStateAsUpdateV2(dSrc, svAt1))
+            assertInvariant(decV1.structs.length === 1 && decV1.structs[0] instanceof Y.Item, 'A.5 V1: expected 1 Item')
+            assertInvariant(decV2.structs.length === 1 && decV2.structs[0] instanceof Y.Item, 'A.5 V2: expected 1 Item')
+            const tailV1 = /** @type {Y.Item} */ (decV1.structs[0])._content
+            const tailV2 = /** @type {Y.Item} */ (decV2.structs[0])._content
+            assertInvariant(tailV1 === 'A', `A.5 V1 expected tail 'A', got ${JSON.stringify(tailV1)}`)
+            assertInvariant(tailV2 === 'A', `A.5 V2 expected tail 'A', got ${JSON.stringify(tailV2)}`)
+
+            // Valid surrogate pair partial-slice must still sanitize to '\uFFFD'
+            dPair.get('t').insert(0, '\uD83D\uDE00')
+            const svEnc2 = encoding.createEncoder()
+            encoding.writeVarUint(svEnc2, 1)
+            encoding.writeVarUint(svEnc2, 17)
+            encoding.writeVarUint(svEnc2, 1)
+            const svPairAt1 = encoding.toUint8Array(svEnc2)
+            const decPairV1 = Y.decodeUpdate(Y.encodeStateAsUpdate(dPair, svPairAt1))
+            const decPairV2 = Y.decodeUpdateV2(Y.encodeStateAsUpdateV2(dPair, svPairAt1))
+            const pTailV1 = /** @type {Y.Item} */ (decPairV1.structs[0])._content
+            const pTailV2 = /** @type {Y.Item} */ (decPairV2.structs[0])._content
+            assertInvariant(pTailV1 === '\uFFFD', `A.5 pair V1 expected '\\uFFFD', got ${JSON.stringify(pTailV1)}`)
+            assertInvariant(pTailV2 === '\uFFFD', `A.5 pair V2 expected '\\uFFFD', got ${JSON.stringify(pTailV2)}`)
+          } finally {
+            dSrc.destroy()
+            dPair.destroy()
+          }
+        }
+        runA5()
+      } catch (err) {
+        failures.push(`Part A: ${err instanceof Error ? err.message : String(err)}`)
+      }
+
+      // Part B (1A-P1-3): V2 StringEncoder cross-entry lone surrogate fusion
+      try {
+        // B.1 & B.2: Cross-entry lone surrogate fusion across V1 full, V2 full, and V2 incremental sync
+        const runB12 = () => {
+          const dSrc = new Y.Doc()
+          const dV1 = new Y.Doc()
+          const dV2Full = new Y.Doc()
+          const dV2Inc = new Y.Doc()
+          dSrc.clientID = 100
+          dV1.clientID = 101
+          dV2Full.clientID = 102
+          dV2Inc.clientID = 103
+          /** @type {Array<Uint8Array>} */
+          const incV2Updates = []
+          dSrc.on('updateV2', u => { incV2Updates.push(u) })
+          try {
+            dSrc.transact(() => {
+              const t1 = dSrc.get('t1')
+              t1.insert(0, 'A\uD83D')
+              t1.insert(2, [123])
+              t1.insert(3, '\uDE00B')
+
+              const t2 = dSrc.get('t2')
+              t2.insert(0, '\uD83D')
+              t2.insert(1, [123])
+              t2.insert(2, '\uDE00')
+            })
+            dSrc.transact(() => {
+              const t3 = dSrc.get('t3')
+              t3.insert(0, '\uDE00\uD83D')
+              t3.insert(2, [1])
+              t3.insert(3, '\uDE00\uD83D')
+
+              const t4 = dSrc.get('t4')
+              t4.insert(0, '\uD83D\uDE00')
+            })
+
+            Y.applyUpdate(dV1, Y.encodeStateAsUpdate(dSrc))
+            Y.applyUpdateV2(dV2Full, Y.encodeStateAsUpdateV2(dSrc))
+            for (let i = 0; i < incV2Updates.length; i++) {
+              Y.applyUpdateV2(dV2Inc, incV2Updates[i])
+            }
+
+            /** @type {Array<{ name: string, doc: Y.Doc }>} */
+            const synced = [
+              { name: 'V1-full', doc: dV1 },
+              { name: 'V2-full', doc: dV2Full },
+              { name: 'V2-inc', doc: dV2Inc }
+            ]
+            for (let i = 0; i < synced.length; i++) {
+              const { name, doc } = synced[i]
+              assertInvariant(
+                deepEqualValues(doc.get('t1').toArray(), ['A\uFFFD', 123, '\uFFFDB']).equal,
+                `B.1 ${name} t1 mismatch: ${JSON.stringify(doc.get('t1').toArray())}`
+              )
+              assertInvariant(
+                deepEqualValues(doc.get('t2').toArray(), ['\uFFFD', 123, '\uFFFD']).equal,
+                `B.1 ${name} t2 mismatch: ${JSON.stringify(doc.get('t2').toArray())}`
+              )
+              assertInvariant(
+                deepEqualValues(doc.get('t3').toArray(), ['\uFFFD\uFFFD', 1, '\uFFFD\uFFFD']).equal,
+                `B.1 ${name} t3 mismatch: ${JSON.stringify(doc.get('t3').toArray())}`
+              )
+              assertInvariant(
+                deepEqualValues(doc.get('t4').toArray(), ['\uD83D\uDE00']).equal,
+                `B.1 ${name} t4 valid emoji corrupted: ${JSON.stringify(doc.get('t4').toArray())}`
+              )
+              assertInvariant(doc.get('t1').toDeltaDeep().equals(dV1.get('t1').toDeltaDeep()), `B.2 ${name} t1 delta diverged from V1`)
+              assertInvariant(doc.get('t2').toDeltaDeep().equals(dV1.get('t2').toDeltaDeep()), `B.2 ${name} t2 delta diverged from V1`)
+              assertInvariant(doc.get('t3').toDeltaDeep().equals(dV1.get('t3').toDeltaDeep()), `B.2 ${name} t3 delta diverged from V1`)
+              assertInvariant(doc.get('t4').toDeltaDeep().equals(dV1.get('t4').toDeltaDeep()), `B.2 ${name} t4 delta diverged from V1`)
+              assertNoLoneSurrogatesInDoc(doc, `BUG-V2-AUDIT:B1:${name}`)
+              verifyDocInvariants(doc, { expectNoPending: true, label: `BUG-V2-AUDIT:B1:${name}` })
+            }
+          } finally {
+            dSrc.destroy()
+            dV1.destroy()
+            dV2Full.destroy()
+            dV2Inc.destroy()
+          }
+        }
+        runB12()
+
+        // B.3: Root key & writeKey (ContentFormat / ContentType name) boundary before ContentString starting with '\uDE00'
+        const runB3 = () => {
+          const dRootSrc = new Y.Doc()
+          const dRootV1 = new Y.Doc()
+          const dRootV2 = new Y.Doc()
+          const dFmtSrc = new Y.Doc()
+          const dFmtV1 = new Y.Doc()
+          const dFmtV2 = new Y.Doc()
+          const dTagSrc = new Y.Doc()
+          const dTagV1 = new Y.Doc()
+          const dTagV2 = new Y.Doc()
+          dRootSrc.clientID = 110
+          dFmtSrc.clientID = 111
+          dTagSrc.clientID = 112
+          try {
+            // Root key ending in '\uD83D' + ContentString starting in '\uDE00'
+            dRootSrc.get('root\uD83D').insert(0, '\uDE00tail')
+            Y.applyUpdate(dRootV1, Y.encodeStateAsUpdate(dRootSrc))
+            Y.applyUpdateV2(dRootV2, Y.encodeStateAsUpdateV2(dRootSrc))
+            assertInvariant(dRootV1.share.has('root\uFFFD') && !dRootV1.share.has('root\uD83D'), 'B.3 root V1 key mismatch')
+            assertInvariant(dRootV2.share.has('root\uFFFD') && !dRootV2.share.has('root\uD83D'), 'B.3 root V2 key mismatch')
+            assertInvariant(dRootV1.get('root\uFFFD').toString() === '\uFFFDtail', `B.3 root V1 text mismatch: ${JSON.stringify(dRootV1.get('root\uFFFD').toString())}`)
+            assertInvariant(dRootV2.get('root\uFFFD').toString() === '\uFFFDtail', `B.3 root V2 text mismatch: ${JSON.stringify(dRootV2.get('root\uFFFD').toString())}`)
+            assertNoLoneSurrogatesInDoc(dRootV1, 'BUG-V2-AUDIT:B3:rootV1')
+            assertNoLoneSurrogatesInDoc(dRootV2, 'BUG-V2-AUDIT:B3:rootV2')
+
+            // ContentFormat writeKey ending in '\uD83D' + ContentString starting in '\uDE00'
+            dFmtSrc.transact(() => {
+              const t = dFmtSrc.get('t')
+              t.insert(0, 'x')
+              t.format(0, 1, { 'fmt\uD83D': true })
+              t.insert(1, '\uDE00y')
+            })
+            Y.applyUpdate(dFmtV1, Y.encodeStateAsUpdate(dFmtSrc))
+            Y.applyUpdateV2(dFmtV2, Y.encodeStateAsUpdateV2(dFmtSrc))
+            assertInvariant(dFmtV1.get('t').toString() === 'x\uFFFDy', `B.3 fmt V1 text mismatch: ${JSON.stringify(dFmtV1.get('t').toString())}`)
+            assertInvariant(dFmtV2.get('t').toString() === 'x\uFFFDy', `B.3 fmt V2 text mismatch: ${JSON.stringify(dFmtV2.get('t').toString())}`)
+            assertInvariant(dFmtV2.get('t').toDeltaDeep().equals(dFmtV1.get('t').toDeltaDeep()), 'B.3 fmt V2 delta diverged from V1')
+            assertNoLoneSurrogatesInDoc(dFmtV1, 'BUG-V2-AUDIT:B3:fmtV1')
+            assertNoLoneSurrogatesInDoc(dFmtV2, 'BUG-V2-AUDIT:B3:fmtV2')
+
+            // ContentType node name writeKey ending in '\uD83D' + ContentString starting in '\uDE00'
+            dTagSrc.transact(() => {
+              const r = dTagSrc.get('r')
+              const el = new Y.Node('tag\uD83D')
+              r.insert(0, [el])
+              r.insert(1, '\uDE00z')
+            })
+            Y.applyUpdate(dTagV1, Y.encodeStateAsUpdate(dTagSrc))
+            Y.applyUpdateV2(dTagV2, Y.encodeStateAsUpdateV2(dTagSrc))
+            assertInvariant(dTagV2.get('r').toDeltaDeep().equals(dTagV1.get('r').toDeltaDeep()), 'B.3 tag V2 delta diverged from V1')
+            const tagArrV2 = dTagV2.get('r').toArray()
+            assertInvariant(tagArrV2.length === 2 && tagArrV2[0] instanceof Y.Node && tagArrV2[0].name === 'tag\uFFFD', `B.3 tag V2 name mismatch: ${JSON.stringify(tagArrV2)}`)
+            assertInvariant(tagArrV2[1] === '\uFFFDz', `B.3 tag V2 text mismatch: ${JSON.stringify(tagArrV2[1])}`)
+            assertNoLoneSurrogatesInDoc(dTagV1, 'BUG-V2-AUDIT:B3:tagV1')
+            assertNoLoneSurrogatesInDoc(dTagV2, 'BUG-V2-AUDIT:B3:tagV2')
+          } finally {
+            dRootSrc.destroy()
+            dRootV1.destroy()
+            dRootV2.destroy()
+            dFmtSrc.destroy()
+            dFmtV1.destroy()
+            dFmtV2.destroy()
+            dTagSrc.destroy()
+            dTagV1.destroy()
+            dTagV2.destroy()
+          }
+        }
+        runB3()
+      } catch (err) {
+        failures.push(`Part B: ${err instanceof Error ? err.message : String(err)}`)
+      }
+
+      // Part C (1A-P2-1): encodeStateAsUpdateV2 with custom UpdateEncoderV2/UpdateEncoderV1 subclasses drops pendingStructs/pendingDs
+      try {
+        class CustomEncoderV2 extends Y.UpdateEncoderV2 {}
+        class CustomEncoderV1 extends Y.UpdateEncoderV1 {}
+
+        const dOrigin = new Y.Doc()
+        const dPending = new Y.Doc()
+        const dBase = new Y.Doc()
+        dOrigin.clientID = 201
+        dPending.clientID = 202
+        dBase.clientID = 203
+        /** @type {Array<Uint8Array>} */
+        const originUpdates = []
+        dOrigin.on('updateV2', u => { originUpdates.push(u) })
+        try {
+          dOrigin.get('t').insert(0, 'hello')
+          dOrigin.get('t').insert(5, ' world')
+          dOrigin.get('t').delete(0, 2)
+          assertInvariant(originUpdates.length === 3, `Part C: expected 3 origin updates, got ${originUpdates.length}`)
+
+          dPending.get('other').insert(0, 'local')
+          // Apply update 2 before update 1 -> creates pendingStructs
+          Y.applyUpdateV2(dPending, originUpdates[1])
+          // Apply delete of unseen items -> creates pendingDs
+          Y.applyUpdateV2(dPending, originUpdates[2])
+          assertInvariant(
+            dPending.store.pendingStructs !== null && dPending.store.pendingDs !== null,
+            'Part C: expected dPending to hold both pendingStructs and pendingDs'
+          )
+
+          Y.applyUpdateV2(dBase, originUpdates[0])
+          const svBase = Y.encodeStateVector(dBase)
+
+          /** @type {Array<{ label: string, isV2: boolean, bytes: Uint8Array }>} */
+          const cases = [
+            { label: 'default-V2', isV2: true, bytes: Y.encodeStateAsUpdateV2(dPending) },
+            { label: 'custom-V2', isV2: true, bytes: Y.encodeStateAsUpdateV2(dPending, undefined, new CustomEncoderV2()) },
+            { label: 'default-V1', isV2: false, bytes: Y.encodeStateAsUpdate(dPending) },
+            { label: 'custom-V1', isV2: false, bytes: Y.encodeStateAsUpdateV2(dPending, undefined, new CustomEncoderV1()) },
+            { label: 'custom-V2-sv', isV2: true, bytes: Y.encodeStateAsUpdateV2(dPending, svBase, new CustomEncoderV2()) },
+            { label: 'custom-V1-sv', isV2: false, bytes: Y.encodeStateAsUpdateV2(dPending, svBase, new CustomEncoderV1()) }
+          ]
+
+          for (let i = 0; i < cases.length; i++) {
+            const c = cases[i]
+            const dTarget = new Y.Doc()
+            dTarget.clientID = 210 + i
+            try {
+              Y.applyUpdateV2(dTarget, originUpdates[0])
+              if (c.isV2) {
+                Y.applyUpdateV2(dTarget, c.bytes)
+              } else {
+                Y.applyUpdate(dTarget, c.bytes)
+              }
+              assertInvariant(
+                dTarget.get('t').toString() === 'llo world',
+                `Part C (${c.label}): expected 'llo world', got ${JSON.stringify(dTarget.get('t').toString())}`
+              )
+              assertInvariant(
+                dTarget.get('other').toString() === 'local',
+                `Part C (${c.label}): expected 'local', got ${JSON.stringify(dTarget.get('other').toString())}`
+              )
+              assertInvariant(
+                dTarget.store.pendingStructs === null && dTarget.store.pendingDs === null,
+                `Part C (${c.label}): expected pendingStructs & pendingDs resolved`
+              )
+              verifyDocInvariants(dTarget, { expectNoPending: true, label: `BUG-V2-AUDIT:C:${c.label}` })
+            } finally {
+              dTarget.destroy()
+            }
+          }
+        } finally {
+          dOrigin.destroy()
+          dPending.destroy()
+          dBase.destroy()
+        }
+      } catch (err) {
+        failures.push(`Part C: ${err instanceof Error ? err.message : String(err)}`)
+      }
+
+      // Part D (1A-P2-2): UpdateDecoderV2 accepts non-zero featureFlag
+      try {
+        const dSrc = new Y.Doc()
+        const dOther = new Y.Doc()
+        const dReject = new Y.Doc()
+        const dAfter = new Y.Doc()
+        dSrc.clientID = 301
+        dOther.clientID = 302
+        dReject.clientID = 303
+        dAfter.clientID = 304
+        try {
+          dSrc.get('t').insert(0, 'hello v2')
+          dOther.get('t').insert(0, 'other')
+          const validUpdate = Y.encodeStateAsUpdateV2(dSrc)
+          const otherValid = Y.encodeStateAsUpdateV2(dOther)
+          const emptySv = new Uint8Array([0])
+          assertInvariant(validUpdate[0] === 0, `Part D: expected valid V2 featureFlag 0, got ${validUpdate[0]}`)
+
+          /** @type {Array<{ flag: number, bytes: Uint8Array<ArrayBuffer> }>} */
+          const badUpdates = []
+          const singleByteFlags = [1, 2, 127]
+          for (let i = 0; i < singleByteFlags.length; i++) {
+            const flag = singleByteFlags[i]
+            const cloned = validUpdate.slice()
+            cloned[0] = flag
+            badUpdates.push({ flag, bytes: cloned })
+          }
+          // Multi-byte varUint featureFlag = 128 (0x80, 0x01)
+          const bad128 = new Uint8Array(validUpdate.length + 1)
+          bad128[0] = 0x80
+          bad128[1] = 0x01
+          bad128.set(validUpdate.subarray(1), 2)
+          badUpdates.push({ flag: 128, bytes: bad128 })
+
+          for (let i = 0; i < badUpdates.length; i++) {
+            const { flag, bytes } = badUpdates[i]
+            assertThrows(() => Y.decodeUpdateV2(bytes), `Part D (flag=${flag}) decodeUpdateV2`)
+            assertThrows(() => Y.applyUpdateV2(dReject, bytes), `Part D (flag=${flag}) applyUpdateV2 #1`)
+            assertThrows(() => Y.applyUpdateV2(dReject, bytes), `Part D (flag=${flag}) applyUpdateV2 #2 (pooled)`)
+            assertThrows(() => Y.readUpdateV2(decoding.createDecoder(bytes), dReject), `Part D (flag=${flag}) readUpdateV2`)
+            assertThrows(() => Y.createContentIdsFromUpdateV2(bytes), `Part D (flag=${flag}) createContentIdsFromUpdateV2`)
+            assertThrows(() => Y.encodeStateVectorFromUpdateV2(bytes), `Part D (flag=${flag}) encodeStateVectorFromUpdateV2`)
+            assertThrows(() => Y.mergeUpdatesV2([otherValid, bytes]), `Part D (flag=${flag}) mergeUpdatesV2 [valid, bad]`)
+            assertThrows(() => Y.mergeUpdatesV2([bytes, otherValid]), `Part D (flag=${flag}) mergeUpdatesV2 [bad, valid]`)
+            assertThrows(() => Y.diffUpdateV2(bytes, emptySv), `Part D (flag=${flag}) diffUpdateV2`)
+            assertThrows(() => Y.convertUpdateFormatV2ToV1(bytes), `Part D (flag=${flag}) convertUpdateFormatV2ToV1`)
+          }
+
+          assertInvariant(
+            dReject.store.clients.size === 0 && dReject.get('t').toString() === '',
+            'Part D: rejected non-zero featureFlag updates must not mutate target Doc'
+          )
+
+          // Verify a valid featureFlag === 0 update applies cleanly right after the throws (no corrupted pool state)
+          Y.applyUpdateV2(dAfter, validUpdate)
+          assertInvariant(
+            dAfter.get('t').toString() === 'hello v2',
+            `Part D after-throws valid apply expected 'hello v2', got ${JSON.stringify(dAfter.get('t').toString())}`
+          )
+          const decValid = Y.decodeUpdateV2(validUpdate)
+          assertInvariant(decValid.structs.length === 1, 'Part D after-throws decodeUpdateV2 expected 1 struct')
+          verifyDocInvariants(dAfter, { expectNoPending: true, label: 'BUG-V2-AUDIT:D-after' })
+        } finally {
+          dSrc.destroy()
+          dOther.destroy()
+          dReject.destroy()
+          dAfter.destroy()
+        }
+      } catch (err) {
+        failures.push(`Part D: ${err instanceof Error ? err.message : String(err)}`)
+      }
+
+      if (failures.length > 0) {
+        throw new InvariantError(`BUG-V2-AUDIT failed (${failures.length}/4 parts): ${failures.join(' | ')}`)
+      }
+    }
   }
 ]
 

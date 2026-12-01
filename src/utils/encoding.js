@@ -1023,10 +1023,10 @@ export const encodeStateAsUpdateV2 = (doc, encodedTargetStateVector = new Uint8A
     updates.push(diffUpdateV2(doc.store.pendingStructs.update, encodedTargetStateVector, TrustedUpdateDecoderV2))
   }
   if (updates.length > 1) {
-    if (encoder.constructor === UpdateEncoderV1) {
+    if (encoder instanceof UpdateEncoderV1) {
       return mergeUpdates(updates.map((update, i) => i === 0 ? update : convertUpdateFormat(update, x => x, TrustedUpdateDecoderV2, UpdateEncoderV1)))
-    } else if (encoder.constructor === UpdateEncoderV2) {
-      return mergeUpdatesV2(updates, TrustedUpdateDecoderV2)
+    } else if (encoder instanceof UpdateEncoderV2) {
+      return mergeUpdatesV2(updates, encoder.constructor === UpdateEncoderV2 ? TrustedUpdateDecoderV2 : UpdateDecoderV2)
     }
   }
   return updates[0]

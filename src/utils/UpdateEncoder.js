@@ -529,6 +529,28 @@ export class IdSetEncoderV2 {
   }
 }
 
+/**
+ * Sanitize boundary lone surrogates on a string entry before concatenating into V2's
+ * shared `StringEncoder` buffer, preventing a trailing high surrogate (`0xD800..0xDBFF`)
+ * from fusing with the next entry's leading low surrogate (`0xDC00..0xDFFF`) into a
+ * spurious 4-byte UTF-8 surrogate pair.
+ *
+ * @param {string} s
+ * @return {string}
+ */
+const sanitizeBoundarySurrogates = s => {
+  const len = s.length
+  if (len === 0) return s
+  const c0 = s.charCodeAt(0)
+  const cLast = s.charCodeAt(len - 1)
+  const badStart = c0 >= 0xDC00 && c0 <= 0xDFFF
+  const badEnd = cLast >= 0xD800 && cLast <= 0xDBFF
+  if (!badStart && !badEnd) return s
+  if (len === 1) return '\uFFFD'
+  if (badStart && badEnd) return '\uFFFD' + s.slice(1, len - 1) + '\uFFFD'
+  return badStart ? '\uFFFD' + s.slice(1) : s.slice(0, len - 1) + '\uFFFD'
+}
+
 export class UpdateEncoderV2 extends IdSetEncoderV2 {
   constructor () {
     super()
@@ -749,7 +771,7 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
    * @param {string} s
    */
   writeString (s) {
-    this.stringEncoder.write(s)
+    this.stringEncoder.write(sanitizeBoundarySurrogates(s))
   }
 
   /**
@@ -826,7 +848,7 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
        */
       // this.keyMap.set(key, this.keyClock)
       this.keyClockEncoder.write(this.keyClock++)
-      this.stringEncoder.write(key)
+      this.stringEncoder.write(sanitizeBoundarySurrogates(key))
     } else {
       this.keyClockEncoder.write(clock)
     }

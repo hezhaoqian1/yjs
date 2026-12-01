@@ -1487,7 +1487,9 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
     this._rawStrPos = 0
     this._rawStrEnd = 0
     this._rawPendingLowSurr = 0
-    readSafeVarUint(decoder) // read feature flag - currently unused
+    if (readSafeVarUint(decoder) !== 0) { // read feature flag - only version 0 is supported
+      throw error.unexpectedCase()
+    }
     this.keyClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
     this.clientDecoder = new decoding.UintOptRleDecoder(readSubStream(decoder))
     this.leftClockDecoder = new decoding.IntDiffOptRleDecoder(readSubStream(decoder))
@@ -1901,7 +1903,9 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null, allowRawStr = 
   dec._rawStrPos = 0
   dec._rawStrEnd = 0
   dec._rawPendingLowSurr = 0
-  readSafeVarUint(rest) // feature flag - currently unused
+  if (readSafeVarUint(rest) !== 0) { // feature flag - only version 0 is supported
+    throw error.unexpectedCase()
+  }
   const kc = dec.keyClockDecoder
   kc.arr = readPooledSubStream(rest, subPool, 0); kc.pos = 0; kc.s = 0; kc.count = 0; kc.diff = 0
   const cl = dec.clientDecoder

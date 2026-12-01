@@ -162,7 +162,13 @@ export const splitStringLeft = (str, offset) => {
  */
 export const splitStringRight = (str, offset) => {
   const c = str.charCodeAt(offset - 1)
-  return (c >= 0xD800 && c <= 0xDBFF) ? '\uFFFD' + str.slice(offset + 1) : str.slice(offset)
+  if (c >= 0xD800 && c <= 0xDBFF) {
+    const c2 = str.charCodeAt(offset)
+    if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
+      return '\uFFFD' + str.slice(offset + 1)
+    }
+  }
+  return str.slice(offset)
 }
 
 /**
@@ -2153,10 +2159,13 @@ export class ContentString {
     if (firstCharCode >= 0xD800 && firstCharCode <= 0xDBFF) {
       // Last character of the left split is the start of a surrogate utf16/ucs2 pair.
       // We don't support splitting of surrogate pairs because this may lead to invalid documents.
-      // Replace the invalid character with a unicode replacement character (� / U+FFFD)
-      this.str = this.str.slice(0, offset - 1) + '�'
-      // replace right as well
-      right.str = '�' + right.str.slice(1)
+      // Replace the invalid character with a unicode replacement character (U+FFFD)
+      this.str = this.str.slice(0, offset - 1) + '\uFFFD'
+      // Only replace right's leading char when it is actually a matching low surrogate
+      const secondCharCode = right.str.charCodeAt(0)
+      if (secondCharCode >= 0xDC00 && secondCharCode <= 0xDFFF) {
+        right.str = '\uFFFD' + right.str.slice(1)
+      }
     }
     return right
   }
