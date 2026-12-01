@@ -10386,6 +10386,9 @@ const runMergeStreamZeroThrowawayOracle = () => {
       const merged = Y.mergeUpdatesV2(v2s)
       const ref = refMerge(v2s, UpdateDecoderV2, UpdateEncoderV2)
       assertInvariant(equalBytes(merged, ref), '9aj.4: V2 SubStreamPool boundary merge diverged from reference')
+      // Also verify small-batch n=2 and n=3 (subPool === null) parity
+      assertInvariant(equalBytes(Y.mergeUpdatesV2(v2s.slice(0, 2)), refMerge(v2s.slice(0, 2), UpdateDecoderV2, UpdateEncoderV2)), '9aj.4: V2 n=2 unpooled merge diverged')
+      assertInvariant(equalBytes(Y.mergeUpdatesV2(v2s.slice(0, 3)), refMerge(v2s.slice(0, 3), UpdateDecoderV2, UpdateEncoderV2)), '9aj.4: V2 n=3 unpooled merge diverged')
 
       // Mutate original input updates after merge to ensure zero aliasing into merged output
       const checkDoc = new Y.Doc({ gc: true })

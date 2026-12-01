@@ -772,7 +772,7 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
   let mergedDs = null
   const reuseV2 = YDecoder === UpdateDecoderV2
   const reuseV1 = YDecoder === UpdateDecoderV1
-  const subPool = reuseV2 ? createSubStreamPool() : null
+  const subPool = reuseV2 && n >= 4 ? createSubStreamPool() : null
   /** @type {UpdateDecoderV1 | UpdateDecoderV2 | null} */
   let reusedDec = null
   // Stream each update directly into `runsByClient` and `mergedDs`, reusing the decoder wrapper

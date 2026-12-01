@@ -240,22 +240,19 @@ const ALL_IDS_FILTER = [new IdRange(0, number.MAX_SAFE_INTEGER)]
 
 /**
  * Deduplicate HeapNumber client IDs (`> 0x3fffffff`) into a shared cache map without allocating
- * per-update closures.
+ * per-update closures or wrapper return objects.
  *
  * @param {number} c
- * @param {Map<number, number> | null} clientCache
- * @return {{ client: number, cache: Map<number, number> | null }}
+ * @param {Map<number, number>} clientCache
+ * @return {number}
  */
-const canonClientSlow = (c, clientCache) => {
-  if (clientCache === null) {
-    clientCache = new Map()
-  }
+const canonClient = (c, clientCache) => {
   const cached = clientCache.get(c)
   if (cached !== undefined) {
-    return { client: cached, cache: clientCache }
+    return cached
   }
   clientCache.set(c, c)
-  return { client: c, cache: clientCache }
+  return c
 }
 
 /**
@@ -308,9 +305,10 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
     const numberOfBlocks = readSafeVarUint(restDecoder)
     let client = decoder.readClient()
     if (client > 0x3fffffff) {
-      const res = canonClientSlow(client, clientCache)
-      client = res.client
-      clientCache = res.cache
+      if (clientCache === null) {
+        clientCache = new Map()
+      }
+      client = canonClient(client, clientCache)
     }
     let clock = readSafeVarUint(restDecoder)
     if (
@@ -423,9 +421,14 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
               originClock = oid.clock
             }
             if (originClient > 0x3fffffff) {
-              const res = canonClientSlow(originClient, clientCache)
-              originClient = res.client
-              clientCache = res.cache
+              if (originClient === client) {
+                originClient = client
+              } else {
+                if (clientCache === null) {
+                  clientCache = new Map()
+                }
+                originClient = canonClient(originClient, clientCache)
+              }
             }
           }
           const hasRightOrigin = (info & binary.BIT7) === binary.BIT7
@@ -445,9 +448,14 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
               rightOriginClock = roid.clock
             }
             if (rightOriginClient > 0x3fffffff) {
-              const res = canonClientSlow(rightOriginClient, clientCache)
-              rightOriginClient = res.client
-              clientCache = res.cache
+              if (rightOriginClient === client) {
+                rightOriginClient = client
+              } else {
+                if (clientCache === null) {
+                  clientCache = new Map()
+                }
+                rightOriginClient = canonClient(rightOriginClient, clientCache)
+              }
             }
           }
           block = createItemRaw(
