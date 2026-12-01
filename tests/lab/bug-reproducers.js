@@ -17871,6 +17871,350 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-GC-FMT-DEL',
+    title: 'gc:true deleting formatted text or unbolding emits bogus delete ops in diffDocsToDelta and corrupts live text in DiffRenderer#acceptAllChanges',
+    targetPr: 'FIX-GC-2-FMT-DEL',
+    run: () => {
+      /**
+       * @param {Y.Doc} src
+       * @param {boolean} isV2
+       * @param {number} cid
+       * @return {Y.Doc}
+       */
+      const cloneViaWireGc = (src, isV2, cid) => {
+        const dst = new Y.Doc({ gc: true })
+        dst.clientID = cid
+        if (isV2) {
+          Y.applyUpdateV2(dst, Y.encodeStateAsUpdateV2(src))
+        } else {
+          Y.applyUpdate(dst, Y.encodeStateAsUpdate(src))
+        }
+        return dst
+      }
+
+      /**
+       * @param {Y.Doc} v1
+       * @param {Y.Doc} v2
+       * @param {string} key
+       */
+      const applyRootDiff = (v1, v2, key) => {
+        const diffDelta = Y.diffDocsToDelta(v1, v2, { renderer: null }).done()
+        const base = delta.clone(v1.get(key).toDeltaDeep())
+        const op = diffDelta.attrs[key]
+        /** @type {delta.Delta<any> | null} */
+        let shareDiff = null
+        if (op !== undefined && delta.$modifyAttrOp.check(op)) {
+          shareDiff = op.value
+          base.apply(shareDiff)
+        }
+        return { shareDiff, applied: base.done(), expected: v2.get(key).toDeltaDeep() }
+      }
+
+      // T2a: delete formatted text <b>hello</b> world -> ' world' (NOT 'orld', delete: 5 NOT delete: 7)
+      {
+        const v1 = new Y.Doc({ gc: true })
+        v1.clientID = 1
+        v1.get('t').applyDelta(delta.create().insert('hello', { bold: true }).insert(' world').done())
+        const v2Local = cloneViaWireGc(v1, false, 2)
+        v2Local.get('t').delete(0, 5)
+        const v2WireV1 = cloneViaWireGc(v2Local, false, 3)
+        const v2WireV2 = cloneViaWireGc(v2Local, true, 4)
+        try {
+          /** @type {Array<{ label: string, doc: Y.Doc }>} */
+          const variants = [
+            { label: 'local', doc: v2Local },
+            { label: 'wire-V1', doc: v2WireV1 },
+            { label: 'wire-V2', doc: v2WireV2 }
+          ]
+          for (let i = 0; i < variants.length; i++) {
+            const { label, doc: v2 } = variants[i]
+            const { shareDiff, applied, expected } = applyRootDiff(v1, v2, 't')
+            assertInvariant(
+              shareDiff !== null && shareDiff.equals(delta.create().delete(5).done()),
+              `T2a(${label}): expected plain diff delete(5), got ${JSON.stringify(shareDiff?.toJSON())}`
+            )
+            assertInvariant(
+              applied.equals(expected),
+              `T2a(${label}): diffDocsToDelta applied to v1 diverged from v2: got ${JSON.stringify(applied.toJSON())}, expected ${JSON.stringify(expected.toJSON())}`
+            )
+          }
+
+          // DiffRenderer#acceptAllChanges on both local v2 and wire-decoded v2
+          for (const useWire of [false, true]) {
+            const v1c = cloneViaWireGc(v1, false, 10 + (useWire ? 1 : 0))
+            const targetV2 = useWire ? cloneViaWireGc(v2Local, false, 21) : cloneViaWireGc(v1, false, 20)
+            if (!useWire) {
+              targetV2.get('t').delete(0, 5)
+            }
+            const t2 = targetV2.get('t')
+            const diff = Y.createDiffRenderer(v1c, targetV2)
+            try {
+              t2.useRenderer(diff)
+              const before = t2.delta
+              assertInvariant(before.equals(t2.toDelta({ deep: true })), `T2a-accept(wire=${useWire}): pre-accept cache mismatch`)
+              diff.acceptAllChanges()
+              assertInvariant(
+                t2.delta.equals(t2.toDelta({ deep: true })) && t2.delta.equals(delta.create().insert(' world').done()),
+                `T2a-accept(wire=${useWire}): acceptAllChanges corrupted t2.delta: got ${JSON.stringify(t2.delta.toJSON())}, expected ${JSON.stringify(t2.toDelta({ deep: true }).toJSON())}`
+              )
+            } finally {
+              diff.destroy()
+              v1c.destroy()
+              targetV2.destroy()
+            }
+          }
+        } finally {
+          v1.destroy()
+          v2Local.destroy()
+          v2WireV1.destroy()
+          v2WireV2.destroy()
+        }
+      }
+
+      // T2b: pure unbolding (flat + wire-decoded _hasFormatting===false + nested <p> child node)
+      {
+        const v1 = new Y.Doc({ gc: true })
+        v1.clientID = 1
+        v1.get('t').applyDelta(delta.create().insert('hello', { bold: true }).insert(' world').done())
+        v1.get('nested').applyDelta(delta.create().insert([delta.create('p').insert('hello', { bold: true }).insert(' world')]).done())
+
+        const v2Local = cloneViaWireGc(v1, false, 2)
+        v2Local.get('t').format(0, 5, { bold: null })
+        const pChild = v2Local.get('nested').get(0)
+        assertInvariant(pChild instanceof Y.Node, 'T2b: expected nested <p> Y.Node')
+        if (pChild instanceof Y.Node) {
+          pChild.format(0, 5, { bold: null })
+        }
+        const v2WireV1 = cloneViaWireGc(v2Local, false, 3)
+        const v2WireV2 = cloneViaWireGc(v2Local, true, 4)
+        try {
+          assertInvariant(v2WireV1.get('t')._hasFormatting === false, 'T2b: expected wire-decoded v2 t._hasFormatting === false')
+          /** @type {Array<{ label: string, doc: Y.Doc }>} */
+          const variants = [
+            { label: 'local', doc: v2Local },
+            { label: 'wire-V1', doc: v2WireV1 },
+            { label: 'wire-V2', doc: v2WireV2 }
+          ]
+          for (let i = 0; i < variants.length; i++) {
+            const { label, doc: v2 } = variants[i]
+            for (const rootKey of ['t', 'nested']) {
+              const { applied, expected } = applyRootDiff(v1, v2, rootKey)
+              assertInvariant(
+                applied.equals(expected),
+                `T2b(${label},${rootKey}): diffDocsToDelta applied to v1 diverged from v2: got ${JSON.stringify(applied.toJSON())}, expected ${JSON.stringify(expected.toJSON())}`
+              )
+            }
+          }
+
+          // DiffRenderer acceptAllChanges & rejectChanges under gc:true (local + wire-decoded)
+          for (const useWire of [false, true]) {
+            const v1a = cloneViaWireGc(v1, false, 30 + (useWire ? 1 : 0))
+            const v2a = useWire ? cloneViaWireGc(v2Local, false, 32) : cloneViaWireGc(v1, false, 33)
+            if (!useWire) {
+              v2a.get('t').format(0, 5, { bold: null })
+            }
+            const t2a = v2a.get('t')
+            const diffA = Y.createDiffRenderer(v1a, v2a)
+            try {
+              t2a.useRenderer(diffA)
+              const preA = t2a.delta
+              assertInvariant(preA.equals(t2a.toDelta({ deep: true })), `T2b-accept(wire=${useWire}): pre-accept cache mismatch`)
+              diffA.acceptAllChanges()
+              assertInvariant(
+                t2a.delta.equals(t2a.toDelta({ deep: true })) && t2a.delta.equals(delta.create().insert('hello world').done()),
+                `T2b-accept(wire=${useWire}): corrupted t2.delta or leaked format attribution: ${JSON.stringify(t2a.delta.toJSON())}`
+              )
+            } finally {
+              diffA.destroy()
+              v1a.destroy()
+              v2a.destroy()
+            }
+
+            const v1r = cloneViaWireGc(v1, false, 34 + (useWire ? 1 : 0))
+            const v2r = useWire ? cloneViaWireGc(v2Local, false, 36) : cloneViaWireGc(v1, false, 37)
+            if (!useWire) {
+              v2r.get('t').format(0, 5, { bold: null })
+            }
+            const t2r = v2r.get('t')
+            const diffR = Y.createDiffRenderer(v1r, v2r)
+            try {
+              t2r.useRenderer(diffR)
+              const preR = t2r.delta
+              assertInvariant(preR.equals(t2r.toDelta({ deep: true })), `T2b-reject(wire=${useWire}): pre-reject cache mismatch`)
+              diffR.rejectChanges(Y.createID(1, 0))
+              assertInvariant(
+                t2r.delta.equals(t2r.toDelta({ deep: true })) && t2r.delta.equals(v1r.get('t').toDelta({ deep: true })),
+                `T2b-reject(wire=${useWire}): rejectChanges drifted or leaked format attribution: cached=${JSON.stringify(t2r.delta.toJSON())} fresh=${JSON.stringify(t2r.toDelta({ deep: true }).toJSON())}`
+              )
+            } finally {
+              diffR.destroy()
+              v1r.destroy()
+              v2r.destroy()
+            }
+          }
+        } finally {
+          v1.destroy()
+          v2Local.destroy()
+          v2WireV1.destroy()
+          v2WireV2.destroy()
+        }
+      }
+
+      // T2c: mixed pre-deleted prefix + formatted delete + partial unbold + format value change red->blue
+      {
+        const v1 = new Y.Doc({ gc: true })
+        v1.clientID = 1
+        const t1 = v1.get('t')
+        t1.insert(0, 'PRE')
+        t1.delete(0, 3)
+        t1.applyDelta(
+          delta.create()
+            .insert('DEL', { italic: true })
+            .insert('BOLD', { bold: true })
+            .insert('COLOR', { color: 'red' })
+            .insert('END')
+            .done()
+        )
+        /** @type {Y.ID | null} */
+        let delTextId = null
+        /** @type {Y.ID | null} */
+        let colorRedId = null
+        for (let it = t1._start; it !== null; it = it.right) {
+          if (it.deleted) continue
+          const ic = it._content
+          if (typeof ic === 'string' && ic === 'DEL') {
+            delTextId = it.id
+          } else if (typeof ic !== 'string' && ic instanceof Y.ContentFormat && ic.key === 'color' && ic.value === 'red') {
+            colorRedId = it.id
+          }
+        }
+        assertInvariant(delTextId !== null && colorRedId !== null, 'T2c: expected DEL and color=red item IDs')
+
+        const applyT2cEdits = (/** @type {Y.Doc} */ doc) => {
+          const t = doc.get('t')
+          t.delete(0, 3)
+          t.format(0, 2, { bold: null })
+          t.format(4, 5, { color: 'blue' })
+        }
+
+        const v2Local = cloneViaWireGc(v1, false, 2)
+        applyT2cEdits(v2Local)
+        const v2WireV1 = cloneViaWireGc(v2Local, false, 3)
+        const v2WireV2 = cloneViaWireGc(v2Local, true, 4)
+        try {
+          /** @type {Array<{ label: string, doc: Y.Doc }>} */
+          const variants = [
+            { label: 'local', doc: v2Local },
+            { label: 'wire-V1', doc: v2WireV1 },
+            { label: 'wire-V2', doc: v2WireV2 }
+          ]
+          for (let i = 0; i < variants.length; i++) {
+            const { label, doc: v2 } = variants[i]
+            const { applied, expected } = applyRootDiff(v1, v2, 't')
+            assertInvariant(
+              applied.equals(expected),
+              `T2c(${label}): diffDocsToDelta applied to v1 diverged from v2: got ${JSON.stringify(applied.toJSON())}, expected ${JSON.stringify(expected.toJSON())}`
+            )
+          }
+
+          // DiffRenderer partial acceptChanges
+          const v1Acc = cloneViaWireGc(v1, false, 41)
+          const v2Acc = cloneViaWireGc(v1, false, 42)
+          applyT2cEdits(v2Acc)
+          const t2Acc = v2Acc.get('t')
+          const diffAcc = Y.createDiffRenderer(v1Acc, v2Acc)
+          try {
+            t2Acc.useRenderer(diffAcc)
+            const initAcc = t2Acc.delta
+            assertInvariant(initAcc.equals(t2Acc.toDeltaDeep()), 'T2c-accept: initial cache mismatch')
+            diffAcc.acceptChanges(/** @type {Y.ID} */ (colorRedId))
+            assertInvariant(
+              t2Acc.delta.equals(t2Acc.toDeltaDeep()),
+              `T2c-accept(color): cache drifted: cached=${JSON.stringify(t2Acc.delta.toJSON())} fresh=${JSON.stringify(t2Acc.toDeltaDeep().toJSON())}`
+            )
+            diffAcc.acceptChanges(/** @type {Y.ID} */ (delTextId))
+            assertInvariant(
+              t2Acc.delta.equals(t2Acc.toDeltaDeep()),
+              `T2c-accept(del+unbold): cache drifted: cached=${JSON.stringify(t2Acc.delta.toJSON())} fresh=${JSON.stringify(t2Acc.toDeltaDeep().toJSON())}`
+            )
+          } finally {
+            diffAcc.destroy()
+            v1Acc.destroy()
+            v2Acc.destroy()
+          }
+
+          // DiffRenderer rejectAllChanges
+          const v1Rej = cloneViaWireGc(v1, false, 43)
+          const v2Rej = cloneViaWireGc(v1, false, 44)
+          applyT2cEdits(v2Rej)
+          const t2Rej = v2Rej.get('t')
+          const diffRej = Y.createDiffRenderer(v1Rej, v2Rej)
+          try {
+            t2Rej.useRenderer(diffRej)
+            const initRej = t2Rej.delta
+            assertInvariant(initRej.equals(t2Rej.toDeltaDeep()), 'T2c-rejectAll: initial cache mismatch')
+            diffRej.rejectAllChanges()
+            assertInvariant(
+              t2Rej.delta.equals(t2Rej.toDeltaDeep()) && t2Rej.delta.equals(v1Rej.get('t').toDeltaDeep()),
+              `T2c-rejectAll: cache drifted: cached=${JSON.stringify(t2Rej.delta.toJSON())} fresh=${JSON.stringify(t2Rej.toDeltaDeep().toJSON())}`
+            )
+          } finally {
+            diffRej.destroy()
+            v1Rej.destroy()
+            v2Rej.destroy()
+          }
+        } finally {
+          v1.destroy()
+          v2Local.destroy()
+          v2WireV1.destroy()
+          v2WireV2.destroy()
+        }
+      }
+
+      // T2d: custom AbstractRenderer returning 0 from hasItem must NEVER have readContent invoked
+      // on unclaimed ContentDeleted tombstones, and generic fast path must still emit delete
+      {
+        class StrictNoClaimRenderer extends Y.AbstractRenderer {
+          constructor () {
+            super()
+            this.readContentCalls = 0
+          }
+
+          /** @return {0} */
+          hasItem () {
+            return 0
+          }
+
+          readContent () {
+            this.readContentCalls++
+            throw new Error('readContent must not be called for unclaimed ContentDeleted')
+          }
+
+          contentLength () {
+            return 0
+          }
+        }
+
+        const doc = new Y.Doc({ gc: true })
+        doc.clientID = 55
+        const t = doc.get('t')
+        const customR = new StrictNoClaimRenderer()
+        try {
+          t.insert(0, 'hello world')
+          t.delete(0, 5)
+          const changeIds = Y.createIdSet()
+          changeIds.add(55, 0, 5)
+          const d = t.toDelta({ renderer: customR, itemsToRender: changeIds, deep: true })
+          assertInvariant(customR.readContentCalls === 0, `T2d: unclaimed ContentDeleted invoked readContent (${customR.readContentCalls} calls)`)
+          assertInvariant(d.equals(delta.create().delete(5).done()), `T2d: expected generic fast-path delete(5), got ${JSON.stringify(d.toJSON())}`)
+        } finally {
+          customR.destroy()
+          doc.destroy()
+        }
+      }
+    }
   }
 ]
 

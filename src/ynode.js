@@ -1741,8 +1741,9 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
  * @param {IdSet?} insertedItems
  * @param {boolean} deep
  * @param {Map<YNode, Set<string | null>> | null} modified
+ * @param {StructStore?} [_prevStore]
  */
-const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified) => {
+const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore = null) => {
   const getOptsAll = () => optsAll ?? (optsAll = object.assign({}, opts, { renderer, modified }))
   // Pre-extract fast lookup metadata for `itemsToRender` so change renders skip per-item
   // `IdSet.slice` allocations (and early-exit once all changed IDs & format diffs settle).
@@ -2259,9 +2260,23 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     }
   }
   for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
-    const mode = rendererMode(renderer, item)
+    let mode = rendererMode(renderer, item)
     // ignored: not part of the rendered state in any render — no ops, no format state
     if (mode === 2) continue
+    if (
+      mode === 0 &&
+      renderer !== null &&
+      renderer._rehydratesDeleted === true &&
+      item.deleted &&
+      itemsToRender !== null &&
+      typeof item._content !== 'string' &&
+      item._content.constructor === ContentDeleted &&
+      itemCoverage(item._client, item._clock, item.length) !== 0
+    ) {
+      // GC'd tombstones may merge non-countable ContentFormat markers with countable content;
+      // route through renderers that can rehydrate exact pre-GC boundaries (e.g. DiffRenderer).
+      mode = 1
+    }
     if (mode === 0) {
       // generic fast path: content the renderer doesn't claim renders as-is — no attribution
       // lookups, no AttributedContent wrappers and, in the common full-coverage case, no
@@ -2453,10 +2468,78 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         }
       } else if (item.deleted) {
         // plain deleted content is invisible; in a change render, the ranges deleted by this
-        // change emit `delete` ops — position-only, the content itself is not needed
+        // change emit `delete` ops — position-only, the content itself is not needed unless the
+        // tombstone was GC'd and merged across non-countable `ContentFormat` markers (resolved
+        // via `_prevStore` when provided by `diffDocsToDelta`).
         if (itemsToRender !== null) {
           const cov = itemCoverage(item._client, item._clock, item.length)
-          if (cov === 1) {
+          if (cov !== 0 && _prevStore !== null && rawContent.constructor === ContentDeleted) {
+            /**
+             * @param {number} client
+             * @param {number} rStart
+             * @param {number} rEnd
+             */
+            const emitDeletedFromPrevStore = (client, rStart, rEnd) => {
+              const prevClock = _prevStore.getClock(client)
+              let c = rStart
+              while (c < rEnd) {
+                if (c >= prevClock) {
+                  if (canEarlyExit) remainingRenderIds -= rEnd - c
+                  break
+                }
+                if (_prevStore.skips.has(client, c)) {
+                  const skipLen = _prevStore.skips.slice(client, c, rEnd - c)[0].len
+                  if (canEarlyExit) remainingRenderIds -= skipLen
+                  c += skipLen
+                  continue
+                }
+                const prevStruct = _prevStore.getRaw(client, c)
+                const segEnd = math.min(rEnd, prevStruct._clock + prevStruct.length)
+                const segLen = segEnd - c
+                if (prevStruct instanceof Item && !prevStruct.deleted) {
+                  const pc = prevStruct._content
+                  if (typeof pc !== 'string' && pc.constructor === ContentFormat) {
+                    const { key, value } = pc
+                    if (usingChangedFormats) {
+                      usingChangedFormats = false
+                      changedFormats = cloneFormatObj(changedFormats)
+                    }
+                    if (!retainInserts) previousFormats[key] = value
+                    const curVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
+                    const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+                    if (equalFormats(curVal, prevVal)) {
+                      if (object.hasProperty(changedFormats, key)) {
+                        delete changedFormats[key]
+                        changedFormatsCount--
+                      }
+                    } else {
+                      if (!object.hasProperty(changedFormats, key)) {
+                        changedFormatsCount++
+                      }
+                      setOwnProp(changedFormats, key, curVal)
+                    }
+                  } else if (typeof pc === 'string' || pc.isCountable()) {
+                    flushRetain()
+                    d.delete(segLen)
+                  }
+                }
+                if (canEarlyExit) remainingRenderIds -= segLen
+                c = segEnd
+              }
+            }
+            if (cov === 1) {
+              emitDeletedFromPrevStore(item._client, item._clock, item._clock + item.length)
+            } else {
+              const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+              for (let ir = 0; ir < rslice.length; ir++) {
+                const idrange = rslice[ir]
+                if (idrange.exists) {
+                  emitDeletedFromPrevStore(item._client, idrange.clock, idrange.clock + idrange.len)
+                }
+              }
+            }
+            if (canEarlyExit && remainingRenderIds <= 0 && changedFormatsCount === 0) break
+          } else if (cov === 1) {
             flushRetain()
             d.delete(item.length)
             if (canEarlyExit) {
@@ -3537,13 +3620,14 @@ export class YNode extends ObservableV2 {
    * @param {IdSet?} [opts.insertedItems] - ids inserted by the change being rendered; content that is both in `insertedItems` and deleted renders as a *fresh* insert even under `retainDeletes` (it was never part of the consuming state). It also identifies churn for map keys: a key overwritten and then deleted by the change has a churn item as its latest value, and `insertedItems` lets the render step over it to the deleted earlier value and emit the `deleteAttr` (a step bounded by the change, never a walk of the key's history). Without `insertedItems` that `deleteAttr` is missed unless the tombstones already merged into one item
    * @param {Map<YNode,Set<string|null>>|null} [opts.modified] - set of types that should be rendered as modified children
    * @param {Deep} [opts.deep] - render child types as delta
+   * @param {StructStore?} [opts._prevStore] - internal: baseline store used by `diffDocsToDelta(..., { renderer: null })` to recover pre-GC format/countability boundaries on `ContentDeleted` tombstones
    * @return {Deep extends true ? delta.Delta<DConf> : delta.Delta<DeltaConfDeltaToYNode<DConf>>} The Delta representation of this type.
    *
    * @public
    */
   toDelta (opts = {}) {
     const defaultRenderer = this._aux !== null ? this._aux.renderer : null
-    const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false } = opts
+    const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false, _prevStore = null } = opts
     const { modified = (deep && itemsToRender) ? computeModifiedFromItems(/** @type {Doc} */ (this.doc).store, itemsToRender) : null } = opts
     // change-scoped render (`itemsToRender` given): a type that is neither in `modified` nor itself
     // inserted by the change holds nothing of the change — render no attrs instead of falling back
@@ -3564,10 +3648,10 @@ export class YNode extends ObservableV2 {
       nodeMapGetDelta(d, /** @type {any} */ (this), renderAttrs, renderer, deep, modified, itemsToRender, oa, oa)
     }
     if (renderChildren) {
-      if (renderer === null && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0 && !retainInserts) {
+      if (renderer === null && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0 && !retainInserts && _prevStore === null) {
         renderUnformattedChildren(this, d, itemsToRender, deep, modified, opts, optsAll)
       } else {
-        renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified)
+        renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore)
       }
     }
     return /** @type {any} */ (d.done(false))

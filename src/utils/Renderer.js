@@ -110,6 +110,10 @@ export class AttributionsRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._clearsInsertOnDelete = true
+    /**
+     * @type {boolean}
+     */
+    this._rehydratesDeleted = false
   }
 
   get $type () { return $renderer }
@@ -1874,6 +1878,10 @@ export class DiffRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._clearsInsertOnDelete = false
+    /**
+     * @type {boolean}
+     */
+    this._rehydratesDeleted = true
   }
 
   get $type () { return $renderer }
@@ -2090,21 +2098,41 @@ export class DiffRenderer extends ObservableV2 {
     for (let i = 0; i < slice.length; i++) {
       const s = slice[i]
       if (content == null || content instanceof ContentDeleted) {
-        if ((!shouldRender && s.attrs == null) || this.inserts.has(client, s.clock)) {
+        if (s.attrs == null && shouldRender !== 2) {
+          content = null
+          continue
+        }
+        if (this.inserts.has(client, s.clock)) {
+          const insLen = this.inserts.slice(client, s.clock, s.len)[0].len
+          if (insLen > 0 && insLen < s.len) {
+            slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + insLen, s.len - insLen, s.attrs))
+          }
+          content = null
           continue
         }
         // Guard against prevDoc missing/skipped/GC'd items before reading content.
-        if (s.clock >= this._prevDocStore.getClock(client) || this._prevDocStore.skips.has(client, s.clock)) {
+        if (s.clock >= this._prevDocStore.getClock(client)) {
+          content = null
+          continue
+        }
+        if (this._prevDocStore.skips.has(client, s.clock)) {
+          const skipLen = this._prevDocStore.skips.slice(client, s.clock, s.len)[0].len
+          if (skipLen > 0 && skipLen < s.len) {
+            slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + skipLen, s.len - skipLen, s.attrs))
+          }
+          content = null
           continue
         }
         const prevItem = this._prevDocStore.getRaw(client, s.clock)
-        if (!(prevItem instanceof Item)) {
+        if (!(prevItem instanceof Item) || (typeof prevItem._content !== 'string' && prevItem._content instanceof ContentDeleted)) {
+          const skipLen = prevItem._clock + prevItem.length - s.clock
+          if (skipLen > 0 && skipLen < s.len) {
+            slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + skipLen, s.len - skipLen, s.attrs))
+          }
+          content = null
           continue
         }
         const pc = prevItem._content
-        if (typeof pc !== 'string' && pc instanceof ContentDeleted) {
-          continue
-        }
         const diffStart = s.clock - prevItem._clock
         if (typeof pc === 'string') {
           content = new ContentString(diffStart > 0 ? splitStringRight(pc, diffStart) : pc)

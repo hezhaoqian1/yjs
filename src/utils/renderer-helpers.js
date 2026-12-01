@@ -92,6 +92,14 @@ export class AbstractRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._clearsInsertOnDelete = false
+    /**
+     * Whether this renderer can rehydrate GC'd `ContentDeleted` tombstones from a baseline store
+     * (e.g. `DiffRenderer` backed by `_prevDocStore`) to recover exact pre-GC format and
+     * countability boundaries during change renders even after `attributed` no longer claims them.
+     *
+     * @type {boolean}
+     */
+    this._rehydratesDeleted = false
   }
 
   /**

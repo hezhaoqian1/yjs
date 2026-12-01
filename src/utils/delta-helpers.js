@@ -27,7 +27,7 @@ export const diffDocsToDelta = (v1, v2, opts) => {
       const typeConf = changedTypes.get(type)
       if (typeConf) {
         const shareDelta = type.toDelta({
-          renderer, itemsToRender, insertedItems: insertDiff, retainDeletes: true, modified: changedTypes, deep: true
+          renderer, itemsToRender, insertedItems: insertDiff, retainDeletes: true, modified: changedTypes, deep: true, _prevStore: renderer === null ? v1.store : null
         })
         d.modifyAttr(typename, shareDelta)
       }
