@@ -1,7 +1,7 @@
 # Yjs Hardening Lab — Milestone Brief (197 Commits | Audits R1–R31 CLEAN | 4-Cut PR Wave Ready)
 
 - **Updated**: 2026-12-02 06:43 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`197` commits through `3a205a8` + docs; `github` at `4b28c49` — `158` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Upstream PR Draft**: Ready locally at [UPSTREAM_PR_DRAFT.md](UPSTREAM_PR_DRAFT.md) (motivation, architecture, interleaved before/after tables, wire/API compatibility proof; local-only, not pushed).
+- **Upstream PR Drafts**: Split into 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed).
 - **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030` (`COLD-1..4`) | `D-031` (V2/GC 7-commit audit wave, R27 CLEAN) | `D-032` (`ENCODE-V2-FAST` `6fec7af`, R28 APPROVE) | `D-033` (`DIFF-STREAM-1` `43f9ee3`, R29 APPROVE) | `D-034` (`GC-MERGE-1` `e455750`, R30 APPROVE) | **`D-035` (`MEM-ITEM-1` `3a205a8`: Compact 9-Field `96 B` `Item` Layout with `BIT12–BIT15` Implicit Origins & 11/19-bit Smi Packing, Suite `9au`, R31 APPROVE)**
 
 ---
@@ -42,4 +42,4 @@
 | **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `10.11 / 10.11 MB` | `10.11 / 10.11 MB` | `10.11 / 10.11 MB` | **`8.83 / 8.77 MB`** | **`-44.7% / -45.4%`** | PASS |
 
 - **All Verification Gates 100% GREEN (`3a205a8`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **55 / 55** (Suite `9au` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R31 **CLEAN** ✅.
-- **Open User Decisions**: (1) Review [UPSTREAM_PR_DRAFT.md](UPSTREAM_PR_DRAFT.md) for upstream PR submission; (2) 3 upstream wire/API trade-offs (`Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`); (3) Windows GCM re-auth before pushing `github`.
+- **Open User Decisions**: (1) Review [pr-drafts/README.md](pr-drafts/README.md) (4 standalone PR drafts); (2) 3 upstream wire/API trade-offs (`Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`); (3) Windows GCM re-auth before pushing `github`.

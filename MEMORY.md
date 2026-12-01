@@ -2,7 +2,7 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`3a205a8` + docs（已完成今日四刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31，全部 `APPROVE`；上游 PR 草稿已落盘 `UPSTREAM_PR_DRAFT.md`；领先上游 `197` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `158` 提交）。
+- **最新提交 `HEAD`**：`3a205a8` + docs（已完成今日四刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31，全部 `APPROVE`；上游 PR 草稿已拆为 4 份独立文件存于 `pr-drafts/`；领先上游 `198` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
 ## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R31 `CLEAN`）
@@ -36,7 +36,7 @@
 
 ## 当前挂起与后续队列（待用户拍板）
 1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R31，R31 抓出 `split(null)` P2 并签收 `APPROVE`）；15 分钟静默心跳守护任务（`task-1728`）仍在运行。
-2. **上游 PR 草稿**：已整理为本地文件 `UPSTREAM_PR_DRAFT.md`（涵盖今日四刀动机、实现要点、交错前后数据表与线格式/API 兼容性证明，仅本地落盘，未推）。
+2. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
 3. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
 4. **已缓存的大文档基准与二进制样本**：
    - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
@@ -172,7 +172,7 @@ Complete empirically-verified blueprint (from `DeepInvestigator` on Node `v24.19
 - Plus 10 locked digests in `tests/lab/wire-compat-oracle.js` (`55/55 PASS` as of `3a205a8`).
 
 ## 5. Today's 4-Cut PR Wave & Retained Subagents (2026-12-02)
-- **4-Cut PR Wave Complete (`6fec7af` `ENCODE-V2-FAST` + `43f9ee3` `DIFF-STREAM-1` + `e455750` `GC-MERGE-1` + `3a205a8` `MEM-ITEM-1`, Audits R28–R31 APPROVE; draft in `UPSTREAM_PR_DRAFT.md`)**:
+- **4-Cut PR Wave Complete (`6fec7af` `ENCODE-V2-FAST` + `43f9ee3` `DIFF-STREAM-1` + `e455750` `GC-MERGE-1` + `3a205a8` `MEM-ITEM-1`, Audits R28–R31 APPROVE; 4 independent drafts in `pr-drafts/`)**:
   - Stateful V2 full encode: `1.84×–2.51×` faster (`-73%` to `-88%` transient alloc, `28–53 MB → 6–8 MB`), matching/beating V1 on all 3 tens-of-MB fixtures.
   - Stateless `diffUpdateV2` `0%`: `1.80×–2.54×` vs `d95e7ad` (`2.77×–3.09×` cumulative vs `6b75ca3`), slashing transient heap alloc by **`-87%` to `-90%`** (`127–185 MB → 16–24 MB`); V1 `0%` diff `-63%` to `-87%` alloc.
   - Large-doc GC & DeleteSet merge (`GC-MERGE-1`): `doc1_del50` `1.53×` (`-57.0%` alloc), `doc2_del50` `1.89×` (`cleanup` `2.28×`, `-48.5%` alloc), `mergeIdSets_800k` **`6.08×`** (`151.7 → 25.0 ms`), `diffIntersect_400k` `1.70×` (`-26.2%` alloc).
