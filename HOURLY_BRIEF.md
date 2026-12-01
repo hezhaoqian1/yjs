@@ -1,57 +1,61 @@
-# Yjs Hardening Lab — Milestone Brief (180+ Commits | Audits R1–R26 CLEAN | Tens-of-MB Cold Load `1.9×–2.7×` Faster vs Upstream)
+# Yjs Hardening Lab — Milestone Brief (190 Commits | Audits R1–R27 CLEAN | V2/GC Data-Loss Wave + Sync Step 1/2)
 
-- **Updated**: 2026-12-01 20:10 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`180` commits through `e6037f2` + docs; `github` at `4b28c49` — local commits pending Windows GCM re-auth, base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020..D-029` (`HEAP-01..25`, UX Perf, Undo GC/Bound, `MERGE-STREAM`, `SYNC-APPLY-1`, Audits R1–R22 CLEAN) | **`D-030` (Large Tens-of-MB Cold-Load Wave `COLD-1..4` Landed + Independent Deep Audit R26 CLEAN; New Features Paused per User Review Directive)**
-
----
-
-## 1. Tens-of-MB Cold-Load Wave Totals (`COLD-1..4`, Strict Interleaved 3-Way A/B/C, 18/18 SHA-256 Bit-Exact)
-
-*Measured via strict per-round rotated child-process A/B/C (`bench_cold_wave_ab.mjs`, Node v24.19.0 win32-x64, median of 3 interleaved rounds, eliminating PL2→PL1 CPU throttle bias; V1/V2 canonical SHA-256 bit-identical across all 3 revisions).*
-
-| Tens-of-MB Document Workload | Wire | Upstream `15b0a62` | Pre-Wave `53f4296` | **Current `e6037f2` (`COLD-4`)** | **Speedup (vs Upstream / vs Pre-Wave)** | **Alloc & Retained vs Upstream** |
-|---|---:|---:|---:|---:|---|---|
-| **`doc1_v1` Rich-Text** (`713k` structs, `212k` del) | `16.80 MB` | `1.075 s` | `0.719 s` | **`0.396 s`** | **`2.72×` (`-63.2%`)** / **`1.82×` (`-44.9%`)** | Alloc `419.6 → 121.1 MB` (`-71.1%`), Ret `176.7 → 101.2 MB` (`-42.8%`) |
-| **`doc1_v2` Rich-Text** (`713k` structs, `212k` del) | `12.87 MB` | `0.930 s` | `0.619 s` | **`0.415 s`** | **`2.24×` (`-55.4%`)** / **`1.49×` (`-33.0%`)** | Alloc `363.4 → 120.5 MB` (`-66.8%`), Ret `174.7 → 101.1 MB` (`-42.1%`) |
-| **`doc2_v1` 45k `YNode` Tree** (`791k` structs) | `16.80 MB` | `1.027 s` | `0.900 s` | **`0.550 s`** | **`1.87×` (`-46.4%`)** / **`1.64×` (`-38.9%`)** | Alloc `594.5 → 153.2 MB` (`-74.2%`), Ret `228.1 → 120.7 MB` (`-47.1%`) |
-| **`doc2_v2` 45k `YNode` Tree** (`791k` structs) | `12.71 MB` | `1.090 s` | `0.820 s` | **`0.533 s`** | **`2.05×` (`-51.1%`)** / **`1.54×` (`-35.0%`)** | Alloc `513.4 → 154.3 MB` (`-69.9%`), Ret `227.8 → 120.7 MB` (`-47.0%`) |
-| **`doc3_v1` EN+CJK+30k JSON** (`222k` structs) | `30.72 MB` | `0.269 s` | `0.245 s` | **`0.215 s`** | **`1.25×` (`-20.1%`)** / **`1.14×` (`-12.2%`)** | Alloc `224.8 → 95.0 MB` (`-57.7%`), Ret `104.6 → 77.2 MB` (`-26.2%`) |
-| **`doc3_v2` EN+CJK+30k JSON** (`222k` structs) | `29.74 MB` | `0.210 s`* | `0.236 s` | **`0.222 s`** | `0.95×`* / **`1.07×` (`-6.1%`)** | Alloc `167.2 → 94.8 MB` (`-43.3%`, `-59.4%` vs `233.7 MB` pre-wave) |
-
-*\*`doc3_v2` upstream `0.210 s` relies on zero-copy `SlicedString` slices pinning the entire 29.7 MB `TWO_BYTE` string table off-heap in `external` memory (`AUDIT-05` leak); `COLD-1..4` eliminates that leak with `-59.4%` less alloc vs pre-wave while staying within `12 ms` of upstream.*
+- **Updated**: 2026-12-02 00:50 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`190` commits through `ab43adc` + docs; `github` at `4b28c49` — `151` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-029` (`HEAP-23..25` + `SYNC-APPLY-1`) | `D-030` (`COLD-1..4` tens-of-MB cold-load wave, R23–R26 CLEAN) | **`D-031` (Targeted Legacy V2 Codec & GC Audit → 10 Wire-Safe Bugs Fixed Across 7 Atomic Commits `e14f1a4..ab43adc` + Independent Audit R27 CLEAN + Large-Doc Sync Step 1/2 Telemetry)**
 
 ---
 
-## 2. Cold-Load Wave Commits (`5867917..e6037f2`, Audits R23–R26 CLEAN)
+## 1. Targeted Legacy V2 Codec & GC Hardening Wave (`e14f1a4..ab43adc`, 7 Atomic Commits, Audit R27 CLEAN)
 
-| Commit | Scope | Key Outcome / Audit Verdict |
+*Every fix strictly followed `FAIL → PASS` reproducer-first discipline, passed the full 8-step validation chain + quiet `perf-gate.js` (`13/13 PASS`, `3/3` SHA-256 exact), obtained per-commit read-only red-team `APPROVE`, and passed a fresh independent whole-wave cross-commit audit (**Audit R27: `AUDIT VERDICT: CLEAN`**).*
+
+| Commit | Reproducer (`FAIL→PASS`) | Root Cause Fixed (100% V1/V2 Wire-Compatible) |
 | :--- | :--- | :--- |
-| **`5867917`** (`COLD-1`) | Raw V2 UTF-8 on-demand streaming slices on pooled decoders (`>= 256 B`, atomic tail `validateRemainingRawUtf8`, split-surrogate `_rawPendingLowSurr`, `readContentJSON` & RLE DoS parity) + zero-`Array#slice` `copyFlatStringSlice` (`UpdateDecoder.js`, `updates.js`, `ynode.js`, `encoding.js`, Suite `9an`) | 29.7 MB EN+CJK+JSON V2 alloc **`233.7 → 94.8 MB` (`-59.4%`)**; Audit R23 **CLEAN** |
-| **`210b609`** (`COLD-2`) | `findIndexSSFrom`/`Backward` (`step *= 2`), monotone `applyDeleteSet` cursor, `tryGcDeleteSet` backward cursor, `ContentType#gc` local `lastIdx±1` hint, `tryMerge` Tier 1→2 spillover (`di >= 0`) + Tier 2 bounded `mergeStructsFrom(..., endIdx)` + `skipCoveredByTx` (`Item.js`, `Transaction.js`, `ids.js`, `transaction-helpers.js`, Suite `9ao`) | Eliminated DeleteSet/GC/TryMerge from top large-doc CPU hotspots; Audit R24 **CLEAN** |
-| **`e2ff047`** (`COLD-3`) | `StructBTree` read-only `_findLeafRead` + `_mruLeaf`/`mruLeaf.next` + deferred `_findLeafWithPath(items[0]._clock)` + pure-integer binary search + packed `toArray()`, fused `getMissing`/`_resolveOriginsPairRaw` (zero dirty splits, exact `GC` split semantics, `_originPair` exception safety), batch `ClientBatchIndex` stride-32 `Uint32Array`/`Float64Array` anchor table (`StructStore.js`, `encoding.js`, `transaction-helpers.js`, Suite `9ap`) | Cut lookup+`getMissing` CPU by **`~45–54%`** across `doc1`/`doc2`; Audit R25 **CLEAN** |
-| **`e6037f2`** (`COLD-4`) | Unobserved cold-load `transaction._skipChanged = true` (8-check hermetic gate incl. `defaultGcFilter`, prototype-identity `transact`/`get`, 9 Doc tx events, root `YNode` hooks, exact root formatting cleanup biconditional) + unified `ClientBatchIndex.len` `PACKED_ELEMENTS` pre-sizing + `LO_SPACE`-safe `<= 0.75` reallocation in `endBatch` + `exactFit` post-transact shrink-skip (`Doc.js`, `Transaction.js`, `transaction-helpers.js`, `Item.js`, `ids.js`, `StructStore.js`, `encoding.js`, Suite `9aq`) | Cut large-doc alloc by another **`-13%..-14%`** (`-19..-24 MB`) & hit all-time `perf-gate` alloc records (`16.32–16.65 MB`); Dual Audit R26 **CLEAN** |
+| **`e14f1a4`** | `BUG-V2-AUDIT` (4/4) | **4 V2 codec bugs**: (1) `splitStringRight` & `ContentString#splice` checking `0xDC00..0xDFFF` so lone high surrogates never destroy following valid chars / diverge across peers; (2) `UpdateEncoderV2#writeString`/`writeKey` `sanitizeBoundarySurrogates` preventing cross-entry surrogate fusion in `StringEncoder`; (3) `encodeStateAsUpdateV2` `instanceof` preserving `pendingStructs`/`pendingDs` for custom encoder subclasses; (4) `UpdateDecoderV2` & `resetUpdateDecoderV2` rejecting unsupported `featureFlag !== 0`. |
+| **`cf25784`** | `BUG-GC-KEEP` | **`Item#mergeWith` (`BIT1`/`keep`)**: require matching `binary.BIT1` alongside `BIT3 \| BIT7` so `UndoManager`-kept deleted items never merge with adjacent `gcFilter`-protected items (preventing silent erasure on `clear`/`destroy`/`maxStackSize` and `keep` leaks on `undo`); keep `right.keep = false` on `keep+keep` merges for `_keptChildCounts`; clear `BIT2` alongside `BIT6 \| BIT9` on `ContentDeleted` downgrade (`Item#gc`, `hasProtectedDescendant`). |
+| **`5496068`** | `BUG-GC-FMT-DEL` | **CRITICAL silent live text deletion under `gc: true`**: add `_rehydratesDeleted` capability flag (`DiffRenderer` only, preserving `AbstractRenderer#hasItem` contract), harden `DiffRenderer#readContent` suffix splitting on mixed prefixes, pass `_prevStore` from `diffDocsToDelta(..., { renderer: null })` and walk `_prevStore` in `renderFormattedChildren` (bypassing `renderUnformattedChildren` when `_prevStore !== null`) so GC'd `ContentFormat` tombstones never emit bogus `delete` ops eating live text. |
+| **`9f45868`** | `BUG-GC-REJECT` | **`DiffRenderer#rejectChanges` tombstone leak**: track mutated `ContentDeleted` spans in an `IdSet` (`rehydratedDeletes`, covering mid-`um.undo()` splits) across `rehydrateDeletedSlice` & `resolveRedoneDeletesForReject`, and restore them via `restoreRehydratedDeletes` in `finally` before observers/cleanup (detaching empty `ContentType` shells, restoring `ContentDeleted`, clearing `BIT2 \| BIT6`, preserving `BIT3`/`BIT5`/`.redone`). |
+| **`c5726e3`** | `BUG-GC-RELPOS` | **Renderer-aware `RelativePosition` & `DeltaPosition`**: extract shared `resolveRenderedItemClock` used by `createRelativePositionFromTypeIndex` & `createRelativePositionsFromDeltaPositions`; compute rendered intra-item offset via `cutoff` in `createAbsolutePositionFromRelativePosition` and rendered end-of-type length when `rpos.item === null && assoc >= 0 && renderer !== null` (removing redundant `position-helpers.js` workaround). |
+| **`6f42ba2`** | `BUG-GC-SUBDOC` | **Phantom `subdocs.loaded` on same-tx delete**: prune `transaction._subdocsLoaded` in `ContentDoc#delete` (avoiding lazy `_subdocsAdded` Set alloc) and guard `Doc#load` with `!item.deleted` across local, remote merged (`gc: false/true`), and both `load()+delete` / `delete()+load` orders. |
+| **`ab43adc`** | `BUG-GC-ROOTJSON` | **`relativePositionToJSON` empty root key `''`**: check `rpos.tname != null` instead of truthy `if (rpos.tname)` so `doc.get()` (`tname === ''`) roundtrips cleanly through JSON and matches binary codec parity. |
+
+### Independent Red-Team Audit Summary (Per-Commit + Whole-Wave Audit R27)
+- **Pre-Commit P1s Caught & Closed**: (1) In `5496068`, narrowed `mode 0 -> 1` tombstone promotion behind `renderer._rehydratesDeleted === true` (with `T2d` `StrictNoClaimRenderer` regression test) so custom `AbstractRenderer` subclasses keep their `hasItem === 0` guarantee and `AttributionsRenderer` stays on the zero-alloc fast path; (2) In `c5726e3`, fixed coupled sibling `createRelativePositionsFromDeltaPositions` (`position-helpers.js:173`) via shared `resolveRenderedItemClock` and added full `dpos` roundtrip assertions.
+- **Whole-Wave Audit R27 (`6032f3ac`, fresh independent auditor)**: Audited all 7 commits `b8d2460..ab43adc` across multi-peer convergence, Undo/Redo/GC/`DiffRenderer` cross-commit interactions, V1/V2 wire compatibility, perf/memory hot paths, and test non-vacuity → **`AUDIT VERDICT: CLEAN` (0 P0/P1/P2 defects)**.
+- **3 Upstream Wire/API Policy Items Open for User Decision** (`lib0/decoding.js` `readAny` tags `116..127` lack `Date` & `BigUint64` tags; zero native tests rely on them): (1) `Date` silently encodes to `{}` in V1/V2; (2) `BigInt` outside `[-2^63, 2^63-1]` silently wraps mod `2^64`; (3) V2 `ContentFormat`/`ContentEmbed` (`Any`) vs V1 (`JSON.stringify`) divergence (`NaN`→`null` format erasure, `Uint8Array`→object, `BigInt` throws on V2→V1).
 
 ---
 
-## 3. Independent Red-Team Audit R26 Summary (User-Directed Quality Review)
+## 2. Large-Doc Initial Sync (Sync Step 1 & Step 2) Telemetry (`15b0a62` Upstream → Current)
 
-- **Scope**: Fresh independent read-only auditor reviewed `SYNC-APPLY-1` (`42c1877`), `COLD-1..3` (`5867917..e2ff047`), `COLD-4` (pre-commit), plus cross-commit interactions with `HEAP-23..25` & `UNDO-GC-RECLAIM`/`UNDO-STACK-BOUND` across all 4 attack dimensions (convergence, Undo/Redo, V1/V2 wire/malformed inputs, perf/memory/DoS).
-- **Result**: All landed commits `42c1877..e2ff047` **0 bugs (CLEAN)**. Caught **2 real bugs in pre-commit `COLD-4`** before commit, both verified with `FAIL → PASS` reproducers and fixed in `e6037f2`:
-  1. **P1 (`LO_SPACE` backing-store amplification on deferred/Skip-heavy batches)**: Empirically reproduced `+67%` retained `LO_SPACE` waste on Node v24 at `0.5*cap < len <= 0.75*cap` (`22.89 vs 13.73 MB`) + cross-engine `1/65536` amplification → fixed `StructStore#endBatch` to reallocate `structs.slice(0, len)` when `len <= structs.length * 0.75` (`9aq.5d`).
-  2. **P2 (Instance-wrapped `doc.transact`/`doc.get` bypassing `_skipChanged`)**: Confirmed `changed.size === 0` → guarded with `ydoc.transact === Doc.prototype.transact && ydoc.get === Doc.prototype.get` (`9aq.1g`).
-  *(A 3rd suspected V8 `HOLEY_ELEMENTS` finding on `new Array(cap).fill(null)` was empirically disproved on Node v24.19.0 via `--allow-natives-syntax`: `%HasFastPackedElements === true, !%HasHoleyElements, !%HasDictionaryElements` across `64..400,000`.)*
+*Measured across 3 cached tens-of-MB fixtures (`bench_sync_step12.mjs`, Node v24.19.0 win32-x64, median rounds).*
+
+| Sync Phase / Operation | `doc1` (16.8/12.9 MB, 713k structs) | `doc2` (16.8/12.7 MB, 45k YNodes) | `doc3` (30.7/29.7 MB, EN+CJK+30k JSON) |
+|---|---:|---:|---:|
+| **Step 1**: Client empty SV / Server RAM SV | `0.08 / 0.10 ms` | `0.08 / 0.09 ms` | `0.09 / 0.10 ms` |
+| **Step 1**: Stateless SV from V1 / V2 blob | `51.7 / 50.2 ms` (`6.2× / 7.7×`) | `54.7 / 34.0 ms` (`9.0× / 11.6×`) | `39.8 / 35.1 ms` (`2.8× / 2.8×`) |
+| **Step 2**: Server full encode V1 / V2 | `115.3 / 307.4 ms` (`3.4× / 1.4×`) | `106.3 / 377.8 ms` (`4.0× / 1.1×`) | `138.5 / 256.4 ms` (`1.1× / 1.4×`) |
+| **Step 2**: Stateless full diff V1 / V2 | `310.3 / 589.4 ms` (`2.5× / 1.3×`) | `421.2 / 672.5 ms` (`2.1× / 1.2×`) | `525.1 / 580.8 ms` (`1.1× / 1.0×`) |
+| **Step 2**: Client full apply V1 / V2 | `577.4 / 632.8 ms` (`3.3× / 2.8×`) | `896.2 / 905.0 ms` (`2.5× / 2.4×`) | `429.1 / 415.4 ms` (`1.5× / 1.2×`) |
+| **TOTAL First-Connect V1 (S2 + Apply)** | **`2.31s → 0.69s` (`3.33×`)** | **`2.64s → 1.00s` (`2.63×`)** | **`0.78s → 0.57s` (`1.37×`)** |
+| **TOTAL First-Connect V2 (S2 + Apply)** | **`2.19s → 0.94s` (`2.33×`)** | **`2.56s → 1.28s` (`1.99×`)** | **`0.87s → 0.67s` (`1.30×`)** |
+| **95% Reconnect (5% delta)**: Srv V1 / V2 | `33.6 / 68.4 ms` | `42.9 / 70.7 ms` | `66.2 / 104.5 ms` |
+| **95% Reconnect (5% delta)**: Diff V1 / V2 | `124.8 / 155.2 ms` | `130.9 / 165.5 ms` | `179.3 / 206.0 ms` |
+
+- **Top Sync Bottleneck Found**: V2 server full encode is **2.7×–3.6× slower than V1** (`307–378 ms` vs `106–115 ms`). CPU profiles show `UpdateEncoderV2#toUint8Array` (`src/utils/UpdateEncoder.js`) consumes **21.4%–25.8% total CPU** (`utf8ByteLengthNative` another **18.4%** on `doc3`), while stateless V2 SV extraction spends **33%–40%** in avoidable `decodeUTF8` on `doc3` (addressed by queued `stash@{0}` `ENCODE-SV-FAST`).
 
 ---
 
-## 4. Quiet `perf-gate.js` v2 Scorecard (`e6037f2` vs Upstream `15b0a62`) & Quality Gates
+## 3. Quiet `perf-gate.js` Scorecard (`ab43adc` vs Upstream `15b0a62`) & Quality Gates
 
-| Metric | Baseline | Current (`e6037f2`) | Delta | Status |
+| Metric | Baseline | Current (`ab43adc`) | Delta | Status |
 |---|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | **exact (`13/13`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | **`21.38 / 31.25 ms`** | **`-50.28% / -40.90%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.00 / 375.00 ms` | **`172.00 / 187.00 ms`** | **`-52.22% / -50.13%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | **`16.65 / 16.32 MB`** | **`-71.06% / -68.58%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | **`10.11 / 10.11 MB`** | **`-36.65% / -37.09%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | **`9.75 / 15.63 ms`** | **`-77.33% / -70.44%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.00 / 375.00 ms` | **`109.00 / 140.00 ms`** | **`-69.72% / -62.67%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | **`16.44 / 16.70 MB`** | **`-71.42% / -67.86%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | **`10.11 / 10.11 MB`** | **`-36.66% / -37.09%`** | PASS |
 
-- **All Verification Gates 100% GREEN (`e6037f2`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **51 / 51** (`10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **85 / 86** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R26 **CLEAN** ✅.
-- **Next Options for User Decision**: (A) Resume queued `stash@{0}` (`ENCODE-SV-FAST` zero-string-decode V2 SV/ContentIds scan — Suite `9ar` test matrix already audited & ready) → `ENCODE-STATE-FAST` → `DIFF-STREAM-1`; (B) Re-auth Windows GCM and push `4b28c49..HEAD` to `github/ai-lab/yjs-hardening` / package upstream PRs; (C) Another deep audit or new target workload.
+- **All Verification Gates 100% GREEN (`ab43adc`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **51 / 51** (`10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`, `+7` new suites) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R27 **CLEAN** ✅.
+- **Cold-Load Wave Totals (`COLD-1..4`, interleaved 3-way A/B/C)**: `doc1` V1/V2 `1.075s→0.396s` (`2.72×`) / `0.930s→0.415s` (`2.24×`), `doc2` V1/V2 `1.027s→0.550s` (`1.87×`) / `1.090s→0.533s` (`2.05×`), `doc3` V1 `0.269s→0.215s` (`1.25×`), V2 alloc `-59.4%` vs pre-wave (`233.7→94.8 MB`).
+- **Next Options for User**: (A) Attack Sync Step 1/2 V2 server bottlenecks (`stash@{0}` `ENCODE-SV-FAST` → `ENCODE-V2-FAST` `UpdateEncoderV2#toUint8Array` → `DIFF-STREAM-1`); (B) Decide policy on the 3 upstream wire/API silent-data-loss cases (`Date`, out-of-range `BigInt`, V2/V1 `ContentFormat`); (C) Re-auth Windows GCM and push `4b28c49..HEAD` to `github/ai-lab/yjs-hardening`.

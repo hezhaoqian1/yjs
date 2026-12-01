@@ -1,59 +1,46 @@
-# 会话交接（2026-12-01）
+# 会话交接（2026-12-02）
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`e6037f2`（已完成 `COLD-1..4` 全部 4 个提交 + 独立红队深度审计 R23–R26 全 `CLEAN`；加上本次总结文档后领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 143 提交）。
+- **最新提交 `HEAD`**：`ab43adc` + docs（已完成 `COLD-1..4` 冷加载整波 + **V2 编解码 & GC 定向排查 7 笔原子修复 `e14f1a4..ab43adc`** + 整波独立红队复审 R27 `CLEAN`；领先上游 `190` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `151` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R26 `CLEAN`）
-- **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`，详数见 `DECISIONS.md` `D-029`）**：
-  - `a0ea6c6` + `53030f9`（`MERGE-STREAM` / `MERGE-STREAM-2`）：`mergeUpdates`/`V2` 流式合并，零中间 `BlockSet`/`IdSet` 分配。
-  - `5ff5907`（`HEAP-23`）：`Item.parentSub` 稀疏化（`BIT10` + `WeakMap`），`Item` 降至 V8 x64 物理下限 `120 B`（`-8 B/Item`）。
-  - `06da6f6` + `eb52132`（`HEAP-24` + R20 `Proxy` TOCTOU/`toJSON` 修复）：平对象 `ContentFormat` 有界享元（cap 256）+ V1/V2 字节切片缓存；富格式文档常驻堆较上游 **`-47.9%..-52.2%`**。
-  - `db505bc`（`HEAP-25`）：`YNode` 瘦身（`EMPTY_OBSERVERS_MAP` + 位压缩 `_flags` + 懒加载 `_aux`），**`320 → 104 B/node`（`-67.5%`）**；6k 块树文档常驻堆 `15.87 MB`（较上游 **`-46.9%..-48.3%`**）。
-  - `42c1877`（`SYNC-APPLY-1`）：V1/V2 解码器池 + 空 DS 零分配探测 + 单客户端直插，实时协同增量同步分配 **`-69.5%..-84.2%`**。
-- **大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-030`）**：
-  - `5867917`（`COLD-1`，R23 `CLEAN`）：V2 池化解码器 `>= 256 B` 字符串表原始 UTF-8 按需流式切片 + 零 `Array#slice` `copyFlatStringSlice`（Suite `9an`）。
-  - `210b609`（`COLD-2`，R24 `CLEAN`）：DeleteSet / GC / `ContentType#gc` / `tryMerge` 单调跳跃游标 + Tier 1→2 溢出 + 区间 `mergeStructsFrom(..., endIdx)` + `skipCoveredByTx`（Suite `9ao`）。
-  - `e2ff047`（`COLD-3`，R25 `CLEAN`）：`StructBTree` 只读下沉 + `_mruLeaf` + 延迟 `_findLeafWithPath` + 整型二分、`getMissing` / `_resolveOriginsPairRaw` 原子融合（零脏 split / 异常安全 `_originPair`）、批处理 `ClientBatchIndex` stride-32 `Uint32Array`/`Float64Array` 锚点索引（Suite `9ap`）。
-  - `e6037f2`（`COLD-4`，双路独立红队审计 R26 `CLEAN`）：无观察者冷加载 `_skipChanged = true`（8 重门禁含 `defaultGcFilter` 与 `Doc.prototype.transact`/`get` 恒等校验 + 根类型格式清理充要条件）+ 统一 `ClientBatchIndex.len` `PACKED_ELEMENTS` 预分配 + `endBatch` `<= 0.75` 重分配防 `LO_SPACE` 放大 + `exactFit` 跳过冗余 `structs.slice()`（Suite `9aq`）。
-  - **严格交替三版本 A/B/C 实测（18/18 SHA-256 一致）**：`doc1` V1/V2 **`1.075s → 0.396s (2.72×)`** / **`0.930s → 0.415s (2.24×)`**；`doc2` V1/V2 **`1.027s → 0.550s (1.87×)`** / **`1.090s → 0.533s (2.05×)`**；`doc3` V1 **`0.269s → 0.215s (1.25×)`**、V2 较波次前 **`0.236s → 0.222s`（分配 `233.7 → 94.8 MB` `-59.4%`）**；`perf-gate` `13/13 PASS`（`v1/v2.coldLoadAlloc = 16.65 / 16.32 MB` 历史新低）。
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R27 `CLEAN`）
+- **V2 编解码 & GC 老代码定向排查与原子修复整波（`e14f1a4..ab43adc`，10 个线协议无损实锤 Bug，Audit R27 `CLEAN`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-031`）**：
+  - `e14f1a4`（`BUG-V2-AUDIT` 4/4）：修 `splitStringRight` & `ContentString#splice` 误杀孤立高代理后正常字符、`UpdateEncoderV2#writeString`/`writeKey` `sanitizeBoundarySurrogates` 防跨条目代理融合、`encodeStateAsUpdateV2` `instanceof` 保留子类 `pendingStructs`/`pendingDs`、`UpdateDecoderV2`/`resetUpdateDecoderV2` 拒绝非零 `featureFlag`。
+  - `cf25784`（`BUG-GC-KEEP`，GC 1/6）：`Item#mergeWith` 要求 `BIT1`（`keep`）一致（保留 `right.keep = false` 维护 `_keptChildCounts`），`Item#gc` & `hasProtectedDescendant` 同步清 `BIT2` 对齐线解码 `ContentDeleted`。
+  - `5496068`（`BUG-GC-FMT-DEL`，GC 2/6）：修 `gc: true` 下删除带格式文本/纯取消加粗在 `diffDocsToDelta(..., { renderer: null })` 与 `DiffRenderer#acceptAllChanges` 误删活字符的高危 Bug（新增 `_rehydratesDeleted` 能力位保护 `AbstractRenderer#hasItem` 契约、加固 `DiffRenderer#readContent` 混合前缀切分、`renderFormattedChildren` `_prevStore` 回查 + 绕过 `renderUnformattedChildren`）。
+  - `9f45868`（`BUG-GC-REJECT`，GC 3/6）：`DiffRenderer#rejectChanges` 用 `IdSet`（`rehydratedDeletes`）追踪被临时恢复的 `ContentDeleted` 并在 `finally` 内无条件还原（分离空壳 `ContentType._item`、恢复 `ContentDeleted`、清 `BIT2 | BIT6`、保留 `.redone`），覆盖拆分、多跳 `.redone`、`withheldLive` 及异常路径。
+  - `c5726e3`（`BUG-GC-RELPOS`，GC 4/6）：抽共享 `resolveRenderedItemClock` 供 `createRelativePositionFromTypeIndex` 与 `createRelativePositionsFromDeltaPositions` 共用，修 `createAbsolutePositionFromRelativePosition` 在 `mode === 1` 段内渲染偏移及 `rpos.item === null && assoc >= 0 && renderer !== null` 表尾渲染长度。
+  - `6f42ba2`（`BUG-GC-SUBDOC`，GC 5/6）：`ContentDoc#delete` 同步清理 `transaction._subdocsLoaded` 且避免惰性分配 `_subdocsAdded`，`Doc#load` 守卫 `!item.deleted`。
+  - `ab43adc`（`BUG-GC-ROOTJSON`，GC 6/6）：`relativePositionToJSON` 改 `rpos.tname != null`，保留默认空名根节点 `''`。
+  - **全部门禁 (`ab43adc`)**：Native `353/353`、`wire-compat-oracle` `51/51`、`bug-reproducers` `92/93`（仅 `BUG-RT-2`）、两个 fuzzer 全绿、`perf-gate` `13/13 PASS`（`v1/v2.encodeCpuMs = 9.75/15.63 ms`，`v1/v2.coldLoadCpuMs = 109/140 ms`，`v1/v2.coldLoadAlloc = 16.44/16.70 MB`，`3/3` SHA-256 精确一致）、全新独立红队整波复审 R27 **`CLEAN`**。
+- **大文档首次同步（Sync Step 1 & Step 2）实测（`bench_sync_step12.mjs`，`15b0a62` → 当前）**：
+  - 首次全量连接（Step 2 编码 + 应用）：V1 `doc1` **`2.31s→0.69s (3.33×)`**、`doc2` **`2.64s→1.00s (2.63×)`**、`doc3` **`0.78s→0.57s (1.37×)`**；V2 `doc1` **`2.19s→0.94s (2.33×)`**、`doc2` **`2.56s→1.28s (1.99×)`**、`doc3` **`0.87s→0.67s (1.30×)`**。
+  - 挖出大瓶颈：V2 服务端全量编码比 V1 慢 `2.7×–3.6×`（`UpdateEncoderV2#toUint8Array` 占 21.4%–25.8% CPU，`doc3` 上 `utf8ByteLengthNative` 另占 18.4%），无状态 V2 提 SV 在 `doc3` 上 33%–40% 浪费在多余 `decodeUTF8`。
+- **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
-## 当前挂起与后续队列（按用户指示暂停往前冲，待用户拍板）
-1. **工作区状态**：干净（已提交 `COLD-1..4` 与 `D-030` 文档）。
-2. **常驻复用的子代理（本会话，均用 `inherit`）**：
-   - `YjsInvestigator`（`0787ab92-86b3-446a-a1e6-14860307f094`）：已完成 `ENCODE-SV-FAST` Suite `9ar` 审计矩阵（`idle`）。
-   - `DiffReviewer`（`a85f9012-53fd-41a1-94a2-dacb7798f459`）：已完成 `COLD-2..4` 审查与 R24/R25 审计（`idle`）。
-   - `Independent Red-Team Auditor`（`402e8a82-891e-4e0f-b40d-077ab7633d71`）：已完成 R26 跨提交独立红队严审 `CLEAN`（`idle`）。
-   - `YjsCoder`（`380a446e-d744-4c4e-8a4f-4bd07f781926`）：已完成 `COLD-3` & `COLD-4`（`idle`）。
-3. **Git Stash**：
-   - `stash@{0}`（`wip: ENCODE-SV-FAST`）：已完成代码但未补测试的 `encodeStateVectorFromUpdateV2` / `createContentIdsFromUpdateV2` 零字符串解码与池化扫描（Suite `9ar` 蓝图已备好），待用户指示继续推进后弹出收尾 → `ENCODE-STATE-FAST` → `DIFF-STREAM-1`。
-4. **已缓存的大文档冷加载基准与二进制样本**（直接秒级复测）：
+## 当前挂起与后续队列（待用户拍板）
+1. **工作区与子代理状态**：工作区干净；旧子代理及本波审查员均已全部回收清零（按用户要求：新活按任务名新派 `Model: 'inherit'` 子代理，干完即收）；15 分钟静默心跳守护任务仍在运行。
+2. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
+3. **Git Stash & 下一步性能方向**：
+   - `stash@{0}`（`wip: ENCODE-SV-FAST`）：零字符串解码 V2 提 SV / `ContentIds` 扫描，后续接 `ENCODE-V2-FAST`（优化 `UpdateEncoderV2#toUint8Array`）→ `DIFF-STREAM-1`。
+4. **已缓存的大文档基准与二进制样本**：
    - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
-   - 交替三版本基准脚本：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_cold_wave_ab.mjs`。
+   - 冷加载交替基准：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_cold_wave_ab.mjs`。
+   - 首次同步基准：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_sync_step12.mjs`。
 
 ## 踩过的坑（避免重踩）
 - **`NODE_ENV` 陷阱**：跑 `wire-compat-oracle.js`、`perf-gate.js` 和基准前必须清除 `Env:NODE_ENV`（`development` 会触发 `lib0/delta` `deepFreeze` 在 `Uint8Array` 上抛错）；**仅**在跑 `tests/index.js` 时设为 `development` 并在 `finally` 中清除。
 - **主机资源互斥（`D-001`）**：严格一次只跑一个重型进程；子代理只做只读审查/设计，禁止跑测试或修改文件。
-- **`bug-reproducers.js --report` 必须检查 `Summary:`**：唯一允许的已知延后失败是 `BUG-RT-2`（`85 passed, 1 failed`）。
+- **`bug-reproducers.js --report` 必须检查 `Summary:`**：唯一允许的已知延后失败是 `BUG-RT-2`（当前 `92 passed, 1 failed`）。
 - **V8 语义陷阱**：
   - 禁止用 `ConsString + indexOf` 技巧去断 V8 `SlicedString` 引用（TurboFan 会 DCE 掉 `indexOf` 导致 post-JIT 仍钉住 73 MB 堆）。
-  - 禁止用 `new Array(cap); arr.length = 0` 预分配（V8 会丢弃 backing store），需用 `new Array(cap).fill(null)` + 独立写游标并防止 `endBatch()` 留下 `null` 或空数组（`getStateVector` 假设 `store.clients` 无空数组）。
-  - `new Doc()` 构造自带 `'load'` 与 `'sync'` 两个 listener（`doc._observers.size === 2`），判断无事务观察者必须显式检查 9 个带 `Transaction` 的事件名，不能查 `size === 0`。
-  - `getMissing` 在 `hasOrigin && hasRightOrigin` 时绝不能在确认 `rightOrigin` 存在前 split `origin`（否则 deferred 时残留脏 split）；`_resolveCleanStartRaw` 会 split `GC`，`_resolveCleanEndRaw` 绝不 split `GC`。
+  - 禁止用 `new Array(cap); arr.length = 0` 预分配（V8 会丢弃 backing store），需用 `new Array(cap).fill(null)` + 独立写游标并防止 `endBatch()` 留下 `null` 或空数组。
+  - `new Doc()` 构造自带 `'load'` 与 `'sync'` 两个 listener（`doc._observers.size === 2`），判断无事务观察者必须显式检查 9 个带 `Transaction` 的事件名。
+  - `getMissing` 在 `hasOrigin && hasRightOrigin` 时绝不能在确认 `rightOrigin` 存在前 split `origin`；`_resolveCleanStartRaw` 会 split `GC`，`_resolveCleanEndRaw` 绝不 split `GC`。
+  - `AbstractRenderer` 契约：自定义子类从 `hasItem` 返回 `0` 时绝不可强行路由到 `readContent`，需用显式能力位（如 `_rehydratesDeleted`）；且 `RelativePosition.js` 与 `position-helpers.js` 必须共享 `resolveRenderedItemClock`。
 - **线格式与门禁铁律**：13/13 SHA-256 指纹必须位级一致（10 个在 `wire-compat-oracle.js`，3 个在 `perf-gate.js`）；零新依赖、零循环依赖、零 `@ts-ignore`/`eslint-disable`/`any` 回归、`perf-gate` 回归门 `<= 5%`。
-
-## 下一步计划（用户已确认顺序：`COLD-2` → `COLD-3` → `COLD-4`）
-1. **收尾并提交 `COLD-2`**：跑完 8 步验证链 + 静默 `perf-gate` + `DiffReviewer APPROVE` → 提交并红队审计。
-2. **`COLD-3`（直击 40%–45% 最大头瓶颈：`findIndexSS` + `_getItemCleanEndRaw` + `getMissing`）**：
-   - `StructBTree.getCleanEnd/Start`：增加最右叶快路径，先 `_findLeafRead` 下沉，仅 `items.length > 128`（1/64 概率）时才 `_findLeafWithPath(items[0]._clock)`；叶内改无浮点除法的整型二分。
-   - `getMissing`（`encoding.js`）与 `StructStore` 原子融合查找（单次 `clients.get` / `_trees.get`，`hasOrigin && hasRightOrigin` 先无 split 查 `origin` 再解析 `rightOrigin`）。
-   - 批处理期 per-client MRU 命中提示 + stride-32 紧凑时钟锚点索引（`Uint32Array`/`Float64Array`，`<= 37.5 KB` 驻 L1/L2，split/replaceSkip/BTree 晋升时精确失效，`endBatch()` 置 `null` 零常驻堆）。
-3. **`COLD-4`**：
-   - `wasEmptyStore` 且顶层事务、无 9 类 `Doc` 事务监听、无根 `YNode` 观察者时设置 `transaction._skipChanged = true`，跳过 `addChangedTypeToTransaction` 与 `_insertedTypes` `Set`（保留根类型 `cleanupYTextAfterTransaction` 触发）。
-   - `StructStore` 批处理 `_batchLens` 预分配（`PACKED_ELEMENTS`，覆盖多客户端与单客户端路径），并在 `endBatch()` 跳过已精确分配数组的冗余 `structs.slice()`。
-4. **冷加载总账汇总**：用干净主机环境同屏对比 `53f4296` 与最终提交在 3 类几十 MB 文档上的冷加载耗时与分配，汇报“打开几十 MB 文档从多少秒降到多少秒”，并更新 `HOURLY_BRIEF.md` 和 `DECISIONS.md`（`D-030`）。
-5. **后续队列**：弹出 `stash@{0}` 完成 `ENCODE-SV-FAST` → `ENCODE-STATE-FAST` → `DIFF-STREAM-1`。
 
 ## 常用测试与基准命令（PowerShell 5.1，单进程串行）
 ```powershell
