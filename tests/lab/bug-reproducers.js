@@ -18713,6 +18713,127 @@ export const REPRODUCERS = [
         }
       }
     }
+  },
+  {
+    id: 'BUG-GC-SUBDOC',
+    title: 'ContentDoc#delete and Doc#load emit phantom subdocs.loaded for subdocs deleted in the same transaction',
+    targetPr: 'FIX-GC-5-SUBDOC',
+    run: () => {
+      // (a) Local add(shouldLoad: true) + delete in same tx
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 1
+        /** @type {Array<string>} */
+        const loadedGuids = []
+        /** @type {Array<string>} */
+        const addedGuids = []
+        doc.on('subdocs', ev => {
+          ev.loaded.forEach(d => { loadedGuids.push(d.guid) })
+          ev.added.forEach(d => { addedGuids.push(d.guid) })
+        })
+        try {
+          const m = doc.get('m')
+          doc.transact(() => {
+            m.setAttr('k', new Y.Doc({ guid: 's1', shouldLoad: true }))
+            m.deleteAttr('k')
+          })
+          assertInvariant(!loadedGuids.includes('s1'), `T5a: same-tx deleted subdoc fired subdocs.loaded: ${JSON.stringify(loadedGuids)}`)
+          assertInvariant(!addedGuids.includes('s1'), `T5a: same-tx deleted subdoc fired subdocs.added: ${JSON.stringify(addedGuids)}`)
+          assertInvariant(doc.subdocs.size === 0, `T5a: expected doc.subdocs.size === 0, got ${doc.subdocs.size}`)
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // (b) Remote applyUpdate of merged [add(autoLoad: true), delete] under both gc:false and gc:true
+      {
+        const src = new Y.Doc({ gc: false })
+        src.clientID = 10
+        src.get('m').setAttr('k', new Y.Doc({ guid: 's-remote', autoLoad: true }))
+        src.get('m').deleteAttr('k')
+        const mergedUpdate = Y.encodeStateAsUpdate(src)
+        try {
+          for (const gc of [false, true]) {
+            const dst = new Y.Doc({ gc })
+            dst.clientID = gc ? 12 : 11
+            /** @type {Array<string>} */
+            const loadedGuids = []
+            /** @type {Array<string>} */
+            const addedGuids = []
+            dst.on('subdocs', ev => {
+              ev.loaded.forEach(d => { loadedGuids.push(d.guid) })
+              ev.added.forEach(d => { addedGuids.push(d.guid) })
+            })
+            try {
+              Y.applyUpdate(dst, mergedUpdate)
+              assertInvariant(!loadedGuids.includes('s-remote'), `T5b(gc=${gc}): remote merged add+delete fired subdocs.loaded: ${JSON.stringify(loadedGuids)}`)
+              assertInvariant(!addedGuids.includes('s-remote'), `T5b(gc=${gc}): remote merged add+delete fired subdocs.added: ${JSON.stringify(addedGuids)}`)
+              assertInvariant(dst.subdocs.size === 0, `T5b(gc=${gc}): expected dst.subdocs.size === 0, got ${dst.subdocs.size}`)
+            } finally {
+              dst.destroy()
+            }
+          }
+        } finally {
+          src.destroy()
+        }
+      }
+
+      // (c) Pre-existing unloaded subdoc: transact(() => { sub.load(); m.deleteAttr('k') })
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 3
+        const m = doc.get('m')
+        const sub = new Y.Doc({ guid: 's-pre-c', shouldLoad: false })
+        m.setAttr('k', sub)
+        /** @type {Set<Y.Doc>} */
+        const loaded = new Set()
+        /** @type {Set<Y.Doc>} */
+        const removed = new Set()
+        doc.on('subdocs', ev => {
+          ev.loaded.forEach(d => { loaded.add(d) })
+          ev.removed.forEach(d => { removed.add(d) })
+        })
+        try {
+          doc.transact(() => {
+            sub.load()
+            m.deleteAttr('k')
+          })
+          assertInvariant(removed.has(sub), 'T5c: expected removed to contain sub')
+          assertInvariant(!loaded.has(sub), 'T5c: same-tx load()+deleteAttr() must NOT fire subdocs.loaded for deleted subdoc')
+          assertInvariant(doc.subdocs.size === 0, `T5c: expected doc.subdocs.size === 0, got ${doc.subdocs.size}`)
+        } finally {
+          doc.destroy()
+        }
+      }
+
+      // (d) Reverse order on pre-existing unloaded subdoc: transact(() => { m.deleteAttr('k'); sub.load() })
+      {
+        const doc = new Y.Doc()
+        doc.clientID = 4
+        const m = doc.get('m')
+        const sub = new Y.Doc({ guid: 's-pre-d', shouldLoad: false })
+        m.setAttr('k', sub)
+        /** @type {Set<Y.Doc>} */
+        const loaded = new Set()
+        /** @type {Set<Y.Doc>} */
+        const removed = new Set()
+        doc.on('subdocs', ev => {
+          ev.loaded.forEach(d => { loaded.add(d) })
+          ev.removed.forEach(d => { removed.add(d) })
+        })
+        try {
+          doc.transact(() => {
+            m.deleteAttr('k')
+            sub.load()
+          })
+          assertInvariant(removed.has(sub), 'T5d: expected removed to contain sub')
+          assertInvariant(!loaded.has(sub), 'T5d: same-tx deleteAttr()+load() must NOT fire subdocs.loaded for deleted subdoc')
+          assertInvariant(doc.subdocs.size === 0, `T5d: expected doc.subdocs.size === 0, got ${doc.subdocs.size}`)
+        } finally {
+          doc.destroy()
+        }
+      }
+    }
   }
 ]
 

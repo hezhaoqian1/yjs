@@ -1546,8 +1546,11 @@ export class ContentDoc {
    */
   delete (transaction) {
     if (this.doc) {
-      if (transaction.subdocsAdded.has(this.doc)) {
-        transaction.subdocsAdded.delete(this.doc)
+      if (transaction._subdocsLoaded !== null) {
+        transaction._subdocsLoaded.delete(this.doc)
+      }
+      if (transaction._subdocsAdded !== null && transaction._subdocsAdded.has(this.doc)) {
+        transaction._subdocsAdded.delete(this.doc)
       } else {
         transaction.subdocsRemoved.add(this.doc)
       }

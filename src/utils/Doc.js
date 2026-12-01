@@ -194,7 +194,7 @@ export class Doc extends ObservableV2 {
    */
   load () {
     const item = this._item
-    if (item !== null && !this.shouldLoad) {
+    if (item !== null && !item.deleted && !this.shouldLoad) {
       this.shouldLoad = true
       const parentDoc = item.parent instanceof YNode ? item.parent.doc : null
       if (parentDoc !== null && !parentDoc.isDestroyed) {
