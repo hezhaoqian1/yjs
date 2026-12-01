@@ -993,10 +993,14 @@ const getMissing = (struct, transaction, store, missingOut) => {
     // only set parent if this shouldn't be garbage collected
     if (struct.left && struct.left.constructor === Item) {
       struct.parent = struct.left.parent
-      struct.parentSub = struct.left.parentSub
+      if (((struct.left.info | struct.info) & binary.BIT10) !== 0) {
+        struct.parentSub = struct.left.parentSub
+      }
     } else if (struct.right && struct.right.constructor === Item) {
       struct.parent = struct.right.parent
-      struct.parentSub = struct.right.parentSub
+      if (((struct.right.info | struct.info) & binary.BIT10) !== 0) {
+        struct.parentSub = struct.right.parentSub
+      }
     }
   } else if (parent.constructor === ID) {
     const parentItem = store.getItemRaw(parent.client, parent.clock)

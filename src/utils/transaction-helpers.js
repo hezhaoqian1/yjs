@@ -1,4 +1,5 @@
 import * as math from 'lib0/math'
+import * as binary from 'lib0/binary'
 import * as error from 'lib0/error'
 import * as fun from 'lib0/function'
 import * as map from 'lib0/map'
@@ -336,8 +337,12 @@ export const tryToMergeWithLefts = (structs, pos, capKeptMerge = false) => {
   for (; i > 0; right = left, left = structs[--i - 1]) {
     if (left.deleted === right.deleted && left.constructor === right.constructor) {
       if (/** @type {any} */ (left).mergeWith(right, capKeptMerge)) {
-        if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
-          /** @type {YNode} */ (right.parent)._map.set(right.parentSub, /** @type {Item} */ (left))
+        if (right.isItem && (/** @type {Item} */ (right).info & binary.BIT10) !== 0) {
+          const ps = /** @type {string} */ (/** @type {Item} */ (right).parentSub)
+          const pMap = /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map
+          if (pMap.get(ps) === right) {
+            pMap.set(ps, /** @type {Item} */ (left))
+          }
         }
         continue
       }
@@ -381,8 +386,12 @@ export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false) => {
       left._clock + left.length === right._clock &&
       /** @type {any} */ (left).mergeWith(right, capKeptMerge)
     ) {
-      if (right.isItem && /** @type {Item} */ (right).parentSub !== null && /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map.get(/** @type {Item} */ (right).parentSub) === right) {
-        /** @type {YNode} */ (right.parent)._map.set(right.parentSub, /** @type {Item} */ (left))
+      if (right.isItem && (/** @type {Item} */ (right).info & binary.BIT10) !== 0) {
+        const ps = /** @type {string} */ (/** @type {Item} */ (right).parentSub)
+        const pMap = /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map
+        if (pMap.get(ps) === right) {
+          pMap.set(ps, /** @type {Item} */ (left))
+        }
       }
     } else {
       writeIdx++

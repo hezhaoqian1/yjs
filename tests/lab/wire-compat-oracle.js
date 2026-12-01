@@ -10414,6 +10414,84 @@ const runMergeStreamZeroThrowawayOracle = () => {
 }
 
 /**
+ * Suite 9ak (HEAP-23): Verify sparse `Item.parentSub` backed by `binary.BIT10` + `_parentSubMap`
+ * preserves empty-string `''` keys, own-property absence, setter transitions, map splits/merges,
+ * `getMissing` propagation, V1/V2 roundtrip, and `UndoManager` undo/redo parity.
+ */
+const runItemSparseParentSubOracle = () => {
+  const d1 = new Y.Doc({ gc: true })
+  const d2 = new Y.Doc({ gc: true })
+  const d3 = new Y.Doc({ gc: true })
+  d1.clientID = 830
+  d2.clientID = 831
+  d3.clientID = 832
+  try {
+    const t1 = d1.get('t')
+    const m1 = d1.get('m')
+    t1.insert(0, 'hello')
+    const listItem = /** @type {Y.Item} */ (d1.store.getRaw(830, 0))
+    assertInvariant(!Object.prototype.hasOwnProperty.call(listItem, 'parentSub'), '9ak: list Item must not have own parentSub slot')
+    assertInvariant(listItem.parentSub === null && (listItem.info & binary.BIT10) === 0, '9ak: list Item parentSub must be null with BIT10=0')
+
+    // Empty-string key '' must NOT coerce to null!
+    const um = new Y.UndoManager(m1, { captureTimeout: 0 })
+    try {
+      m1.setAttr('', 'empty-v1')
+      m1.setAttr('', 'empty-v2')
+      m1.setAttr('k', 'val-1')
+      const sub = new Y.Node('child')
+      sub.setAttr('', 'nested-empty')
+      m1.setAttr('nested', sub)
+
+      const emptyItem = /** @type {Y.Item} */ (m1._map.get(''))
+      assertInvariant(!Object.prototype.hasOwnProperty.call(emptyItem, 'parentSub'), '9ak: map Item must not have own parentSub slot')
+      assertInvariant(emptyItem.parentSub === '' && (emptyItem.info & binary.BIT10) !== 0, '9ak: empty-string parentSub lost or BIT10 unset')
+
+      // V1 & V2 roundtrip + concurrent remote overwrite on '' key (exercises getMissing left/right propagation)
+      const u1 = Y.encodeStateAsUpdate(d1)
+      const u2 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdate(d2, u1)
+      Y.applyUpdateV2(d3, u2)
+      assertInvariant(d2.get('m').getAttr('') === 'empty-v2', '9ak: V1 empty-key value mismatch')
+      assertInvariant(d3.get('m').getAttr('') === 'empty-v2', '9ak: V2 empty-key value mismatch')
+      assertInvariant(d3.get('m').getAttr('nested').getAttr('') === 'nested-empty', '9ak: nested empty-key mismatch')
+
+      // Concurrent overwrite on d2 for '' and sync back to d1/d3
+      d2.get('m').setAttr('', 'remote-empty-v3')
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2), 'sync')
+      Y.applyUpdateV2(d3, Y.encodeStateAsUpdateV2(d2), 'sync')
+      assertInvariant(d1.get('m').getAttr('') === 'remote-empty-v3' && d3.get('m').getAttr('') === 'remote-empty-v3', '9ak: concurrent empty-key sync diverged')
+
+      // UndoManager undo/redo on '' key and nested ContentType delete
+      um.undo() // undo 'nested'
+      assertInvariant(m1.getAttr('nested') === undefined, '9ak: undo nested attr failed')
+      um.redo()
+      assertInvariant(m1.getAttr('nested').getAttr('') === 'nested-empty', '9ak: redo nested attr failed')
+
+      // Direct setter transitions: null -> 'a' -> '' -> null
+      const probe = new Y.Item(Y.createID(999, 0), null, null, null, null, null, null, 'x')
+      assertInvariant(probe.parentSub === null && (probe.info & binary.BIT10) === 0, '9ak: initial null failed')
+      probe.parentSub = 'a'
+      assertInvariant(probe.parentSub === 'a' && (probe.info & binary.BIT10) !== 0, '9ak: set string failed')
+      probe.parentSub = ''
+      assertInvariant(probe.parentSub === '' && (probe.info & binary.BIT10) !== 0, '9ak: set empty string failed')
+      probe.parentSub = null
+      assertInvariant(probe.parentSub === null && (probe.info & binary.BIT10) === 0, '9ak: clear to null failed')
+
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9ak:d1' })
+      verifyDocInvariants(d2, { expectNoPending: true, label: '9ak:d2' })
+      verifyDocInvariants(d3, { expectNoPending: true, label: '9ak:d3' })
+    } finally {
+      um.destroy()
+    }
+  } finally {
+    d1.destroy()
+    d2.destroy()
+    d3.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -10488,7 +10566,8 @@ if (isMain) {
     { name: 'fast-read-toString-toArray-parity-oracle', fn: () => runFastReadToStringToArrayOracle() },
     { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() },
     { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() },
-    { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() }
+    { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() },
+    { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

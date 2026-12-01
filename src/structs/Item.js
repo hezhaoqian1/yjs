@@ -41,6 +41,16 @@ if (isDevMode) {
 const _redoneMap = new WeakMap()
 
 /**
+ * Sparse storage for `Item.parentSub` keys (YMap / YNode attribute keys), gated by
+ * `binary.BIT10` on `item.info`. Avoids an own property slot on every `Item` (-8 B/Item on
+ * non-compressed x64 V8; 0 entries on text/array child items). Uses nullish coalescing (`??`)
+ * so the empty-string key `''` is preserved accurately.
+ *
+ * @type {WeakMap<Item, string>}
+ */
+const _parentSubMap = new WeakMap()
+
+/**
  * Sparse per-`YNode` count of direct child `Item`s with `keep === true`, maintained in O(1)
  * on `Item#keep` transitions and `Item#mergeWith`. Enables `UndoManager` to release ancestor
  * `keep` flags in strict O(depth) without scanning `_start`/`_map` chains.
@@ -224,14 +234,6 @@ export class Item extends AbstractStruct {
      */
     this.parent = parent
     /**
-     * If the parent refers to this item with some kind of key (e.g. YMap, the
-     * key is specified here. The key is then used to refer to the list in which
-     * to insert this item. If `parentSub = null` type._start is the list in
-     * which to insert to. Otherwise it is `parent._map`.
-     * @type {String | null}
-     */
-    this.parentSub = parentSub
-    /**
      * Raw content payload: JS `string` directly for `ContentString` items (eliminating 32B
      * `ContentString` wrapper objects from the retained heap), or `AbstractContent` for all
      * other content types.
@@ -248,12 +250,17 @@ export class Item extends AbstractStruct {
      * bit7: hasRightOrigin - `_rightOriginClient`/`_rightOriginClock` are valid
      * bit8: hasOrigin - `_originClient`/`_originClock` are valid
      * bit9: keptBoundary - bounded-UndoManager StackItem delete boundary (prevents cross-StackItem tombstone merge; cleared on unkeep/gc)
+     * bit10: hasParentSub - item has an entry in `_parentSubMap`
      * @type {number}
      */
     this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
       ((isStr && endsWithHighSurrogate(rawContent)) ? binary.BIT6 : 0) |
       (origin !== null ? binary.BIT8 : 0) |
       (rightOrigin !== null ? binary.BIT7 : 0)
+    if (parentSub != null) {
+      this.info |= binary.BIT10
+      _parentSubMap.set(this, /** @type {string} */ (parentSub))
+    }
   }
 
   /**
@@ -394,6 +401,32 @@ export class Item extends AbstractStruct {
   }
 
   /**
+   * If the parent refers to this item with some kind of key (e.g. YMap), the
+   * key is specified here. If `parentSub === null`, `parent._start` is the list
+   * in which to insert this item; otherwise it is `parent._map`.
+   *
+   * @type {string | null}
+   */
+  get parentSub () {
+    return (this.info & binary.BIT10) !== 0 ? (_parentSubMap.get(this) ?? null) : null
+  }
+
+  /**
+   * @param {string | null} sub
+   */
+  set parentSub (sub) {
+    if (sub == null) {
+      if ((this.info & binary.BIT10) !== 0) {
+        this.info ^= binary.BIT10
+        _parentSubMap.delete(this)
+      }
+    } else {
+      this.info |= binary.BIT10
+      _parentSubMap.set(this, sub)
+    }
+  }
+
+  /**
    * If this item's effect is redone this refers to the item that undid
    * this operation.
    *
@@ -447,6 +480,7 @@ export class Item extends AbstractStruct {
     }
 
     if (this.parent) {
+      const parentSub = (this.info & binary.BIT10) !== 0 ? (_parentSubMap.get(this) ?? null) : null
       if ((!this.left && (!this.right || this.right.left !== null)) || (this.left && this.left.right !== this.right)) {
         /**
          * @type {Item|null}
@@ -460,8 +494,8 @@ export class Item extends AbstractStruct {
         // set o to the first conflicting item
         if (left !== null) {
           o = left.right
-        } else if (this.parentSub !== null) {
-          o = /** @type {YNode} */ (this.parent)._map.get(this.parentSub) || null
+        } else if (parentSub !== null) {
+          o = /** @type {YNode} */ (this.parent)._map.get(parentSub) || null
           while (o !== null && o.left !== null) {
             o = o.left
           }
@@ -542,8 +576,8 @@ export class Item extends AbstractStruct {
         this.left.right = this
       } else {
         let r
-        if (this.parentSub !== null) {
-          r = /** @type {YNode} */ (this.parent)._map.get(this.parentSub) || null
+        if (parentSub !== null) {
+          r = /** @type {YNode} */ (this.parent)._map.get(parentSub) || null
           while (r !== null && r.left !== null) {
             r = r.left
           }
@@ -555,13 +589,13 @@ export class Item extends AbstractStruct {
       }
       if (this.right !== null) {
         this.right.left = this
-      } else if (this.parentSub !== null) {
+      } else if (parentSub !== null) {
         // set as current parent value if right === null and this is parentSub
         const parentNode = /** @type {YNode} */ (this.parent)
         if (parentNode._map === EMPTY_YMAP) {
           parentNode._map = new Map()
         }
-        parentNode._map.set(this.parentSub, this)
+        parentNode._map.set(parentSub, this)
         if (this.left !== null) {
           // this is the current attribute value of parent. delete the previous value
           this.left.delete(transaction)
@@ -569,7 +603,7 @@ export class Item extends AbstractStruct {
       }
       // adjust length of parent
       const parent = /** @type {YNode} */ (this.parent)
-      if (this.parentSub === null) {
+      if (parentSub === null) {
         if (this.countable && !this.deleted) {
           parent._length += this.length
         }
@@ -583,8 +617,8 @@ export class Item extends AbstractStruct {
         this._content.integrate(transaction, this)
       }
       // add parent to transaction.changed
-      addChangedTypeToTransaction(transaction, parent, this.parentSub)
-      if ((parent._item !== null && parent._item.deleted) || (this.parentSub !== null && this.right !== null)) {
+      addChangedTypeToTransaction(transaction, parent, parentSub)
+      if ((parent._item !== null && parent._item.deleted) || (parentSub !== null && this.right !== null)) {
         // delete if parent is deleted or if this is not the current attribute value of parent
         this.delete(transaction)
       }
@@ -717,8 +751,9 @@ export class Item extends AbstractStruct {
   delete (transaction) {
     if (!this.deleted) {
       const parent = /** @type {YNode} */ (this.parent)
+      const parentSub = (this.info & binary.BIT10) !== 0 ? (_parentSubMap.get(this) ?? null) : null
       // adjust the length of parent
-      if (this.parentSub === null) {
+      if (parentSub === null) {
         if (this.countable) {
           parent._length -= this.length
         }
@@ -728,7 +763,7 @@ export class Item extends AbstractStruct {
       }
       this.markDeleted()
       transaction.deleteSet.add(this._client, this._clock, this.length)
-      addChangedTypeToTransaction(transaction, parent, this.parentSub)
+      addChangedTypeToTransaction(transaction, parent, parentSub)
       if (typeof this._content !== 'string') {
         this._content.delete(transaction)
       }
@@ -791,6 +826,7 @@ export class Item extends AbstractStruct {
     } else {
       rightContent = c.splice(diff)
     }
+    const parentSub = (this.info & binary.BIT10) !== 0 ? (_parentSubMap.get(this) ?? null) : null
     const rightItem = createItemRaw(
       client,
       clock + diff,
@@ -803,7 +839,7 @@ export class Item extends AbstractStruct {
       this._rightOriginClock,
       (this.info & binary.BIT7) !== 0,
       this.parent,
-      this.parentSub,
+      parentSub,
       rightContent
     )
     if (this.deleted) {
@@ -828,12 +864,12 @@ export class Item extends AbstractStruct {
       // right is more specific.
       transaction._mergeStructs.push(rightItem)
       // update parent._map
-      if (rightItem.parentSub !== null && rightItem.right === null) {
+      if (parentSub !== null && rightItem.right === null) {
         const parentNode = /** @type {YNode} */ (rightItem.parent)
         if (parentNode._map === EMPTY_YMAP) {
           parentNode._map = new Map()
         }
-        parentNode._map.set(rightItem.parentSub, rightItem)
+        parentNode._map.set(parentSub, rightItem)
       }
     } else {
       rightItem.left = null
@@ -880,11 +916,11 @@ export class Item extends AbstractStruct {
 const writeItemHeader = (item, encoder, offset, ref) => {
   const hasOrigin = offset > 0 || (item.info & binary.BIT8) !== 0
   const hasRightOrigin = (item.info & binary.BIT7) !== 0
-  const parentSub = item.parentSub
+  const hasParentSub = (item.info & binary.BIT10) !== 0
   const info = (ref & binary.BITS5) |
     (hasOrigin ? binary.BIT8 : 0) | // origin is defined
     (hasRightOrigin ? binary.BIT7 : 0) | // right origin is defined
-    (parentSub === null ? 0 : binary.BIT6) // parentSub is non-null
+    (hasParentSub ? binary.BIT6 : 0) // parentSub is non-null
   encoder.writeInfo(info)
   if (hasOrigin) {
     if (offset > 0) {
@@ -919,8 +955,8 @@ const writeItemHeader = (item, encoder, offset, ref) => {
     } else {
       error.unexpectedCase()
     }
-    if (parentSub !== null) {
-      encoder.writeString(parentSub)
+    if (hasParentSub) {
+      encoder.writeString(/** @type {string} */ (_parentSubMap.get(item)))
     }
   }
 }
@@ -2252,12 +2288,13 @@ export class ContentType {
         const c = item._content
         if (typeof c !== 'string' && c.constructor === ContentType) {
           const parent = /** @type {import('../ynode.js').YNode} */ (item.parent)
-          if (item.countable && item.parentSub === null) {
+          const itemParentSub = (item.info & binary.BIT10) !== 0 ? (_parentSubMap.get(item) ?? null) : null
+          if (item.countable && itemParentSub === null) {
             parent._length -= item.length
           }
           item.markDeleted()
           transaction.deleteSet.add(item._client, item._clock, item.length)
-          addChangedTypeToTransaction(transaction, parent, item.parentSub)
+          addChangedTypeToTransaction(transaction, parent, itemParentSub)
           stack.push(/** @type {ContentType} */ (c).type)
         } else {
           item.delete(transaction)
