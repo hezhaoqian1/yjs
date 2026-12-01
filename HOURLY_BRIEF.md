@@ -1,7 +1,7 @@
-# Yjs Hardening Lab — Milestone Brief (175 Commits | Audit R1–R22 CLEAN | Retained Heap `-37%..-52%` | `YNode` `320→104 B` | `SYNC-APPLY-1` `-70%..-84%` Alloc)
+# Yjs Hardening Lab — Milestone Brief (176+ Commits | Audit R1–R23 CLEAN | Retained Heap `-37%..-52%` | `COLD-1` V2 Large-Text Alloc `-56.9%`)
 
-- **Updated**: 2026-12-01 16:35 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`175` commits incl. this docs refresh, HEAD `42c1877` + docs; `github` at `4b28c49` — `136` local commits pending Windows Git Credential Manager re-auth, base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020..D-024` (`HEAP-01..22`, Audit R1–R12 CLEAN) | `D-025` (UX Perf Wave #1, Audit R13–R14b CLEAN) | `D-026` (`LIVE-DELTA-2a/2b`, Audit R15 CLEAN) | `D-027` (Typing + 1 MB Paste + Undo GC & `maxStackSize`, Audit R16–R18 CLEAN) | `D-028` (`MERGE-STREAM` + `MERGE-STREAM-2`, Audit R19–R19b CLEAN) | **`D-029` (`HEAP-23..25` + R20 Proxy Fix + `SYNC-APPLY-1`, Audits R20–R22 CLEAN)**
+- **Updated**: 2026-12-01 17:52 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`176` code commits through `5867917` + handoff docs; `github` at `4b28c49` — `137+` local commits pending Windows Git Credential Manager re-auth, base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-020..D-024` (`HEAP-01..22`, Audit R1–R12 CLEAN) | `D-025` (UX Perf Wave #1, Audit R13–R14b CLEAN) | `D-026` (`LIVE-DELTA-2a/2b`, Audit R15 CLEAN) | `D-027` (Typing + 1 MB Paste + Undo GC & `maxStackSize`, Audit R16–R18 CLEAN) | `D-028` (`MERGE-STREAM` + `MERGE-STREAM-2`, Audit R19–R19b CLEAN) | `D-029` (`HEAP-23..25` + R20 Proxy Fix + `SYNC-APPLY-1`, Audits R20–R22 CLEAN) | **Large-Doc Cold-Load Wave (`COLD-1` landed `5867917`, Audit R23 CLEAN; `COLD-2` in working tree)**
 
 ---
 
@@ -45,6 +45,16 @@
 | **`06da6f6`** + **`eb52132`** (`HEAP-24` + Audit R20 Fix) | Bounded flat plain-object `ContentFormat` flyweight (`256` cap independent of `512` primitive cap, bijective insertion-order signature, `copyShortString` + `Object.freeze`) + unified zero-alloc V1/V2 per-decoder byte-slice hit cache + R20 `Proxy` TOCTOU (`Object.is` + `v0..v3` pass-1 snapshot) & synthesized `toJSON` fix (`Item.js`, `UpdateDecoder.js`, `ynode.js`, Suite `5d`) | Eliminated `20k–22.5k` duplicate object `ContentFormat` + `Object` + string allocations (`-2.13..-3.06 MB` on format-heavy docs, `-340..-450 KB` on 113p doc, `-510/-480 KB` transient cold-load alloc); Red-Team **CLEAN** |
 | **`db505bc`** (`HEAP-25`) | Slim `YNode` via `EMPTY_OBSERVERS_MAP` sentinel (override `on`/`off`/`emit`/`destroy`, zero-alloc 1-listener `emit`, throw-safe `destroy` without `super.destroy()`), packed Smi `_flags`, and lazy `_aux` with auto-release across all lifecycles (`ynode.js`, `Item.js`, `Transaction.js`, Suite `9al`) | `YNode` **`320 → 104 B/node`** (`-67.5%`), 10k ProseMirror tree **`-36%`** heap & `18–35%` faster load; Red-Team **CLEAN** |
 | **`42c1877`** (`SYNC-APPLY-1`) | Recursion-safe V1/V2 decoder pool (`scrubUpdateDecoderV1`/`V2` before `transact`, strict identity keeping `TrustedUpdateDecoderV2` & custom decoders isolated), empty-DS zero-alloc peek (`readIdSetOrNull`) + lazy `unappliedDS`, zero-`BlockSet` `readUpdateStructs` (exact V2 RLE DoS fallback at `>= 1024`), zero-`knownState` prefix overlap trim & direct single-client integration (`UpdateDecoder.js`, `ids.js`, `BlockSet.js`, `encoding.js`, Suite `9am`) | Live incremental sync allocations **`-70%..-84.2%`** (`3,849→777 B/op` V1, `5,003→794 B/op` V2); all-time record `perf-gate` `v1.coldLoadCpuMs = 156 ms` (`-56.67%`) & `v1/v2.coldLoadAlloc = 18.59 / 18.77 MB`; Red-Team **CLEAN** |
+| **`5867917`** (`COLD-1`) | Raw V2 UTF-8 on-demand streaming slices on internal pooled decoders (`>= 256 B` string table, atomic tail `validateRemainingRawUtf8`, split-surrogate `_rawPendingLowSurr`, `readContentJSON` & V2 RLE DoS parity) + zero-`Array#slice` power-of-2 `copyFlatStringSlice` (`UpdateDecoder.js`, `updates.js`, `ynode.js`, `encoding.js`, Suite `9an`) | 29.7 MB mixed EN+CJK+JSON V2 cold-load alloc **`232.7 → 100.3 MB` (`-56.9%`, `-132.4 MB`)**, CPU **`468.7 → 361.0 ms` (`-23.0%`)**; `perf-gate` `13/13 PASS` (`v2.coldLoadAlloc = 18.35–18.52 MB`); Red-Team R23 **CLEAN** |
+
+---
+
+## 2B. Large Tens-of-MB Cold-Load Wave Progress (`COLD-1`..`COLD-4`, Baseline `53f4296`)
+- **Profiled 3 tens-of-MB archetypes (`profile_large_cold_load.mjs`)**:
+  - `doc1` (`16.80 / 12.87 MB`, `712,587` structs, `212k` deleted): `1,036.8 / 1,048.4 ms` baseline — `findIndexSS` (`36%`) + `getMissing` (`6–8%`) + DeleteSet/GC/TryMerge (`10–12%`).
+  - `doc2` (`16.80 / 12.71 MB`, `790,917` structs, `45,000` `YNode`s): `1,339.5 / 1,443.0 ms` baseline — `_getItemCleanEndRaw` + `findIndexSS` (`37%`) + `getMissing` (`6.5%`) + `addChangedTypeToTransaction` (`3.4–4.9%`, `10.9 MB`) + `StructStore.add` growth (`21.4 MB`).
+  - `doc3` (`30.72 / 29.74 MB`, `222,035` structs, EN+CJK+30k JSON): `393.6 / 468.7 ms` (`99.8 / 232.7 MB` alloc) → after **`COLD-1` (`5867917`)**: V2 **`361.0 ms`** (`-23.0%`), alloc **`100.3 MB`** (`-56.9%`, matching V1).
+- **In-Progress / Queued**: `COLD-2` (DeleteSet/GC/TryMerge monotone gallop + O(N) range compaction + cold-load `skipCoveredByTx`) staged in working tree (see `MEMORY.md` handoff), followed by `COLD-3` (`StructBTree` read-only descent + fused `getMissing` + batch stride-32 clock index) and `COLD-4` (unobserved cold-load `_skipChanged` + `StructStore` `_batchLens` pre-sizing), then `stash@{0}` (`ENCODE-SV-FAST`).
 
 ---
 
@@ -62,7 +72,7 @@
 | **`v1.coldLoadRetainedHeap`** | `15.96 MB` | **`10.13 MB`** | **`-36.57%`** | PASS |
 | **`v2.coldLoadRetainedHeap`** | `16.07 MB` | **`10.12 MB`** | **`-37.00%`** | PASS |
 
-## 4. Quality & Verification Scorecard (100% GREEN at `42c1877`)
-- Native **353 / 353** ✅ | `wire-compat-oracle` **47 / 47** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **85 / 86** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audit Rounds 1–22 **CLEAN** ✅.
-- **Next Up**: `ENCODE-FAST-1` (`encodeStateVectorFromUpdateV2` zero-string-decode `1,951 → ~100 B/op` + direct `writeClientsStructs`) & `DIFF-STREAM-1` (`diffUpdate`/`V2` zero-`Item` Phase 2 streaming `360–500 KB/op → -90%`).
-- **Pending User Action**: Re-auth Windows Git Credential Manager so `136` local commits (`4b28c49..HEAD`) can push cleanly to `github/ai-lab/yjs-hardening`.
+## 4. Quality & Verification Scorecard (100% GREEN at `5867917`)
+- Native **353 / 353** ✅ | `wire-compat-oracle` **48 / 48** (`10/10` SHA-256) ✅ | `perf-gate` v2 **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **85 / 86** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audit Rounds 1–23 **CLEAN** ✅.
+- **Session Handoff (2026-12-01)**: See top of [MEMORY.md](file:///D:/oss-labs/yjs/MEMORY.md) for full handoff covering `COLD-2` working-tree WIP (5 files), `stash@{0}` (`ENCODE-SV-FAST`), cached large-doc fixtures, and next steps (`COLD-2` → `COLD-3` → `COLD-4`).
+- **Pending User Action**: Re-auth Windows Git Credential Manager so local commits (`4b28c49..HEAD`) can push cleanly to `github/ai-lab/yjs-hardening`.
