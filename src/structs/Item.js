@@ -1875,6 +1875,14 @@ export const createContentFormat = (key, value) => {
       if (nLen <= maxContentFormatObjKeys) {
         let sig = ''
         let ok = true
+        /** @type {any} */
+        let v0
+        /** @type {any} */
+        let v1
+        /** @type {any} */
+        let v2
+        /** @type {any} */
+        let v3
         for (let i = 0; i < nLen; i++) {
           const k = names[i]
           if (k === '__proto__' || k.length > maxContentFormatStrLen) {
@@ -1887,6 +1895,10 @@ export const createContentFormat = (key, value) => {
             break
           }
           const v = desc.value
+          if (!Object.is(value[k], v)) {
+            ok = false
+            break
+          }
           if (v === null) {
             sig += `${k.length}:${k}u`
           } else if (typeof v === 'boolean') {
@@ -1899,8 +1911,17 @@ export const createContentFormat = (key, value) => {
             ok = false
             break
           }
+          if (i === 0) {
+            v0 = v
+          } else if (i === 1) {
+            v1 = v
+          } else if (i === 2) {
+            v2 = v
+          } else {
+            v3 = v
+          }
         }
-        if (ok) {
+        if (ok && typeof value.toJSON !== 'function') {
           let bySig = _contentFormatObjCache.get(key)
           if (bySig !== undefined) {
             const cached = bySig.get(sig)
@@ -1915,7 +1936,7 @@ export const createContentFormat = (key, value) => {
             for (let i = 0; i < nLen; i++) {
               const k = names[i]
               const ownedK = copyShortString(k)
-              const v = value[k]
+              const v = i === 0 ? v0 : (i === 1 ? v1 : (i === 2 ? v2 : v3))
               if (v === null) {
                 cloned[ownedK] = null
                 ownedSig += `${ownedK.length}:${ownedK}u`

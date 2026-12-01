@@ -1561,6 +1561,38 @@ const runContentFormatFlyweightOracle = () => {
     const longObjVal = Y.createContentFormat('link', { href: 'x'.repeat(129) })
     assertInvariant(!Object.isFrozen(longObjVal), '5d: >128 char object value string must not be cached')
 
+    // Adversarial ES Proxy TOCTOU & synthesized toJSON regressions (Audit R20)
+    const proxyNegZero = new Proxy({ z: 0 }, { get: () => -0 })
+    const cfProxyNegZero = Y.createContentFormat('proxy_neg_zero', proxyNegZero)
+    assertInvariant(!Object.isFrozen(cfProxyNegZero), '5d: Proxy returning -0 for +0 target must not be cached')
+    const cfPlainPosZero = Y.createContentFormat('proxy_neg_zero', { z: 0 })
+    assertInvariant(Object.isFrozen(cfPlainPosZero) && Object.is(/** @type {any} */ (cfPlainPosZero.value).z, 0), '5d: Proxy must not poison global cache with -0')
+
+    const proxyUndef = new Proxy({ a: 'ok' }, { get: () => undefined })
+    const cfProxyUndef = Y.createContentFormat('proxy_undef', proxyUndef)
+    assertInvariant(!Object.isFrozen(cfProxyUndef) && cfProxyUndef.value === proxyUndef, '5d: Proxy returning undefined must not throw or cache')
+
+    const proxyNested = new Proxy({ a: 'ok' }, { get: () => ({ nested: 1 }) })
+    const cfProxyNested = Y.createContentFormat('proxy_nested', proxyNested)
+    assertInvariant(!Object.isFrozen(cfProxyNested) && cfProxyNested.value === proxyNested, '5d: Proxy returning nested object must not corrupt or cache')
+
+    const proxyToJson = new Proxy({ a: 1 }, { get (t, k) { return k === 'toJSON' ? () => ({ a: 2 }) : /** @type {any} */ (t)[k] } })
+    const cfProxyToJson = Y.createContentFormat('proxy_tojson', proxyToJson)
+    assertInvariant(!Object.isFrozen(cfProxyToJson) && JSON.stringify(cfProxyToJson.value) === '{"a":2}', '5d: Proxy synthesizing toJSON must not be cached')
+
+    let statefulReads = 0
+    const proxyStateful = new Proxy({ a: 'first' }, {
+      get (t, k) {
+        if (k === 'a') {
+          statefulReads++
+          return statefulReads === 1 ? 'first' : { evil: true }
+        }
+        return /** @type {any} */ (t)[k]
+      }
+    })
+    const cfProxyStateful = Y.createContentFormat('proxy_stateful', proxyStateful)
+    assertInvariant(Object.isFrozen(cfProxyStateful) && /** @type {any} */ (cfProxyStateful.value).a === 'first' && statefulReads === 1, '5d: cache-miss clone must snapshot pass-1 values without re-reading value[k]')
+
     const arrA = Y.createContentFormat('tags', [1, 2])
     const arrB = Y.createContentFormat('tags', [1, 2])
     assertInvariant(arrA !== arrB && !Object.isFrozen(arrA), '5d: mutable array format must not be cached')
