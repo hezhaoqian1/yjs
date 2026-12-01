@@ -2,11 +2,15 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`ab43adc` + docs（已完成 `COLD-1..4` 冷加载整波 + **V2 编解码 & GC 定向排查 7 笔原子修复 `e14f1a4..ab43adc`** + 整波独立红队复审 R27 `CLEAN`；领先上游 `190` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `151` 提交）。
+- **最新提交 `HEAD`**：`6fec7af` + docs（已完成 `ENCODE-V2-FAST` 首次同步 V2 服务端编码优化 + 红队复审 R28 `APPROVE`；前序 `COLD-1..4` 冷加载整波 + V2/GC 7 笔原子修复 `e14f1a4..ab43adc` R27 `CLEAN`；领先上游 `191` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `152` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R27 `CLEAN`）
-- **V2 编解码 & GC 老代码定向排查与原子修复整波（`e14f1a4..ab43adc`，10 个线协议无损实锤 Bug，Audit R27 `CLEAN`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-031`）**：
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R28 `CLEAN`）
+- **首次同步第一刀 `ENCODE-V2-FAST`（`6fec7af`，Suite `9ar`，Audit R28 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-032`）**：
+  - 单遍直写 UTF-8 `Utf8ByteStream` + `createFastUpdateEncoderV2(largeHint)`（零 `sarr`/`ConsString`/`join`/两遍扫描，自动防 `1A-P1-3` 跨条目代理融合；公开 `new UpdateEncoderV2()` 保持 `_strBytes === null` 与 `stringEncoder` 100% 可观测并获 Node `Buffer` SIMD 加速）；内联 `writeVarUintFast`/`writeSignedVarIntFast`（保留 `-0` `[0x40]`）/`writeUintOptRleFast`/`writeIntDiffOptRleFast`/`writeRleUint8Fast` + 非 ASCII `writeFastVarString`/`writeFastAny`；单态 `writeFullClientStructsV2`/`writeStructV2Fast`（零 `ynode.js` 循环依赖、`structs[0]._clock` 保留、全 9 种 `Content*` + `GC` + `Skip` + `tailItem`/`tailStr`）接入全量/增量/`LazyStructWriter`/`transcodeV1ToV2`；优化 `writeDeleteSetFromStructStore`。
+  - **同机交错 A/B（`6b75ca3` → `6fec7af`，3 份大文档 SHA-256 精确一致）**：V2 服务端全量编码 `doc1` **`193.8→91.2 ms (2.13×)`**、`doc2` **`531.4→211.4 ms (2.51×)`**、`doc3` **`210.5→106.6 ms (1.97×)`**，全面追平或反超 V1；无状态 `diffUpdateV2` 同步快 `1.30×–2.18×`；95% 重连 V2 编码快 `1.43×–1.88×`；`perf-gate` `v2.encodeCpuMs` `15.63→9.88 ms`（较上游 `-81.3%`，13/13 PASS，3/3 SHA-256）。
+  - **全部门禁 (`6fec7af`)**：Native `353/353`、`wire-compat-oracle` `52/52`（含 Suite `9ar`）、`bug-reproducers` `92/93`（仅 `BUG-RT-2`）、双 fuzzer 全绿、`standard`/`tsc`/`dpdm` 0 错。
+- **V2 编解码 & GC 老代码定向排查与原子修复整波（`e14f1a4..ab43adc`，10 个线协议无损实锤 Bug，Audit R27 `CLEAN`，详数见 `DECISIONS.md` `D-031`）**：
   - `e14f1a4`（`BUG-V2-AUDIT` 4/4）：修 `splitStringRight` & `ContentString#splice` 误杀孤立高代理后正常字符、`UpdateEncoderV2#writeString`/`writeKey` `sanitizeBoundarySurrogates` 防跨条目代理融合、`encodeStateAsUpdateV2` `instanceof` 保留子类 `pendingStructs`/`pendingDs`、`UpdateDecoderV2`/`resetUpdateDecoderV2` 拒绝非零 `featureFlag`。
   - `cf25784`（`BUG-GC-KEEP`，GC 1/6）：`Item#mergeWith` 要求 `BIT1`（`keep`）一致（保留 `right.keep = false` 维护 `_keptChildCounts`），`Item#gc` & `hasProtectedDescendant` 同步清 `BIT2` 对齐线解码 `ContentDeleted`。
   - `5496068`（`BUG-GC-FMT-DEL`，GC 2/6）：修 `gc: true` 下删除带格式文本/纯取消加粗在 `diffDocsToDelta(..., { renderer: null })` 与 `DiffRenderer#acceptAllChanges` 误删活字符的高危 Bug（新增 `_rehydratesDeleted` 能力位保护 `AbstractRenderer#hasItem` 契约、加固 `DiffRenderer#readContent` 混合前缀切分、`renderFormattedChildren` `_prevStore` 回查 + 绕过 `renderUnformattedChildren`）。
@@ -21,10 +25,11 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；旧子代理及本波审查员均已全部回收清零（按用户要求：新活按任务名新派 `Model: 'inherit'` 子代理，干完即收）；15 分钟静默心跳守护任务仍在运行。
+1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**于同步优化赛道；15 分钟静默心跳守护任务（`task-1165`）仍在运行。
 2. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
-3. **Git Stash & 下一步性能方向**：
-   - `stash@{0}`（`wip: ENCODE-SV-FAST`）：零字符串解码 V2 提 SV / `ContentIds` 扫描，后续接 `ENCODE-V2-FAST`（优化 `UpdateEncoderV2#toUint8Array`）→ `DIFF-STREAM-1`。
+3. **下一步同步性能方向 & 旧 Stash 说明**：
+   - **下一优先目标 `DIFF-STREAM-1`**：无状态 `diffUpdateV2` Phase 2（`src/utils/updates.js:1666-1689`）仍在为每个输出 struct 分配临时 `Item`/`Content*`/`YNode` 后立刻编码丢弃（`doc3` 上 `Item` 构造占 `17.6%` + GC `6.7%` + `decodeUTF8` `8.3%`），改为零 `Item` 流式直转可把无状态 `diffUpdateV2` 再切一截。
+   - `stash@{0}`（旧 `wip: ENCODE-SV-FAST`）已实测在 `doc3` 上倒退 `-28%` 并放弃，无需恢复。
 4. **已缓存的大文档基准与二进制样本**：
    - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
    - 冷加载交替基准：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_cold_wave_ab.mjs`。
