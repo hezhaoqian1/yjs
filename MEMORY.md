@@ -2,37 +2,35 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`5867917`（领先 `origin/main` 176 提交，领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 137 提交；加上本次交接文档提交后为 177 / 138）。
+- **最新提交 `HEAD`**：`e6037f2`（已完成 `COLD-1..4` 全部 4 个提交 + 独立红队深度审计 R23–R26 全 `CLEAN`；加上本次总结文档后领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 143 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 `CLEAN`）
-- **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-029`）**：
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R26 `CLEAN`）
+- **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`，详数见 `DECISIONS.md` `D-029`）**：
   - `a0ea6c6` + `53030f9`（`MERGE-STREAM` / `MERGE-STREAM-2`）：`mergeUpdates`/`V2` 流式合并，零中间 `BlockSet`/`IdSet` 分配。
   - `5ff5907`（`HEAP-23`）：`Item.parentSub` 稀疏化（`BIT10` + `WeakMap`），`Item` 降至 V8 x64 物理下限 `120 B`（`-8 B/Item`）。
   - `06da6f6` + `eb52132`（`HEAP-24` + R20 `Proxy` TOCTOU/`toJSON` 修复）：平对象 `ContentFormat` 有界享元（cap 256）+ V1/V2 字节切片缓存；富格式文档常驻堆较上游 **`-47.9%..-52.2%`**。
   - `db505bc`（`HEAP-25`）：`YNode` 瘦身（`EMPTY_OBSERVERS_MAP` + 位压缩 `_flags` + 懒加载 `_aux`），**`320 → 104 B/node`（`-67.5%`）**；6k 块树文档常驻堆 `15.87 MB`（较上游 **`-46.9%..-48.3%`**）。
   - `42c1877`（`SYNC-APPLY-1`）：V1/V2 解码器池 + 空 DS 零分配探测 + 单客户端直插，实时协同增量同步分配 **`-69.5%..-84.2%`**。
-  - `53f4296`：上述整轮内存/同步汇总写入 `HOURLY_BRIEF.md` 和 `DECISIONS.md`（`D-029`）。
-- **大文档冷加载优化第 1 步 — `5867917`（`COLD-1`，Audit R23 `CLEAN`）**：
-  - 在 `src/utils/UpdateDecoder.js` / `updates.js` / `ynode.js` / `encoding.js` 为内部池化 V2 解码器实现 `>= 256 B` 字符串表的原始 UTF-8 按需流式切片（尾部 `validateRemainingRawUtf8` 保证 `TypeError` 原子性），并消除 `copyFlatStringSlice` 的 `chunk.slice` 数组分配（新增 Suite `9an`）。
-  - 实测 29.7 MB 中英文大文本 V2 冷加载临时分配 **`232.7 → 100.3 MB`（`-56.9%`）**、耗时 **`468.7 → 361.0 ms`（`-23.0%`）**；`perf-gate` `13/13 PASS`，`wire-compat-oracle` `48/48 PASS`。
+- **大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-030`）**：
+  - `5867917`（`COLD-1`，R23 `CLEAN`）：V2 池化解码器 `>= 256 B` 字符串表原始 UTF-8 按需流式切片 + 零 `Array#slice` `copyFlatStringSlice`（Suite `9an`）。
+  - `210b609`（`COLD-2`，R24 `CLEAN`）：DeleteSet / GC / `ContentType#gc` / `tryMerge` 单调跳跃游标 + Tier 1→2 溢出 + 区间 `mergeStructsFrom(..., endIdx)` + `skipCoveredByTx`（Suite `9ao`）。
+  - `e2ff047`（`COLD-3`，R25 `CLEAN`）：`StructBTree` 只读下沉 + `_mruLeaf` + 延迟 `_findLeafWithPath` + 整型二分、`getMissing` / `_resolveOriginsPairRaw` 原子融合（零脏 split / 异常安全 `_originPair`）、批处理 `ClientBatchIndex` stride-32 `Uint32Array`/`Float64Array` 锚点索引（Suite `9ap`）。
+  - `e6037f2`（`COLD-4`，双路独立红队审计 R26 `CLEAN`）：无观察者冷加载 `_skipChanged = true`（8 重门禁含 `defaultGcFilter` 与 `Doc.prototype.transact`/`get` 恒等校验 + 根类型格式清理充要条件）+ 统一 `ClientBatchIndex.len` `PACKED_ELEMENTS` 预分配 + `endBatch` `<= 0.75` 重分配防 `LO_SPACE` 放大 + `exactFit` 跳过冗余 `structs.slice()`（Suite `9aq`）。
+  - **严格交替三版本 A/B/C 实测（18/18 SHA-256 一致）**：`doc1` V1/V2 **`1.075s → 0.396s (2.72×)`** / **`0.930s → 0.415s (2.24×)`**；`doc2` V1/V2 **`1.027s → 0.550s (1.87×)`** / **`1.090s → 0.533s (2.05×)`**；`doc3` V1 **`0.269s → 0.215s (1.25×)`**、V2 较波次前 **`0.236s → 0.222s`（分配 `233.7 → 94.8 MB` `-59.4%`）**；`perf-gate` `13/13 PASS`（`v1/v2.coldLoadAlloc = 16.65 / 16.32 MB` 历史新低）。
 
-## 手上未做完的工作（工作区 + Stash + 子代理）
-1. **工作区未提交：`COLD-2`（DeleteSet / GC / TryMerge 单调跳跃游标 + O(N) 区间紧缩）**
-   - 修改的 5 个文件：
-     - `src/utils/transaction-helpers.js`：新增 `findIndexSSFrom` / `findIndexSSBackward`；`mergeStructsFrom` 支持 `endIdx` 边界；`tryGcDeleteSet` 改用反向单调游标；`tryMerge` 改为小集合反向游标 + `shiftBudget` 溢出切单趟 O(N) + `>= 64` ranges 直走区间 `mergeStructsFrom`，并增加 `skipCoveredByTx` 参数跳过冷加载中与后续 `mergeStructsFrom` 完全重复的 `tryMerge`。
-     - `src/utils/Transaction.js`：`cleanupTransactions` 调用 `tryMerge(ds/gcIds, store, capKeptMerge, transaction)`。
-     - `src/utils/ids.js`：`applyDeleteSet` 在 `out === null` 路径维护单调 `cursor`（含多 range 命中同一 `GC`/`Skip`/`Item` 时的防过推进守卫）。
-     - `src/structs/Item.js`：`ContentType#gc` 增加局部 `(lastClient, lastStructs, lastIdx)` 游标提示与懒加载 `tr._mergeStructs`。
-     - `tests/lab/wire-compat-oracle.js`：新增 Suite `9ao`（刚修完 `9ao.2`：`ContentType#delete` 会删除子节点属性，改用 `YNode.name === 'keep_p'` 验证 `gcFilter`）。
-   - **做到哪一步**：代码编写、大文档初测（6/6 SHA-256 `OK`）、`9ao.2` 修复均已完成；**待做**：重跑完整 8 步验证链 → 静默 `perf-gate.js` → 看 `DiffReviewer` 审查结论（见下）并修复任何意见 → 提交 `COLD-2` → 红队审计。
-2. **后台子代理状态**：
-   - 全部子代理已 `idle`：`DiffReviewer`（`7c5915c7`）已对工作区 `COLD-2` 的 5 个文件返回 **`VERDICT: APPROVE`**（零阻塞缺陷；附 3 条可选打磨：将 `findIndexSSFrom`/`Backward` 的 `step <<= 1` 改为 `step *= 2`、复用导出 `getTxFirstInsertedClock` 与 `Transaction.js` 的 `getFirstInsertedClock`、在 Suite `9ao` 补一个 `10..63` ranges 触发 Tier 1→2 溢出的用例）。新会话可直接跑 8 步验证链 + 静默 `perf-gate` 后提交 `COLD-2`。
+## 当前挂起与后续队列（按用户指示暂停往前冲，待用户拍板）
+1. **工作区状态**：干净（已提交 `COLD-1..4` 与 `D-030` 文档）。
+2. **常驻复用的子代理（本会话，均用 `inherit`）**：
+   - `YjsInvestigator`（`0787ab92-86b3-446a-a1e6-14860307f094`）：已完成 `ENCODE-SV-FAST` Suite `9ar` 审计矩阵（`idle`）。
+   - `DiffReviewer`（`a85f9012-53fd-41a1-94a2-dacb7798f459`）：已完成 `COLD-2..4` 审查与 R24/R25 审计（`idle`）。
+   - `Independent Red-Team Auditor`（`402e8a82-891e-4e0f-b40d-077ab7633d71`）：已完成 R26 跨提交独立红队严审 `CLEAN`（`idle`）。
+   - `YjsCoder`（`380a446e-d744-4c4e-8a4f-4bd07f781926`）：已完成 `COLD-3` & `COLD-4`（`idle`）。
 3. **Git Stash**：
-   - `stash@{0}`（`wip: ENCODE-SV-FAST`）：已完成代码但未补测试的 `encodeStateVectorFromUpdateV2` / `createContentIdsFromUpdateV2` 零字符串解码与池化扫描（`src/utils/UpdateDecoder.js`, `src/utils/updates.js`，初测分配 `-70%..-95.5%`），等 `COLD-1..4` 完成后再弹出收尾。
-4. **已缓存的大文档冷加载基准与二进制样本**（直接秒级复测，无需重花 3 分钟构建）：
-   - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` 16.8/12.9 MB 71.3 万 structs 富文本、`doc2` 16.8/12.7 MB 4.5 万 `YNode` 块树、`doc3` 30.7/29.7 MB 中英文+JSON + `manifest.json` 含 SHA-256 锁）。
-   - 基准脚本：`...\scratch\bench_cold_load.mjs`（`--run` / `--profile`）与 `...\scratch\profile_large_cold_load.mjs`。
+   - `stash@{0}`（`wip: ENCODE-SV-FAST`）：已完成代码但未补测试的 `encodeStateVectorFromUpdateV2` / `createContentIdsFromUpdateV2` 零字符串解码与池化扫描（Suite `9ar` 蓝图已备好），待用户指示继续推进后弹出收尾 → `ENCODE-STATE-FAST` → `DIFF-STREAM-1`。
+4. **已缓存的大文档冷加载基准与二进制样本**（直接秒级复测）：
+   - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
+   - 交替三版本基准脚本：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_cold_wave_ab.mjs`。
 
 ## 踩过的坑（避免重踩）
 - **`NODE_ENV` 陷阱**：跑 `wire-compat-oracle.js`、`perf-gate.js` 和基准前必须清除 `Env:NODE_ENV`（`development` 会触发 `lib0/delta` `deepFreeze` 在 `Uint8Array` 上抛错）；**仅**在跑 `tests/index.js` 时设为 `development` 并在 `finally` 中清除。

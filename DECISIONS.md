@@ -242,3 +242,28 @@ Records all architectural, prioritization, and engineering decisions from human 
      - Quiet `perf-gate.js`: **13/13 PASS**, `3/3` SHA-256 exact, all-time record `v1.coldLoadCpuMs = 156 ms` (`-56.67%`), `v1/v2.coldLoadAlloc = 18.59 / 18.77 MB` (`-67.67% / -63.86%`).
      - Hostile Red-Team Auditor (`2e909b48`): **`AUDIT VERDICT: CLEAN`** (zero P0/P1/P2 bugs).
 - **Next Priority Track**: `ENCODE-FAST-1` (`encodeStateVectorFromUpdateV2` zero-string-decode + direct `writeClientsStructs`) and `DIFF-STREAM-1` (`diffUpdate`/`V2` zero-`Item` Phase 2 streaming). (`136` local commits awaiting Windows GCM re-auth for `github` push.)
+
+
+## D-030 (2026-12-01 20:10 +08:00) — Large Tens-of-MB Cold-Load Wave (`COLD-1..4`) Completed & Independent Deep Quality Audit R26 CLEAN (180 Commits)
+- **User Directives**:
+  1. Complete large-doc cold-load optimizations step-by-step (`COLD-2` → `COLD-3` → `COLD-4`), measuring after each step.
+  2. Pause new feature work for a fresh independent read-only quality audit across recent core commits covering all 4 risk classes (multi-peer convergence, Undo/Redo consistency, V1/V2 wire-format & malformed inputs, perf/memory regressions), fixing any real defects via `FAIL → PASS` reproducers first.
+  3. Report final tens-of-MB cold-load wall-time improvements ("from X seconds to Y seconds").
+- **Outcome**:
+  1. **Landed `COLD-1..4` (`5867917`, `210b609`, `e2ff047`, `e6037f2`)**:
+     - `COLD-1` (`5867917`, Audit R23 CLEAN): raw V2 UTF-8 on-demand streaming slices on pooled decoders (`>= 256 B`) + zero-`Array#slice` `copyFlatStringSlice` (Suite `9an`).
+     - `COLD-2` (`210b609`, Audit R24 CLEAN): `findIndexSSFrom`/`Backward` (`step *= 2`), monotone `applyDeleteSet` cursor, `tryGcDeleteSet` backward cursor, `ContentType#gc` local `lastIdx±1` hint, `tryMerge` Tier 1→2 spillover (`di >= 0`) + Tier 2 bounded `mergeStructsFrom(..., endIdx)` + `skipCoveredByTx` (Suite `9ao`).
+     - `COLD-3` (`e2ff047`, Audit R25 CLEAN): `StructBTree` read-only `_findLeafRead` + `_mruLeaf`/`mruLeaf.next` + deferred `_findLeafWithPath(items[0]._clock)` + pure-integer binary search + packed `toArray()`, fused `getMissing` / `_resolveOriginsPairRaw` (zero dirty splits, exact `GC` split semantics, throw-safe `_originPair` write ordering), batch `ClientBatchIndex` stride-32 `Uint32Array`/`Float64Array` anchor index (Suite `9ap`).
+     - `COLD-4` (`e6037f2`, Dual Audit R26 CLEAN): unobserved cold-load `transaction._skipChanged = true` (8-check hermetic gate incl. `defaultGcFilter`, `ydoc.transact === Doc.prototype.transact && ydoc.get === Doc.prototype.get`, 9 Doc tx events, root `YNode` hooks, exact root formatting cleanup biconditional) + unified `ClientBatchIndex.len` `PACKED_ELEMENTS` pre-sizing (`new Array(cap).fill(null)` empirically verified `PACKED_ELEMENTS` on Node v24.19.0 across `64..400,000`) + `LO_SPACE`-safe `<= 0.75` reallocation in `endBatch` + `exactFit` post-transact `structs.slice()` skip (Suite `9aq`).
+  2. **Independent Deep Quality Audit R26 Closure (`402e8a82` + `a85f9012`)**:
+     - Confirmed all landed commits `42c1877..e2ff047` (`SYNC-APPLY-1`, `COLD-1..3`), `HEAP-23..25`, and `UNDO-GC-RECLAIM`/`UNDO-STACK-BOUND` **0 bugs (CLEAN)**.
+     - Caught 2 real bugs in pre-commit `COLD-4` before landing, both closed via verified `FAIL → PASS` reproducers:
+       - **P1 (`LO_SPACE` backing-store amplification)**: `endBatch` only ran `structs.length = len`, leaving `+67%` wasted V8 `LO_SPACE` at `0.5*cap < len <= 0.75*cap` on Node v24 (and cross-engine `256×` amplification at `len = 1`). Fixed via `structs.slice(0, len)` reallocation when `structs.length >= 64 && len <= structs.length * 0.75` (`9aq.5d`).
+       - **P2 (Instance-wrapped `doc.transact`/`doc.get` bypass)**: guarded `canSkipChanged` with `Doc.prototype.transact`/`Doc.prototype.get` identity checks (`9aq.1g`).
+     - Both independent auditors issued **`VERDICT: APPROVE` / `AUDIT VERDICT: CLEAN`**.
+  3. **Strict Interleaved 3-Way Tens-of-MB Benchmark (`15b0a62` upstream vs `53f4296` pre-wave vs `e6037f2` `COLD-4`, 18/18 SHA-256 bit-exact)**:
+     - `doc1` (16.8/12.9 MB fragmented rich-text, 713k structs): V1 **`1.075s → 0.396s` (`2.72×`, `-63.2%`; alloc `419.6 → 121.1 MB`, ret `176.7 → 101.2 MB`)**; V2 **`0.930s → 0.415s` (`2.24×`, `-55.4%`; alloc `363.4 → 120.5 MB`)**.
+     - `doc2` (16.8/12.7 MB 45k `YNode` tree, 791k structs): V1 **`1.027s → 0.550s` (`1.87×`, `-46.4%`; alloc `594.5 → 153.2 MB`, ret `228.1 → 120.7 MB`)**; V2 **`1.090s → 0.533s` (`2.05×`, `-51.1%`; alloc `513.4 → 154.3 MB`)**.
+     - `doc3` (30.7/29.7 MB EN+CJK+30k JSON, 222k structs): V1 **`0.269s → 0.215s` (`1.25×`, `-20.1%`; alloc `224.8 → 95.0 MB`)**; V2 **`0.210s* → 0.236s (pre-wave) → 0.222s` (alloc `167.2 → 233.7 → 94.8 MB`, `-59.4%` vs pre-wave while eliminating upstream's 29.7 MB off-heap `SlicedString` leak)**.
+  4. **Verification & Regression Gate (`e6037f2`)**: Native `353/353`, `wire-compat-oracle` `51/51` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadCpuMs = 172/187 ms`, `v1/v2.coldLoadAlloc = 16.65/16.32 MB`, `v1/v2.coldLoadRetainedHeap = 10.11/10.11 MB`, `3/3` SHA-256), `bug-reproducers` `85/86` (only deferred `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
+- **Status**: Paused new feature/optimization work per user directive; `stash@{0}` (`ENCODE-SV-FAST`, with Suite `9ar` audit blueprint ready) awaits user green light or GitHub GCM re-auth push.
