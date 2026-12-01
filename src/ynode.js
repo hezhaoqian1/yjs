@@ -1,6 +1,7 @@
 import * as binary from 'lib0/binary'
 import * as array from 'lib0/array'
 import * as delta from 'lib0/delta'
+import * as env from 'lib0/environment'
 import * as error from 'lib0/error'
 import * as iterator from 'lib0/iterator'
 import * as log from 'lib0/logging'
@@ -753,7 +754,7 @@ export const deleteText = (transaction, currPos, length) => {
   const startLength = length
   const delStart = currPos.index
   const start = currPos.right
-  const startFormats = (start !== null && /** @type {YNode<any>} */ (start.parent)._hasFormatting)
+  const startFormats = (start !== null && (/** @type {YNode<any>} */ (start.parent)._flags & YNODE_FLAG_HAS_FORMATTING) !== 0)
     ? map.copy(currPos.currentFormats)
     : null
   const renderer = currPos.renderer
@@ -963,7 +964,7 @@ export const findMarker = (yarray, index) => {
   if (yarray._start === null || index <= 0 || searchMarker === null) {
     return null
   }
-  const hasFormatting = yarray._hasFormatting
+  const hasFormatting = (yarray._flags & YNODE_FLAG_HAS_FORMATTING) !== 0
   /**
    * @type {ArraySearchMarker | null}
    */
@@ -2669,6 +2670,91 @@ export const getNodeChildren = t => {
 }
 
 /**
+ * Bit layout of `YNode#_flags` Smi:
+ * - bits 0..2 (`YNODE_FLAG_TYPE_REF_MASK = 7`): `_legacyTypeRef` (`0..6`)
+ * - bit 3 (`YNODE_FLAG_UPDATING_MARKERS = 8`): `_updatingMarkers`
+ * - bit 4 (`YNODE_FLAG_HAS_FORMATTING = 16`): `_hasFormatting`
+ */
+const YNODE_FLAG_TYPE_REF_MASK = 7
+const YNODE_FLAG_UPDATING_MARKERS = 8
+const YNODE_FLAG_HAS_FORMATTING = 16
+
+/**
+ * Shared read-only empty `Map` sentinel assigned to fresh/unobserved `YNode#_observers`
+ * so unobserved nodes in nested trees do not retain a 152 B `Map` backing table.
+ * Guarded against accidental mutation in development mode.
+ *
+ * @type {Map<string, Set<any>>}
+ */
+export const EMPTY_OBSERVERS_MAP = new Map()
+if (env.getVariable('node_env') === 'development') {
+  const failEmptyObservers = () => {
+    throw error.create('Cannot mutate shared EMPTY_OBSERVERS_MAP sentinel')
+  }
+  EMPTY_OBSERVERS_MAP.set = failEmptyObservers
+  EMPTY_OBSERVERS_MAP.delete = failEmptyObservers
+  EMPTY_OBSERVERS_MAP.clear = failEmptyObservers
+}
+
+/**
+ * Lazy auxiliary state container allocated only on `YNode`s that register `observe`/`observeDeep`,
+ * materialize the live `.delta` cache, attach a custom `renderer`, or accumulate detached
+ * preliminary deltas before integration.
+ *
+ * @typedef {{
+ *   eH: EventHandler<any, Transaction> | null,
+ *   dEH: EventHandler<any, Transaction> | null,
+ *   delta: delta.DeltaBuilderAny | null,
+ *   deltaSeq: number,
+ *   renderer: AbstractRenderer | null,
+ *   rendererChangeHandler: ((changes: IdSet, origin: any, local: boolean) => void) | null,
+ *   prelim: delta.DeltaBuilderAny | null
+ * }} YNodeAux
+ */
+
+/**
+ * @param {YNode<any>} node
+ * @return {YNodeAux}
+ */
+const ensureYNodeAux = node => {
+  let aux = node._aux
+  if (aux === null) {
+    aux = {
+      eH: null,
+      dEH: null,
+      delta: null,
+      deltaSeq: 0,
+      renderer: null,
+      rendererChangeHandler: null,
+      prelim: null
+    }
+    node._aux = aux
+  }
+  return aux
+}
+
+/**
+ * Release `node._aux` back to `null` once all auxiliary fields are empty so detached-then-
+ * integrated nodes, cleared caches, and detached listeners/renderers retain zero dead `_aux` heap.
+ *
+ * @param {YNode<any>} node
+ */
+const maybeReleaseYNodeAux = node => {
+  const aux = node._aux
+  if (
+    aux !== null &&
+    aux.eH === null &&
+    aux.dEH === null &&
+    aux.delta === null &&
+    aux.renderer === null &&
+    aux.rendererChangeHandler === null &&
+    aux.prelim === null
+  ) {
+    node._aux = null
+  }
+}
+
+/**
  * Whether `type` or any ancestor has an active `observeDeep`, `'delta'` channel listener,
  * or live `YNode.delta` cache. Used by `callTypeObservers` to keep `transaction.changedParentTypes`
  * deferred into `transaction._singleCptEvent` when no deep/delta consumer needs the ancestor map
@@ -2682,9 +2768,9 @@ const hasAncestorDeepOrDelta = type => {
   /** @type {YNode<any> | null} */
   let curr = type
   while (curr !== null) {
+    const aux = curr._aux
     if (
-      (curr._dEH !== null && curr._dEH.l.length > 0) ||
-      curr._delta !== null ||
+      (aux !== null && ((aux.dEH !== null && aux.dEH.l.length > 0) || aux.delta !== null)) ||
       (curr._observers.size > 0 && curr._observers.has('delta'))
     ) {
       return true
@@ -2733,14 +2819,21 @@ export const callTypeObservers = (type, transaction, event) => {
   // a deleted type's own observers stay silent (deleted content is invisible) — unless a
   // renderer is attached to it, which may still render the type (mirrors the fire-time rule for
   // `changedParentTypes` targets in `cleanupTransactions`).
+  const aux = changedType._aux
   if (
-    changedType._eH !== null &&
-    changedType._eH.l.length > 0 &&
-    (changedType._item === null || !changedType._item.deleted || changedType._renderer !== null)
+    aux !== null &&
+    aux.eH !== null &&
+    aux.eH.l.length > 0 &&
+    (changedType._item === null || !changedType._item.deleted || aux.renderer !== null)
   ) {
-    callEventHandlerListeners(/** @type {any} */ (changedType._eH), event, transaction)
+    callEventHandlerListeners(/** @type {any} */ (aux.eH), event, transaction)
   }
 }
+
+/**
+ * @template {delta.DeltaConf} [DConf=any]
+ * @typedef {{ delta: (delta: delta.Delta<DConf>, origin: any) => void, destroy: (type: YNode<DConf>) => void }} YNodeEvents
+ */
 
 /**
  * Abstract Yjs Type class.
@@ -2755,7 +2848,7 @@ export const callTypeObservers = (type, transaction, event) => {
  * channel.
  *
  * @template {delta.DeltaConf} [DConf=any]
- * @extends {ObservableV2<{ delta: (delta: delta.Delta<DConf>, origin: any) => void, destroy: (type: YNode<DConf>) => void }>}
+ * @extends {ObservableV2<YNodeEvents<DConf>>}
  */
 export class YNode extends ObservableV2 {
   /**
@@ -2763,6 +2856,11 @@ export class YNode extends ObservableV2 {
    */
   constructor (name = null) {
     super()
+    /**
+     * Shared empty sentinel until the first `on()` / `once()` listener attaches.
+     * @type {Map<string, Set<any>>}
+     */
+    this._observers = EMPTY_OBSERVERS_MAP
     /**
      * @type {delta.DeltaConfGetName<DConf>}
      */
@@ -2785,68 +2883,247 @@ export class YNode extends ObservableV2 {
     this.doc = null
     this._length = 0
     /**
-     * Event handlers (lazily allocated on first `observe()`)
-     * @type {EventHandler<YEvent<DeltaToYNode<DConf>>,Transaction> | null}
-     */
-    this._eH = null
-    /**
-     * Deep event handlers (lazily allocated on first `observeDeep()`)
-     * @type {EventHandler<YEvent<DConf>,Transaction> | null}
-     */
-    this._dEH = null
-    /**
-     * Maintained deep-delta cache backing {@link YNode#delta}. `null` until `delta` is first
-     * accessed; thereafter kept current on every event of this type (incrementally, by applying the
-     * deep change) and re-diffed by {@link YNode#useRenderer}. Cleared by {@link YNode#clearCache}.
-     *
-     * INVARIANT (fingerprint-memo safety): consumers (e.g. y-sync) diff against this LIVE object
-     * via {@link YNode#delta}, which memoizes `_fingerprint` on its delta/op nodes at every depth.
-     * Every in-place patch — the per-transaction `apply` in `cleanupTransactions` and the
-     * renderer-overlay `apply` in {@link typeApplyRendererChange} — MUST route through the lib0
-     * delta builder API (`apply`), which invalidates those memos. NEVER write delta/op fields
-     * directly: a direct write leaves stale memos, corrupting every subsequent fingerprint read
-     * and diff. Pinned by the `testRdtFingerprintMemo*CacheDrift` tests.
-     * @type {delta.DeltaBuilderAny | null}
-     */
-    this._delta = null
-    /**
-     * `Doc._txSeq` watermark through which `this._delta` is already synchronized (negative
-     * `-tr._seq` when first materialized mid-transaction so `cleanupTransactions` or post-tx
-     * readers resync in place via `_syncDeltaCache`).
-     * @type {number}
-     */
-    this._deltaSeq = 0
-    this._legacyTypeRef = this.name == null ? YXmlFragmentRefID : YXmlElementRefID
-    /**
      * @type {Array<ArraySearchMarker>|null}
      */
     this._searchMarker = EMPTY_SEARCH_MARKERS
     /**
-     * True while `applyDelta` is actively maintaining `_searchMarker` in-place (suppresses full
-     * marker invalidation in `Item.integrate`/`Item.delete` for local list edits).
-     * @type {boolean}
+     * Packed Smi flags: bits 0..2 `_legacyTypeRef`, bit 3 `_updatingMarkers`, bit 4 `_hasFormatting`.
+     * @type {number}
      */
-    this._updatingMarkers = false
+    this._flags = this.name == null ? YXmlFragmentRefID : YXmlElementRefID
     /**
-     * Whether this YText contains formats.
-     * This flag is updated when a formatting item is integrated (see ContentFormat.integrate)
+     * Lazy auxiliary state (`eH`, `dEH`, `delta`, `deltaSeq`, `renderer`, `rendererChangeHandler`,
+     * `prelim`). `null` on 99.9%+ of unobserved, renderer-free nodes.
+     * @type {YNodeAux | null}
      */
-    this._hasFormatting = false
-    /**
-     * The active default renderer. Used by `toDelta`, `applyDelta`, and the events whenever no
-     * explicit renderer is passed. `null` = no renderer: content renders as-is via the generic
-     * fast path. Change it via {@link YNode#useRenderer}.
-     * @type {AbstractRenderer?}
-     */
-    this._renderer = null
-    /**
-     * Bound listener on the active renderer's `'change'` event — attribution corrections that
-     * happen without a Y transaction on this doc (e.g. a suggestion is accepted and the
-     * renderer's attribution overlay updates). `null` while no renderer is active.
-     * Managed by {@link YNode#useRenderer}; see {@link typeApplyRendererChange}.
-     * @type {((changes: IdSet, origin: any, local: boolean) => void) | null}
-     */
-    this._rendererChangeHandler = null
+    this._aux = null
+  }
+
+  /**
+   * @template {keyof YNodeEvents<DConf> & string} NAME
+   * @template {YNodeEvents<DConf>[NAME]} F
+   * @param {NAME} name
+   * @param {F} f
+   * @return {F}
+   */
+  on (name, f) {
+    let obs = this._observers
+    if (obs === EMPTY_OBSERVERS_MAP) {
+      obs = new Map()
+      this._observers = obs
+    }
+    let listeners = obs.get(name)
+    if (listeners === undefined) {
+      listeners = new Set()
+      obs.set(name, listeners)
+    }
+    listeners.add(f)
+    return f
+  }
+
+  /**
+   * @template {keyof YNodeEvents<DConf> & string} NAME
+   * @param {NAME} name
+   * @param {YNodeEvents<DConf>[NAME]} f
+   */
+  off (name, f) {
+    const obs = this._observers
+    if (obs === EMPTY_OBSERVERS_MAP) {
+      return
+    }
+    const listeners = obs.get(name)
+    if (listeners !== undefined) {
+      listeners.delete(f)
+      if (listeners.size === 0) {
+        obs.delete(name)
+        if (obs.size === 0) {
+          this._observers = EMPTY_OBSERVERS_MAP
+        }
+      }
+    }
+  }
+
+  /**
+   * @template {keyof YNodeEvents<DConf> & string} NAME
+   * @param {NAME} name
+   * @param {Parameters<YNodeEvents<DConf>[NAME]>} args
+   */
+  emit (name, args) {
+    const obs = this._observers
+    if (obs === EMPTY_OBSERVERS_MAP) {
+      return
+    }
+    const listeners = obs.get(name)
+    if (listeners === undefined || listeners.size === 0) {
+      return
+    }
+    if (listeners.size === 1) {
+      const f = listeners.values().next().value
+      f(...args)
+      return
+    }
+    const fns = array.from(listeners)
+    for (let i = 0; i < fns.length; i++) {
+      const f = fns[i]
+      f(...args)
+    }
+  }
+
+  /** @return {number} */
+  get _legacyTypeRef () {
+    return this._flags & YNODE_FLAG_TYPE_REF_MASK
+  }
+
+  /** @param {number} v */
+  set _legacyTypeRef (v) {
+    this._flags = (this._flags & ~YNODE_FLAG_TYPE_REF_MASK) | (v & YNODE_FLAG_TYPE_REF_MASK)
+  }
+
+  /** @return {boolean} */
+  get _updatingMarkers () {
+    return (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+  }
+
+  /** @param {boolean} v */
+  set _updatingMarkers (v) {
+    if (v) {
+      this._flags |= YNODE_FLAG_UPDATING_MARKERS
+    } else {
+      this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+    }
+  }
+
+  /** @return {boolean} */
+  get _hasFormatting () {
+    return (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0
+  }
+
+  /** @param {boolean} v */
+  set _hasFormatting (v) {
+    if (v) {
+      this._flags |= YNODE_FLAG_HAS_FORMATTING
+    } else {
+      this._flags &= ~YNODE_FLAG_HAS_FORMATTING
+    }
+  }
+
+  /** @return {EventHandler<YEvent<DeltaToYNode<DConf>>, Transaction> | null} */
+  get _eH () {
+    return this._aux !== null ? this._aux.eH : null
+  }
+
+  /** @param {EventHandler<YEvent<DeltaToYNode<DConf>>, Transaction> | null} v */
+  set _eH (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.eH = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).eH = v
+    }
+  }
+
+  /** @return {EventHandler<YEvent<DConf>, Transaction> | null} */
+  get _dEH () {
+    return this._aux !== null ? this._aux.dEH : null
+  }
+
+  /** @param {EventHandler<YEvent<DConf>, Transaction> | null} v */
+  set _dEH (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.dEH = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).dEH = v
+    }
+  }
+
+  /** @return {delta.DeltaBuilderAny | null} */
+  get _delta () {
+    return this._aux !== null ? this._aux.delta : null
+  }
+
+  /** @param {delta.DeltaBuilderAny | null} v */
+  set _delta (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.delta = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).delta = v
+    }
+  }
+
+  /** @return {number} */
+  get _deltaSeq () {
+    return this._aux !== null ? this._aux.deltaSeq : 0
+  }
+
+  /** @param {number} v */
+  set _deltaSeq (v) {
+    if (v === 0) {
+      if (this._aux !== null) {
+        this._aux.deltaSeq = 0
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).deltaSeq = v
+    }
+  }
+
+  /** @return {AbstractRenderer | null} */
+  get _renderer () {
+    return this._aux !== null ? this._aux.renderer : null
+  }
+
+  /** @param {AbstractRenderer | null} v */
+  set _renderer (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.renderer = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).renderer = v
+    }
+  }
+
+  /** @return {((changes: IdSet, origin: any, local: boolean) => void) | null} */
+  get _rendererChangeHandler () {
+    return this._aux !== null ? this._aux.rendererChangeHandler : null
+  }
+
+  /** @param {((changes: IdSet, origin: any, local: boolean) => void) | null} v */
+  set _rendererChangeHandler (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.rendererChangeHandler = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).rendererChangeHandler = v
+    }
+  }
+
+  /** @return {delta.DeltaBuilderAny | null} */
+  get _prelim () {
+    return this._aux !== null ? this._aux.prelim : null
+  }
+
+  /** @param {delta.DeltaBuilderAny | null} v */
+  set _prelim (v) {
+    if (v === null) {
+      if (this._aux !== null) {
+        this._aux.prelim = null
+        maybeReleaseYNodeAux(this)
+      }
+    } else {
+      ensureYNodeAux(this).prelim = v
+    }
   }
 
   /**
@@ -2876,15 +3153,18 @@ export class YNode extends ObservableV2 {
    * @type {delta.Delta<DConf>}
    */
   get delta () {
-    if (this._delta === null) {
-      this._delta = this._renderDelta()
-      this._deltaSeq = this.doc !== null
+    let aux = this._aux
+    if (aux === null || aux.delta === null) {
+      const rendered = this._renderDelta()
+      aux = ensureYNodeAux(this)
+      aux.delta = rendered
+      aux.deltaSeq = this.doc !== null
         ? (this.doc._transaction !== null ? -this.doc._transaction._seq : this.doc._txSeq)
         : 0
-    } else if (this._deltaSeq < 0 && this.doc !== null && this.doc._transaction === null) {
+    } else if (aux.deltaSeq < 0 && this.doc !== null && this.doc._transaction === null) {
       this._syncDeltaCache(this.doc._txSeq)
     }
-    return /** @type {any} */ (this._delta)
+    return /** @type {any} */ (aux.delta)
   }
 
   /**
@@ -2894,13 +3174,14 @@ export class YNode extends ObservableV2 {
    * @param {number} seq
    */
   _syncDeltaCache (seq) {
-    if (this._delta !== null) {
+    const aux = this._aux
+    if (aux !== null && aux.delta !== null) {
       const fresh = this._renderDelta()
-      const patch = /** @type {any} */ (delta.diff(/** @type {any} */ (this._delta), /** @type {any} */ (fresh)))
+      const patch = /** @type {any} */ (delta.diff(/** @type {any} */ (aux.delta), /** @type {any} */ (fresh)))
       if (!patch.isEmpty()) {
-        this._delta.apply(patch)
+        aux.delta.apply(patch)
       }
-      this._deltaSeq = seq
+      aux.deltaSeq = seq
     }
   }
 
@@ -2926,8 +3207,12 @@ export class YNode extends ObservableV2 {
    * updates can drift from a fresh deep render in that case).
    */
   clearCache () {
-    this._delta = null
-    this._deltaSeq = 0
+    const aux = this._aux
+    if (aux !== null) {
+      aux.delta = null
+      aux.deltaSeq = 0
+      maybeReleaseYNodeAux(this)
+    }
   }
 
   /**
@@ -2944,30 +3229,38 @@ export class YNode extends ObservableV2 {
    * @return {this}
    */
   useRenderer (renderer) {
-    const prev = this._renderer
+    const prev = this._aux !== null ? this._aux.renderer : null
     if (renderer === prev) return this
-    if (this._rendererChangeHandler !== null) {
-      /** @type {AbstractRenderer} */ (prev).off('change', this._rendererChangeHandler)
-      this._rendererChangeHandler = null
+    if (this._aux !== null && this._aux.rendererChangeHandler !== null) {
+      /** @type {AbstractRenderer} */ (prev).off('change', this._aux.rendererChangeHandler)
+      this._aux.rendererChangeHandler = null
     }
-    if (renderer !== null && this._rendererChangeHandler === null) {
-      // attribution corrections (e.g. accepting a suggestion) reach the renderer without a Y
-      // transaction on this doc — subscribe so the RDT surface (maintained cache + 'delta'
-      // channel) stays current. Without a renderer there are no attributions, hence no
-      // subscription. Not gated on `renderer !== prev`: after `destroy()` the handler is removed
-      // while `_renderer` keeps pointing at the renderer, so re-activating with the same renderer
-      // must re-subscribe.
-      this._rendererChangeHandler = (changes, origin) => typeApplyRendererChange(this, changes, origin)
-      renderer.on('change', this._rendererChangeHandler)
+    if (renderer !== null) {
+      const aux = ensureYNodeAux(this)
+      if (aux.rendererChangeHandler === null) {
+        // attribution corrections (e.g. accepting a suggestion) reach the renderer without a Y
+        // transaction on this doc — subscribe so the RDT surface (maintained cache + 'delta'
+        // channel) stays current. Without a renderer there are no attributions, hence no
+        // subscription. Not gated on `renderer !== prev`: after `destroy()` the handler is removed
+        // while `_renderer` keeps pointing at the renderer, so re-activating with the same renderer
+        // must re-subscribe.
+        aux.rendererChangeHandler = (changes, origin) => typeApplyRendererChange(this, changes, origin)
+        renderer.on('change', aux.rendererChangeHandler)
+      }
     }
-    const hasDeltaListeners = (this._observers.get('delta')?.size ?? 0) > 0
-    if (this._delta !== null || hasDeltaListeners) {
-      const oldState = this._delta ?? this._renderDelta()
-      this._renderer = renderer
+    const hasDeltaListeners = this._observers !== EMPTY_OBSERVERS_MAP && (this._observers.get('delta')?.size ?? 0) > 0
+    const curDelta = this._aux !== null ? this._aux.delta : null
+    if (curDelta !== null || hasDeltaListeners) {
+      const oldState = curDelta ?? this._renderDelta()
+      if (renderer !== null) {
+        ensureYNodeAux(this).renderer = renderer
+      } else if (this._aux !== null) {
+        this._aux.renderer = null
+      }
       const newState = this._renderDelta()
-      if (this._delta !== null) {
-        this._delta = newState
-        this._deltaSeq = this.doc !== null
+      if (this._aux !== null && this._aux.delta !== null) {
+        this._aux.delta = newState
+        this._aux.deltaSeq = this.doc !== null
           ? (this.doc._transaction !== null ? -this.doc._transaction._seq : this.doc._txSeq)
           : 0
       }
@@ -2976,7 +3269,14 @@ export class YNode extends ObservableV2 {
         if (!d.isEmpty()) this.emit('delta', [d, null])
       }
     } else {
-      this._renderer = renderer
+      if (renderer !== null) {
+        ensureYNodeAux(this).renderer = renderer
+      } else if (this._aux !== null) {
+        this._aux.renderer = null
+      }
+    }
+    if (renderer === null) {
+      maybeReleaseYNodeAux(this)
     }
     return this
   }
@@ -2992,15 +3292,24 @@ export class YNode extends ObservableV2 {
    * `useRenderer(renderer)` re-subscribes and `delta` re-materializes.
    */
   destroy () {
-    if (this._rendererChangeHandler !== null) {
-      /** @type {AbstractRenderer} */ (this._renderer).off('change', this._rendererChangeHandler)
-      this._rendererChangeHandler = null
+    const aux = this._aux
+    if (aux !== null) {
+      if (aux.rendererChangeHandler !== null) {
+        /** @type {AbstractRenderer} */ (aux.renderer).off('change', aux.rendererChangeHandler)
+        aux.rendererChangeHandler = null
+      }
+      aux.renderer = null
+      aux.delta = null
+      aux.deltaSeq = 0
+      maybeReleaseYNodeAux(this)
     }
-    this._renderer = null
-    this._delta = null
-    this._deltaSeq = 0
-    this.emit('destroy', [this])
-    super.destroy()
+    if (this._observers !== EMPTY_OBSERVERS_MAP) {
+      try {
+        this.emit('destroy', [this])
+      } finally {
+        this._observers = EMPTY_OBSERVERS_MAP
+      }
+    }
   }
 
   /**
@@ -3047,9 +3356,12 @@ export class YNode extends ObservableV2 {
   _integrate (y, item) {
     this.doc = y
     this._item = item
-    if (this._prelim) {
-      this.applyDelta(this._prelim)
-      this._prelim = null
+    const aux = this._aux
+    if (aux !== null && aux.prelim !== null) {
+      const prelim = aux.prelim
+      aux.prelim = null
+      maybeReleaseYNodeAux(this)
+      this.applyDelta(prelim)
     }
   }
 
@@ -3058,7 +3370,7 @@ export class YNode extends ObservableV2 {
    */
   _copy () {
     const ynode = new YNode(this.name)
-    ynode._legacyTypeRef = this._legacyTypeRef
+    ynode._flags = (ynode._flags & ~YNODE_FLAG_TYPE_REF_MASK) | (this._flags & YNODE_FLAG_TYPE_REF_MASK)
     return ynode
   }
 
@@ -3093,7 +3405,7 @@ export class YNode extends ObservableV2 {
    */
   _seedSearchMarker (item, index) {
     const searchMarker = this._searchMarker
-    if (this._hasFormatting || searchMarker === null || item.deleted || !item.countable || item.marker) {
+    if ((this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
       return
     }
     if (searchMarker === EMPTY_SEARCH_MARKERS) {
@@ -3135,7 +3447,7 @@ export class YNode extends ObservableV2 {
       clearSearchMarkers(this._searchMarker)
     }
     // If a remote change happened, we try to cleanup potential formatting duplicates.
-    if (!transaction.local && this._hasFormatting) {
+    if (!transaction.local && (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0) {
       transaction._needFormattingCleanup = true
     }
   }
@@ -3148,10 +3460,11 @@ export class YNode extends ObservableV2 {
    * @return {F}
    */
   observe (f) {
-    if (this._eH === null) {
-      this._eH = createEventHandler()
+    const aux = ensureYNodeAux(this)
+    if (aux.eH === null) {
+      aux.eH = createEventHandler()
     }
-    addEventHandlerListener(this._eH, f)
+    addEventHandlerListener(aux.eH, f)
     return f
   }
 
@@ -3163,10 +3476,11 @@ export class YNode extends ObservableV2 {
    * @return {F}
    */
   observeDeep (f) {
-    if (this._dEH === null) {
-      this._dEH = createEventHandler()
+    const aux = ensureYNodeAux(this)
+    if (aux.dEH === null) {
+      aux.dEH = createEventHandler()
     }
-    addEventHandlerListener(this._dEH, f)
+    addEventHandlerListener(aux.dEH, f)
     return f
   }
 
@@ -3176,10 +3490,15 @@ export class YNode extends ObservableV2 {
    * @param {(type:YEvent<DeltaToYNode<DConf>>,tr:Transaction)=>void} f Observer function
    */
   unobserve (f) {
-    if (this._eH === null) {
+    const aux = this._aux
+    if (aux === null || aux.eH === null) {
       console.error('[yjs] Tried to remove event handler that doesn\'t exist.')
     } else {
-      removeEventHandlerListener(this._eH, f)
+      removeEventHandlerListener(aux.eH, f)
+      if (aux.eH.l.length === 0) {
+        aux.eH = null
+        maybeReleaseYNodeAux(this)
+      }
     }
   }
 
@@ -3189,10 +3508,15 @@ export class YNode extends ObservableV2 {
    * @param {function(YEvent<DConf>,Transaction):void} f Observer function
    */
   unobserveDeep (f) {
-    if (this._dEH === null) {
+    const aux = this._aux
+    if (aux === null || aux.dEH === null) {
       console.error('[yjs] Tried to remove event handler that doesn\'t exist.')
     } else {
-      removeEventHandlerListener(this._dEH, f)
+      removeEventHandlerListener(aux.dEH, f)
+      if (aux.dEH.l.length === 0) {
+        aux.dEH = null
+        maybeReleaseYNodeAux(this)
+      }
     }
   }
 
@@ -3218,7 +3542,8 @@ export class YNode extends ObservableV2 {
    * @public
    */
   toDelta (opts = {}) {
-    const { renderer = this._renderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false } = opts
+    const defaultRenderer = this._aux !== null ? this._aux.renderer : null
+    const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false } = opts
     const { modified = (deep && itemsToRender) ? computeModifiedFromItems(/** @type {Doc} */ (this.doc).store, itemsToRender) : null } = opts
     // change-scoped render (`itemsToRender` given): a type that is neither in `modified` nor itself
     // inserted by the change holds nothing of the change — render no attrs instead of falling back
@@ -3239,7 +3564,7 @@ export class YNode extends ObservableV2 {
       nodeMapGetDelta(d, /** @type {any} */ (this), renderAttrs, renderer, deep, modified, itemsToRender, oa, oa)
     }
     if (renderChildren) {
-      if (renderer === null && !this._hasFormatting && !retainInserts) {
+      if (renderer === null && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0 && !retainInserts) {
         renderUnformattedChildren(this, d, itemsToRender, deep, modified, opts, optsAll)
       } else {
         renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified)
@@ -3385,10 +3710,11 @@ export class YNode extends ObservableV2 {
    *
    * @public
    */
-  applyDelta (d, origin = null, { renderer = this._renderer } = {}) {
+  applyDelta (d, origin = null, { renderer = this._aux !== null ? this._aux.renderer : null } = {}) {
     if (d.isEmpty()) return null
     if (this.doc == null) {
-      (this._prelim || (this._prelim = /** @type {any} */ (delta.create()))).apply(d)
+      const aux = ensureYNodeAux(this)
+      ;(aux.prelim || (aux.prelim = /** @type {any} */ (delta.create()))).apply(d)
       return null
     }
     const titem = this._item
@@ -3431,7 +3757,7 @@ export class YNode extends ObservableV2 {
       }
       const manageMarkers = renderer === null && this._searchMarker !== null
       if (manageMarkers) {
-        this._updatingMarkers = true
+        this._flags |= YNODE_FLAG_UPDATING_MARKERS
       }
       try {
         /**
@@ -3506,7 +3832,7 @@ export class YNode extends ObservableV2 {
         throw err
       } finally {
         if (manageMarkers) {
-          this._updatingMarkers = false
+          this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
         }
       }
       for (const op of d.attrs) {
@@ -3647,7 +3973,7 @@ export class YNode extends ObservableV2 {
    * @param {delta.Formats} [format]
    */
   insert (index, content, format) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
       const isStr = typeof content === 'string'
       if (isStr) {
         if (content.length === 0) return
@@ -3660,10 +3986,10 @@ export class YNode extends ObservableV2 {
       transact(this.doc, transaction => {
         const manageMarkers = this._searchMarker !== null
         if (manageMarkers) {
-          this._updatingMarkers = true
+          this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
-          const pos = seekPosition(transaction, this, index, this._hasFormatting || fmt !== emptyFormats)
+          const pos = seekPosition(transaction, this, index, (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 || fmt !== emptyFormats)
           if (isStr) {
             insertContent(transaction, /** @type {any} */ (this), pos, content, fmt)
           } else {
@@ -3676,7 +4002,7 @@ export class YNode extends ObservableV2 {
           throw err
         } finally {
           if (manageMarkers) {
-            this._updatingMarkers = false
+            this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
           }
         }
       })
@@ -3704,7 +4030,7 @@ export class YNode extends ObservableV2 {
    *
    */
   format (index, length, formats) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
       if (!(length > 0)) return
       if (formats !== null) {
         const fmt = normalizeRetainFormats(formats)
@@ -3712,7 +4038,7 @@ export class YNode extends ObservableV2 {
         transact(this.doc, transaction => {
           const manageMarkers = this._searchMarker !== null
           if (manageMarkers) {
-            this._updatingMarkers = true
+            this._flags |= YNODE_FLAG_UPDATING_MARKERS
           }
           try {
             const pos = seekPosition(transaction, this, index, true)
@@ -3724,7 +4050,7 @@ export class YNode extends ObservableV2 {
             throw err
           } finally {
             if (manageMarkers) {
-              this._updatingMarkers = false
+              this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
             }
           }
         })
@@ -3761,15 +4087,15 @@ export class YNode extends ObservableV2 {
    * @param {number} length The number of elements to remove. Defaults to 1.
    */
   delete (index, length = 1) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && this._renderer === null) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
       if (!(length > 0)) return
       transact(this.doc, transaction => {
         const manageMarkers = this._searchMarker !== null
         if (manageMarkers) {
-          this._updatingMarkers = true
+          this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
-          const pos = seekPosition(transaction, this, index, this._hasFormatting)
+          const pos = seekPosition(transaction, this, index, (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0)
           deleteText(transaction, pos, length)
         } catch (err) {
           if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
@@ -3778,7 +4104,7 @@ export class YNode extends ObservableV2 {
           throw err
         } finally {
           if (manageMarkers) {
-            this._updatingMarkers = false
+            this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
           }
         }
       })
@@ -3817,7 +4143,7 @@ export class YNode extends ObservableV2 {
    * @return {Array<delta.DeltaConfGetChildren<DConf> | delta.DeltaConfGetText<DConf>>}
    */
   toArray () {
-    if (this._renderer === null && !this._hasFormatting) {
+    if ((this._aux === null || this._aux.renderer === null) && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
       /**
        * @type {Array<any>}
        */
@@ -3925,7 +4251,7 @@ export class YNode extends ObservableV2 {
       }
     }
     const untagged = this.name == null && !forceTag && !hasAttrs
-    if (this._renderer === null) {
+    if (this._aux === null || this._aux.renderer === null) {
       if (!untagged && this.length === 0) {
         return `<${this.name ?? ''}${attrsString} />`
       }
@@ -4080,8 +4406,9 @@ export class YNode extends ObservableV2 {
    * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder The encoder to write data to.
    */
   _write (encoder) {
-    encoder.writeTypeRef(this._legacyTypeRef)
-    switch (this._legacyTypeRef) {
+    const typeRef = this._flags & YNODE_FLAG_TYPE_REF_MASK
+    encoder.writeTypeRef(typeRef)
+    switch (typeRef) {
       case YXmlElementRefID:
       case YXmlHookRefID: {
         encoder.writeKey(this.name)
@@ -4184,14 +4511,17 @@ export const computeModifiedFromItems = (store, items) => {
  * @function
  */
 export const typeApplyRendererChange = (type, changes, origin) => {
-  const hasDeltaListeners = (type._observers.get('delta')?.size ?? 0) > 0
+  const hasDeltaListeners = type._observers !== EMPTY_OBSERVERS_MAP && (type._observers.get('delta')?.size ?? 0) > 0
   // no deleted-type guard: this handler only exists while a custom renderer is attached (see
   // `useRenderer`), and a custom renderer may still render a deleted type — its cache and 'delta'
   // channel must stay current through accept/reject overlay changes.
-  if ((type._delta === null && !hasDeltaListeners) || type.doc == null) return
-  const change = type.toDelta({ renderer: type._renderer, deep: true, itemsToRender: changes, retainInserts: true, retainDeletes: true })
+  const aux = type._aux
+  if (((aux === null || aux.delta === null) && !hasDeltaListeners) || type.doc == null) return
+  const change = type.toDelta({ renderer: aux !== null ? aux.renderer : null, deep: true, itemsToRender: changes, retainInserts: true, retainDeletes: true })
   if (!change.isEmpty()) {
-    type._delta?.apply(change)
+    if (type._aux !== null && type._aux.delta !== null) {
+      type._aux.delta.apply(change)
+    }
     if (hasDeltaListeners) type.emit('delta', [change, origin])
   }
 }
@@ -5063,6 +5393,6 @@ export const readYNode = decoder => {
     throw error.unexpectedCase()
   }
   const ynode = new YNode(typeRef === YXmlElementRefID || typeRef === YXmlHookRefID ? decoder.readKey() : null)
-  ynode._legacyTypeRef = typeRef
+  ynode._flags = (ynode._flags & ~YNODE_FLAG_TYPE_REF_MASK) | (typeRef & YNODE_FLAG_TYPE_REF_MASK)
   return ynode
 }

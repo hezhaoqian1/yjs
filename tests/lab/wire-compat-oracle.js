@@ -8,7 +8,8 @@ import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, re
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { IdRange, IdRanges, readIdSet, writeIdSet } from '../../src/utils/ids.js'
-import { readContentJSON } from '../../src/ynode.js'
+import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
+import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
 import * as binary from 'lib0/binary'
@@ -10637,6 +10638,116 @@ const runItemSparseParentSubOracle = () => {
 }
 
 /**
+ * Suite 9al (HEAP-25): Verify slim `YNode` layout (10 own slots, shared `EMPTY_OBSERVERS_MAP`,
+ * packed `_flags`, lazy `_aux`) preserves `ObservableV2` inheritance, `on`/`once`/`off`/`emit`/
+ * `destroy` semantics, `_aux` automatic release to `null` across all lifecycles (`prelim -> integrate`,
+ * `observe -> unobserve`, `observeDeep -> unobserveDeep`, `delta -> clearCache`, `useRenderer`),
+ * and `_flags` bit isolation (`_legacyTypeRef`, `_updatingMarkers`, `_hasFormatting`).
+ */
+const runYNodeSlimLayoutAndAuxLifecycleOracle = () => {
+  const fresh1 = new Y.Node('p')
+  const fresh2 = new Y.Node()
+  assertInvariant(fresh1 instanceof ObservableV2, '9al: YNode must remain instanceof ObservableV2')
+  assertInvariant(fresh1._observers === EMPTY_OBSERVERS_MAP && fresh2._observers === EMPTY_OBSERVERS_MAP, '9al: fresh YNodes must share EMPTY_OBSERVERS_MAP')
+  assertInvariant(fresh1._aux === null && fresh2._aux === null, '9al: fresh YNodes must have _aux === null')
+  assertInvariant(Object.keys(fresh1).length === 10, `9al: expected 10 own slots on YNode, got ${Object.keys(fresh1).length}: ${Object.keys(fresh1).join(',')}`)
+  for (const moved of ['_eH', '_dEH', '_delta', '_deltaSeq', '_renderer', '_rendererChangeHandler', '_legacyTypeRef', '_updatingMarkers', '_hasFormatting', '_prelim']) {
+    assertInvariant(!Object.prototype.hasOwnProperty.call(fresh1, moved), `9al: ${moved} must not be an own property on YNode`)
+  }
+
+  // _flags bit isolation across _legacyTypeRef (0..6), _updatingMarkers, _hasFormatting
+  for (let ref = 0; ref <= 6; ref++) {
+    fresh1._legacyTypeRef = ref
+    fresh1._updatingMarkers = (ref & 1) !== 0
+    fresh1._hasFormatting = (ref & 2) !== 0
+    assertInvariant(
+      fresh1._legacyTypeRef === ref &&
+      fresh1._updatingMarkers === ((ref & 1) !== 0) &&
+      fresh1._hasFormatting === ((ref & 2) !== 0),
+      `9al: _flags bit interference for ref=${ref}`
+    )
+  }
+
+  // ObservableV2 on/once/off/emit/destroy lifecycle returns to EMPTY_OBSERVERS_MAP
+  const d = new Y.Doc({ gc: true })
+  d.clientID = 840
+  try {
+    const root = d.get('root')
+    assertInvariant(root._observers === EMPTY_OBSERVERS_MAP && root._aux === null, '9al: root should start slim')
+    let deltaCount = 0
+    let onceCount = 0
+    let destroyCount = 0
+    /** @type {Array<any>} */
+    const thisValues = []
+    /** @this {unknown} */
+    const onDelta = function () {
+      thisValues.push(this)
+      deltaCount++
+    }
+    /** @this {unknown} */
+    const onOnce = function () {
+      thisValues.push(this)
+      onceCount++
+    }
+    root.on('delta', onDelta)
+    assertInvariant(root._observers !== EMPTY_OBSERVERS_MAP && root._observers.size === 1, '9al: on() must materialize _observers Map')
+    root.once('delta', onOnce)
+    root.insert(0, 'ab') // 2-listener emit path
+    assertInvariant(deltaCount === 1 && onceCount === 1, `9al: expected (1,1) delta emits, got (${deltaCount},${onceCount})`)
+    root.insert(2, 'c') // 1-listener emit path
+    assertInvariant(deltaCount === 2 && onceCount === 1, `9al: once listener fired twice (${onceCount})`)
+    assertInvariant(thisValues.length === 3 && thisValues.every(v => v === undefined), '9al: non-arrow listener must receive this===undefined on 1- and 2-listener emit paths')
+    root.off('delta', onDelta)
+    assertInvariant(root._observers === EMPTY_OBSERVERS_MAP, '9al: off() of last listener must restore EMPTY_OBSERVERS_MAP')
+
+    // destroy() must emit 'destroy', restore EMPTY_OBSERVERS_MAP without allocating a new Map, and drop _aux delta/renderer
+    root.on('destroy', () => { destroyCount++ })
+    const liveDelta = root.delta
+    assertInvariant(liveDelta !== null && root._aux !== null, '9al: reading .delta must populate _aux')
+    root.destroy()
+    assertInvariant(destroyCount === 1, '9al: destroy() must emit destroy event')
+    assertInvariant(root._observers === EMPTY_OBSERVERS_MAP, '9al: destroy() must reset _observers to EMPTY_OBSERVERS_MAP')
+    assertInvariant(root._aux === null, '9al: destroy() must release _aux back to null when no observe handlers exist')
+
+    // Detached prelim -> _integrate must release _aux back to null (critical for ProseMirror trees!)
+    const detached = new Y.Node('paragraph')
+    detached.insert(0, 'preliminary text')
+    assertInvariant(detached._aux !== null && detached._prelim !== null, '9al: detached insert must populate _aux.prelim')
+    root.insert(0, [detached])
+    assertInvariant(detached.toString() === '<paragraph>preliminary text</paragraph>', '9al: integrated detached text mismatch')
+    assertInvariant(detached._aux === null && detached._prelim === null, '9al: _integrate must release _aux back to null after applying _prelim')
+
+    // observe -> unobserve, observeDeep -> unobserveDeep, delta -> clearCache, useRenderer -> null all release _aux
+    const fn1 = () => {}
+    const fn2 = () => {}
+    detached.observe(fn1)
+    assertInvariant(detached._aux !== null && detached._eH !== null, '9al: observe must allocate _aux')
+    detached.unobserve(fn1)
+    assertInvariant(detached._aux === null && detached._eH === null, '9al: unobserve of last listener must release _aux')
+
+    detached.observeDeep(fn2)
+    assertInvariant(detached._aux !== null && detached._dEH !== null, '9al: observeDeep must allocate _aux')
+    detached.unobserveDeep(fn2)
+    assertInvariant(detached._aux === null && detached._dEH === null, '9al: unobserveDeep of last listener must release _aux')
+
+    const detDelta = detached.delta
+    assertInvariant(detDelta !== null && detached._aux !== null && detached._delta !== null, '9al: .delta must populate _aux')
+    detached.clearCache()
+    assertInvariant(detached._aux === null && detached._delta === null, '9al: clearCache must release _aux')
+
+    const renderer = Y.createAttributionsRenderer(Y.createContentMap())
+    detached.useRenderer(renderer)
+    assertInvariant(detached._aux !== null && detached._renderer === renderer, '9al: useRenderer must populate _aux')
+    detached.useRenderer(null)
+    assertInvariant(detached._aux === null && detached._renderer === null, '9al: useRenderer(null) must release _aux')
+
+    verifyDocInvariants(d, { expectNoPending: true, label: '9al:d' })
+  } finally {
+    d.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -10712,7 +10823,8 @@ if (isMain) {
     { name: 'fast-tx-guarded-emit-and-unobserved-cleanup-oracle', fn: () => runFastTxGuardedEmitAndCleanupOracle() },
     { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() },
     { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() },
-    { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() }
+    { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() },
+    { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

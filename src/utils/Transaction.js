@@ -630,9 +630,9 @@ const hasAncestorDeepOrDelta = type => {
   /** @type {YNode<any> | null} */
   let curr = type
   while (curr !== null) {
+    const aux = curr._aux
     if (
-      (curr._dEH !== null && curr._dEH.l.length > 0) ||
-      curr._delta !== null ||
+      (aux !== null && ((aux.dEH !== null && aux.dEH.l.length > 0) || aux.delta !== null)) ||
       (curr._observers.size > 0 && curr._observers.has('delta'))
     ) {
       return true
@@ -649,8 +649,10 @@ const hasAncestorDeepOrDelta = type => {
  * @param {YNode<any>} type
  * @return {boolean}
  */
-const hasNodeOrAncestorObservers = type =>
-  (type._eH !== null && type._eH.l.length > 0) || hasAncestorDeepOrDelta(type)
+const hasNodeOrAncestorObservers = type => {
+  const aux = type._aux
+  return (aux !== null && aux.eH !== null && aux.eH.l.length > 0) || hasAncestorDeepOrDelta(type)
+}
 
 /**
  * Whether `doc` has any listener that may inspect `transaction.changedParentTypes` after
@@ -799,7 +801,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                 }
                 sm.length = 0
               }
-              if (singleType._hasFormatting) {
+              if ((singleType._flags & 16) !== 0) {
                 transaction._needFormattingCleanup = true
               }
             }
@@ -834,7 +836,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                   }
                   sm.length = 0
                 }
-                if (itemtype._hasFormatting) {
+                if ((itemtype._flags & 16) !== 0) {
                   transaction._needFormattingCleanup = true
                 }
               }
@@ -864,10 +866,11 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               // Y.Doc in the event.
               // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire
               // only while something still renders them — i.e. they have a renderer attached.
-              if (type._item !== null && type._item.deleted && type._renderer === null) continue
-              const hasDeep = type._dEH !== null && type._dEH.l.length > 0
+              const aux = type._aux
+              if (type._item !== null && type._item.deleted && (aux === null || aux.renderer === null)) continue
+              const hasDeep = aux !== null && aux.dEH !== null && aux.dEH.l.length > 0
               const hasDeltaListeners = type._observers.size > 0 && type._observers.has('delta')
-              const maintaining = type._delta !== null && transaction._seq > type._deltaSeq
+              const maintaining = aux !== null && aux.delta !== null && transaction._seq > aux.deltaSeq
               if (!hasDeep && !hasDeltaListeners && !maintaining) continue
               /**
                * @type {YEvent<any> | null}
@@ -883,25 +886,27 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
                 deepEventHandler = new YEvent(type, transaction, null)
               }
               if (hasDeep) {
-                callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (type._dEH), deepEventHandler, transaction)
+                callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (/** @type {any} */ (aux).dEH), deepEventHandler, transaction)
               }
-              if (type._delta !== null && type._deltaSeq < 0) {
+              if (type._aux !== null && type._aux.delta !== null && type._aux.deltaSeq < 0) {
                 type._syncDeltaCache(doc._txSeq)
               }
-              const needDeltaApply = type._delta !== null && transaction._seq > type._deltaSeq
+              const curAux = type._aux
+              const needDeltaApply = curAux !== null && curAux.delta !== null && transaction._seq > curAux.deltaSeq
               if (hasDeltaListeners || needDeltaApply) {
                 // the type-rooted deep delta of this transaction (a nested `modify` chain for ancestors)
-                const change = /** @type {any} */ (deepEventHandler.getDelta({ renderer: type._renderer, deep: true }).done())
+                const change = /** @type {any} */ (deepEventHandler.getDelta({ renderer: curAux !== null ? curAux.renderer : null, deep: true }).done())
                 // a base-renderer type doesn't render deleted content, so a change that happened
                 // entirely inside a deleted subtree renders to an empty delta — don't emit those no-ops
+                const postAux = type._aux
                 if (!change.isEmpty()) {
-                  if (type._delta !== null && transaction._seq > type._deltaSeq) {
-                    type._delta.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
-                    type._deltaSeq = transaction._seq
+                  if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
+                    postAux.delta.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
+                    postAux.deltaSeq = transaction._seq
                   }
                   if (hasDeltaListeners) type.emit('delta', [change, transaction.origin])
-                } else if (type._delta !== null && transaction._seq > type._deltaSeq) {
-                  type._deltaSeq = transaction._seq
+                } else if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
+                  postAux.deltaSeq = transaction._seq
                 }
               }
             }
@@ -1210,7 +1215,7 @@ export const cleanupYTextAfterTransaction = transaction => {
         }
         const it = /** @type {Item} */ (item)
         const parent = /** @type {YNode} */ (it.parent)
-        if (!parent._hasFormatting || needFullCleanup.has(parent)) {
+        if ((parent._flags & 16) === 0 || needFullCleanup.has(parent)) {
           return
         }
         if (typeof it._content !== 'string' && it._content.constructor === ContentFormat) {

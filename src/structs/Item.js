@@ -607,7 +607,7 @@ export class Item extends AbstractStruct {
         if (this.countable && !this.deleted) {
           parent._length += this.length
         }
-        if (!parent._updatingMarkers) {
+        if ((parent._flags & 8) === 0) {
           clearParentSearchMarkers(parent)
         }
       }
@@ -757,7 +757,7 @@ export class Item extends AbstractStruct {
         if (this.countable) {
           parent._length -= this.length
         }
-        if (!parent._updatingMarkers) {
+        if ((parent._flags & 8) === 0) {
           clearParentSearchMarkers(parent)
         }
       }
@@ -1739,7 +1739,7 @@ export class ContentFormat {
    */
   integrate (transaction, item) {
     const p = /** @type {import('../ynode.js').YNode<any>} */ (item.parent)
-    p._hasFormatting = true
+    p._flags |= 16
     transaction._hasFormatChange = true
   }
 
