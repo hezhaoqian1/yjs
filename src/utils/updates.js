@@ -126,7 +126,7 @@ export const getDecoderRemainingBytes = decoder => {
       (decoder.rightClockDecoder.arr.length - decoder.rightClockDecoder.pos) +
       (decoder.infoDecoder.arr.length - decoder.infoDecoder.pos) +
       (decoder.stringDecoder.decoder.arr.length - decoder.stringDecoder.decoder.pos) +
-      (decoder.stringDecoder.str.length - decoder.stringDecoder.spos) +
+      (decoder._rawStrMode ? (decoder._rawStrEnd - decoder._rawStrPos) : (decoder.stringDecoder.str.length - decoder.stringDecoder.spos)) +
       (decoder.parentInfoDecoder.arr.length - decoder.parentInfoDecoder.pos) +
       (decoder.typeRefDecoder.arr.length - decoder.typeRefDecoder.pos) +
       (decoder.lenDecoder.arr.length - decoder.lenDecoder.pos)

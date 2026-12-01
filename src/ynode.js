@@ -5136,7 +5136,10 @@ export const readContentJSON = decoder => {
     throw error.unexpectedCase()
   }
   if ('stringDecoder' in decoder) {
-    if (len > decoder.stringDecoder.str.length - decoder.stringDecoder.spos) {
+    const remStr = decoder._rawStrMode
+      ? (decoder._rawStrEnd - decoder._rawStrPos + (decoder._rawPendingLowSurr !== 0 ? 1 : 0))
+      : (decoder.stringDecoder.str.length - decoder.stringDecoder.spos)
+    if (len > remStr) {
       throw error.create('Unexpected end of array')
     }
   } else if (len * 2 > decoder.restDecoder.arr.length - decoder.restDecoder.pos) {

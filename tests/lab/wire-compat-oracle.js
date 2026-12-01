@@ -10976,6 +10976,302 @@ const runSyncApplyFastPathAndPoolOracle = () => {
 }
 
 /**
+ * Suite 9an: `COLD-1` V2 raw UTF-8 streaming decoder & zero-slice `copyFlatStringSlice` oracle.
+ */
+const runCold1V2RawUtf8StreamingOracle = () => {
+  // 9an.1: Large pure-ASCII V2 string table (> 10 KB, lengths 1..1500) across pooled raw-mode
+  // applyUpdateV2, mergeUpdatesV2, and non-raw public UpdateDecoderV2 (copyFlatStringSlice).
+  {
+    const src = new Y.Doc({ gc: true })
+    src.clientID = 940
+    const t = src.get('ascii')
+    const lens = [1, 12, 13, 64, 65, 128, 200, 256, 333, 512, 777, 1024, 1500]
+    let pos = 0
+    for (let i = 0; i < lens.length; i++) {
+      const ch = String.fromCharCode(65 + (i % 26))
+      const seg = ch.repeat(lens[i])
+      t.insert(pos, seg, i % 3 === 0 ? { bold: true } : undefined)
+      pos += seg.length
+    }
+    const u1 = Y.encodeStateAsUpdate(src)
+    const u2 = Y.encodeStateAsUpdateV2(src)
+
+    const dRaw = new Y.Doc({ gc: true })
+    const dPub = new Y.Doc({ gc: true })
+    const dMrg = new Y.Doc({ gc: true })
+    const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc({ gc: true }))
+    try {
+      Y.applyUpdateV2(dRaw, u2)
+      Y.readUpdateV2(decoding.createDecoder(u2), dPub, null, new UpdateDecoderV2(decoding.createDecoder(u2)))
+      // Pass >= 4 updates so mergeUpdatesV2 bypasses n === 1 short-circuit and exercises subPool + raw-str mode
+      Y.applyUpdateV2(dMrg, Y.mergeUpdatesV2([emptyV2, u2, emptyV2, emptyV2]))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dRaw), u1), '9an.1: raw-mode applyUpdateV2 diverged from V1')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dPub), u1), '9an.1: public UpdateDecoderV2 copyFlatStringSlice diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dMrg), u1), '9an.1: mergeUpdatesV2 raw-mode diverged')
+      verifyDocInvariants(dRaw, { expectNoPending: true, label: '9an.1:dRaw' })
+    } finally {
+      src.destroy(); dRaw.destroy(); dPub.destroy(); dMrg.destroy()
+    }
+  }
+
+  // 9an.2: Mixed UTF-8 (ASCII + 2-byte + 3-byte CJK + 4-byte emoji + BOM \uFEFF at offset 0 & mid-table)
+  {
+    const src = new Y.Doc({ gc: true })
+    src.clientID = 941
+    const t = src.get('utf8')
+    const chunks = [
+      '\uFEFF' + 'Leading BOM + café naïve résumé ' + '中文协同文档测试'.repeat(12),
+      'x'.repeat(20) + '🚀🎉🧪🌍' + 'é'.repeat(40) + '\uFEFF' + 'mid-BOM-' + '日本語テスト'.repeat(15),
+      'A'.repeat(128),
+      '中'.repeat(128),
+      'B'.repeat(256),
+      '汉'.repeat(256),
+      'C'.repeat(512),
+      '字'.repeat(512),
+      'D'.repeat(700) + '😀'.repeat(200) + '测试'.repeat(300)
+    ]
+    for (let i = 0; i < chunks.length; i++) {
+      t.insert(t.length, chunks[i], { [`k_${i}`]: i, [`键_${i}`]: `v_${i}` })
+    }
+    // Also exercise long >64-char and repeated <=64-char keys in raw mode
+    const longKey = 'long_format_key_' + 'k'.repeat(70)
+    t.insert(t.length, 'tail-with-long-key', { [longKey]: 'ok', bold: true })
+    const u1 = Y.encodeStateAsUpdate(src)
+    const u2 = Y.encodeStateAsUpdateV2(src)
+
+    const dRaw = new Y.Doc({ gc: true })
+    const dPub = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dRaw, u2)
+      Y.readUpdateV2(decoding.createDecoder(u2), dPub, null, new UpdateDecoderV2(decoding.createDecoder(u2)))
+      assertInvariant(dRaw.get('utf8').toString() === src.get('utf8').toString(), '9an.2: mixed UTF-8 + BOM content mismatch')
+      assertInvariant(dRaw.get('utf8').toString().charCodeAt(0) === 0xFEFF, '9an.2: leading BOM U+FEFF must be preserved')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dRaw), u1), '9an.2: raw-mode V1 wire mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dPub), u1), '9an.2: public UpdateDecoderV2 non-ASCII copyFlatStringSlice mismatch')
+      verifyDocInvariants(dRaw, { expectNoPending: true, label: '9an.2:dRaw' })
+    } finally {
+      src.destroy(); dRaw.destroy(); dPub.destroy()
+    }
+  }
+
+  // 9an.3: Split surrogate pair across adjacent V2 string slices in >=256-byte raw string table
+  {
+    const pad = 'a'.repeat(270)
+    // Craft a valid 1-client, 2-struct V2 update whose raw UTF-8 string table holds a single
+    // 4-byte '😀' (`F0 9F 98 80`) split across struct 0 (`pad + '\uD83D'`, len 271) and struct 1
+    // (`'\uDE00tail'`, len 5) — directly exercising `_rawPendingLowSurr` against public UpdateDecoderV2!
+    const enc = encoding.createEncoder()
+    encoding.writeVarUint(enc, 0) // feature flag
+    encoding.writeVarUint8Array(enc, new Uint8Array(0)) // keyClock
+    // clientDecoder (UintOptRle): client 943 for client header + client 943 for struct 1 origin
+    const cliEnc = new encoding.UintOptRleEncoder()
+    cliEnc.write(943)
+    cliEnc.write(943)
+    encoding.writeVarUint8Array(enc, cliEnc.toUint8Array())
+    // leftClockDecoder (IntDiffOptRle): origin clock 270 for struct 1
+    const lcEnc = new encoding.IntDiffOptRleEncoder()
+    lcEnc.write(270)
+    encoding.writeVarUint8Array(enc, lcEnc.toUint8Array())
+    encoding.writeVarUint8Array(enc, new Uint8Array(0)) // rightClock
+    // infoDecoder (RleEncoder): struct 0 = ContentString (4), struct 1 = ContentString | BIT8 (4 | 128)
+    const infoEnc = new encoding.RleEncoder(encoding.write)
+    infoEnc.write(4)
+    infoEnc.write(4 | 128)
+    encoding.writeVarUint8Array(enc, encoding.toUint8Array(infoEnc))
+    // stringDecoder: `'split' + pad + '😀tail'` with lengths [5, 271, 5]
+    const strEnc = new encoding.StringEncoder()
+    strEnc.write('split')
+    strEnc.write(pad + '\uD83D')
+    strEnc.write('\uDE00tail')
+    encoding.writeVarUint8Array(enc, strEnc.toUint8Array())
+    // parentInfoDecoder (RleEncoder): 1 (string parent for struct 0)
+    const piEnc = new encoding.RleEncoder(encoding.write)
+    piEnc.write(1)
+    encoding.writeVarUint8Array(enc, encoding.toUint8Array(piEnc))
+    encoding.writeVarUint8Array(enc, new Uint8Array(0)) // typeRef
+    encoding.writeVarUint8Array(enc, new Uint8Array(0)) // len
+    encoding.writeVarUint(enc, 1) // numClients
+    encoding.writeVarUint(enc, 2) // numStructs
+    encoding.writeVarUint(enc, 0) // clock
+    encoding.writeVarUint(enc, 0) // empty ds
+    const u2 = encoding.toUint8Array(enc)
+
+    const dRaw = new Y.Doc({ gc: true })
+    const dPub = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dRaw, u2)
+      Y.readUpdateV2(decoding.createDecoder(u2), dPub, null, new UpdateDecoderV2(decoding.createDecoder(u2)))
+      const expected = pad + '😀tail'
+      assertInvariant(
+        dRaw.get('split').toString() === dPub.get('split').toString() && dRaw.get('split').toString() === expected,
+        '9an.3: split surrogate pair across adjacent V2 slices diverged'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dRaw), Y.encodeStateAsUpdateV2(dPub)),
+        '9an.3: split surrogate pair V2 wire diverged'
+      )
+      verifyDocInvariants(dRaw, { expectNoPending: true, label: '9an.3:dRaw' })
+    } finally {
+      dRaw.destroy(); dPub.destroy()
+    }
+  }
+
+  // 9an.4: Malformed UTF-8 (in-slice & unread trailing bytes) + EOF + pooled decoder recovery
+  {
+    /**
+     * Build a synthetic V2 update with a custom raw string-table payload.
+     * @param {Uint8Array} rawStrBytes
+     * @param {Array<number>} rleLens
+     * @param {number} [numClients=0]
+     */
+    const makeV2WithRawStrTable = (rawStrBytes, rleLens, numClients = 0) => {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 0) // feature flag
+      encoding.writeVarUint8Array(enc, new Uint8Array(0)) // keyClock
+      encoding.writeVarUint8Array(enc, numClients > 0 ? new Uint8Array([1]) : new Uint8Array(0)) // client
+      encoding.writeVarUint8Array(enc, new Uint8Array(0)) // leftClock
+      encoding.writeVarUint8Array(enc, new Uint8Array(0)) // rightClock
+      encoding.writeVarUint8Array(enc, numClients > 0 ? new Uint8Array([4]) : new Uint8Array(0)) // info (ContentString, no origins)
+      // stringDecoder sub-stream: [varUint rawStrBytes.length][rawStrBytes][UintOptRle(rleLens)]
+      const strEnc = encoding.createEncoder()
+      encoding.writeVarUint(strEnc, rawStrBytes.length)
+      encoding.writeUint8Array(strEnc, rawStrBytes)
+      const lenRle = new encoding.UintOptRleEncoder()
+      for (let i = 0; i < rleLens.length; i++) lenRle.write(rleLens[i])
+      encoding.writeUint8Array(strEnc, lenRle.toUint8Array())
+      encoding.writeVarUint8Array(enc, encoding.toUint8Array(strEnc))
+      encoding.writeVarUint8Array(enc, numClients > 0 ? new Uint8Array([1]) : new Uint8Array(0)) // parentInfo (string)
+      encoding.writeVarUint8Array(enc, new Uint8Array(0)) // typeRef
+      encoding.writeVarUint8Array(enc, new Uint8Array(0)) // len
+      // restEncoder: numClients + optional 1 client with 1 struct + 0 deletes
+      encoding.writeVarUint(enc, numClients)
+      if (numClients > 0) {
+        encoding.writeVarUint(enc, 1) // numStructs
+        encoding.writeVarUint(enc, 0) // clock
+      }
+      encoding.writeVarUint(enc, 0) // empty ds
+      return encoding.toUint8Array(enc)
+    }
+
+    const dst = new Y.Doc({ gc: true })
+    try {
+      // 9an.4a: Unread trailing invalid UTF-8 in >=256B string table with 0 structs must throw TypeError
+      // (both in applyUpdateV2 AND in multi-update mergeUpdatesV2!)
+      const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc({ gc: true }))
+      const badTail = new Uint8Array(300).fill(0x61)
+      badTail[299] = 0xFF
+      const badTailUpdate = makeV2WithRawStrTable(badTail, [], 0)
+      let errTail = null
+      try {
+        Y.applyUpdateV2(dst, badTailUpdate)
+      } catch (e) {
+        errTail = e
+      }
+      assertInvariant(errTail instanceof TypeError, `9an.4a: unread trailing invalid UTF-8 must throw TypeError (got ${errTail})`)
+      let errMergeTail = null
+      try {
+        Y.mergeUpdatesV2([emptyV2, badTailUpdate])
+      } catch (e) {
+        errMergeTail = e
+      }
+      assertInvariant(errMergeTail instanceof TypeError, `9an.4a: mergeUpdatesV2 unread trailing invalid UTF-8 must throw TypeError (got ${errMergeTail})`)
+
+      // 9an.4b: Invalid UTF-8 (overlong C0 80) inside read ContentString slice must throw TypeError
+      const badSlice = new Uint8Array(300).fill(0x61)
+      badSlice[10] = 0xC0
+      badSlice[11] = 0x80
+      let errSlice = null
+      try {
+        // parent name len=1 ('a'), content len=20 (hits C0 80)
+        Y.applyUpdateV2(dst, makeV2WithRawStrTable(badSlice, [1, 20], 1))
+      } catch (e) {
+        errSlice = e
+      }
+      assertInvariant(errSlice instanceof TypeError, `9an.4b: invalid UTF-8 inside read slice must throw TypeError (got ${errSlice})`)
+      assertInvariant(dst.store.clients.size === 0, '9an.4b: doc must remain untouched after atomic TypeError')
+
+      // 9an.4c: Truncated 3-byte UTF-8 sequence at end of string table must throw TypeError
+      const badTrunc = new Uint8Array(300).fill(0x61)
+      badTrunc[298] = 0xE4
+      badTrunc[299] = 0xB8
+      let errTrunc = null
+      try {
+        Y.applyUpdateV2(dst, makeV2WithRawStrTable(badTrunc, [1, 299], 1))
+      } catch (e) {
+        errTrunc = e
+      }
+      assertInvariant(errTrunc instanceof TypeError, `9an.4c: truncated 3-byte UTF-8 must throw TypeError (got ${errTrunc})`)
+
+      // 9an.4c2: Invalid complete-length non-ASCII UTF-8 followed by overshooting slice length
+      // (2-byte overlong, 3-byte surrogate, 4-byte >U+10FFFF, and invalid non-ASCII + ASCII tail)
+      // must ALL throw fatal TypeError rather than EOF Error!
+      const badBeforeEofCases = [
+        { name: '2B-overlong-at-tail', bytes: (() => { const a = new Uint8Array(300).fill(0x61); a[298] = 0xC0; a[299] = 0x80; return a })(), len: 300 },
+        { name: '3B-surrogate-at-tail', bytes: (() => { const a = new Uint8Array(300).fill(0x61); a[297] = 0xED; a[298] = 0xA0; a[299] = 0x80; return a })(), len: 300 },
+        { name: '4B-overmax-at-tail', bytes: (() => { const a = new Uint8Array(300).fill(0x61); a[296] = 0xF5; a[297] = 0x80; a[298] = 0x80; a[299] = 0x80; return a })(), len: 300 },
+        { name: '2B-overlong-then-ascii-eof', bytes: (() => { const a = new Uint8Array(300).fill(0x61); a[290] = 0xC0; a[291] = 0x80; return a })(), len: 305 }
+      ]
+      for (const tc of badBeforeEofCases) {
+        let errCase = null
+        try {
+          Y.applyUpdateV2(dst, makeV2WithRawStrTable(tc.bytes, [1, tc.len], 1))
+        } catch (e) {
+          errCase = e
+        }
+        assertInvariant(errCase instanceof TypeError, `9an.4c2(${tc.name}): invalid UTF-8 before EOF must throw TypeError (got ${errCase})`)
+      }
+
+      // 9an.4d: Slice length exceeding valid UTF-8 table must throw Unexpected end of array
+      const validTable = new Uint8Array(300).fill(0x61)
+      let errEof = null
+      try {
+        Y.applyUpdateV2(dst, makeV2WithRawStrTable(validTable, [1, 305], 1))
+      } catch (e) {
+        errEof = e
+      }
+      assertInvariant(errEof !== null && !(errEof instanceof TypeError), `9an.4d: past-EOF slice must throw non-TypeError (got ${errEof})`)
+
+      // 9an.4e: Pooled decoder must recover cleanly after all malformed throws
+      const goodSrc = new Y.Doc({ gc: true })
+      goodSrc.clientID = 944
+      goodSrc.get('ok').insert(0, 'recovered-' + 'z'.repeat(300))
+      Y.applyUpdateV2(dst, Y.encodeStateAsUpdateV2(goodSrc))
+      assertInvariant(dst.get('ok').toString() === 'recovered-' + 'z'.repeat(300), '9an.4e: pooled V2 decoder failed to recover after errors')
+      goodSrc.destroy()
+    } finally {
+      dst.destroy()
+    }
+  }
+
+  // 9an.5: Legacy ContentJSON inside >=256-byte V2 raw string table
+  {
+    const enc = new Y.UpdateEncoderV2()
+    // Manually encode a valid 1-client update containing a ContentJSON item whose payload > 256B
+    const vals = ['a'.repeat(160), { msg: '中文JSON' + 'b'.repeat(160) }, undefined, 42]
+    const item = new Y.Item(Y.createID(945, 0), null, null, null, null, 'jsonRoot', null, new Y.ContentJSON(vals))
+    encoding.writeVarUint(enc.restEncoder, 1) // numClients
+    encoding.writeVarUint(enc.restEncoder, 1) // numStructs
+    enc.writeClient(945)
+    encoding.writeVarUint(enc.restEncoder, 0) // clock
+    item.write(enc, 0, 0)
+    encoding.writeVarUint(enc.restEncoder, 0) // empty ds
+    const u2 = enc.toUint8Array()
+
+    const dRaw = new Y.Doc({ gc: true })
+    const dPub = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dRaw, u2)
+      Y.readUpdateV2(decoding.createDecoder(u2), dPub, null, new UpdateDecoderV2(decoding.createDecoder(u2)))
+      const cmp = deepEqualValues(dRaw.get('jsonRoot').toArray(), vals, '9an.5')
+      assertInvariant(cmp.equal, `9an.5: ContentJSON under raw-mode diverged (${cmp.reason})`)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dRaw), Y.encodeStateAsUpdate(dPub)), '9an.5: ContentJSON V1 wire mismatch')
+    } finally {
+      dRaw.destroy(); dPub.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -11053,7 +11349,8 @@ if (isMain) {
     { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() },
     { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() },
     { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() },
-    { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() }
+    { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() },
+    { name: 'cold-1-v2-raw-utf8-streaming-oracle', fn: () => runCold1V2RawUtf8StreamingOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

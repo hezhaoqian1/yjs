@@ -26,7 +26,7 @@ import { getStateVector, StructStore } from './StructStore.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw, splitStruct } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, readIdSetOrNull, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
-import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV1, scrubUpdateDecoderV2, createSubStreamPool } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV1, scrubUpdateDecoderV2, createSubStreamPool, validateRemainingRawUtf8 } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { BlockSet, createSingleClientBlockSet, readBlockSetIntoRuns, readUpdateStructs, writeMergedRuns } from './BlockSet.js'
@@ -878,10 +878,11 @@ export const applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = Update
     }
     const dec = _pooledV2
     try {
-      resetUpdateDecoderV2(dec, update, _pooledV2SubPool)
+      resetUpdateDecoderV2(dec, update, _pooledV2SubPool, true)
       enableV2KeyDiscard(dec)
       decoded = readUpdateStructs(dec)
       ds = readIdSetOrNull(dec)
+      validateRemainingRawUtf8(dec)
     } finally {
       scrubUpdateDecoderV2(dec)
       _pooledV2InUse = false
@@ -1033,10 +1034,9 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
     let dec
     if (reuseV2) {
       if (reusedDec === null) {
-        reusedDec = new UpdateDecoderV2(decoding.createDecoder(updates[i]))
-      } else {
-        resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), updates[i], subPool)
+        reusedDec = new UpdateDecoderV2(decoding.createDecoder(_v2EmptyShell))
       }
+      resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), updates[i], subPool, true)
       dec = reusedDec
     } else if (reuseV1) {
       if (reusedDec === null) {
@@ -1050,6 +1050,9 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
     }
     clientCache = readBlockSetIntoRuns(dec, runsByClient, seenClients, clientCache)
     mergedDs = readIdSetInto(dec, mergedDs, seenClients)
+    if (reuseV2) {
+      validateRemainingRawUtf8(/** @type {UpdateDecoderV2} */ (dec))
+    }
   }
   const updateEncoder = new YEncoder()
   writeMergedRuns(updateEncoder, runsByClient)
