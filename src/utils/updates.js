@@ -57,6 +57,8 @@ import { GC, createGCRaw } from '../structs/GC.js'
 import {
   Item,
   createItemRaw,
+  getItemRightOriginClient,
+  getItemRightOriginClock,
   splitStringLeft,
   splitStringRight,
   ContentAny,
@@ -2615,6 +2617,7 @@ export const sliceStruct = (left, diff) => {
     } else {
       rightContent = lc.splice(diff)
     }
+    const hasR = (leftItem.info & binary.BIT7) !== 0
     return createItemRaw(
       client,
       clock + diff,
@@ -2623,9 +2626,9 @@ export const sliceStruct = (left, diff) => {
       clock + diff - 1,
       true,
       null,
-      leftItem._rightOriginClient,
-      leftItem._rightOriginClock,
-      (leftItem.info & binary.BIT7) !== 0,
+      hasR ? getItemRightOriginClient(leftItem) : 0,
+      hasR ? getItemRightOriginClock(leftItem) : 0,
+      hasR,
       leftItem.parent,
       leftItem.parentSub,
       rightContent

@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet, intersectSets } from './ids.js'
-import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat, hasKeptChildren } from '../structs/Item.js'
+import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat, getItemOriginClient, getItemOriginClock, hasKeptChildren } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
@@ -830,8 +830,8 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
     return true
   }
   let hasOrigin = (item.info & binary.BIT8) !== 0
-  let originClient = item._originClient
-  let originClock = item._originClock
+  let originClient = hasOrigin ? getItemOriginClient(item) : 0
+  let originClock = hasOrigin ? getItemOriginClock(item) : 0
   let cur = item.left
   while (cur !== null) {
     const curLastClock = cur._clock + cur.length - 1
@@ -844,8 +844,8 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
       }
       if (stackItem.inserts.covers(cur._client, cur._clock, cur.length) && stackItem.deletes.covers(cur._client, cur._clock, cur.length)) {
         hasOrigin = (cur.info & binary.BIT8) !== 0
-        originClient = cur._originClient
-        originClock = cur._originClock
+        originClient = hasOrigin ? getItemOriginClient(cur) : 0
+        originClock = hasOrigin ? getItemOriginClock(cur) : 0
         cur = cur.left
         continue
       }
@@ -930,8 +930,8 @@ const recordConcurrentMapConflicts = (um, transaction) => {
       }
       const headClient = head._client
       let hasOrigin = (head.info & binary.BIT8) !== 0
-      let originClient = head._originClient
-      let originClock = head._originClock
+      let originClient = hasOrigin ? getItemOriginClient(head) : 0
+      let originClock = hasOrigin ? getItemOriginClock(head) : 0
       let cur = head.left
       while (cur !== null) {
         if (insertSet.intersects(cur._client, cur._clock, cur.length)) {
@@ -1000,8 +1000,8 @@ const recordConcurrentMapConflicts = (um, transaction) => {
         if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
           if (cur.deleted && cur._client === headClient) {
             hasOrigin = (cur.info & binary.BIT8) !== 0
-            originClient = cur._originClient
-            originClock = cur._originClock
+            originClient = hasOrigin ? getItemOriginClient(cur) : 0
+            originClock = hasOrigin ? getItemOriginClock(cur) : 0
             cur = cur.left
             continue
           }
@@ -2734,8 +2734,8 @@ const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
     return true
   }
   const hasOrigin = (item.info & binary.BIT8) !== 0
-  const originClient = item._originClient
-  const originClock = item._originClock
+  const originClient = hasOrigin ? getItemOriginClient(item) : 0
+  const originClock = hasOrigin ? getItemOriginClock(item) : 0
   let cur = item.left
   while (cur !== null) {
     if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {

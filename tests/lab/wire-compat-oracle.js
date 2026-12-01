@@ -4,6 +4,11 @@ import { mergeStructsFrom, cleanupFormattingGap, cleanupContextlessFormattingGap
 import {
   createContentDeleted,
   EMPTY_YMAP,
+  OriginPair,
+  getItemOriginClient,
+  getItemOriginClock,
+  getItemRightOriginClient,
+  getItemRightOriginClock,
   ContentEmbed,
   ContentString,
   ContentJSON,
@@ -16675,6 +16680,491 @@ export const runGcMerge1Oracle = seed => {
 }
 
 /**
+ * Suite 9au (`MEM-ITEM-1`): Compact 9-field (96 B) `Item` origin/rightOrigin layout,
+ * `BIT12..BIT15` implicit-neighbor & 11/19-bit Smi packing, neighbor immutable `ID` sharing,
+ * `integrate(offset>0)`, `splitItem` (integrated/unintegrated), `mergeWith` opportunistic
+ * re-compaction, `set id`/`origin`/`rightOrigin`, high-clock + `uint53` clients, and V1/V2 parity.
+ *
+ * @param {number} seed
+ */
+const runMemItem1Oracle = seed => {
+  const BIT7 = binary.BIT7
+  const BIT8 = binary.BIT8
+  const BIT12 = binary.BIT12
+  const BIT13 = binary.BIT13
+  const BIT14 = binary.BIT14
+  const BIT15 = binary.BIT15
+
+  /** @param {Y.Item} item @param {Y.ID | null} expO @param {Y.ID | null} expR @param {string} label */
+  const assertOriginEq = (item, expO, expR, label) => {
+    const gotO = item.origin
+    const gotR = item.rightOrigin
+    assertInvariant(Y.compareIDs(gotO, expO), `${label}: origin mismatch got=${JSON.stringify(gotO)} exp=${JSON.stringify(expO)}`)
+    assertInvariant(Y.compareIDs(gotR, expR), `${label}: rightOrigin mismatch got=${JSON.stringify(gotR)} exp=${JSON.stringify(expR)}`)
+    if (expO !== null) {
+      assertInvariant(
+        getItemOriginClient(item) === expO.client && getItemOriginClock(item) === expO.clock,
+        `${label}: raw origin helper mismatch`
+      )
+    }
+    if (expR !== null) {
+      assertInvariant(
+        getItemRightOriginClient(item) === expR.client && getItemRightOriginClock(item) === expR.clock,
+        `${label}: raw rightOrigin helper mismatch`
+      )
+    }
+  }
+
+  // 9au.1 Exact 9-field own-slot layout + all 7 storage modes + exact 11/19-bit Smi boundaries
+  {
+    const baseItem = new Y.Item(Y.createID(1, 10), null, null, null, null, 't', null, 'a')
+    const ownKeys = Object.keys(baseItem).sort()
+    const expectedKeys = ['_client', '_clock', '_content', '_origins', 'info', 'left', 'length', 'parent', 'right']
+    assertInvariant(
+      ownKeys.length === expectedKeys.length && ownKeys.every((k, i) => k === expectedKeys[i]),
+      `9au.1: Item own keys drifted: ${JSON.stringify(ownKeys)}`
+    )
+    assertInvariant(baseItem._origins === null && (baseItem.info & (BIT7 | BIT8 | BIT12 | BIT13 | BIT14 | BIT15)) === 0, '9au.1: null/null mode mismatch')
+
+    // Case 2: single origin same-client Smi (0..0x3fffffff) vs > 0x3fffffff fallback to ID
+    const oSmi = new Y.Item(Y.createID(7, 50), null, Y.createID(7, 49), null, null, 't', null, 'a')
+    assertInvariant((oSmi.info & (BIT8 | BIT12 | BIT13 | BIT7)) === (BIT8 | BIT13) && oSmi._origins === 49, '9au.1: oSame Smi failed')
+    assertOriginEq(oSmi, Y.createID(7, 49), null, '9au.1(oSmi)')
+
+    const oHighClk = new Y.Item(Y.createID(7, 1500000010), null, Y.createID(7, 1500000005), null, null, 't', null, 'a')
+    assertInvariant((oHighClk.info & BIT13) === 0 && oHighClk._origins instanceof Y.ID, '9au.1: >2^30 single origin must use ID')
+    assertOriginEq(oHighClk, Y.createID(7, 1500000005), null, '9au.1(oHighClk)')
+
+    // Case 3: single origin other-client ID + caller ID mutation immutability
+    const extO = Y.createID(9, 12)
+    const oOther = new Y.Item(Y.createID(7, 50), null, extO, null, null, 't', null, 'a')
+    extO.client = 999
+    extO.clock = 999
+    assertInvariant((oOther.info & (BIT8 | BIT12 | BIT13)) === BIT8 && oOther._origins instanceof Y.ID, '9au.1: oOther ID failed')
+    assertOriginEq(oOther, Y.createID(9, 12), null, '9au.1(oOther-immut)')
+
+    // Case 4 & 5: single rightOrigin same-client Smi & other-client ID
+    const rSmi = new Y.Item(Y.createID(7, 50), null, null, null, Y.createID(7, 25), 't', null, 'a')
+    assertInvariant((rSmi.info & (BIT7 | BIT14 | BIT15 | BIT8)) === (BIT7 | BIT15) && rSmi._origins === 25, '9au.1: rSame Smi failed')
+    assertOriginEq(rSmi, null, Y.createID(7, 25), '9au.1(rSmi)')
+
+    const rOther = new Y.Item(Y.createID(7, 50), null, null, null, Y.createID(8, 33), 't', null, 'a')
+    assertInvariant((rOther.info & (BIT7 | BIT14 | BIT15)) === BIT7 && rOther._origins instanceof Y.ID, '9au.1: rOther ID failed')
+    assertOriginEq(rOther, null, Y.createID(8, 33), '9au.1(rOther)')
+
+    // Case 6 & 7: Exact 11/19-bit packed Smi boundaries (dO in [0..2047], dR in [0..524287]) & OriginPair fallback
+    const clk = 600000
+    const packMax = new Y.Item(Y.createID(7, clk), null, Y.createID(7, clk - 2047), null, Y.createID(7, clk - 524287), 't', null, 'a')
+    assertInvariant((packMax.info & (BIT13 | BIT15)) === (BIT13 | BIT15) && typeof packMax._origins === 'number', '9au.1: (2047, 524287) must pack in 30-bit Smi')
+    assertOriginEq(packMax, Y.createID(7, clk - 2047), Y.createID(7, clk - 524287), '9au.1(packMax)')
+
+    const packZero = new Y.Item(Y.createID(7, 1500000005), null, Y.createID(7, 1500000005), null, Y.createID(7, 1500000000), 't', null, 'a')
+    assertInvariant((packZero.info & (BIT13 | BIT15)) === (BIT13 | BIT15) && typeof packZero._origins === 'number', '9au.1: highClock with small deltas must pack in Smi')
+    assertOriginEq(packZero, Y.createID(7, 1500000005), Y.createID(7, 1500000000), '9au.1(packHighClock)')
+
+    const overDO = new Y.Item(Y.createID(7, clk), null, Y.createID(7, clk - 2048), null, Y.createID(7, clk - 1), 't', null, 'a')
+    assertInvariant((overDO.info & (BIT13 | BIT15)) === 0 && overDO._origins instanceof OriginPair, '9au.1: dO=2048 must fall back to OriginPair')
+    assertOriginEq(overDO, Y.createID(7, clk - 2048), Y.createID(7, clk - 1), '9au.1(overDO)')
+
+    const overDR = new Y.Item(Y.createID(7, clk), null, Y.createID(7, clk - 1), null, Y.createID(7, clk - 524288), 't', null, 'a')
+    assertInvariant((overDR.info & (BIT13 | BIT15)) === 0 && overDR._origins instanceof OriginPair, '9au.1: dR=524288 must fall back to OriginPair')
+    assertOriginEq(overDR, Y.createID(7, clk - 1), Y.createID(7, clk - 524288), '9au.1(overDR)')
+
+    const negDR = new Y.Item(Y.createID(7, 10), null, Y.createID(7, 9), null, Y.createID(7, 15), 't', null, 'a')
+    assertInvariant((negDR.info & (BIT13 | BIT15)) === 0 && negDR._origins instanceof OriginPair, '9au.1: negative dR must fall back to OriginPair')
+    assertOriginEq(negDR, Y.createID(7, 9), Y.createID(7, 15), '9au.1(negDR)')
+
+    const mixPair = new Y.Item(Y.createID(7, 10), null, Y.createID(7, 9), null, Y.createID(8, 2), 't', null, 'a')
+    assertInvariant((mixPair.info & (BIT13 | BIT15)) === 0 && mixPair._origins instanceof OriginPair, '9au.1: oSame+rOther must use OriginPair')
+    assertOriginEq(mixPair, Y.createID(7, 9), Y.createID(8, 2), '9au.1(mixPair)')
+  }
+
+  // 9au.2 Implicit BIT12/BIT14 materialization, neighbor immutable ID sharing, getter non-aliasing,
+  // and opportunistic BIT14 re-compaction in Item#mergeWith
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 10
+    d2.clientID = 20
+    try {
+      // Client 10 creates L ('L'), Client 20 creates R ('R') right after L
+      d1.get('t').insert(0, 'L')
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1))
+      d2.get('t').insert(1, 'R')
+      Y.applyUpdateV2(d1, Y.encodeStateAsUpdateV2(d2))
+
+      const itemL = /** @type {Y.Item} */ (d1.store.getItem(Y.createID(10, 0)))
+      const itemR = /** @type {Y.Item} */ (d1.store.getItem(Y.createID(20, 0)))
+      assertInvariant((itemR.info & BIT12) !== 0 && itemR._origins === null, '9au.2: R must have ORIGIN_IMPLICIT (BIT12) pointing to L')
+
+      // Client 30 inserts M1, M2, M3 separately between L and R (ContentType never merges,
+      // and adds no closing format markers, so all 3 have rightOrigin === R(20,0)!)
+      d1.clientID = 30
+      d1.get('t').insert(1, [new Y.Node()])
+      d1.get('t').insert(2, [new Y.Node()])
+      d1.get('t').insert(3, [new Y.Node()])
+
+      // R's ORIGIN_IMPLICIT must have materialized to L=(10,0) when M1 was inserted before R!
+      assertInvariant((itemR.info & BIT12) === 0, '9au.2: R must clear BIT12 after M1 inserted between L and R')
+      assertOriginEq(itemR, Y.createID(10, 0), null, '9au.2(R-materialized)')
+
+      // M1 & M2 must share exact same immutable ID for rightOrigin=R(20,0); M3 keeps BIT14!
+      const s30 = /** @type {Array<Y.Item>} */ (d1.store.clients.get(30) || [])
+      assertInvariant(s30.length === 3, '9au.2: expected 3 ContentType items M1/M2/M3')
+      const itemM1 = s30[0]
+      const itemM2 = s30[1]
+      const itemM3 = s30[2]
+      assertOriginEq(itemM1, Y.createID(10, 0), Y.createID(20, 0), '9au.2(M1)')
+      assertOriginEq(itemM2, Y.createID(30, 0), Y.createID(20, 0), '9au.2(M2)')
+      assertOriginEq(itemM3, Y.createID(30, 1), Y.createID(20, 0), '9au.2(M3)')
+      assertInvariant(itemM1._origins instanceof Y.ID && itemM2._origins === itemM1._origins, '9au.2: M1 & M2 must share exact immutable rightOrigin ID')
+      assertInvariant((itemM3.info & (BIT12 | BIT14)) === (BIT12 | BIT14) && itemM3._origins === null, '9au.2: M3 right before R must keep BIT12|BIT14 with _origins=null')
+      // Verify getter returns fresh ID and mutating it never corrupts itemM1 or itemM2
+      const leakedR = /** @type {Y.ID} */ (itemM1.rightOrigin)
+      assertInvariant(leakedR !== itemM1._origins, '9au.2: rightOrigin getter must not expose internal _origins ID')
+      leakedR.client = 777
+      leakedR.clock = 777
+      assertOriginEq(itemM1, Y.createID(10, 0), Y.createID(20, 0), '9au.2(M1-after-getter-mutate)')
+      assertOriginEq(itemM2, Y.createID(30, 0), Y.createID(20, 0), '9au.2(M2-after-getter-mutate)')
+
+      // Now test sequential unformatted inserts right before R -> merge & opportunistically re-compact to BIT14!
+      d1.clientID = 31
+      d1.transact(() => {
+        d1.get('t').insert(4, 'a')
+        d1.get('t').insert(5, 'b')
+        d1.get('t').insert(6, 'c')
+      })
+      const s31 = /** @type {Array<Y.Item>} */ (d1.store.clients.get(31) || [])
+      assertInvariant(s31.length === 1 && s31[0]._content === 'abc', '9au.2: expected merged abc item')
+      assertInvariant((s31[0].info & (BIT12 | BIT14)) === (BIT12 | BIT14) && s31[0]._origins === null, '9au.2: merged abc right before R must re-compact to BIT12|BIT14 with _origins=null')
+      assertOriginEq(s31[0], Y.createID(30, 2), Y.createID(20, 0), '9au.2(merged-abc)')
+      // M3 must also have materialized rightOrigin=R(20,0) reusing M2's immutable ID!
+      assertInvariant((itemM3.info & BIT14) === 0 && itemM3._origins === itemM2._origins, '9au.2: M3 materialization must reuse M2 immutable ID')
+
+      assertInvariant(itemL._content === 'L', '9au.2: L intact')
+      verifyDocInvariants(d1, { label: '9au.2(d1)' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9au.3 splitItem (integrated & unintegrated), integrate(offset>0) with packed 11/19 Smi,
+  // and set id / set origin / set rightOrigin with BIT12/BIT14 neighbors
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 50
+    try {
+      doc.get('t').insert(0, 'Z')
+      doc.clientID = 51
+      doc.get('t').insert(0, 'ABCDEF') // has RIGHT_IMPLICIT (BIT14) pointing to Z(50,0)
+      const abItem = /** @type {Y.Item} */ (doc.store.getItem(Y.createID(51, 0)))
+      assertInvariant((abItem.info & BIT14) !== 0 && abItem._origins === null, '9au.3: setup BIT14 on abItem failed')
+
+      // Integrated split at offset 2 -> 'AB' + 'CDEF' (tests BIT14 materialization on leftHalf + BIT12|BIT14 on rightHalf)
+      doc.transact(tr => {
+        const rightHalf = Y.getItemCleanStart(tr, Y.createID(51, 2))
+        assertInvariant((abItem.info & BIT14) === 0, '9au.3: left half must materialize BIT14 on split')
+        assertOriginEq(abItem, null, Y.createID(50, 0), '9au.3(leftHalf)')
+        assertInvariant((rightHalf.info & (BIT12 | BIT14)) === (BIT12 | BIT14) && rightHalf._origins === null, '9au.3: right half must compact to BIT12|BIT14')
+        assertOriginEq(rightHalf, Y.createID(51, 1), Y.createID(50, 0), '9au.3(rightHalf)')
+      })
+      verifyDocInvariants(doc, { label: '9au.3(post-split-merge)' })
+
+      // Also test splitting an item whose right neighbor Q has BIT12 pointing to it!
+      doc.clientID = 52
+      doc.get('t').insert(6, 'Q') // right after 'ABCDEF' -> Q has BIT12 pointing to (51,5) AND BIT14 pointing to Z(50,0)
+      const qItem = /** @type {Y.Item} */ (doc.store.getItem(Y.createID(52, 0)))
+      assertInvariant((qItem.info & (BIT12 | BIT14)) === (BIT12 | BIT14) && qItem._origins === null, '9au.3: Q must have BIT12|BIT14')
+      doc.transact(tr => {
+        const rh2 = Y.getItemCleanStart(tr, Y.createID(51, 3))
+        assertInvariant((qItem.info & BIT12) !== 0 && qItem.left === rh2, '9au.3: Q keeps BIT12 pointing to split rightHalf')
+        assertOriginEq(qItem, Y.createID(51, 5), Y.createID(50, 0), '9au.3(Q-after-split)')
+      })
+      verifyDocInvariants(doc, { label: '9au.3(post-Q-split-merge)' })
+
+      // Unintegrated splitItem (transaction = null) -> NO BIT12/BIT14
+      const unint = new Y.Item(Y.createID(60, 10), null, Y.createID(60, 5), null, Y.createID(60, 2), 't', null, 'hello')
+      assertInvariant((unint.info & (BIT13 | BIT15)) === (BIT13 | BIT15), '9au.3(unint): expected packed 11/19 Smi')
+      const unintR = unint.split(null, 2)
+      assertInvariant(unintR.left === null && unintR.right === null && (unintR.info & (BIT12 | BIT14)) === 0, '9au.3(unint): unintegrated split must stay explicit')
+      assertOriginEq(unintR, Y.createID(60, 11), Y.createID(60, 2), '9au.3(unintR)')
+
+      // integrate(offset > 0) on an Item whose rightOrigin was packed in 11/19 Smi!
+      const docOff = new Y.Doc({ gc: false })
+      try {
+        docOff.clientID = 70
+        docOff.get('t').insert(0, '0123456789') // clocks 0..9
+        // Create an unintegrated Item at clock 7, length 5 ('abcde'), origin=(70,6), rightOrigin=(70,4) -> packed Smi (dO=1, dR=3)!
+        // When integrated with offset=3 (clocks 7,8,9 already in store!), new clock=10, origin=(70,9), and rightOrigin MUST STAY (70,4) (NOT 70,7)!
+        const offItem = new Y.Item(Y.createID(70, 7), null, Y.createID(70, 6), null, Y.createID(70, 4), docOff.get('t'), null, 'abcde')
+        assertInvariant((offItem.info & (BIT13 | BIT15)) === (BIT13 | BIT15), '9au.3(off): expected packed 11/19 Smi before integrate')
+        docOff.transact(tr => {
+          offItem.integrate(tr, 3)
+        })
+        assertInvariant(offItem._clock === 10 && offItem.length === 2, '9au.3(off): clock/length after offset=3 wrong')
+        assertOriginEq(offItem, Y.createID(70, 9), Y.createID(70, 4), '9au.3(off-after-integrate)')
+        verifyDocInvariants(docOff, { label: '9au.3(docOff)' })
+      } finally {
+        docOff.destroy()
+      }
+
+      // set id, set origin, set rightOrigin on BOTH standalone packed-Smi AND linked BIT12/BIT14 items
+      const mutItem = new Y.Item(Y.createID(80, 100), null, Y.createID(80, 95), null, Y.createID(80, 50), 't', null, 'xy')
+      assertInvariant((mutItem.info & (BIT13 | BIT15)) === (BIT13 | BIT15), '9au.3(mut): setup packed Smi')
+      mutItem.id = Y.createID(81, 200)
+      assertOriginEq(mutItem, Y.createID(80, 95), Y.createID(80, 50), '9au.3(mut-after-set-id)')
+      mutItem.origin = Y.createID(81, 199)
+      assertOriginEq(mutItem, Y.createID(81, 199), Y.createID(80, 50), '9au.3(mut-after-set-origin)')
+      mutItem.rightOrigin = null
+      assertOriginEq(mutItem, Y.createID(81, 199), null, '9au.3(mut-after-clear-rOrig)')
+      mutItem.origin = null
+      assertInvariant(mutItem._origins === null && (mutItem.info & (BIT7 | BIT8 | BIT12 | BIT13 | BIT14 | BIT15)) === 0, '9au.3(mut-all-cleared)')
+
+      // Linked A <-> B <-> C chain: test set id (neighbor BIT14/BIT12 materialization), set origin/rightOrigin
+      // on BIT12|BIT14, and linked split(null, diff) (P2-1) without shifting C's origin clock!
+      {
+        const dChain = new Y.Doc({ gc: false })
+        try {
+          dChain.clientID = 91
+          dChain.get('t').insert(0, 'BBB') // B = (91, 0..2)
+          dChain.clientID = 90
+          dChain.get('t').insert(0, 'A') // A = (90, 0), BIT14 -> B(91,0)
+          dChain.clientID = 92
+          dChain.get('t').insert(4, 'C') // C = (92, 0), BIT12 -> B(91,2)
+          const itemA = /** @type {Y.Item} */ (dChain.store.getItem(Y.createID(90, 0)))
+          const itemB = /** @type {Y.Item} */ (dChain.store.getItem(Y.createID(91, 0)))
+          const itemC = /** @type {Y.Item} */ (dChain.store.getItem(Y.createID(92, 0)))
+          assertInvariant((itemA.info & BIT14) !== 0 && (itemC.info & BIT12) !== 0, '9au.3(chain): setup A.BIT14 & C.BIT12')
+
+          // Test linked split(null, 1) on B: C must materialize BIT12 BEFORE B.length shrinks to 1!
+          const detachedRight = itemB.split(null, 1)
+          assertInvariant(detachedRight.left === null && detachedRight.right === null, '9au.3(chain-split-null): detached right must be unlinked')
+          assertInvariant((itemC.info & BIT12) === 0, '9au.3(chain-split-null): C must materialize BIT12 on linked split(null)')
+          assertOriginEq(itemC, Y.createID(91, 2), null, '9au.3(chain-split-null): C origin must stay (91,2), not shift to (91,0)')
+        } finally {
+          dChain.destroy()
+        }
+
+        // Fresh linked chain for set id + set origin / set rightOrigin on integrated BIT12|BIT14 item
+        const dMut = new Y.Doc({ gc: false })
+        try {
+          dMut.clientID = 95
+          dMut.get('t').insert(0, 'A') // (95, 0)
+          dMut.clientID = 97
+          dMut.get('t').insert(1, 'C') // (97, 0)
+          dMut.clientID = 96
+          dMut.get('t').insert(1, 'B') // (96, 0), BIT12 -> A(95,0) & BIT14 -> C(97,0)
+          dMut.clientID = 94
+          dMut.get('t').insert(0, 'P') // P = (94, 0)
+          const itemB = /** @type {Y.Item} */ (dMut.store.getItem(Y.createID(96, 0)))
+          assertInvariant((itemB.info & (BIT12 | BIT14)) === (BIT12 | BIT14) && itemB._origins === null, '9au.3(dMut): B must be BIT12|BIT14')
+
+          // set origin on BIT12|BIT14 item must preserve rightOrigin=(97,0)
+          itemB.origin = Y.createID(94, 0)
+          assertOriginEq(itemB, Y.createID(94, 0), Y.createID(97, 0), '9au.3(dMut-set-origin)')
+          // set rightOrigin on same item must preserve origin=(94,0)
+          itemB.rightOrigin = Y.createID(97, 0)
+          assertOriginEq(itemB, Y.createID(94, 0), Y.createID(97, 0), '9au.3(dMut-set-rOrigin)')
+        } finally {
+          dMut.destroy()
+        }
+
+        // Linked set id materializing BOTH left neighbor's BIT14 and right neighbor's BIT12!
+        const dSetId = new Y.Doc({ gc: false })
+        try {
+          dSetId.clientID = 101
+          dSetId.get('t').insert(0, 'B') // (101, 0)
+          dSetId.clientID = 100
+          dSetId.get('t').insert(0, 'A') // (100, 0), BIT14 -> B(101,0)
+          dSetId.clientID = 102
+          dSetId.get('t').insert(2, 'C') // (102, 0), BIT12 -> B(101,0)
+          const iA = /** @type {Y.Item} */ (dSetId.store.getItem(Y.createID(100, 0)))
+          const iB = /** @type {Y.Item} */ (dSetId.store.getItem(Y.createID(101, 0)))
+          const iC = /** @type {Y.Item} */ (dSetId.store.getItem(Y.createID(102, 0)))
+          assertInvariant((iA.info & BIT14) !== 0 && (iC.info & BIT12) !== 0, '9au.3(setId): setup A.BIT14 & C.BIT12')
+          iB.id = Y.createID(199, 55)
+          assertInvariant((iA.info & BIT14) === 0 && (iC.info & BIT12) === 0, '9au.3(setId): A.BIT14 and C.BIT12 must both materialize')
+          assertOriginEq(iA, null, Y.createID(101, 0), '9au.3(setId-A)')
+          assertOriginEq(iC, Y.createID(101, 0), null, '9au.3(setId-C)')
+        } finally {
+          dSetId.destroy()
+        }
+
+        // Explicitly exercise materializeOrigin & materializeRightOrigin upgrading 1-explicit + 1-implicit
+        // into BOTH packed 11/19 Smi (BIT13|BIT15) AND OriginPair!
+        const dMat = new Y.Doc({ gc: false })
+        try {
+          // Same-client chain: insert anchor0 (clock 0), anchor1 (clock 1) as ContentType (non-merging)
+          dMat.clientID = 110
+          dMat.get('t').insert(0, [new Y.Node()]) // clock 0
+          dMat.get('t').insert(1, [new Y.Node()]) // clock 1, BIT12 -> (110,0)
+          // Insert clock 2 between 0 and 1 -> clock 2 has BIT12 -> (110,0) & BIT14 -> (110,1)
+          dMat.get('t').insert(1, [new Y.Node()])
+          // Insert clock 3 between 0 and 2 -> clock 2 materializes BIT12 -> (110,0) (same-client Smi) while keeping BIT14 -> (110,1)!
+          dMat.get('t').insert(1, [new Y.Node()])
+          const s110 = /** @type {Array<Y.Item>} */ (dMat.store.clients.get(110) || [])
+          const item2 = s110[2]
+          assertInvariant((item2.info & (BIT13 | BIT14)) === (BIT13 | BIT14) && item2._origins === 0, '9au.3(mat-smi): item2 must be oSame Smi + rImplicit before rMat')
+          // Insert clock 4 between 2 and 1 -> item2 materializes BIT14 while oExp=true -> upgrades directly to packed 11/19 Smi (BIT13|BIT15)!
+          dMat.get('t').insert(3, [new Y.Node()])
+          assertInvariant((item2.info & (BIT13 | BIT15)) === (BIT13 | BIT15) && typeof item2._origins === 'number', '9au.3(mat-smi): item2 must upgrade to packed 11/19 Smi')
+          assertOriginEq(item2, Y.createID(110, 0), Y.createID(110, 1), '9au.3(mat-smi-eq)')
+
+          // Cross-client upgrade to OriginPair via materializeOrigin while rExp=true:
+          // item2's neighbor clock 1 (client 110) already has oExp=(110,0); insert a cross-client node (client 111) before clock 1
+          dMat.clientID = 111
+          dMat.get('t').insert(0, [new Y.Node()]) // (111,0) before (110,0)
+          dMat.clientID = 112
+          dMat.get('t').insert(1, [new Y.Node()]) // (112,0) between (111,0) and (110,0) -> BIT12->(111,0), BIT14->(110,0)
+          const item112 = /** @type {Y.Item} */ (dMat.store.getItem(Y.createID(112, 0)))
+          // First materialize BIT14 on item112 (inserting client 113 right after 112) -> item112 becomes BIT12 + rOther ID(110,0)
+          dMat.clientID = 113
+          dMat.get('t').insert(2, [new Y.Node()])
+          assertInvariant((item112.info & BIT12) !== 0 && item112._origins instanceof Y.ID, '9au.3(mat-pair): item112 must be BIT12 + rOther ID')
+          // Now materialize BIT12 on item112 (inserting client 114 right before 112) -> upgrades to OriginPair!
+          dMat.clientID = 114
+          dMat.get('t').insert(1, [new Y.Node()])
+          assertInvariant((item112.info & (BIT12 | BIT13 | BIT14 | BIT15)) === 0 && item112._origins instanceof OriginPair, '9au.3(mat-pair): item112 must upgrade to OriginPair')
+          assertOriginEq(item112, Y.createID(111, 0), Y.createID(110, 0), '9au.3(mat-pair-eq)')
+          verifyDocInvariants(dMat, { label: '9au.3(dMat)' })
+        } finally {
+          dMat.destroy()
+        }
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9au.4 Randomized multi-client (incl. uint53 IDs) concurrent edits + map overwrites +
+  // UndoManager + DiffRenderer + V1/V2 cold reload & wire parity (10 docs)
+  {
+    const gen = prng.create(seed ^ 0x517cc1b7)
+    const uint53Base = 4503599627370497
+    for (let dIdx = 0; dIdx < 10; dIdx++) {
+      const d1 = new Y.Doc({ gc: (dIdx & 1) === 0 })
+      const d2 = new Y.Doc({ gc: (dIdx & 1) === 0 })
+      const d3 = new Y.Doc({ gc: (dIdx & 1) === 0 })
+      d1.clientID = (dIdx % 2 === 0) ? (uint53Base + dIdx * 3) : (1000 + dIdx * 3)
+      d2.clientID = (dIdx % 2 === 0) ? (uint53Base + dIdx * 3 + 1) : (1001 + dIdx * 3)
+      d3.clientID = (dIdx % 2 === 0) ? (uint53Base + dIdx * 3 + 2) : (1002 + dIdx * 3)
+      const um = new Y.UndoManager([d1.get('t'), d1.get('m')], { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+      try {
+        for (let step = 0; step < 35; step++) {
+          const peer = step % 3 === 0 ? d1 : (step % 3 === 1 ? d2 : d3)
+          peer.transact(() => {
+            const t = peer.get('t')
+            const pos = prng.uint32(gen, 0, t.length)
+            const op = prng.uint32(gen, 0, 4)
+            if (op <= 2) {
+              t.insert(pos, `p${step}`, (step & 1) === 0 ? { bold: true } : { bold: null })
+            } else if (op === 3 && t.length > 0) {
+              const delPos = prng.uint32(gen, 0, t.length - 1)
+              t.delete(delPos, prng.uint32(gen, 1, Math.min(4, t.length - delPos)))
+            } else {
+              peer.get('m').setAttr(`k${step % 4}`, `v_${dIdx}_${step}`)
+            }
+          }, 'u')
+          if (step % 7 === 0) {
+            const u1 = Y.encodeStateAsUpdateV2(d1)
+            const u2 = Y.encodeStateAsUpdateV2(d2)
+            const u3 = Y.encodeStateAsUpdateV2(d3)
+            Y.applyUpdateV2(d1, u2)
+            Y.applyUpdateV2(d2, u3)
+            Y.applyUpdateV2(d3, u1)
+          }
+        }
+        // Exercise DiffRenderer (incl. Renderer.js getWireDepsForSegment on BIT12..BIT15 items!)
+        // on a base snapshot -> edited d1 clone before final peer convergence
+        if (dIdx < 4) {
+          const prevDoc = new Y.Doc({ gc: d1.gc })
+          const nextDoc = new Y.Doc({ gc: d1.gc })
+          try {
+            Y.applyUpdateV2(prevDoc, Y.encodeStateAsUpdateV2(d2))
+            Y.applyUpdateV2(nextDoc, Y.encodeStateAsUpdateV2(d1))
+            Y.applyUpdateV2(nextDoc, Y.encodeStateAsUpdateV2(d2))
+            nextDoc.clientID = (dIdx % 2 === 0) ? (uint53Base + 500 + dIdx) : (5000 + dIdx)
+            nextDoc.transact(() => {
+              const nt = nextDoc.get('t')
+              nt.insert(Math.min(1, nt.length), 'diff_ins', { bold: true })
+              if (nt.length > 3) nt.delete(0, 1)
+            })
+            const dr = Y.createDiffRenderer(prevDoc, nextDoc)
+            try {
+              const diffDelta = nextDoc.get('t').toDeltaDeep({ renderer: dr })
+              assertInvariant(diffDelta.children.len > 0, `9au.4(doc#${dIdx},diff): expected non-empty diff delta`)
+              const addedStructs = nextDoc.store.clients.get(nextDoc.clientID) || []
+              for (let ai = 0; ai < addedStructs.length; ai++) {
+                const as = addedStructs[ai]
+                if (as instanceof Y.Item) {
+                  dr.acceptChanges(as.id)
+                }
+              }
+              verifyDocInvariants(prevDoc, { label: `9au.4(doc#${dIdx},prevDoc)` })
+              verifyDocInvariants(nextDoc, { label: `9au.4(doc#${dIdx},nextDoc)` })
+            } finally {
+              dr.destroy()
+            }
+          } finally {
+            prevDoc.destroy()
+            nextDoc.destroy()
+          }
+        }
+        um.undo()
+        um.redo()
+        um.clear()
+        // Final full convergence (2 rounds so any local cleanupFormatting deletes converge identically across all peers)
+        for (let round = 0; round < 2; round++) {
+          const u1 = Y.encodeStateAsUpdateV2(d1)
+          const u2 = Y.encodeStateAsUpdateV2(d2)
+          const u3 = Y.encodeStateAsUpdateV2(d3)
+          for (const peer of [d1, d2, d3]) {
+            Y.applyUpdateV2(peer, u1)
+            Y.applyUpdateV2(peer, u2)
+            Y.applyUpdateV2(peer, u3)
+          }
+        }
+        // All 3 peers must have identical rendered content, map JSON, and DeleteSet;
+        // d2 and d3 (no local UndoManager BIT5 redone split) must be V1/V2 byte-identical;
+        // cold-reloading d1's V1 & V2 updates into fresh docs must merge & converge byte-exact with d2/d3!
+        const t1Json = JSON.stringify(d1.get('t').toDeltaDeep().toJSON())
+        assertInvariant(t1Json === JSON.stringify(d2.get('t').toDeltaDeep().toJSON()) && t1Json === JSON.stringify(d3.get('t').toDeltaDeep().toJSON()), `9au.4(doc#${dIdx}): text delta diverged`)
+        const m1 = d1.get('m').toJSON()
+        assertInvariant(deepEqualValues(m1, d2.get('m').toJSON(), `9au.4(${dIdx}:m12)`).equal && deepEqualValues(m1, d3.get('m').toJSON(), `9au.4(${dIdx}:m13)`).equal, `9au.4(doc#${dIdx}): map JSON diverged`)
+        const fullV1 = Y.encodeStateAsUpdate(d1)
+        const fullV2 = Y.encodeStateAsUpdateV2(d1)
+        const d2V1 = Y.encodeStateAsUpdate(d2)
+        const d2V2 = Y.encodeStateAsUpdateV2(d2)
+        assertInvariant(equalBytes(d2V1, Y.encodeStateAsUpdate(d3)), `9au.4(doc#${dIdx}): d2 vs d3 V1 diverged`)
+        assertInvariant(equalBytes(d2V2, Y.encodeStateAsUpdateV2(d3)), `9au.4(doc#${dIdx}): d2 vs d3 V2 diverged`)
+        const rtV1 = new Y.Doc({ gc: d1.gc })
+        const rtV2 = new Y.Doc({ gc: d1.gc })
+        try {
+          Y.applyUpdate(rtV1, fullV1)
+          Y.applyUpdateV2(rtV2, fullV2)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdate(rtV1), d2V1), `9au.4(doc#${dIdx}): V1 cold reload diverged from d2`)
+          assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(rtV2), d2V2), `9au.4(doc#${dIdx}): V2 cold reload diverged from d2`)
+          verifyDocInvariants(d1, { label: `9au.4(doc#${dIdx},d1)` })
+          verifyDocInvariants(d2, { label: `9au.4(doc#${dIdx},d2)` })
+          verifyDocInvariants(d3, { label: `9au.4(doc#${dIdx},d3)` })
+          verifyDocInvariants(rtV1, { label: `9au.4(doc#${dIdx},rtV1)` })
+          verifyDocInvariants(rtV2, { label: `9au.4(doc#${dIdx},rtV2)` })
+        } finally {
+          rtV1.destroy()
+          rtV2.destroy()
+        }
+      } finally {
+        um.destroy()
+        d1.destroy()
+        d2.destroy()
+        d3.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -16759,7 +17249,8 @@ if (isMain) {
     { name: 'cold-4-unobserved-skipChanged-and-batch-presize-oracle', fn: () => runCold4SkipChangedAndPresizeOracle() },
     { name: 'encode-v2-fast-direct-utf8-and-monomorphic-oracle', fn: () => runEncodeV2FastOracle() },
     { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) },
-    { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) }
+    { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) },
+    { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

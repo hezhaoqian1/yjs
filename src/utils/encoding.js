@@ -31,7 +31,7 @@ import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2, creat
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { BlockSet, createSingleClientBlockSet, readBlockSetIntoRuns, readUpdateStructs, writeMergedRuns } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
-import { Item } from '../structs/Item.js'
+import { Item, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
 import { Doc, defaultGcFilter } from './Doc.js'
 import { writeFullClientStructsV2, writeStructs } from './encoding-helpers.js'
@@ -523,8 +523,8 @@ const validateLamportItem = (item, client) => {
   const hasRightOrigin = (item.info & binary.BIT7) !== 0
   const parent = item.parent
   if (
-    (hasOrigin && item._originClient === client && item._originClock >= clock) ||
-    (hasRightOrigin && item._rightOriginClient === client && item._rightOriginClock >= clock) ||
+    (hasOrigin && getItemOriginClient(item) === client && getItemOriginClock(item) >= clock) ||
+    (hasRightOrigin && getItemRightOriginClient(item) === client && getItemRightOriginClock(item) >= clock) ||
     (parent instanceof ID && parent.client === client && parent.clock >= clock)
   ) {
     throw error.create('Malformed update: item depends on same-client future or self ID')
@@ -1331,9 +1331,21 @@ const getMissing = (struct, transaction, store, missingOut) => {
   const hasParentId = parent != null && parent.constructor === ID
   if (!hasParentId) {
     if (hasOrigin) {
+      const sInfo = struct.info
       if (!hasRightOrigin) {
-        const originClient = struct._originClient
-        const originClock = struct._originClock
+        let originClient
+        let originClock
+        if ((sInfo & 4096) !== 0) {
+          originClient = struct._client
+          originClock = /** @type {number} */ (struct._origins)
+        } else if ((sInfo & 2048) === 0) {
+          const oid = /** @type {ID} */ (struct._origins)
+          originClient = oid.client
+          originClock = oid.clock
+        } else {
+          originClient = getItemOriginClient(struct)
+          originClock = getItemOriginClock(struct)
+        }
         const left = store._resolveCleanEndRaw(transaction, originClient, originClock)
         if (left === null) {
           missingOut.client = originClient
@@ -1341,8 +1353,6 @@ const getMissing = (struct, transaction, store, missingOut) => {
           return true
         }
         struct.left = /** @type {Item} */ (left)
-        // canonicalize _originClient to reuse the store's client HeapNumber (for uint53 IDs)
-        struct._originClient = left._client
         if (left.constructor === GC) {
           struct.parent = null
         } else if (parent == null) {
@@ -1355,10 +1365,32 @@ const getMissing = (struct, transaction, store, missingOut) => {
         }
         return false
       }
-      const originClient = struct._originClient
-      const originClock = struct._originClock
-      const rightOriginClient = struct._rightOriginClient
-      const rightOriginClock = struct._rightOriginClock
+      let originClient
+      let originClock
+      let rightOriginClient
+      let rightOriginClock
+      if ((sInfo & 10240) === 0) {
+        // Neither ORIGIN_IMPLICIT (2048) nor RIGHT_IMPLICIT (8192) — 100% of unintegrated items
+        if ((sInfo & 4096) !== 0) {
+          const v = /** @type {number} */ (struct._origins)
+          const clk = struct._clock
+          originClient = struct._client
+          originClock = clk - (v & 0x7ff)
+          rightOriginClient = originClient
+          rightOriginClock = clk - (v >>> 11)
+        } else {
+          const pair = /** @type {import('../structs/Item.js').OriginPair} */ (struct._origins)
+          originClient = pair.oc
+          originClock = pair.ok
+          rightOriginClient = pair.rc
+          rightOriginClock = pair.rk
+        }
+      } else {
+        originClient = getItemOriginClient(struct)
+        originClock = getItemOriginClock(struct)
+        rightOriginClient = getItemRightOriginClient(struct)
+        rightOriginClock = getItemRightOriginClock(struct)
+      }
       if (!store._resolveOriginsPairRaw(transaction, originClient, originClock, rightOriginClient, rightOriginClock, missingOut)) {
         return true
       }
@@ -1367,9 +1399,7 @@ const getMissing = (struct, transaction, store, missingOut) => {
       _originPair.left = null
       _originPair.right = null
       struct.left = /** @type {Item} */ (left)
-      struct._originClient = left._client
       struct.right = /** @type {Item} */ (right)
-      struct._rightOriginClient = right._client
       if (left.constructor === GC || right.constructor === GC) {
         struct.parent = null
       } else if (parent == null) {
@@ -1390,8 +1420,8 @@ const getMissing = (struct, transaction, store, missingOut) => {
       return false
     }
     if (hasRightOrigin) {
-      const rightOriginClient = struct._rightOriginClient
-      const rightOriginClock = struct._rightOriginClock
+      const rightOriginClient = getItemRightOriginClient(struct)
+      const rightOriginClock = getItemRightOriginClock(struct)
       const right = store._resolveCleanStartRaw(transaction, rightOriginClient, rightOriginClock)
       if (right === null) {
         missingOut.client = rightOriginClient
@@ -1399,7 +1429,6 @@ const getMissing = (struct, transaction, store, missingOut) => {
         return true
       }
       struct.right = /** @type {Item} */ (right)
-      struct._rightOriginClient = right._client
       if (right.constructor === GC) {
         struct.parent = null
       } else if (parent == null) {
@@ -1435,10 +1464,10 @@ const getMissing = (struct, transaction, store, missingOut) => {
   // Rare synthetic combo: `(hasOrigin || hasRightOrigin) && hasParentId`.
   // Verify all present dependencies read-only in exact `origin -> rightOrigin -> parent`
   // priority BEFORE performing any split (zero dirty splits!).
-  const originClient = struct._originClient
-  const originClock = struct._originClock
-  const rightOriginClient = struct._rightOriginClient
-  const rightOriginClock = struct._rightOriginClock
+  const originClient = hasOrigin ? getItemOriginClient(struct) : 0
+  const originClock = hasOrigin ? getItemOriginClock(struct) : 0
+  const rightOriginClient = hasRightOrigin ? getItemRightOriginClient(struct) : 0
+  const rightOriginClock = hasRightOrigin ? getItemRightOriginClock(struct) : 0
   if (hasOrigin && !store.hasNonSkipRaw(originClient, originClock)) {
     missingOut.client = originClient
     missingOut.clock = originClock
@@ -1458,12 +1487,10 @@ const getMissing = (struct, transaction, store, missingOut) => {
   if (hasOrigin) {
     const left = /** @type {Item | GC} */ (store._resolveCleanEndRaw(transaction, originClient, originClock))
     struct.left = /** @type {Item} */ (left)
-    struct._originClient = left._client
   }
   if (hasRightOrigin) {
     const right = /** @type {Item | GC} */ (store._resolveCleanStartRaw(transaction, rightOriginClient, rightOriginClock))
     struct.right = /** @type {Item} */ (right)
-    struct._rightOriginClient = right._client
   }
   if ((struct.left && struct.left.constructor === GC) || (struct.right && struct.right.constructor === GC)) {
     struct.parent = null

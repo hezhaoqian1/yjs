@@ -20,6 +20,10 @@ import {
   ContentType,
   YXmlElementRefID,
   YXmlHookRefID,
+  getItemOriginClient,
+  getItemOriginClock,
+  getItemRightOriginClient,
+  getItemRightOriginClock,
   getParentSubRaw,
   sliceStringSafe,
   writeItemWithStringOverride
@@ -84,17 +88,43 @@ export const writeStructV2Fast = (encoder, struct, offset, offsetEnd, strOverrid
     const clientEnc = encoder.clientEncoder
     const leftClockEnc = encoder.leftClockEncoder
     if (hasOrigin) {
+      let oCli
+      let oClk
       if (offset > 0) {
-        writeUintOptRleFast(clientEnc, item._client)
-        writeIntDiffOptRleFast(leftClockEnc, item._clock + offset - 1)
+        oCli = item._client
+        oClk = item._clock + offset - 1
+      } else if ((itemInfo & 2048) !== 0) {
+        const l = /** @type {Item} */ (item.left)
+        oCli = l._client
+        oClk = l._clock + l.length - 1
+      } else if ((itemInfo & 4096) !== 0) {
+        const v = /** @type {number} */ (item._origins)
+        oCli = item._client
+        oClk = (itemInfo & 16384) !== 0 ? item._clock - (v & 0x7ff) : v
       } else {
-        writeUintOptRleFast(clientEnc, item._originClient)
-        writeIntDiffOptRleFast(leftClockEnc, item._originClock)
+        oCli = getItemOriginClient(item)
+        oClk = getItemOriginClock(item)
       }
+      writeUintOptRleFast(clientEnc, oCli)
+      writeIntDiffOptRleFast(leftClockEnc, oClk)
     }
     if (hasRightOrigin) {
-      writeUintOptRleFast(clientEnc, item._rightOriginClient)
-      writeIntDiffOptRleFast(encoder.rightClockEncoder, item._rightOriginClock)
+      let rCli
+      let rClk
+      if ((itemInfo & 8192) !== 0) {
+        const r = /** @type {Item} */ (item.right)
+        rCli = r._client
+        rClk = r._clock
+      } else if ((itemInfo & 16384) !== 0) {
+        const v = /** @type {number} */ (item._origins)
+        rCli = item._client
+        rClk = (itemInfo & 4096) !== 0 ? item._clock - (v >>> 11) : v
+      } else {
+        rCli = getItemRightOriginClient(item)
+        rClk = getItemRightOriginClock(item)
+      }
+      writeUintOptRleFast(clientEnc, rCli)
+      writeIntDiffOptRleFast(encoder.rightClockEncoder, rClk)
     }
     const strBytes = encoder._strBytes
     const strEnc = encoder.stringEncoder
@@ -272,12 +302,40 @@ export const writeFullClientStructsV2 = (encoder, structs, client) => {
       const wireInfo = ref | (itemInfo & 192) | ((itemInfo & 512) >>> 4)
       writeRleUint8Fast(infoEnc, wireInfo)
       if ((itemInfo & 128) !== 0) {
-        writeUintOptRleFast(clientEnc, item._originClient)
-        writeIntDiffOptRleFast(leftClockEnc, item._originClock)
+        let oCli
+        let oClk
+        if ((itemInfo & 2048) !== 0) {
+          const l = /** @type {Item} */ (item.left)
+          oCli = l._client
+          oClk = l._clock + l.length - 1
+        } else if ((itemInfo & 4096) !== 0) {
+          const v = /** @type {number} */ (item._origins)
+          oCli = item._client
+          oClk = (itemInfo & 16384) !== 0 ? item._clock - (v & 0x7ff) : v
+        } else {
+          oCli = getItemOriginClient(item)
+          oClk = getItemOriginClock(item)
+        }
+        writeUintOptRleFast(clientEnc, oCli)
+        writeIntDiffOptRleFast(leftClockEnc, oClk)
       }
       if ((itemInfo & 64) !== 0) {
-        writeUintOptRleFast(clientEnc, item._rightOriginClient)
-        writeIntDiffOptRleFast(rightClockEnc, item._rightOriginClock)
+        let rCli
+        let rClk
+        if ((itemInfo & 8192) !== 0) {
+          const r = /** @type {Item} */ (item.right)
+          rCli = r._client
+          rClk = r._clock
+        } else if ((itemInfo & 16384) !== 0) {
+          const v = /** @type {number} */ (item._origins)
+          rCli = item._client
+          rClk = (itemInfo & 4096) !== 0 ? item._clock - (v >>> 11) : v
+        } else {
+          rCli = getItemRightOriginClient(item)
+          rClk = getItemRightOriginClock(item)
+        }
+        writeUintOptRleFast(clientEnc, rCli)
+        writeIntDiffOptRleFast(rightClockEnc, rClk)
       }
       if ((itemInfo & 192) === 0) {
         const parent = item.parent

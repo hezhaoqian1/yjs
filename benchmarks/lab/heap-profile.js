@@ -3,6 +3,12 @@ import v8 from 'node:v8'
 import * as binary from 'lib0/binary'
 import * as Y from '../../src/index.js'
 import {
+  getItemOriginClient,
+  getItemOriginClock,
+  getItemRightOriginClient,
+  getItemRightOriginClock
+} from '../../src/structs/Item.js'
+import {
   CHARS_PER_PAGE,
   DEFAULT_SEED,
   SCALE_CONFIGS,
@@ -333,7 +339,7 @@ const inspectYjsDomain = doc => {
           if (Object.prototype.hasOwnProperty.call(s, 'origin') && s.origin !== null) {
             uniqueIdInstances.add(s.origin)
           }
-          if (s.left !== null && s._originClient === s.left._client && s._originClock === s.left._clock + s.left.length - 1) {
+          if (s.left !== null && getItemOriginClient(s) === s.left._client && getItemOriginClock(s) === s.left._clock + s.left.length - 1) {
             originMatchesLeftLastId++
           }
         }
@@ -342,7 +348,7 @@ const inspectYjsDomain = doc => {
           if (Object.prototype.hasOwnProperty.call(s, 'rightOrigin') && s.rightOrigin !== null) {
             uniqueIdInstances.add(s.rightOrigin)
           }
-          if (s.right !== null && s._rightOriginClient === s.right._client && s._rightOriginClock === s.right._clock) {
+          if (s.right !== null && getItemRightOriginClient(s) === s.right._client && getItemRightOriginClock(s) === s.right._clock) {
             rightOriginMatchesRightId++
           }
         }

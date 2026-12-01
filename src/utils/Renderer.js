@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
-import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, splitStringLeft, splitStringRight } from '../structs/Item.js'
+import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
 import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
 import { UpdateEncoderV1 } from './UpdateEncoder.js'
@@ -1372,10 +1372,10 @@ const getWireDepsForSegment = (client, struct, segStart) => {
     if (offset > 0) {
       deps.push([client, segStart - 1])
     } else if ((struct.info & binary.BIT8) !== 0) {
-      deps.push([struct._originClient, struct._originClock])
+      deps.push([getItemOriginClient(struct), getItemOriginClock(struct)])
     }
     if ((struct.info & binary.BIT7) !== 0) {
-      deps.push([struct._rightOriginClient, struct._rightOriginClock])
+      deps.push([getItemRightOriginClient(struct), getItemRightOriginClock(struct)])
     }
     if (struct.parent !== null && /** @type {any} */ (struct.parent)._item != null) {
       const parentItem = /** @type {Item} */ (/** @type {any} */ (struct.parent)._item)
