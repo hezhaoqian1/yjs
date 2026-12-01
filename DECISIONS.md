@@ -355,3 +355,23 @@ Records all architectural, prioritization, and engineering decisions from human 
   5. **V8 Heap Snapshot Data (`doc1`/`doc2`/`doc3`, single loaded `Doc({ gc: true })`)**:
      - `object:Item` (`120.0 B` each) is **`72.5%`** (`81.5 MB` / `100.23 MB`) on `doc1`, **`65.6%`** (`90.5 MB` / `118.79 MB`) on `doc2`, and **`24.3%`** (`25.4 MB` / `75.42 MB`, behind `40.2%` string payload) on `doc3`. All non-`Item`/non-string retainers are `< 5%`.
 - **Status**: Clean working tree at `e455750` + lab docs; PR-ready 3-cut comparison table published in `HOURLY_BRIEF.md`; ready to investigate `Item` `120 B` retained-heap reduction (`MEM-ITEM-1`) guided by heap snapshot data.
+
+## D-035 (2026-12-02 06:43 +08:00) — `MEM-ITEM-1` (`3a205a8`) Landed, Red-Team Audit R31 APPROVE & Upstream PR Draft Published (197 Commits)
+- **User Directives**:
+  1. Pick the next highest user-perceivable large-document win guided by V8 heap snapshot data (`object:Item` = `65.6%–72.5%` of retained heap on `doc1`/`doc2`), enforce `<= 5%` `perf-gate.js`, and commit after Audit R31 approval.
+  2. Draft a local-only upstream PR document (`UPSTREAM_PR_DRAFT.md`, no push) compiling motivation, before/after metrics, and wire/API compatibility verification across today's 4 cuts (`ENCODE-V2-FAST`, `DIFF-STREAM-1`, `GC-MERGE-1`, `MEM-ITEM-1`).
+- **Outcome**:
+  1. **Empirical Candidate Selection**: Probed origin/rightOrigin distributions across `doc1`, `doc2`, `doc3`, and `perf112p` before coding. Discarded 10-field (`104 B`) non-implicit layout (would have regressed `doc2` by `+6.0%`) in favor of 9-field (`96 B`) layout + implicit neighbors (`BIT12`/`BIT14`) + Lamport-causal unsigned `11/19-bit` Smi packing (`dR >= 0` is `100.0%` by causality) + linked-neighbor immutable `ID` sharing (`90.9%–99.0%` match rate on cross-client `rightOrigin`).
+  2. **Landed `MEM-ITEM-1` (`3a205a8`)**:
+     - Collapsed `Item` from 12 own fields (`120 B`) to 9 own fields (`96 B`) in `src/structs/Item.js`: single Tagged `_origins` slot + `BIT12–BIT15` state machine (`ORIGIN_IMPLICIT`, `ORIGIN_SAME_CLIENT`, `RIGHT_IMPLICIT`, `RIGHT_SAME_CLIENT`), `OriginPair` (`Tagged`-warmed alongside `Item._origins` in `_warmItemMap`), `tryShareNeighborId`, lazy `materializeOrigin`/`materializeRightOrigin` before every link/length/id mutation (`integrate`, `split` incl. linked `split(null, diff)`, `mergeWith`, `set id`), opportunistic `BIT14` re-compaction in `mergeWith`, and inlined fast paths in `writeItemHeader`, `writeStructV2Fast`, `writeFullClientStructsV2`, and `getMissing`.
+     - Updated `encoding-helpers.js`, `encoding.js`, `Renderer.js`, `UndoManager.js`, `updates.js`, and `benchmarks/lab/heap-profile.js` (zero new `any`/`@ts-ignore`/cycles); added Suite `9au` (`9au.1–9au.4`) in `tests/lab/wire-compat-oracle.js` (`55/55 PASS`).
+  3. **Red-Team Audit R31 (Reused `Sync V2 Encode Reviewer` `7e26739f`, retained per `SUBAGENT_POLICY.md`)**:
+     - Confirmed **0 P0 / 0 P1** across all 8 files; caught 2 P2 hardening items (`P2-1`: guard linked `Item#split(null, diff)` to materialize `this.right`'s `BIT12` before `this.length = diff`; `P2-2`: add linked chain `set id`/`split(null)`/dual-materialization tests in `9au.3` and live `DiffRenderer#acceptChanges` in `9au.4`). Both fixed, re-validated, and re-verified → **`VERDICT: APPROVE`**.
+  4. **Verified 3-Round Interleaved A/B (`a333cfd` vs `MEM-ITEM-1`, `ALL_SHA_MATCH=true`)**:
+     - `doc1`: Retained heap **`109.8 → 95.8 MB` (`-13.9 MB`, `-12.7%`; `EffItem` `120.0 → 99.4 B`, `-17.2%`)**, V2/V1 encode **`152.4→145.8` / `135.2→128.6 ms` (`1.05×` faster)**.
+     - `doc2`: Retained heap **`128.2 → 112.7 MB` (`-15.5 MB`, `-12.1%`; `EffItem` `120.0 → 99.2 B`, `-17.3%`)**, cold load `733.4→750.4 ms` (`0.98×`).
+     - `doc3`: Retained heap **`86.4 → 81.5 MB` (`-5.0 MB`, `-5.8%`; `EffItem` `120.0 → 96.0 B`, `-20.0%`)**, cold load `283.1→298.6 ms` (`0.95×`).
+     - `uint53_20k`: Retained V8 `HeapNumber` count **`57,443 → 30,208` (`-47.4%`)**.
+  5. **Verification Gates (`3a205a8`)**: Native `353/353`, `wire-compat-oracle` `55/55` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadRetainedHeap = 8.83/8.77 MB` `-44.7%/-45.4%` vs upstream, `v1/v2.coldLoadAlloc = 15.88/15.95 MB`, `v1/v2.encodeCpuMs = 13.63/11.63 ms`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
+  6. **Published Local Upstream PR Draft**: Created `UPSTREAM_PR_DRAFT.md` consolidating all 4 cuts (`6fec7af`, `43f9ee3`, `e455750`, `3a205a8`) with motivation, mechanics, benchmarks, and wire/API compatibility proof.
+- **Status**: Clean working tree at `3a205a8` + local lab docs & `UPSTREAM_PR_DRAFT.md` (no push); awaiting user feedback on PR draft and next priorities.
