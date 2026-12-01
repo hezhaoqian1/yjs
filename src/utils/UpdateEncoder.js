@@ -1,10 +1,439 @@
 import * as error from 'lib0/error'
 import * as encoding from 'lib0/encoding'
+import * as env from 'lib0/environment'
 import * as number from 'lib0/number'
 import * as string from 'lib0/string'
 import { createID } from './ID.js'
 
 const hasOwn = Object.prototype.hasOwnProperty
+
+/**
+ * Node `Buffer` SIMD UTF-8 fast-path capability check (zero-dep, browser-safe).
+ */
+const _useNodeBuf = env.isNode &&
+  typeof Buffer !== 'undefined' &&
+  typeof Buffer.allocUnsafeSlow === 'function' &&
+  typeof Buffer.byteLength === 'function' &&
+  typeof Buffer.from === 'function' &&
+  typeof Buffer.prototype.write === 'function'
+
+const STR_BUF_INIT = 256
+const STR_BUF_MAX_SLAB = 1024 * 1024 // 1 MiB cap avoids multi-MB tail slack waste
+
+/**
+ * Allocate a fresh slab for `Utf8ByteStream`. Uses `Buffer.allocUnsafeSlow` in Node
+ * (guaranteed `byteOffset === 0`, skips zero-fill; unwritten tail slack never escapes
+ * because `toUint8Array` copies only `[0..cpos)` into a fresh tight `Uint8Array`).
+ *
+ * @param {number} size
+ * @return {Uint8Array}
+ */
+const allocStrSlab = size => _useNodeBuf ? Buffer.allocUnsafeSlow(size) : new Uint8Array(size)
+
+/**
+ * Dedicated monomorphic growing byte stream for single-pass V2 UTF-8 string encoding.
+ * Kept separate from `lib0/encoding.Encoder` so Node `Buffer` slabs never generalize
+ * `Encoder.cbuf`'s V8 field type.
+ */
+class Utf8ByteStream {
+  /**
+   * @param {number} initCap
+   */
+  constructor (initCap) {
+    this.cpos = 0
+    /** @type {Uint8Array} */
+    this.cbuf = allocStrSlab(initCap)
+    /** @type {Array<Uint8Array>} */
+    this.bufs = []
+  }
+}
+
+/**
+ * Ensure `stream.cbuf` has at least `needed` free bytes, rotating slabs if needed.
+ *
+ * @param {Utf8ByteStream} stream
+ * @param {number} needed
+ */
+const ensureStrBufCap = (stream, needed) => {
+  const cbuf = stream.cbuf
+  const cpos = stream.cpos
+  if (cbuf.length - cpos < needed) {
+    if (cpos > 0) {
+      stream.bufs.push(new Uint8Array(cbuf.buffer, cbuf.byteOffset, cpos))
+      stream.cpos = 0
+    }
+    const grown = cbuf.length < STR_BUF_MAX_SLAB ? cbuf.length * 2 : STR_BUF_MAX_SLAB
+    stream.cbuf = allocStrSlab(grown > needed ? grown : needed)
+  }
+}
+
+/**
+ * Pure-JS single-pass RFC 3629 / WHATWG `TextEncoder`-parity UTF-8 encoder for `str[startIdx..len)`
+ * into `cbuf[p..]`, encoding lone high/low surrogates as `U+FFFD` (`0xEF 0xBF 0xBD`). Caller must
+ * guarantee at least `(len - startIdx) * 3` writable bytes starting at `p`.
+ *
+ * @param {Uint8Array} cbuf
+ * @param {number} p
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {number} len
+ * @return {number} New byte position after encoding `str[startIdx..len)`
+ */
+const writeUtf8Inline = (cbuf, p, str, startIdx, len) => {
+  for (let i = startIdx; i < len; i++) {
+    const c = str.charCodeAt(i)
+    if (c < 0x80) {
+      cbuf[p++] = c
+    } else if (c < 0x800) {
+      cbuf[p++] = 0xc0 | (c >>> 6)
+      cbuf[p++] = 0x80 | (c & 0x3f)
+    } else if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < len) {
+        const c2 = str.charCodeAt(i + 1)
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          const cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00)
+          cbuf[p++] = 0xf0 | (cp >>> 18)
+          cbuf[p++] = 0x80 | ((cp >>> 12) & 0x3f)
+          cbuf[p++] = 0x80 | ((cp >>> 6) & 0x3f)
+          cbuf[p++] = 0x80 | (cp & 0x3f)
+          i++
+          continue
+        }
+      }
+      cbuf[p++] = 0xef
+      cbuf[p++] = 0xbf
+      cbuf[p++] = 0xbd
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      cbuf[p++] = 0xef
+      cbuf[p++] = 0xbf
+      cbuf[p++] = 0xbd
+    } else {
+      cbuf[p++] = 0xe0 | (c >>> 12)
+      cbuf[p++] = 0x80 | ((c >>> 6) & 0x3f)
+      cbuf[p++] = 0x80 | (c & 0x3f)
+    }
+  }
+  return p
+}
+
+/**
+ * Encode `str` as UTF-8 bytes directly into `stream` in a single pass. Encoding each entry
+ * individually automatically prevents cross-entry surrogate fusion (`1A-P1-3`), matching
+ * `sanitizeBoundarySurrogates` + concatenated UTF-8 bit-for-bit.
+ *
+ * @param {Utf8ByteStream} stream
+ * @param {string} str
+ */
+const writeUtf8String = (stream, str) => {
+  const len = str.length
+  if (len === 0) return
+  if (len <= 64) {
+    ensureStrBufCap(stream, len * 3)
+    const cbuf = stream.cbuf
+    const start = stream.cpos
+    for (let i = 0; i < len; i++) {
+      const c = str.charCodeAt(i)
+      if (c >= 0x80) {
+        stream.cpos = writeUtf8Inline(cbuf, start + i, str, i, len)
+        return
+      }
+      cbuf[start + i] = c
+    }
+    stream.cpos = start + len
+    return
+  }
+  if (_useNodeBuf) {
+    const needed = len <= 16384 ? len * 3 : Buffer.byteLength(str, 'utf8')
+    ensureStrBufCap(stream, needed)
+    stream.cpos += /** @type {Buffer} */ (stream.cbuf).write(str, stream.cpos, 'utf8')
+    return
+  }
+  if (string.utf8TextEncoder && typeof string.utf8TextEncoder.encodeInto === 'function') {
+    if (len <= 16384) {
+      ensureStrBufCap(stream, len * 3)
+      stream.cpos += string.utf8TextEncoder.encodeInto(str, stream.cbuf.subarray(stream.cpos)).written || 0
+    } else {
+      const encoded = string.utf8TextEncoder.encode(str)
+      if (stream.cpos > 0) {
+        stream.bufs.push(new Uint8Array(stream.cbuf.buffer, stream.cbuf.byteOffset, stream.cpos))
+        stream.cbuf = allocStrSlab(STR_BUF_INIT)
+        stream.cpos = 0
+      }
+      stream.bufs.push(encoded)
+    }
+    return
+  }
+  const needed = len <= 16384 ? len * 3 : utf8ByteLengthNative(str)
+  ensureStrBufCap(stream, needed)
+  stream.cpos = writeUtf8Inline(stream.cbuf, stream.cpos, str, 0, len)
+}
+
+/**
+ * Copy all encoded UTF-8 bytes from `stream` into `out` at `pos`.
+ *
+ * @param {Uint8Array} out
+ * @param {number} pos
+ * @param {Utf8ByteStream} stream
+ * @return {number}
+ */
+const copyUtf8StreamToBuf = (out, pos, stream) => {
+  const bufs = stream.bufs
+  for (let i = 0; i < bufs.length; i++) {
+    const b = bufs[i]
+    out.set(b, pos)
+    pos += b.length
+  }
+  const cpos = stream.cpos
+  if (cpos > 0) {
+    const cbuf = stream.cbuf
+    if (cpos === cbuf.length) {
+      out.set(cbuf, pos)
+    } else if (cpos <= 16) {
+      for (let i = 0; i < cpos; i++) {
+        out[pos + i] = cbuf[i]
+      }
+    } else {
+      out.set(cbuf.subarray(0, cpos), pos)
+    }
+    pos += cpos
+  }
+  return pos
+}
+
+/**
+ * Write a single byte directly into `enc` without `lib0/encoding.write` call overhead.
+ *
+ * @param {encoding.Encoder} enc
+ * @param {number} b
+ */
+const writeByteFast = (enc, b) => {
+  let cbuf = enc.cbuf
+  let cpos = enc.cpos
+  if (cpos === cbuf.length) {
+    enc.bufs.push(cbuf)
+    cbuf = new Uint8Array(cbuf.length * 2)
+    enc.cbuf = cbuf
+    cpos = 0
+  }
+  cbuf[cpos] = b
+  enc.cpos = cpos + 1
+}
+
+/**
+ * Cold multi-byte `writeVarUint` path (`num > 0x3fff`), kept out-of-line so `writeVarUintFast`
+ * stays small enough for V8 TurboFan inlining into hot RLE/struct loops.
+ *
+ * @param {encoding.Encoder} enc
+ * @param {number} num
+ */
+const writeVarUintSlow = (enc, num) => {
+  if (num > 0x1fffffffffffff) {
+    encoding.writeVarUint(enc, num)
+    return
+  }
+  if (enc.cbuf.length - enc.cpos < 8) {
+    encoding.verifyLen(enc, 8)
+  }
+  const cbuf = enc.cbuf
+  let cpos = enc.cpos
+  while (num > 0x7f) {
+    cbuf[cpos++] = 0x80 | (num & 0x7f)
+    num = Math.floor(num / 128)
+  }
+  cbuf[cpos++] = num & 0x7f
+  enc.cpos = cpos
+}
+
+/**
+ * Fast inlined `writeVarUint` for non-negative integers up to `Number.MAX_SAFE_INTEGER`.
+ *
+ * @param {encoding.Encoder} enc
+ * @param {number} num
+ */
+export const writeVarUintFast = (enc, num) => {
+  const cbuf = enc.cbuf
+  const cpos = enc.cpos
+  if (num <= 0x7f) {
+    if (cpos < cbuf.length) {
+      cbuf[cpos] = num
+      enc.cpos = cpos + 1
+      return
+    }
+    encoding.verifyLen(enc, 1)
+    enc.cbuf[enc.cpos++] = num
+    return
+  }
+  if (num <= 0x3fff) {
+    if (cbuf.length - cpos < 2) {
+      encoding.verifyLen(enc, 2)
+      const b = enc.cbuf
+      const p = enc.cpos
+      b[p] = 0x80 | (num & 0x7f)
+      b[p + 1] = num >>> 7
+      enc.cpos = p + 2
+      return
+    }
+    cbuf[cpos] = 0x80 | (num & 0x7f)
+    cbuf[cpos + 1] = num >>> 7
+    enc.cpos = cpos + 2
+    return
+  }
+  writeVarUintSlow(enc, num)
+}
+
+/**
+ * Cold multi-byte `writeSignedVarInt` path (`absNum > 0x1fff`), kept out-of-line so
+ * `writeSignedVarIntFast` inlines cleanly into `writeUintOptRleFast` / `writeIntDiffOptRleFast`.
+ *
+ * @param {encoding.Encoder} enc
+ * @param {number} absNum
+ * @param {boolean} isNeg
+ */
+const writeSignedVarIntSlow = (enc, absNum, isNeg) => {
+  if (absNum > 0x1fffffffffffff) {
+    encoding.writeVarInt(enc, isNeg ? -absNum : absNum)
+    return
+  }
+  if (enc.cbuf.length - enc.cpos < 9) {
+    encoding.verifyLen(enc, 9)
+  }
+  const cbuf = enc.cbuf
+  let cpos = enc.cpos
+  cbuf[cpos++] = 0x80 | (isNeg ? 0x40 : 0) | (absNum & 0x3f)
+  let rem = Math.floor(absNum / 64)
+  while (rem > 0x7f) {
+    cbuf[cpos++] = 0x80 | (rem & 0x7f)
+    rem = Math.floor(rem / 128)
+  }
+  cbuf[cpos++] = rem & 0x7f
+  enc.cpos = cpos
+}
+
+/**
+ * Fast inlined `writeVarInt` taking non-negative magnitude `absNum` and explicit sign flag
+ * `isNeg` (preserving exact `-0` `[0x40]` wire encoding without JS `-0` Double boxing).
+ *
+ * @param {encoding.Encoder} enc
+ * @param {number} absNum
+ * @param {boolean} isNeg
+ */
+export const writeSignedVarIntFast = (enc, absNum, isNeg) => {
+  const cbuf = enc.cbuf
+  const cpos = enc.cpos
+  if (absNum <= 0x3f) {
+    if (cpos < cbuf.length) {
+      cbuf[cpos] = (isNeg ? 0x40 : 0) | absNum
+      enc.cpos = cpos + 1
+      return
+    }
+    encoding.verifyLen(enc, 1)
+    enc.cbuf[enc.cpos++] = (isNeg ? 0x40 : 0) | absNum
+    return
+  }
+  if (absNum <= 0x1fff) {
+    if (cbuf.length - cpos < 2) {
+      encoding.verifyLen(enc, 2)
+      const b = enc.cbuf
+      const p = enc.cpos
+      b[p] = 0x80 | (isNeg ? 0x40 : 0) | (absNum & 0x3f)
+      b[p + 1] = absNum >>> 6
+      enc.cpos = p + 2
+      return
+    }
+    cbuf[cpos] = 0x80 | (isNeg ? 0x40 : 0) | (absNum & 0x3f)
+    cbuf[cpos + 1] = absNum >>> 6
+    enc.cpos = cpos + 2
+    return
+  }
+  writeSignedVarIntSlow(enc, absNum, isNeg)
+}
+
+/**
+ * Fast inlined `UintOptRleEncoder#write` (bit-exact with `lib0/encoding`, including `-0`
+ * sign byte `0x40` when `s === 0 && count > 1`).
+ *
+ * @param {encoding.UintOptRleEncoder} enc
+ * @param {number} v
+ */
+export const writeUintOptRleFast = (enc, v) => {
+  if (enc.s === v) {
+    enc.count++
+  } else {
+    const count = enc.count
+    if (count > 0) {
+      const out = enc.encoder
+      if (count === 1) {
+        writeSignedVarIntFast(out, enc.s, false)
+      } else {
+        writeSignedVarIntFast(out, enc.s, true)
+        writeVarUintFast(out, count - 2)
+      }
+    }
+    enc.count = 1
+    enc.s = v
+  }
+}
+
+/**
+ * Fast inlined `IntDiffOptRleEncoder#write` (bit-exact with `lib0/encoding`, preserving
+ * `encodedDiff = diff * 2 + (count === 1 ? 0 : 1)` across negative diffs and `> 2^31` diffs).
+ *
+ * @param {encoding.IntDiffOptRleEncoder} enc
+ * @param {number} v
+ */
+export const writeIntDiffOptRleFast = (enc, v) => {
+  const diff = v - enc.s
+  if (enc.diff === diff) {
+    enc.s = v
+    enc.count++
+  } else {
+    const count = enc.count
+    if (count > 0) {
+      const out = enc.encoder
+      const encodedDiff = enc.diff * 2 + (count === 1 ? 0 : 1)
+      if (encodedDiff < 0) {
+        writeSignedVarIntFast(out, -encodedDiff, true)
+      } else {
+        writeSignedVarIntFast(out, encodedDiff, false)
+      }
+      if (count > 1) {
+        writeVarUintFast(out, count - 2)
+      }
+    }
+    enc.count = 1
+    enc.diff = diff
+    enc.s = v
+  }
+}
+
+/**
+ * Fast inlined `RleEncoder(encoding.writeUint8)#write` (eliminates indirect `this.w` call).
+ *
+ * @param {encoding.RleEncoder<number>} enc
+ * @param {number} v
+ */
+export const writeRleUint8Fast = (enc, v) => {
+  if (enc.s === v) {
+    enc.count++
+  } else {
+    const count = enc.count
+    if (count > 0) {
+      writeVarUintFast(enc, count - 1)
+    }
+    enc.count = 1
+    let cbuf = enc.cbuf
+    let cpos = enc.cpos
+    if (cpos === cbuf.length) {
+      enc.bufs.push(cbuf)
+      cbuf = new Uint8Array(cbuf.length * 2)
+      enc.cbuf = cbuf
+      cpos = 0
+    }
+    cbuf[cpos] = v
+    enc.cpos = cpos + 1
+    enc.s = v
+  }
+}
 
 /**
  * Reusable recursion-safe key stack for `writeFastAny` object encoding (avoids per-object
@@ -16,9 +445,42 @@ const hasOwn = Object.prototype.hasOwnProperty
 let _anyObjKeyStack = []
 
 /**
- * Write a length-prefixed UTF-8 string with a zero-allocation ASCII fast path (`<= 16383` chars),
- * avoiding C++ `TextEncoder.encodeInto` overhead, `{ read, written }` result allocations, and
- * per-byte `encoding.write` checks while delegating non-ASCII/longer strings to `lib0`.
+ * Encode a non-ASCII (or `> 16383`-char) length-prefixed UTF-8 string into `encoder`,
+ * avoiding `lib0`'s byte-by-byte `_strBuffer` copy loop (`<= 42` chars: 1-pass inline UTF-8
+ * with backfilled 1B varUint length; `> 42` chars: Node `Buffer` SIMD or Browser `encodeUtf8`).
+ *
+ * @param {encoding.Encoder} encoder
+ * @param {string} str
+ */
+const writeFastVarStringUtf8 = (encoder, str) => {
+  const len = str.length
+  if (len <= 42) {
+    encoding.verifyLen(encoder, 1 + len * 3)
+    const startPos = encoder.cpos
+    const cbuf = encoder.cbuf
+    const endPos = writeUtf8Inline(cbuf, startPos + 1, str, 0, len)
+    cbuf[startPos] = endPos - startPos - 1
+    encoder.cpos = endPos
+    return
+  }
+  if (_useNodeBuf) {
+    const byteLen = Buffer.byteLength(str, 'utf8')
+    const headerLen = varUintByteLen(byteLen)
+    encoding.verifyLen(encoder, headerLen + byteLen)
+    const p = writeVarUintToBuf(encoder.cbuf, encoder.cpos, byteLen)
+    Buffer.from(encoder.cbuf.buffer, encoder.cbuf.byteOffset + p, byteLen).write(str, 0, 'utf8')
+    encoder.cpos = p + byteLen
+    return
+  }
+  const encoded = string.encodeUtf8(str)
+  writeVarUintFast(encoder, encoded.byteLength)
+  encoding.writeUint8Array(encoder, encoded)
+}
+
+/**
+ * Write a length-prefixed UTF-8 string with a zero-allocation ASCII fast path (`<= 16383` chars)
+ * and fast non-ASCII UTF-8 encoding (`<= 42` chars inline, `> 42` chars Node `Buffer` SIMD /
+ * Browser `encodeUtf8`), eliminating `lib0`'s byte-by-byte `_strBuffer` copy loop.
  *
  * @param {encoding.Encoder} encoder
  * @param {string} str
@@ -26,7 +488,7 @@ let _anyObjKeyStack = []
 const writeFastVarString = (encoder, str) => {
   const len = str.length
   if (len === 0) {
-    encoding.write(encoder, 0)
+    writeByteFast(encoder, 0)
     return
   }
   if (len <= 127) {
@@ -38,7 +500,7 @@ const writeFastVarString = (encoder, str) => {
     for (let i = 0; i < len; i++) {
       const c = str.charCodeAt(i)
       if (c >= 0x80) {
-        encoding.writeVarString(encoder, str)
+        writeFastVarStringUtf8(encoder, str)
         return
       }
       cbuf[base + i] = c
@@ -56,7 +518,7 @@ const writeFastVarString = (encoder, str) => {
     for (let i = 0; i < len; i++) {
       const c = str.charCodeAt(i)
       if (c >= 0x80) {
-        encoding.writeVarString(encoder, str)
+        writeFastVarStringUtf8(encoder, str)
         return
       }
       cbuf[base + i] = c
@@ -64,7 +526,7 @@ const writeFastVarString = (encoder, str) => {
     encoder.cpos = base + len
     return
   }
-  encoding.writeVarString(encoder, str)
+  writeFastVarStringUtf8(encoder, str)
 }
 
 /**
@@ -164,23 +626,30 @@ const writeFastJSONV1 = (encoder, embed) => {
 }
 
 /**
- * Byte-for-byte mirror of `lib0/encoding.writeAny` using `writeFastVarString` and the reusable
- * `_anyObjKeyStack` to eliminate `TextEncoder.encodeInto` and `Object.keys()` allocations on hot
- * string/object payloads while delegating float32/float64/bigint directly to `encoding.writeAny`.
+ * Byte-for-byte mirror of `lib0/encoding.writeAny` using `writeFastVarString`, `writeVarUintFast`,
+ * `writeSignedVarIntFast`, and the reusable `_anyObjKeyStack` to eliminate `TextEncoder.encodeInto`
+ * and `Object.keys()` allocations on hot string/object payloads while delegating float32/float64/bigint
+ * directly to `encoding.writeAny`.
  *
  * @param {encoding.Encoder} encoder
  * @param {any} data
  */
-const writeFastAny = (encoder, data) => {
+export const writeFastAny = (encoder, data) => {
   switch (typeof data) {
     case 'string':
-      encoding.write(encoder, 119)
+      writeByteFast(encoder, 119)
       writeFastVarString(encoder, data)
       break
     case 'number':
       if (number.isInteger(data) && data >= -2147483647 && data <= 2147483647) {
-        encoding.write(encoder, 125)
-        encoding.writeVarInt(encoder, data)
+        writeByteFast(encoder, 125)
+        if (data < 0) {
+          writeSignedVarIntFast(encoder, -data, true)
+        } else if (data > 0) {
+          writeSignedVarIntFast(encoder, data, false)
+        } else {
+          writeSignedVarIntFast(encoder, 0, 1 / data < 0)
+        }
       } else {
         encoding.writeAny(encoder, data)
       }
@@ -190,18 +659,19 @@ const writeFastAny = (encoder, data) => {
       break
     case 'object':
       if (data === null) {
-        encoding.write(encoder, 126)
+        writeByteFast(encoder, 126)
       } else if (Array.isArray(data)) {
-        encoding.write(encoder, 117)
-        encoding.writeVarUint(encoder, data.length)
+        writeByteFast(encoder, 117)
+        writeVarUintFast(encoder, data.length)
         for (let i = 0; i < data.length; i++) {
           writeFastAny(encoder, data[i])
         }
       } else if (data instanceof Uint8Array) {
-        encoding.write(encoder, 116)
-        encoding.writeVarUint8Array(encoder, data)
+        writeByteFast(encoder, 116)
+        writeVarUintFast(encoder, data.byteLength)
+        encoding.writeUint8Array(encoder, data)
       } else {
-        encoding.write(encoder, 118)
+        writeByteFast(encoder, 118)
         const base = _anyObjKeyStack.length
         try {
           for (const key in data) {
@@ -210,7 +680,7 @@ const writeFastAny = (encoder, data) => {
             }
           }
           const len = _anyObjKeyStack.length - base
-          encoding.writeVarUint(encoder, len)
+          writeVarUintFast(encoder, len)
           for (let i = 0; i < len; i++) {
             const key = _anyObjKeyStack[base + i]
             writeFastVarString(encoder, key)
@@ -226,10 +696,10 @@ const writeFastAny = (encoder, data) => {
       }
       break
     case 'boolean':
-      encoding.write(encoder, data ? 120 : 121)
+      writeByteFast(encoder, data ? 120 : 121)
       break
     default:
-      encoding.write(encoder, 127)
+      writeByteFast(encoder, 127)
   }
 }
 
@@ -275,11 +745,15 @@ const writeVarUintToBuf = (out, pos, num) => {
  *
  * @param {encoding.UintOptRleEncoder} enc
  */
-const flushUintOptRle = enc => {
-  if (enc.count > 0) {
-    encoding.writeVarInt(enc.encoder, enc.count === 1 ? enc.s : -enc.s)
-    if (enc.count > 1) {
-      encoding.writeVarUint(enc.encoder, enc.count - 2)
+export const flushUintOptRle = enc => {
+  const count = enc.count
+  if (count > 0) {
+    const out = enc.encoder
+    if (count === 1) {
+      writeSignedVarIntFast(out, enc.s, false)
+    } else {
+      writeSignedVarIntFast(out, enc.s, true)
+      writeVarUintFast(out, count - 2)
     }
   }
 }
@@ -289,12 +763,18 @@ const flushUintOptRle = enc => {
  *
  * @param {encoding.IntDiffOptRleEncoder} enc
  */
-const flushIntDiffOptRle = enc => {
-  if (enc.count > 0) {
-    const encodedDiff = enc.diff * 2 + (enc.count === 1 ? 0 : 1)
-    encoding.writeVarInt(enc.encoder, encodedDiff)
-    if (enc.count > 1) {
-      encoding.writeVarUint(enc.encoder, enc.count - 2)
+export const flushIntDiffOptRle = enc => {
+  const count = enc.count
+  if (count > 0) {
+    const out = enc.encoder
+    const encodedDiff = enc.diff * 2 + (count === 1 ? 0 : 1)
+    if (encodedDiff < 0) {
+      writeSignedVarIntFast(out, -encodedDiff, true)
+    } else {
+      writeSignedVarIntFast(out, encodedDiff, false)
+    }
+    if (count > 1) {
+      writeVarUintFast(out, count - 2)
     }
   }
 }
@@ -574,6 +1054,14 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
     this.parentInfoEncoder = new encoding.RleEncoder(encoding.writeUint8)
     this.typeRefEncoder = new encoding.UintOptRleEncoder()
     this.lenEncoder = new encoding.UintOptRleEncoder()
+    /**
+     * Internal direct single-pass UTF-8 byte stream (enabled only by `createFastUpdateEncoderV2`,
+     * never on public `new UpdateEncoderV2()` so `encoder.stringEncoder` stays 100% observable).
+     * Initialized unconditionally to preserve a single V8 hidden class.
+     *
+     * @type {Utf8ByteStream | null}
+     */
+    this._strBytes = null
   }
 
   toUint8Array () {
@@ -587,10 +1075,11 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
     const typeRefEnc = this.typeRefEncoder
     const lenEnc = this.lenEncoder
     const restEnc = this.restEncoder
+    const strBytes = this._strBytes
 
     // Fast single-buffer assembly for standard lib0 sub-encoders (eliminates 10 intermediate
-    // sub-encoder Uint8Arrays, StringEncoder temp encoder + sarr.join('') on ASCII, and
-    // outer doubling Encoder copies -> single exact-sized allocation & 1x copy).
+    // sub-encoder Uint8Arrays, StringEncoder temp encoder + sarr.join('') when `_strBytes` is
+    // enabled or ASCII, and outer doubling Encoder copies -> single exact-sized allocation & 1x copy).
     if (
       keyClockEnc.constructor === encoding.IntDiffOptRleEncoder &&
       clientEnc.constructor === encoding.UintOptRleEncoder &&
@@ -619,10 +1108,6 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
       flushUintOptRle(typeRefEnc)
       flushUintOptRle(lenEnc)
       flushUintOptRle(strEnc.lensE)
-      if (strEnc.s.length > 0) {
-        strEnc.sarr.push(strEnc.s)
-        strEnc.s = ''
-      }
 
       const keyClockLen = encoding.length(keyClockEnc.encoder)
       const clientLen = encoding.length(clientEnc.encoder)
@@ -635,33 +1120,72 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
       const restLen = encoding.length(restEnc)
       const strLensLen = encoding.length(strEnc.lensE.encoder)
 
-      const sarr = strEnc.sarr
       let isAscii = true
+      let useNodePublicStr = false
       let strByteLen = 0
       /** @type {string | null} */
-      let joinedNonAscii = null
+      let joinedStr = null
       /** @type {Uint8Array | null} */
       let encodedNonAscii = null
-      if (sarr.length > 0) {
-        for (let i = 0; i < sarr.length; i++) {
-          const chunk = sarr[i]
-          const clen = chunk.length
-          strByteLen += clen
-          for (let j = 0; j < clen; j++) {
-            if (chunk.charCodeAt(j) >= 0x80) {
-              isAscii = false
-              break
-            }
-          }
-          if (!isAscii) break
+      /** @type {Array<string>} */
+      const sarr = strEnc.sarr
+      if (strBytes !== null) {
+        const sbufs = strBytes.bufs
+        for (let i = 0; i < sbufs.length; i++) {
+          strByteLen += sbufs[i].length
         }
-        if (!isAscii) {
-          joinedNonAscii = sarr.length === 1 ? sarr[0] : sarr.join('')
-          if (string.utf8TextEncoder && /** @type {any} */ (string.utf8TextEncoder).encodeInto) {
-            strByteLen = utf8ByteLengthNative(joinedNonAscii)
+        strByteLen += strBytes.cpos
+      } else {
+        if (strEnc.s.length > 0) {
+          sarr.push(strEnc.s)
+          strEnc.s = ''
+        }
+        if (sarr.length > 0) {
+          if (_useNodeBuf) {
+            // Short single-chunk ASCII shortcut avoids JS->C++ Buffer call overhead
+            if (sarr.length === 1 && sarr[0].length <= 64) {
+              const s0 = sarr[0]
+              const slen = s0.length
+              strByteLen = slen
+              for (let j = 0; j < slen; j++) {
+                if (s0.charCodeAt(j) >= 0x80) {
+                  isAscii = false
+                  break
+                }
+              }
+              if (!isAscii) {
+                joinedStr = s0
+                strByteLen = Buffer.byteLength(s0, 'utf8')
+                useNodePublicStr = true
+              }
+            } else {
+              isAscii = false
+              joinedStr = sarr.length === 1 ? sarr[0] : sarr.join('')
+              strByteLen = Buffer.byteLength(joinedStr, 'utf8')
+              useNodePublicStr = true
+            }
           } else {
-            encodedNonAscii = string.encodeUtf8(joinedNonAscii)
-            strByteLen = encodedNonAscii.length
+            for (let i = 0; i < sarr.length; i++) {
+              const chunk = sarr[i]
+              const clen = chunk.length
+              strByteLen += clen
+              for (let j = 0; j < clen; j++) {
+                if (chunk.charCodeAt(j) >= 0x80) {
+                  isAscii = false
+                  break
+                }
+              }
+              if (!isAscii) break
+            }
+            if (!isAscii) {
+              joinedStr = sarr.length === 1 ? sarr[0] : sarr.join('')
+              if (string.utf8TextEncoder && /** @type {any} */ (string.utf8TextEncoder).encodeInto) {
+                strByteLen = utf8ByteLengthNative(joinedStr)
+              } else {
+                encodedNonAscii = string.encodeUtf8(joinedStr)
+                strByteLen = encodedNonAscii.length
+              }
+            }
           }
         }
       }
@@ -693,7 +1217,9 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
       pos = writeVarUintToBuf(out, pos, strSubLen)
       pos = writeVarUintToBuf(out, pos, strByteLen)
       if (strByteLen > 0) {
-        if (isAscii) {
+        if (strBytes !== null) {
+          pos = copyUtf8StreamToBuf(out, pos, strBytes)
+        } else if (isAscii) {
           for (let i = 0; i < sarr.length; i++) {
             const chunk = sarr[i]
             const clen = chunk.length
@@ -701,11 +1227,14 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
               out[pos++] = chunk.charCodeAt(j)
             }
           }
+        } else if (useNodePublicStr) {
+          Buffer.from(out.buffer, out.byteOffset + pos, strByteLen).write(/** @type {string} */ (joinedStr), 0, 'utf8')
+          pos += strByteLen
         } else if (encodedNonAscii !== null) {
           out.set(encodedNonAscii, pos)
           pos += strByteLen
         } else {
-          string.utf8TextEncoder.encodeInto(/** @type {string} */ (joinedNonAscii), out.subarray(pos, pos + strByteLen))
+          string.utf8TextEncoder.encodeInto(/** @type {string} */ (joinedStr), out.subarray(pos, pos + strByteLen))
           pos += strByteLen
         }
       }
@@ -741,51 +1270,82 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
    * @param {ID} id
    */
   writeLeftID (id) {
-    this.clientEncoder.write(id.client)
-    this.leftClockEncoder.write(id.clock)
+    if (this._strBytes !== null) {
+      writeUintOptRleFast(this.clientEncoder, id.client)
+      writeIntDiffOptRleFast(this.leftClockEncoder, id.clock)
+    } else {
+      this.clientEncoder.write(id.client)
+      this.leftClockEncoder.write(id.clock)
+    }
   }
 
   /**
    * @param {ID} id
    */
   writeRightID (id) {
-    this.clientEncoder.write(id.client)
-    this.rightClockEncoder.write(id.clock)
+    if (this._strBytes !== null) {
+      writeUintOptRleFast(this.clientEncoder, id.client)
+      writeIntDiffOptRleFast(this.rightClockEncoder, id.clock)
+    } else {
+      this.clientEncoder.write(id.client)
+      this.rightClockEncoder.write(id.clock)
+    }
   }
 
   /**
    * @param {number} client
    */
   writeClient (client) {
-    this.clientEncoder.write(client)
+    if (this._strBytes !== null) {
+      writeUintOptRleFast(this.clientEncoder, client)
+    } else {
+      this.clientEncoder.write(client)
+    }
   }
 
   /**
    * @param {number} info An unsigned 8-bit integer
    */
   writeInfo (info) {
-    this.infoEncoder.write(info)
+    if (this._strBytes !== null) {
+      writeRleUint8Fast(this.infoEncoder, info)
+    } else {
+      this.infoEncoder.write(info)
+    }
   }
 
   /**
    * @param {string} s
    */
   writeString (s) {
-    this.stringEncoder.write(sanitizeBoundarySurrogates(s))
+    if (this._strBytes !== null) {
+      writeUtf8String(this._strBytes, s)
+      writeUintOptRleFast(this.stringEncoder.lensE, s.length)
+    } else {
+      this.stringEncoder.write(sanitizeBoundarySurrogates(s))
+    }
   }
 
   /**
    * @param {boolean} isYKey
    */
   writeParentInfo (isYKey) {
-    this.parentInfoEncoder.write(isYKey ? 1 : 0)
+    if (this._strBytes !== null) {
+      writeRleUint8Fast(this.parentInfoEncoder, isYKey ? 1 : 0)
+    } else {
+      this.parentInfoEncoder.write(isYKey ? 1 : 0)
+    }
   }
 
   /**
    * @param {number} info An unsigned 8-bit integer
    */
   writeTypeRef (info) {
-    this.typeRefEncoder.write(info)
+    if (this._strBytes !== null) {
+      writeUintOptRleFast(this.typeRefEncoder, info)
+    } else {
+      this.typeRefEncoder.write(info)
+    }
   }
 
   /**
@@ -794,7 +1354,11 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
    * @param {number} len
    */
   writeLen (len) {
-    this.lenEncoder.write(len)
+    if (this._strBytes !== null) {
+      writeUintOptRleFast(this.lenEncoder, len)
+    } else {
+      this.lenEncoder.write(len)
+    }
   }
 
   /**
@@ -808,7 +1372,8 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
    * @param {Uint8Array} buf
    */
   writeBuf (buf) {
-    encoding.writeVarUint8Array(this.restEncoder, buf)
+    writeVarUintFast(this.restEncoder, buf.byteLength)
+    encoding.writeUint8Array(this.restEncoder, buf)
   }
 
   /**
@@ -847,11 +1412,149 @@ export class UpdateEncoderV2 extends IdSetEncoderV2 {
        *
        */
       // this.keyMap.set(key, this.keyClock)
-      this.keyClockEncoder.write(this.keyClock++)
-      this.stringEncoder.write(sanitizeBoundarySurrogates(key))
+      if (this._strBytes !== null) {
+        writeIntDiffOptRleFast(this.keyClockEncoder, this.keyClock++)
+        writeUtf8String(this._strBytes, key)
+        writeUintOptRleFast(this.stringEncoder.lensE, key.length)
+      } else {
+        this.keyClockEncoder.write(this.keyClock++)
+        this.stringEncoder.write(sanitizeBoundarySurrogates(key))
+      }
+    } else if (this._strBytes !== null) {
+      writeIntDiffOptRleFast(this.keyClockEncoder, clock)
     } else {
       this.keyClockEncoder.write(clock)
     }
+  }
+}
+
+/**
+ * Create an internal fast `UpdateEncoderV2` backed by a single-pass `Utf8ByteStream`
+ * (and larger initial sub-encoder slabs when `largeHint` is true). Never exported from
+ * `src/index.js` and never returned to user code so public `stringEncoder` observability
+ * is 100% preserved.
+ *
+ * @param {boolean} [largeHint=false]
+ * @return {UpdateEncoderV2}
+ *
+ * @private
+ */
+export const createFastUpdateEncoderV2 = (largeHint = false) => {
+  const enc = new UpdateEncoderV2()
+  enc._strBytes = new Utf8ByteStream(largeHint ? 8192 : STR_BUF_INIT)
+  if (largeHint) {
+    enc.leftClockEncoder.encoder.cbuf = new Uint8Array(2048)
+    enc.rightClockEncoder.encoder.cbuf = new Uint8Array(1024)
+    enc.infoEncoder.cbuf = new Uint8Array(2048)
+    enc.stringEncoder.lensE.encoder.cbuf = new Uint8Array(2048)
+    enc.restEncoder.cbuf = new Uint8Array(2048)
+  }
+  return enc
+}
+
+/**
+ * Check whether `encoder` is a stock `UpdateEncoderV2` with unmodified `write*` methods
+ * and stock `lib0` sub-encoders (safe for direct monomorphic V2 struct serialization).
+ *
+ * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
+ * @return {boolean}
+ *
+ * @private
+ */
+export const isStandardUpdateEncoderV2 = encoder => {
+  if (!(encoder instanceof UpdateEncoderV2)) return false
+  if (encoder._strBytes !== null) return true
+  const proto = UpdateEncoderV2.prototype
+  const infoEnc = encoder.infoEncoder
+  const parentInfoEnc = encoder.parentInfoEncoder
+  return (
+    encoder.writeLeftID === proto.writeLeftID &&
+    encoder.writeRightID === proto.writeRightID &&
+    encoder.writeClient === proto.writeClient &&
+    encoder.writeInfo === proto.writeInfo &&
+    encoder.writeString === proto.writeString &&
+    encoder.writeParentInfo === proto.writeParentInfo &&
+    encoder.writeTypeRef === proto.writeTypeRef &&
+    encoder.writeLen === proto.writeLen &&
+    encoder.writeAny === proto.writeAny &&
+    encoder.writeBuf === proto.writeBuf &&
+    encoder.writeJSON === proto.writeJSON &&
+    encoder.writeKey === proto.writeKey &&
+    encoder.keyClockEncoder.constructor === encoding.IntDiffOptRleEncoder &&
+    encoder.keyClockEncoder.write === encoding.IntDiffOptRleEncoder.prototype.write &&
+    encoder.clientEncoder.constructor === encoding.UintOptRleEncoder &&
+    encoder.clientEncoder.write === encoding.UintOptRleEncoder.prototype.write &&
+    encoder.leftClockEncoder.constructor === encoding.IntDiffOptRleEncoder &&
+    encoder.leftClockEncoder.write === encoding.IntDiffOptRleEncoder.prototype.write &&
+    encoder.rightClockEncoder.constructor === encoding.IntDiffOptRleEncoder &&
+    encoder.rightClockEncoder.write === encoding.IntDiffOptRleEncoder.prototype.write &&
+    infoEnc.write === encoding.RleEncoder.prototype.write &&
+    infoEnc.w === encoding.writeUint8 &&
+    infoEnc.constructor === encoding.RleEncoder &&
+    encoder.stringEncoder.constructor === encoding.StringEncoder &&
+    encoder.stringEncoder.write === encoding.StringEncoder.prototype.write &&
+    encoder.stringEncoder.lensE.constructor === encoding.UintOptRleEncoder &&
+    encoder.stringEncoder.lensE.write === encoding.UintOptRleEncoder.prototype.write &&
+    parentInfoEnc.write === encoding.RleEncoder.prototype.write &&
+    parentInfoEnc.w === encoding.writeUint8 &&
+    parentInfoEnc.constructor === encoding.RleEncoder &&
+    encoder.typeRefEncoder.constructor === encoding.UintOptRleEncoder &&
+    encoder.typeRefEncoder.write === encoding.UintOptRleEncoder.prototype.write &&
+    encoder.lenEncoder.constructor === encoding.UintOptRleEncoder &&
+    encoder.lenEncoder.write === encoding.UintOptRleEncoder.prototype.write &&
+    encoder.restEncoder.constructor === encoding.Encoder
+  )
+}
+
+/**
+ * Write a string directly into V2's string substream using pre-hoisted stream handles.
+ *
+ * @param {Utf8ByteStream | null} strBytes
+ * @param {encoding.StringEncoder} strEnc
+ * @param {encoding.UintOptRleEncoder} strLensEnc
+ * @param {string} s
+ *
+ * @private
+ */
+export const writeV2StringDirect = (strBytes, strEnc, strLensEnc, s) => {
+  if (strBytes !== null) {
+    writeUtf8String(strBytes, s)
+    writeUintOptRleFast(strLensEnc, s.length)
+  } else {
+    const safe = sanitizeBoundarySurrogates(s)
+    strEnc.s += safe
+    if (strEnc.s.length > 19) {
+      strEnc.sarr.push(strEnc.s)
+      strEnc.s = ''
+    }
+    writeUintOptRleFast(strLensEnc, safe.length)
+  }
+}
+
+/**
+ * Write a key directly into V2's key/string substreams using pre-hoisted stream handles.
+ *
+ * @param {UpdateEncoderV2} encoder
+ * @param {encoding.IntDiffOptRleEncoder} keyClockEnc
+ * @param {Utf8ByteStream | null} strBytes
+ * @param {encoding.StringEncoder} strEnc
+ * @param {encoding.UintOptRleEncoder} strLensEnc
+ * @param {string} key
+ *
+ * @private
+ */
+export const writeV2KeyDirect = (encoder, keyClockEnc, strBytes, strEnc, strLensEnc, key) => {
+  if (encoder.keyMap.size === 0) {
+    writeIntDiffOptRleFast(keyClockEnc, encoder.keyClock++)
+    writeV2StringDirect(strBytes, strEnc, strLensEnc, key)
+    return
+  }
+  const clock = encoder.keyMap.get(key)
+  if (clock === undefined) {
+    writeIntDiffOptRleFast(keyClockEnc, encoder.keyClock++)
+    writeV2StringDirect(strBytes, strEnc, strLensEnc, key)
+  } else {
+    writeIntDiffOptRleFast(keyClockEnc, clock)
   }
 }
 
@@ -871,12 +1574,17 @@ export const writeLeftIDRaw = (encoder, client, clock) => {
   const fn = encoder.writeLeftID
   if (fn === UpdateEncoderV1.prototype.writeLeftID) {
     const rest = /** @type {UpdateEncoderV1} */ (encoder).restEncoder
-    encoding.writeVarUint(rest, client)
-    encoding.writeVarUint(rest, clock)
+    writeVarUintFast(rest, client)
+    writeVarUintFast(rest, clock)
   } else if (fn === UpdateEncoderV2.prototype.writeLeftID) {
     const enc = /** @type {UpdateEncoderV2} */ (encoder)
-    enc.clientEncoder.write(client)
-    enc.leftClockEncoder.write(clock)
+    if (enc._strBytes !== null) {
+      writeUintOptRleFast(enc.clientEncoder, client)
+      writeIntDiffOptRleFast(enc.leftClockEncoder, clock)
+    } else {
+      enc.clientEncoder.write(client)
+      enc.leftClockEncoder.write(clock)
+    }
   } else {
     encoder.writeLeftID(createID(client, clock))
   }
@@ -898,12 +1606,17 @@ export const writeRightIDRaw = (encoder, client, clock) => {
   const fn = encoder.writeRightID
   if (fn === UpdateEncoderV1.prototype.writeRightID) {
     const rest = /** @type {UpdateEncoderV1} */ (encoder).restEncoder
-    encoding.writeVarUint(rest, client)
-    encoding.writeVarUint(rest, clock)
+    writeVarUintFast(rest, client)
+    writeVarUintFast(rest, clock)
   } else if (fn === UpdateEncoderV2.prototype.writeRightID) {
     const enc = /** @type {UpdateEncoderV2} */ (encoder)
-    enc.clientEncoder.write(client)
-    enc.rightClockEncoder.write(clock)
+    if (enc._strBytes !== null) {
+      writeUintOptRleFast(enc.clientEncoder, client)
+      writeIntDiffOptRleFast(enc.rightClockEncoder, clock)
+    } else {
+      enc.clientEncoder.write(client)
+      enc.rightClockEncoder.write(clock)
+    }
   } else {
     encoder.writeRightID(createID(client, clock))
   }

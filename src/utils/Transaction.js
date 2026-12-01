@@ -9,7 +9,7 @@ import { callEventHandlerListeners } from './EventHandler.js'
 import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
-import { UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
+import { UpdateEncoderV1, createFastUpdateEncoderV2 } from './UpdateEncoder.js'
 import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
@@ -1089,7 +1089,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
         if (doc._observers.has('updateV2')) {
           try {
-            const encoder = new UpdateEncoderV2()
+            const encoder = createFastUpdateEncoderV2(false)
             const hasContent = writeUpdateMessageFromTransaction(encoder, transaction)
             if (hasContent) {
               doc.emit('updateV2', [encoder.toUint8Array(), transaction.origin, doc, transaction])

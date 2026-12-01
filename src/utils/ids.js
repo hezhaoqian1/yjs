@@ -11,7 +11,7 @@ import * as map from 'lib0/map'
 import * as s from 'lib0/schema'
 
 import { iterateStructs, findIndexSSFrom, iterateStructsWithoutSplits, tryGc } from './transaction-helpers.js'
-import { UpdateEncoderV2, IdSetEncoderV2 } from './UpdateEncoder.js'
+import { UpdateEncoderV2, IdSetEncoderV2, writeVarUintFast } from './UpdateEncoder.js'
 import { IdSetDecoderV2, readSafeAny, readSafeVarUint, readFastVarString } from './UpdateDecoder.js'
 
 /**
@@ -1116,11 +1116,16 @@ export const writeDeleteSetFromStructStore = (encoder, store) => {
       const startIdx = _dsRunScratch.length
       for (let i = 0; i < len; i++) {
         const struct = structs[i]
-        if (struct.deleted) {
+        if (struct.isItem === true ? (/** @type {Item} */ (struct).info & 4) !== 0 : struct.deleted) {
           const clock = struct._clock
           let runLen = struct.length
-          while (i + 1 < len && structs[i + 1].deleted) {
-            runLen += structs[++i].length
+          while (i + 1 < len) {
+            const next = structs[i + 1]
+            if (!(next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted)) {
+              break
+            }
+            runLen += next.length
+            i++
           }
           _dsRunScratch.push(clock, runLen)
         }
@@ -1130,18 +1135,49 @@ export const writeDeleteSetFromStructStore = (encoder, store) => {
         clientMeta.push(client, startIdx, rangeCount)
       }
     }
-    encoding.writeVarUint(restEncoder, clientMeta.length / 3)
-    for (let m = 0; m < clientMeta.length; m += 3) {
-      const client = clientMeta[m]
-      const startIdx = clientMeta[m + 1]
-      const rangeCount = clientMeta[m + 2]
-      encoder.resetIdSetCurVal()
-      encoding.writeVarUint(restEncoder, client)
-      encoding.writeVarUint(restEncoder, rangeCount)
-      const endIdx = startIdx + rangeCount * 2
-      for (let r = startIdx; r < endIdx; r += 2) {
-        encoder.writeIdSetClock(_dsRunScratch[r])
-        encoder.writeIdSetLen(_dsRunScratch[r + 1])
+    const fastV2 = (
+      encoder.writeIdSetClock === IdSetEncoderV2.prototype.writeIdSetClock &&
+      encoder.writeIdSetLen === IdSetEncoderV2.prototype.writeIdSetLen &&
+      encoder.resetIdSetCurVal === IdSetEncoderV2.prototype.resetIdSetCurVal &&
+      restEncoder.constructor === encoding.Encoder
+    )
+    if (fastV2) {
+      writeVarUintFast(restEncoder, clientMeta.length / 3)
+      const encV2 = /** @type {IdSetEncoderV2} */ (encoder)
+      for (let m = 0; m < clientMeta.length; m += 3) {
+        const client = clientMeta[m]
+        const startIdx = clientMeta[m + 1]
+        const rangeCount = clientMeta[m + 2]
+        let dsCurrVal = 0
+        writeVarUintFast(restEncoder, client)
+        writeVarUintFast(restEncoder, rangeCount)
+        const endIdx = startIdx + rangeCount * 2
+        for (let r = startIdx; r < endIdx; r += 2) {
+          const clock = _dsRunScratch[r]
+          const runLen = _dsRunScratch[r + 1]
+          writeVarUintFast(restEncoder, clock - dsCurrVal)
+          if (runLen === 0) {
+            error.unexpectedCase()
+          }
+          writeVarUintFast(restEncoder, runLen - 1)
+          dsCurrVal = clock + runLen
+        }
+        encV2.dsCurrVal = dsCurrVal
+      }
+    } else {
+      encoding.writeVarUint(restEncoder, clientMeta.length / 3)
+      for (let m = 0; m < clientMeta.length; m += 3) {
+        const client = clientMeta[m]
+        const startIdx = clientMeta[m + 1]
+        const rangeCount = clientMeta[m + 2]
+        encoder.resetIdSetCurVal()
+        encoding.writeVarUint(restEncoder, client)
+        encoding.writeVarUint(restEncoder, rangeCount)
+        const endIdx = startIdx + rangeCount * 2
+        for (let r = startIdx; r < endIdx; r += 2) {
+          encoder.writeIdSetClock(_dsRunScratch[r])
+          encoder.writeIdSetLen(_dsRunScratch[r + 1])
+        }
       }
     }
   } finally {

@@ -12,7 +12,22 @@ import * as string from 'lib0/string'
 import { readIdSet, writeIdSet, createIdSet, intersectSets } from './ids.js'
 import { createID } from './ID.js'
 
-import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
+import {
+  IdSetEncoderV1,
+  IdSetEncoderV2,
+  UpdateEncoderV1,
+  UpdateEncoderV2,
+  createFastUpdateEncoderV2,
+  isStandardUpdateEncoderV2,
+  writeFastAny,
+  writeIntDiffOptRleFast,
+  writeRleUint8Fast,
+  writeUintOptRleFast,
+  writeV2KeyDirect,
+  writeV2StringDirect,
+  writeVarUintFast
+} from './UpdateEncoder.js'
+import { writeStructV2Fast } from './encoding-helpers.js'
 import {
   UpdateDecoderV1,
   UpdateDecoderV2,
@@ -414,6 +429,7 @@ export class LazyStructWriter {
     this.startClock = 0
     this.written = 0
     this.encoder = encoder
+    this._isStdV2 = isStandardUpdateEncoderV2(encoder)
     /**
      * We want to write operations lazily, but also we need to know beforehand how many operations we want to write for each client.
      *
@@ -1914,6 +1930,17 @@ export const writeStructToLazyStructWriter = (lazyWriter, struct, offset, offset
   if (lazyWriter.written > 0 && lazyWriter.currClient !== struct._client) {
     flushLazyStructWriter(lazyWriter)
   }
+  if (lazyWriter._isStdV2) {
+    const encV2 = /** @type {UpdateEncoderV2} */ (lazyWriter.encoder)
+    if (lazyWriter.written === 0) {
+      lazyWriter.currClient = struct._client
+      writeUintOptRleFast(encV2.clientEncoder, struct._client)
+      writeVarUintFast(encV2.restEncoder, struct._clock + offset)
+    }
+    writeStructV2Fast(encV2, struct, offset, offsetEnd)
+    lazyWriter.written++
+    return
+  }
   if (lazyWriter.written === 0) {
     lazyWriter.currClient = struct._client
     // write next client
@@ -2089,11 +2116,14 @@ const transcodeV1ToV2 = (decoder, encoder) => {
   const leftClockEncoder = encoder.leftClockEncoder
   const rightClockEncoder = encoder.rightClockEncoder
   const infoEncoder = encoder.infoEncoder
+  const keyClockEncoder = encoder.keyClockEncoder
+  const strBytes = encoder._strBytes
   const stringEncoder = encoder.stringEncoder
+  const strLensEnc = stringEncoder.lensE
   const parentInfoEncoder = encoder.parentInfoEncoder
   const typeRefEncoder = encoder.typeRefEncoder
   const lenEncoder = encoder.lenEncoder
-  encoding.writeVarUint(outRest, numOfStateUpdates)
+  writeVarUintFast(outRest, numOfStateUpdates)
   const headerLen = outRest.cpos
   let writtenClients = 0
   /** @type {Set<number> | null} */
@@ -2115,9 +2145,9 @@ const transcodeV1ToV2 = (decoder, encoder) => {
       seenClients.add(client)
     }
     writtenClients++
-    encoding.writeVarUint(outRest, numberOfStructs)
-    clientEncoder.write(client)
-    encoding.writeVarUint(outRest, clock)
+    writeVarUintFast(outRest, numberOfStructs)
+    writeUintOptRleFast(clientEncoder, client)
+    writeVarUintFast(outRest, clock)
     for (let j = 0; j < numberOfStructs; j++) {
       if (restDecoder.pos >= arrLen) {
         throw error.create('Unexpected end of array')
@@ -2129,42 +2159,42 @@ const transcodeV1ToV2 = (decoder, encoder) => {
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
-        infoEncoder.write(0)
-        lenEncoder.write(len)
+        writeRleUint8Fast(infoEncoder, 0)
+        writeUintOptRleFast(lenEncoder, len)
         clock += len
       } else if (ref === 10) { // Skip
         const len = readSafeVarUint(restDecoder)
         if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
           throw error.unexpectedCase()
         }
-        infoEncoder.write(10)
-        encoding.writeVarUint(outRest, len)
+        writeRleUint8Fast(infoEncoder, 10)
+        writeVarUintFast(outRest, len)
         clock += len
       } else { // Item
         const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
-        infoEncoder.write(cantCopyParentInfo ? info : (info & ~binary.BIT6))
+        writeRleUint8Fast(infoEncoder, cantCopyParentInfo ? info : (info & ~binary.BIT6))
         if ((info & binary.BIT8) !== 0) {
-          clientEncoder.write(readSafeVarUint(restDecoder))
-          leftClockEncoder.write(readSafeVarUint(restDecoder))
+          writeUintOptRleFast(clientEncoder, readSafeVarUint(restDecoder))
+          writeIntDiffOptRleFast(leftClockEncoder, readSafeVarUint(restDecoder))
         }
         if ((info & binary.BIT7) !== 0) {
-          clientEncoder.write(readSafeVarUint(restDecoder))
-          rightClockEncoder.write(readSafeVarUint(restDecoder))
+          writeUintOptRleFast(clientEncoder, readSafeVarUint(restDecoder))
+          writeIntDiffOptRleFast(rightClockEncoder, readSafeVarUint(restDecoder))
         }
         if (cantCopyParentInfo) {
           const pi = readSafeVarUint(restDecoder)
           if (pi !== 0 && pi !== 1) {
             throw error.unexpectedCase()
           }
-          parentInfoEncoder.write(pi)
+          writeRleUint8Fast(parentInfoEncoder, pi)
           if (pi === 1) {
-            stringEncoder.write(decoder.readString())
+            writeV2StringDirect(strBytes, stringEncoder, strLensEnc, decoder.readString())
           } else {
-            clientEncoder.write(readSafeVarUint(restDecoder))
-            leftClockEncoder.write(readSafeVarUint(restDecoder))
+            writeUintOptRleFast(clientEncoder, readSafeVarUint(restDecoder))
+            writeIntDiffOptRleFast(leftClockEncoder, readSafeVarUint(restDecoder))
           }
           if ((info & binary.BIT6) !== 0) {
-            stringEncoder.write(decoder.readString())
+            writeV2StringDirect(strBytes, stringEncoder, strLensEnc, decoder.readString())
           }
         }
         let len
@@ -2175,12 +2205,12 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (len === 0) {
               throw error.unexpectedCase()
             }
-            stringEncoder.write(str)
+            writeV2StringDirect(strBytes, stringEncoder, strLensEnc, str)
             break
           }
           case 6: { // ContentFormat
-            encoder.writeKey(decoder.readKey())
-            encoder.writeJSON(decoder.readJSON())
+            writeV2KeyDirect(encoder, keyClockEncoder, strBytes, stringEncoder, strLensEnc, decoder.readKey())
+            writeFastAny(outRest, decoder.readJSON())
             len = 1
             break
           }
@@ -2189,7 +2219,7 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (len <= 0) {
               throw error.unexpectedCase()
             }
-            lenEncoder.write(len)
+            writeUintOptRleFast(lenEncoder, len)
             break
           }
           case 8: { // ContentAny
@@ -2200,9 +2230,9 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (len > arrLen - restDecoder.pos) {
               throw error.create('Unexpected end of array')
             }
-            lenEncoder.write(len)
+            writeUintOptRleFast(lenEncoder, len)
             for (let k = 0; k < len; k++) {
-              encoder.writeAny(decoder.readAny())
+              writeFastAny(outRest, decoder.readAny())
             }
             break
           }
@@ -2211,9 +2241,9 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (typeRef < 0 || typeRef > 6) {
               throw error.unexpectedCase()
             }
-            typeRefEncoder.write(typeRef)
+            writeUintOptRleFast(typeRefEncoder, typeRef)
             if (typeRef === 3 || typeRef === 5) {
-              encoder.writeKey(decoder.readKey())
+              writeV2KeyDirect(encoder, keyClockEncoder, strBytes, stringEncoder, strLensEnc, decoder.readKey())
             }
             len = 1
             break
@@ -2223,13 +2253,14 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (binLen > arrLen - restDecoder.pos) {
               throw error.create('Unexpected end of array')
             }
-            encoding.writeVarUint8Array(outRest, restDecoder.arr.subarray(restDecoder.pos, restDecoder.pos + binLen))
+            writeVarUintFast(outRest, binLen)
+            encoding.writeUint8Array(outRest, restDecoder.arr.subarray(restDecoder.pos, restDecoder.pos + binLen))
             restDecoder.pos += binLen
             len = 1
             break
           }
           case 5: { // ContentEmbed
-            encoder.writeJSON(decoder.readJSON())
+            writeFastAny(outRest, decoder.readJSON())
             len = 1
             break
           }
@@ -2241,11 +2272,11 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (len * 2 > arrLen - restDecoder.pos) {
               throw error.create('Unexpected end of array')
             }
-            lenEncoder.write(len)
+            writeUintOptRleFast(lenEncoder, len)
             for (let k = 0; k < len; k++) {
               const s = decoder.readString()
               const v = s === 'undefined' ? undefined : JSON.parse(s)
-              stringEncoder.write(v === undefined ? 'undefined' : JSON.stringify(v))
+              writeV2StringDirect(strBytes, stringEncoder, strLensEnc, v === undefined ? 'undefined' : JSON.stringify(v))
             }
             break
           }
@@ -2255,8 +2286,8 @@ const transcodeV1ToV2 = (decoder, encoder) => {
             if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
               throw error.unexpectedCase()
             }
-            stringEncoder.write(guid)
-            encoder.writeAny(opts)
+            writeV2StringDirect(strBytes, stringEncoder, strLensEnc, guid)
+            writeFastAny(outRest, opts)
             len = 1
             break
           }
@@ -2551,7 +2582,7 @@ const transcodeV2ToV1 = (decoder, encoder) => {
  */
 export const convertUpdateFormat = (update, blockTransformer, YDecoder, YEncoder) => {
   const updateDecoder = new YDecoder(decoding.createDecoder(update))
-  const updateEncoder = new YEncoder()
+  const updateEncoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(update.length >= 4096) : new YEncoder()
   if (blockTransformer === f.id) {
     if (YEncoder === UpdateEncoderV2 && isStandardUpdateDecoderV1(updateDecoder)) {
       transcodeV1ToV2(/** @type {UpdateDecoderV1} */ (updateDecoder), /** @type {UpdateEncoderV2} */ (updateEncoder))
@@ -2727,7 +2758,7 @@ export const convertUpdateFormatV2ToV1 = update => convertUpdateFormat(update, f
  */
 export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
   const { inserts, deletes } = contentIds
-  const encoder = new YEncoder()
+  const encoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(update.length >= 4096) : new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
   const decoder = new YDecoder(decoding.createDecoder(update))
   const reader = new LazyStructReader(decoder, true)

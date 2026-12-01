@@ -54,6 +54,15 @@ const _redoneMap = new WeakMap()
 const _parentSubMap = new WeakMap()
 
 /**
+ * Internal direct lookup of `Item`'s sparse `parentSub` key (caller must check
+ * `(item.info & binary.BIT10) !== 0` first). Not exported from `src/index.js`.
+ *
+ * @param {Item} item
+ * @return {string | undefined}
+ */
+export const getParentSubRaw = item => _parentSubMap.get(item)
+
+/**
  * Sparse per-`YNode` count of direct child `Item`s with `keep === true`, maintained in O(1)
  * on `Item#keep` transitions and `Item#mergeWith`. Enables `UndoManager` to release ancestor
  * `keep` flags in strict O(depth) without scanning `_start`/`_map` chains.
@@ -180,7 +189,7 @@ export const splitStringRight = (str, offset) => {
  * @param {number} offsetEnd
  * @return {string}
  */
-const sliceStringSafe = (str, offset, offsetEnd) => {
+export const sliceStringSafe = (str, offset, offsetEnd) => {
   const end = str.length - offsetEnd
   if (offset >= end) return ''
   let s = offset > 0 ? splitStringRight(str, offset) : str

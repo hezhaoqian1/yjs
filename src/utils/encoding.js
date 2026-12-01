@@ -27,14 +27,14 @@ import { findIndexSS, splitStruct } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, readIdSetOrNull, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV1, scrubUpdateDecoderV2, createSubStreamPool, validateRemainingRawUtf8 } from './UpdateDecoder.js'
-import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
+import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2, createFastUpdateEncoderV2, isStandardUpdateEncoderV2, writeVarUintFast } from './UpdateEncoder.js'
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
 import { BlockSet, createSingleClientBlockSet, readBlockSetIntoRuns, readUpdateStructs, writeMergedRuns } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
 import { Doc, defaultGcFilter } from './Doc.js'
-import { writeStructs } from './encoding-helpers.js'
+import { writeFullClientStructsV2, writeStructs } from './encoding-helpers.js'
 
 /**
  * Internal `UpdateDecoderV2` subclass for trusted in-memory V2 roundtrips (`cloneDoc`,
@@ -61,6 +61,24 @@ class TrustedUpdateDecoderV2 extends UpdateDecoderV2 {
  * @function
  */
 export const writeClientsStructs = (encoder, store, _sm) => {
+  if (_sm.size === 0 && isStandardUpdateEncoderV2(encoder)) {
+    /** @type {Array<[number, Array<GC|Item|Skip>]>} */
+    const entries = []
+    store.clients.forEach((structs, client) => {
+      if (structs.length > 0) {
+        entries.push([client, structs])
+      }
+    })
+    writeVarUintFast(encoder.restEncoder, entries.length)
+    if (entries.length > 1) {
+      entries.sort((a, b) => b[0] - a[0])
+    }
+    const encV2 = /** @type {UpdateEncoderV2} */ (encoder)
+    for (let i = 0; i < entries.length; i++) {
+      writeFullClientStructsV2(encV2, entries[i][1], entries[i][0])
+    }
+    return
+  }
   // we filter all valid _sm entries into sm
   const sm = new Map()
   _sm.forEach((clock, client) => {
@@ -456,7 +474,7 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
       }
       restStructs.clients.set(client, contiguous)
     })
-    const encoder = new UpdateEncoderV2()
+    const encoder = createFastUpdateEncoderV2(false)
     writeClientsStructs(encoder, restStructs, new Map())
     // write empty deleteset
     encoding.writeVarUint(encoder.restEncoder, 0) // => no need for an extra function call, just write 0 deletes
@@ -1011,7 +1029,19 @@ export const writeStateAsUpdate = (encoder, doc, targetStateVector = new Map()) 
  *
  * @function
  */
-export const encodeStateAsUpdateV2 = (doc, encodedTargetStateVector = new Uint8Array([0]), encoder = new UpdateEncoderV2()) => {
+export const encodeStateAsUpdateV2 = (doc, encodedTargetStateVector = new Uint8Array([0]), encoder) => {
+  if (encoder === undefined) {
+    let largeHint = doc.store.clients.size >= 8
+    if (!largeHint) {
+      for (const structs of doc.store.clients.values()) {
+        if (structs.length >= 256) {
+          largeHint = true
+          break
+        }
+      }
+    }
+    encoder = createFastUpdateEncoderV2(largeHint)
+  }
   const targetStateVector = decodeStateVector(encodedTargetStateVector)
   writeStateAsUpdate(encoder, doc, targetStateVector)
   const updates = [encoder.toUint8Array()]
@@ -1130,7 +1160,7 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
       validateRemainingRawUtf8(/** @type {UpdateDecoderV2} */ (dec))
     }
   }
-  const updateEncoder = new YEncoder()
+  const updateEncoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(n >= 4) : new YEncoder()
   writeMergedRuns(updateEncoder, runsByClient)
   if (mergedDs === null || mergedDs.clients.size === 0) {
     encoding.writeVarUint(updateEncoder.restEncoder, 0)
@@ -1155,7 +1185,7 @@ export const mergeUpdates = updates => mergeUpdatesV2(updates, UpdateDecoderV1, 
  */
 export const diffUpdateV2 = (update, sv, YDecoder = UpdateDecoderV2, YEncoder = UpdateEncoderV2) => {
   const state = decodeStateVector(sv)
-  const encoder = new YEncoder()
+  const encoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(update.length >= 4096) : new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
   const decoder = new YDecoder(decoding.createDecoder(update))
   if (YDecoder === UpdateDecoderV2) {
@@ -1470,7 +1500,7 @@ export const createDocFromUpdateV2 = (update, opts = {}) => {
  */
 export const cloneDoc = (ydoc, opts) => {
   const clone = new Doc(opts)
-  const encoder = new UpdateEncoderV2()
+  const encoder = createFastUpdateEncoderV2(ydoc.store.clients.size > 0)
   writeStateAsUpdate(encoder, ydoc)
   applyUpdateV2(clone, encoder.toUint8Array(), undefined, TrustedUpdateDecoderV2)
   const { pendingStructs, pendingDs } = ydoc.store

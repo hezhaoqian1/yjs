@@ -1,11 +1,396 @@
 import * as encoding from 'lib0/encoding'
+import * as error from 'lib0/error'
 import * as math from 'lib0/math'
 import * as array from 'lib0/array'
 
 import { findIndexSS } from './transaction-helpers.js'
-import { createSkipRaw } from '../structs/Skip.js'
-import { writeItemWithStringOverride } from '../structs/Item.js'
+import { ID, findRootTypeKey } from './ID.js'
+import { GC } from '../structs/GC.js'
+import { Skip, createSkipRaw } from '../structs/Skip.js'
+import {
+  Item,
+  ContentAny,
+  ContentBinary,
+  ContentDeleted,
+  ContentDoc,
+  ContentEmbed,
+  ContentFormat,
+  ContentJSON,
+  ContentString,
+  ContentType,
+  YXmlElementRefID,
+  YXmlHookRefID,
+  getParentSubRaw,
+  sliceStringSafe,
+  writeItemWithStringOverride
+} from '../structs/Item.js'
+import {
+  isStandardUpdateEncoderV2,
+  writeFastAny,
+  writeIntDiffOptRleFast,
+  writeRleUint8Fast,
+  writeUintOptRleFast,
+  writeV2KeyDirect,
+  writeV2StringDirect,
+  writeVarUintFast
+} from './UpdateEncoder.js'
 import { writeIdSet } from './ids.js'
+
+/**
+ * Write a single `Item | GC | Skip` struct (with optional `offset`/`offsetEnd` slicing or
+ * pre-captured `strOverride`) directly into a verified standard `UpdateEncoderV2`, eliminating
+ * polymorphic `struct.write` / `content.write` / `writeLeftIDRaw` / `lib0` sub-encoder overhead.
+ *
+ * @param {UpdateEncoderV2} encoder
+ * @param {GC | Item | Skip} struct
+ * @param {number} offset
+ * @param {number} offsetEnd
+ * @param {string | null} [strOverride=null]
+ *
+ * @private
+ */
+export const writeStructV2Fast = (encoder, struct, offset, offsetEnd, strOverride = null) => {
+  const ctor = struct.constructor
+  if (ctor === Item) {
+    const item = /** @type {Item} */ (struct)
+    const c = item._content
+    let ref = 0
+    if (strOverride !== null || typeof c === 'string') {
+      ref = 4
+    } else {
+      const cCtor = c.constructor
+      if (cCtor === ContentDeleted) ref = 1
+      else if (cCtor === ContentFormat) ref = 6
+      else if (cCtor === ContentType) ref = 7
+      else if (cCtor === ContentAny) ref = 8
+      else if (cCtor === ContentBinary) ref = 3
+      else if (cCtor === ContentEmbed) ref = 5
+      else if (cCtor === ContentJSON) ref = 2
+      else if (cCtor === ContentDoc) ref = 9
+      else if (cCtor === ContentString) ref = 4
+      else {
+        item.write(encoder, offset, offsetEnd)
+        return
+      }
+    }
+    const itemInfo = item.info
+    const hasOrigin = offset > 0 || (itemInfo & 128) !== 0
+    const hasRightOrigin = (itemInfo & 64) !== 0
+    const hasParentSub = (itemInfo & 512) !== 0
+    const wireInfo = offset > 0
+      ? (ref | 128 | (itemInfo & 64) | ((itemInfo & 512) >>> 4))
+      : (ref | (itemInfo & 192) | ((itemInfo & 512) >>> 4))
+    writeRleUint8Fast(encoder.infoEncoder, wireInfo)
+    const clientEnc = encoder.clientEncoder
+    const leftClockEnc = encoder.leftClockEncoder
+    if (hasOrigin) {
+      if (offset > 0) {
+        writeUintOptRleFast(clientEnc, item._client)
+        writeIntDiffOptRleFast(leftClockEnc, item._clock + offset - 1)
+      } else {
+        writeUintOptRleFast(clientEnc, item._originClient)
+        writeIntDiffOptRleFast(leftClockEnc, item._originClock)
+      }
+    }
+    if (hasRightOrigin) {
+      writeUintOptRleFast(clientEnc, item._rightOriginClient)
+      writeIntDiffOptRleFast(encoder.rightClockEncoder, item._rightOriginClock)
+    }
+    const strBytes = encoder._strBytes
+    const strEnc = encoder.stringEncoder
+    const strLensEnc = strEnc.lensE
+    if (!hasOrigin && !hasRightOrigin) {
+      const parent = item.parent
+      if (parent !== null && typeof parent === 'object') {
+        const ynode = /** @type {YNode} */ (parent)
+        if (ynode._item !== undefined) {
+          const parentItem = ynode._item
+          if (parentItem === null) {
+            writeRleUint8Fast(encoder.parentInfoEncoder, 1)
+            writeV2StringDirect(strBytes, strEnc, strLensEnc, findRootTypeKey(ynode))
+          } else {
+            writeRleUint8Fast(encoder.parentInfoEncoder, 0)
+            writeUintOptRleFast(clientEnc, parentItem._client)
+            writeIntDiffOptRleFast(leftClockEnc, parentItem._clock)
+          }
+        } else if (parent.constructor === ID) {
+          const pid = /** @type {ID} */ (parent)
+          writeRleUint8Fast(encoder.parentInfoEncoder, 0)
+          writeUintOptRleFast(clientEnc, pid.client)
+          writeIntDiffOptRleFast(leftClockEnc, pid.clock)
+        } else {
+          error.unexpectedCase()
+        }
+      } else if (typeof parent === 'string') {
+        writeRleUint8Fast(encoder.parentInfoEncoder, 1)
+        writeV2StringDirect(strBytes, strEnc, strLensEnc, parent)
+      } else {
+        error.unexpectedCase()
+      }
+      if (hasParentSub) {
+        writeV2StringDirect(strBytes, strEnc, strLensEnc, /** @type {string} */ (getParentSubRaw(item)))
+      }
+    }
+    if (strOverride !== null) {
+      writeV2StringDirect(strBytes, strEnc, strLensEnc, strOverride)
+    } else if (typeof c === 'string') {
+      writeV2StringDirect(strBytes, strEnc, strLensEnc, (offset === 0 && offsetEnd === 0) ? c : sliceStringSafe(c, offset, offsetEnd))
+    } else {
+      switch (ref) {
+        case 1: // ContentDeleted
+          writeUintOptRleFast(encoder.lenEncoder, /** @type {ContentDeleted} */ (c).len - offset - offsetEnd)
+          break
+        case 6: { // ContentFormat
+          const cf = /** @type {ContentFormat} */ (c)
+          writeV2KeyDirect(encoder, encoder.keyClockEncoder, strBytes, strEnc, strLensEnc, cf.key)
+          writeFastAny(encoder.restEncoder, cf.value)
+          break
+        }
+        case 7: { // ContentType
+          const t = /** @type {ContentType} */ (c).type
+          const typeRef = t._flags & 7
+          writeUintOptRleFast(encoder.typeRefEncoder, typeRef)
+          if (typeRef === YXmlElementRefID || typeRef === YXmlHookRefID) {
+            writeV2KeyDirect(encoder, encoder.keyClockEncoder, strBytes, strEnc, strLensEnc, /** @type {string} */ (t.name))
+          }
+          break
+        }
+        case 8: { // ContentAny
+          const arr = /** @type {ContentAny} */ (c).arr
+          const end = arr.length - offsetEnd
+          writeUintOptRleFast(encoder.lenEncoder, end - offset)
+          const restEnc = encoder.restEncoder
+          for (let k = offset; k < end; k++) {
+            writeFastAny(restEnc, arr[k])
+          }
+          break
+        }
+        case 3: { // ContentBinary
+          const buf = /** @type {ContentBinary} */ (c).content
+          const restEnc = encoder.restEncoder
+          writeVarUintFast(restEnc, buf.byteLength)
+          encoding.writeUint8Array(restEnc, buf)
+          break
+        }
+        case 5: // ContentEmbed
+          writeFastAny(encoder.restEncoder, /** @type {ContentEmbed} */ (c).embed)
+          break
+        case 2: { // ContentJSON
+          const arr = /** @type {ContentJSON} */ (c).arr
+          const end = arr.length - offsetEnd
+          writeUintOptRleFast(encoder.lenEncoder, end - offset)
+          for (let k = offset; k < end; k++) {
+            const v = arr[k]
+            writeV2StringDirect(strBytes, strEnc, strLensEnc, v === undefined ? 'undefined' : JSON.stringify(v))
+          }
+          break
+        }
+        case 9: { // ContentDoc
+          const cd = /** @type {ContentDoc} */ (c)
+          writeV2StringDirect(strBytes, strEnc, strLensEnc, cd.guid)
+          writeFastAny(encoder.restEncoder, cd.opts)
+          break
+        }
+        case 4: { // ContentString wrapper
+          const s = /** @type {ContentString} */ (c).str
+          writeV2StringDirect(strBytes, strEnc, strLensEnc, (offset === 0 && offsetEnd === 0) ? s : sliceStringSafe(s, offset, offsetEnd))
+          break
+        }
+      }
+    }
+  } else if (ctor === GC) {
+    writeRleUint8Fast(encoder.infoEncoder, 0)
+    writeUintOptRleFast(encoder.lenEncoder, struct.length - offset - offsetEnd)
+  } else if (ctor === Skip) {
+    writeRleUint8Fast(encoder.infoEncoder, 10)
+    writeVarUintFast(encoder.restEncoder, struct.length - offset - offsetEnd)
+  } else {
+    struct.write(encoder, offset, offsetEnd)
+  }
+}
+
+/**
+ * Monomorphic full-client V2 struct serializer for a verified standard `UpdateEncoderV2`.
+ * Hoists all 10 sub-encoder references and a 1-entry `(lastRootNode, lastRootKey)` cache
+ * outside the loop while preserving `structs[0]._clock` (required for deferred `restStructs`).
+ *
+ * @param {UpdateEncoderV2} encoder
+ * @param {Array<GC | Item | Skip>} structs
+ * @param {number} client
+ *
+ * @private
+ */
+export const writeFullClientStructsV2 = (encoder, structs, client) => {
+  const len = structs.length
+  if (len === 0) return
+  const restEnc = encoder.restEncoder
+  const clientEnc = encoder.clientEncoder
+  const leftClockEnc = encoder.leftClockEncoder
+  const rightClockEnc = encoder.rightClockEncoder
+  const infoEnc = encoder.infoEncoder
+  const parentInfoEnc = encoder.parentInfoEncoder
+  const typeRefEnc = encoder.typeRefEncoder
+  const lenEnc = encoder.lenEncoder
+  const keyClockEnc = encoder.keyClockEncoder
+  const strBytes = encoder._strBytes
+  const strEnc = encoder.stringEncoder
+  const strLensEnc = strEnc.lensE
+
+  writeVarUintFast(restEnc, len)
+  writeUintOptRleFast(clientEnc, client)
+  writeVarUintFast(restEnc, structs[0]._clock)
+
+  /** @type {YNode | null} */
+  let lastRootNode = null
+  let lastRootKey = ''
+
+  for (let i = 0; i < len; i++) {
+    const struct = structs[i]
+    const ctor = struct.constructor
+    if (ctor === Item) {
+      const item = /** @type {Item} */ (struct)
+      const c = item._content
+      const isStr = typeof c === 'string'
+      let ref = 4
+      if (!isStr) {
+        const cCtor = c.constructor
+        if (cCtor === ContentDeleted) ref = 1
+        else if (cCtor === ContentFormat) ref = 6
+        else if (cCtor === ContentType) ref = 7
+        else if (cCtor === ContentAny) ref = 8
+        else if (cCtor === ContentBinary) ref = 3
+        else if (cCtor === ContentEmbed) ref = 5
+        else if (cCtor === ContentJSON) ref = 2
+        else if (cCtor === ContentDoc) ref = 9
+        else if (cCtor === ContentString) ref = 4
+        else {
+          item.write(encoder, 0, 0)
+          continue
+        }
+      }
+      const itemInfo = item.info
+      const wireInfo = ref | (itemInfo & 192) | ((itemInfo & 512) >>> 4)
+      writeRleUint8Fast(infoEnc, wireInfo)
+      if ((itemInfo & 128) !== 0) {
+        writeUintOptRleFast(clientEnc, item._originClient)
+        writeIntDiffOptRleFast(leftClockEnc, item._originClock)
+      }
+      if ((itemInfo & 64) !== 0) {
+        writeUintOptRleFast(clientEnc, item._rightOriginClient)
+        writeIntDiffOptRleFast(rightClockEnc, item._rightOriginClock)
+      }
+      if ((itemInfo & 192) === 0) {
+        const parent = item.parent
+        if (parent !== null && typeof parent === 'object') {
+          const ynode = /** @type {YNode} */ (parent)
+          if (ynode._item !== undefined) {
+            const parentItem = ynode._item
+            if (parentItem === null) {
+              let ykey
+              if (ynode === lastRootNode) {
+                ykey = lastRootKey
+              } else {
+                ykey = findRootTypeKey(ynode)
+                lastRootNode = ynode
+                lastRootKey = ykey
+              }
+              writeRleUint8Fast(parentInfoEnc, 1)
+              writeV2StringDirect(strBytes, strEnc, strLensEnc, ykey)
+            } else {
+              writeRleUint8Fast(parentInfoEnc, 0)
+              writeUintOptRleFast(clientEnc, parentItem._client)
+              writeIntDiffOptRleFast(leftClockEnc, parentItem._clock)
+            }
+          } else if (parent.constructor === ID) {
+            const pid = /** @type {ID} */ (parent)
+            writeRleUint8Fast(parentInfoEnc, 0)
+            writeUintOptRleFast(clientEnc, pid.client)
+            writeIntDiffOptRleFast(leftClockEnc, pid.clock)
+          } else {
+            error.unexpectedCase()
+          }
+        } else if (typeof parent === 'string') {
+          writeRleUint8Fast(parentInfoEnc, 1)
+          writeV2StringDirect(strBytes, strEnc, strLensEnc, parent)
+        } else {
+          error.unexpectedCase()
+        }
+        if ((itemInfo & 512) !== 0) {
+          writeV2StringDirect(strBytes, strEnc, strLensEnc, /** @type {string} */ (getParentSubRaw(item)))
+        }
+      }
+      if (isStr) {
+        writeV2StringDirect(strBytes, strEnc, strLensEnc, c)
+      } else {
+        switch (ref) {
+          case 1: // ContentDeleted
+            writeUintOptRleFast(lenEnc, /** @type {ContentDeleted} */ (c).len)
+            break
+          case 6: { // ContentFormat
+            const cf = /** @type {ContentFormat} */ (c)
+            writeV2KeyDirect(encoder, keyClockEnc, strBytes, strEnc, strLensEnc, cf.key)
+            writeFastAny(restEnc, cf.value)
+            break
+          }
+          case 7: { // ContentType
+            const t = /** @type {ContentType} */ (c).type
+            const typeRef = t._flags & 7
+            writeUintOptRleFast(typeRefEnc, typeRef)
+            if (typeRef === YXmlElementRefID || typeRef === YXmlHookRefID) {
+              writeV2KeyDirect(encoder, keyClockEnc, strBytes, strEnc, strLensEnc, /** @type {string} */ (t.name))
+            }
+            break
+          }
+          case 8: { // ContentAny
+            const arr = /** @type {ContentAny} */ (c).arr
+            const alen = arr.length
+            writeUintOptRleFast(lenEnc, alen)
+            for (let k = 0; k < alen; k++) {
+              writeFastAny(restEnc, arr[k])
+            }
+            break
+          }
+          case 3: { // ContentBinary
+            const buf = /** @type {ContentBinary} */ (c).content
+            writeVarUintFast(restEnc, buf.byteLength)
+            encoding.writeUint8Array(restEnc, buf)
+            break
+          }
+          case 5: // ContentEmbed
+            writeFastAny(restEnc, /** @type {ContentEmbed} */ (c).embed)
+            break
+          case 2: { // ContentJSON
+            const arr = /** @type {ContentJSON} */ (c).arr
+            const alen = arr.length
+            writeUintOptRleFast(lenEnc, alen)
+            for (let k = 0; k < alen; k++) {
+              const v = arr[k]
+              writeV2StringDirect(strBytes, strEnc, strLensEnc, v === undefined ? 'undefined' : JSON.stringify(v))
+            }
+            break
+          }
+          case 9: { // ContentDoc
+            const cd = /** @type {ContentDoc} */ (c)
+            writeV2StringDirect(strBytes, strEnc, strLensEnc, cd.guid)
+            writeFastAny(restEnc, cd.opts)
+            break
+          }
+          case 4: // ContentString wrapper
+            writeV2StringDirect(strBytes, strEnc, strLensEnc, /** @type {ContentString} */ (c).str)
+            break
+        }
+      }
+    } else if (ctor === GC) {
+      writeRleUint8Fast(infoEnc, 0)
+      writeUintOptRleFast(lenEnc, struct.length)
+    } else if (ctor === Skip) {
+      writeRleUint8Fast(infoEnc, 10)
+      writeVarUintFast(restEnc, struct.length)
+    } else {
+      struct.write(encoder, 0, 0)
+    }
+  }
+}
 
 /**
  * @param {UpdateEncoderV1 | UpdateEncoderV2} encoder
@@ -46,6 +431,58 @@ export const writeStructs = (encoder, structs, client, idranges, transaction = n
     })
   })
   if (indexRanges.length === 0) return
+  const tailItem = transaction !== null ? transaction._tailItem : null
+  if (isStandardUpdateEncoderV2(encoder)) {
+    const encV2 = /** @type {UpdateEncoderV2} */ (encoder)
+    if (
+      indexRanges.length === 1 &&
+      tailItem === null &&
+      indexRanges[0].start === 0 &&
+      indexRanges[0].end === structs.length &&
+      indexRanges[0].startClock === firstPossibleClock &&
+      indexRanges[0].endClock === lastPossibleClock
+    ) {
+      writeFullClientStructsV2(encV2, structs, client)
+      return
+    }
+    let clock = indexRanges[0].startClock
+    const restEnc = encV2.restEncoder
+    writeVarUintFast(restEnc, structsToWrite)
+    writeUintOptRleFast(encV2.clientEncoder, client)
+    writeVarUintFast(restEnc, clock)
+    const tailOffset = tailItem !== null ? /** @type {Transaction} */ (transaction)._tailOffset : 0
+    const tailStr = tailItem !== null ? /** @type {Transaction} */ (transaction)._tailStr : null
+    for (let r = 0; r < indexRanges.length; r++) {
+      const indexRange = indexRanges[r]
+      const skipLen = indexRange.startClock - clock
+      if (skipLen > 0) {
+        writeRleUint8Fast(encV2.infoEncoder, 10)
+        writeVarUintFast(restEnc, skipLen)
+        clock += skipLen
+      }
+      for (let i = indexRange.start; i < indexRange.end; i++) {
+        const struct = structs[i]
+        const structEnd = struct._clock + struct.length
+        const offsetEnd = math.max(structEnd - indexRange.endClock, 0)
+        const offset = clock - struct._clock
+        if (
+          tailItem !== null &&
+          struct === tailItem &&
+          offset === tailOffset &&
+          offsetEnd === 0 &&
+          tailStr !== null &&
+          typeof /** @type {Item} */ (struct)._content === 'string' &&
+          struct.length === tailOffset + tailStr.length
+        ) {
+          writeStructV2Fast(encV2, struct, offset, 0, tailStr)
+        } else {
+          writeStructV2Fast(encV2, struct, offset, offsetEnd)
+        }
+        clock = structEnd - offsetEnd
+      }
+    }
+    return
+  }
   // start writing with this clock. this is updated to the next clock that we expect to write
   let clock = indexRanges[0].startClock
   // write # encoded structs
@@ -53,7 +490,6 @@ export const writeStructs = (encoder, structs, client, idranges, transaction = n
   encoder.writeClient(client)
   // write clock
   encoding.writeVarUint(encoder.restEncoder, clock)
-  const tailItem = transaction !== null ? transaction._tailItem : null
   const tailOffset = tailItem !== null ? /** @type {Transaction} */ (transaction)._tailOffset : 0
   const tailStr = tailItem !== null ? /** @type {Transaction} */ (transaction)._tailStr : null
   indexRanges.forEach(indexRange => {
@@ -151,13 +587,43 @@ const writeSingleRangeStructs = (encoder, store, client, rClock, rLen, transacti
   }
   const start = findIndexSS(structs, startClock)
   const end = findIndexSS(structs, endClock - 1) + 1
+  const tailItem = transaction._tailItem
+  const tailOffset = tailItem !== null ? transaction._tailOffset : 0
+  const tailStr = tailItem !== null ? transaction._tailStr : null
+  if (isStandardUpdateEncoderV2(encoder)) {
+    const encV2 = /** @type {UpdateEncoderV2} */ (encoder)
+    const restEnc = encV2.restEncoder
+    writeVarUintFast(restEnc, 1)
+    writeVarUintFast(restEnc, end - start)
+    writeUintOptRleFast(encV2.clientEncoder, client)
+    writeVarUintFast(restEnc, startClock)
+    let clock = startClock
+    for (let i = start; i < end; i++) {
+      const struct = structs[i]
+      const structEnd = struct._clock + struct.length
+      const offsetEnd = math.max(structEnd - endClock, 0)
+      const offset = clock - struct._clock
+      if (
+        tailItem !== null &&
+        struct === tailItem &&
+        offset === tailOffset &&
+        offsetEnd === 0 &&
+        tailStr !== null &&
+        typeof /** @type {Item} */ (struct)._content === 'string' &&
+        struct.length === tailOffset + tailStr.length
+      ) {
+        writeStructV2Fast(encV2, struct, offset, 0, tailStr)
+      } else {
+        writeStructV2Fast(encV2, struct, offset, offsetEnd)
+      }
+      clock = structEnd - offsetEnd
+    }
+    return
+  }
   encoding.writeVarUint(encoder.restEncoder, 1)
   encoding.writeVarUint(encoder.restEncoder, end - start)
   encoder.writeClient(client)
   encoding.writeVarUint(encoder.restEncoder, startClock)
-  const tailItem = transaction._tailItem
-  const tailOffset = tailItem !== null ? transaction._tailOffset : 0
-  const tailStr = tailItem !== null ? transaction._tailStr : null
   let clock = startClock
   for (let i = start; i < end; i++) {
     const struct = structs[i]
