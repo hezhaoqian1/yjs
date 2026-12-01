@@ -2,10 +2,17 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`6fec7af` + docs（已完成 `ENCODE-V2-FAST` 首次同步 V2 服务端编码优化 + 红队复审 R28 `APPROVE`；前序 `COLD-1..4` 冷加载整波 + V2/GC 7 笔原子修复 `e14f1a4..ab43adc` R27 `CLEAN`；领先上游 `191` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `152` 提交）。
+- **最新提交 `HEAD`**：`e455750` + docs（已完成今日三刀：`ENCODE-V2-FAST` `6fec7af` R28 `APPROVE` → `DIFF-STREAM-1` `43f9ee3` R29 `APPROVE` → `GC-MERGE-1` `e455750` R30 `APPROVE`；领先上游 `195` 提交、领先 `github/ai-lab/yjs-hardening` `4b28c49` 共 `156` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R28 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R30 `CLEAN`）
+- **大文档 GC 与删除集合并 `GC-MERGE-1`（`e455750`，Suite `9at`，Audit R30 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-034`）**：
+  - 延迟 `BIT11`（`gcPending`）GC 合并（`transaction-helpers.js` / `Transaction.js` / `Item.js` / `Doc.js`）：`ContentType#gc(..., deferGc=true)` 仅打 `BIT11` 并记录 `[min, maxEnd)` 到 `tr._gcMergeRanges`，由单遍有界 `mergeStructsFrom` / `flushGcMergeRanges` 直接合并为 `GC`，消除海量逐项 `findIndexSS` 与 ~400k 临时 `GC` 分配；公开 `tryGc` 以 `try...finally` 保证 `gcFilter` 抛错零 `BIT11` 泄漏。
+  - 零闭包迭代 `ContentType#delete` / `ContentType#gc` / `hasProtectedDescendant`（模块级可重入栈、`defaultGcFilter` 快速路径、`addChangedTypeToTransaction` 去重、局部 DeleteSet 缓存）。
+  - `IdRanges#_pending` 原地 introsort 溢出（`>=16` 无序对 + 后向邻接合并）、`mergeIdSets` 自底向上扁平两两淘汰赛（`K>=3`）+ `mergeTwoSortedIdRanges`（`K=2`）、零垃圾 `_diffSet` / `_intersectSets`（严守 `instanceof IdRanges && !_hasAttrs`）。
+  - **同机 3 轮交错 A/B（`e9acc37` → `e455750`，100% SHA-256 精确一致）**：`doc1_del50` `242.2→158.6 ms (1.53×, -57.0% alloc)`、`doc2_del50` `443.9→235.3 ms (1.89×, cleanup 2.28×, -48.5% alloc)`、`doc2_del50_filter` `482.1→309.5 ms (1.56×)`、`undoClear_subtrees` `7.5→6.7 ms (-38.2% alloc)`、`mergeIdSets_800k` `151.7→25.0 ms (6.08×)`、`diffIntersect_400k` `36.0→21.2 ms (1.70×, -26.2% alloc)`、`heavyDel_mergeV2` `6.5→5.5 ms (-26.8% alloc)`；`perf-gate` `13/13 PASS`（`v1/v2.encodeCpuMs` `-68.3%/-74.2%`，`v1/v2.coldLoadCpuMs` `-61.1%/-45.9%`，`3/3` SHA-256）；Native `353/353`、`wire-compat-oracle` `54/54`、`bug-reproducers` `92/93`（仅 `BUG-RT-2`）、双 fuzzer 全绿。
+- **首次同步第二刀 `DIFF-STREAM-1`（`43f9ee3`，Suite `9as`，Audit R29 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-033`）**：
+  - V1/V2 零 `Item` 流式 `diffUpdate`/`diffUpdateV2`、拆分按 client 的 `streamClientStructsV2` + 冷路径 `emitStraddleItemV2`、原始 UTF-8 + 8 字节展开 `_rawStrAscii` 快路径、冷热分离 RLE refill；V2 `0%` diff 加速 `1.80×–2.54×`（较 `6b75ca3` 累计 `2.77×–3.09×`），瞬时分配暴降 `-87.1%` 到 `-89.7%`（`127–185 MB → 16–24 MB`）。
 - **首次同步第一刀 `ENCODE-V2-FAST`（`6fec7af`，Suite `9ar`，Audit R28 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-032`）**：
   - 单遍直写 UTF-8 `Utf8ByteStream` + `createFastUpdateEncoderV2(largeHint)`（零 `sarr`/`ConsString`/`join`/两遍扫描，自动防 `1A-P1-3` 跨条目代理融合；公开 `new UpdateEncoderV2()` 保持 `_strBytes === null` 与 `stringEncoder` 100% 可观测并获 Node `Buffer` SIMD 加速）；内联 `writeVarUintFast`/`writeSignedVarIntFast`（保留 `-0` `[0x40]`）/`writeUintOptRleFast`/`writeIntDiffOptRleFast`/`writeRleUint8Fast` + 非 ASCII `writeFastVarString`/`writeFastAny`；单态 `writeFullClientStructsV2`/`writeStructV2Fast`（零 `ynode.js` 循环依赖、`structs[0]._clock` 保留、全 9 种 `Content*` + `GC` + `Skip` + `tailItem`/`tailStr`）接入全量/增量/`LazyStructWriter`/`transcodeV1ToV2`；优化 `writeDeleteSetFromStructStore`。
   - **同机交错 A/B（`6b75ca3` → `6fec7af`，3 份大文档 SHA-256 精确一致）**：V2 服务端全量编码 `doc1` **`193.8→91.2 ms (2.13×)`**、`doc2` **`531.4→211.4 ms (2.51×)`**、`doc3` **`210.5→106.6 ms (1.97×)`**，全面追平或反超 V1；无状态 `diffUpdateV2` 同步快 `1.30×–2.18×`；95% 重连 V2 编码快 `1.43×–1.88×`；`perf-gate` `v2.encodeCpuMs` `15.63→9.88 ms`（较上游 `-81.3%`，13/13 PASS，3/3 SHA-256）。
@@ -25,15 +32,14 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**于同步优化赛道；15 分钟静默心跳守护任务（`task-1165`）仍在运行。
+1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（刚在 Audit R30 精准抓出 2 个真实 P1 并完成复审 `APPROVE`）；15 分钟静默心跳守护任务（`task-1728`）仍在运行。
 2. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
-3. **下一步同步性能方向 & 旧 Stash 说明**：
-   - **下一优先目标 `DIFF-STREAM-1`**：无状态 `diffUpdateV2` Phase 2（`src/utils/updates.js:1666-1689`）仍在为每个输出 struct 分配临时 `Item`/`Content*`/`YNode` 后立刻编码丢弃（`doc3` 上 `Item` 构造占 `17.6%` + GC `6.7%` + `decodeUTF8` `8.3%`），改为零 `Item` 流式直转可把无状态 `diffUpdateV2` 再切一截。
-   - `stash@{0}`（旧 `wip: ENCODE-SV-FAST`）已实测在 `doc3` 上倒退 `-28%` 并放弃，无需恢复。
+3. **下一步数据驱动内存方向（`MEM-ITEM-1`）**：
+   - 大文档 V8 堆快照实测（单个已加载 `Doc({ gc: true })`）：`doc1`（100.23 MB）中 **`object:Item` 占 `72.5%`**（81.5 MB，`120.0 B` × 712,587）；`doc2`（118.79 MB）中 **`object:Item` 占 `65.6%`**（90.5 MB，`120.0 B` × 790,917）；`doc3`（75.42 MB）中 `string` 占 `40.2%`、`object:Item` 占 `24.3%`（25.4 MB），其余单类全部 `< 5%`。
+   - 字段特征：`o == left` 占 `77%–86%`、`r == right | none` 占 `84%–94%`、`noRight` 占 `0.1%–79%`。下一步只攻大头 `Item`（120 B → 更紧凑布局），同时严守 `perf-gate <= 5%` 回归门且绝不引入 `HeapNumber` 装箱或多态退化。
 4. **已缓存的大文档基准与二进制样本**：
    - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
-   - 冷加载交替基准：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_cold_wave_ab.mjs`。
-   - 首次同步基准：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\bench_sync_step12.mjs`。
+   - 冷加载/首次同步/Diff/GC 基准脚本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\`（`bench_cold_wave_ab.mjs`、`bench_sync_step12.mjs`、`bench_diff_stream.mjs`、`bench_sync_alloc.mjs`、`bench_gc_merge.mjs`、`profile_gc_ds_heap.mjs`）。
 
 ## 踩过的坑（避免重踩）
 - **`NODE_ENV` 陷阱**：跑 `wire-compat-oracle.js`、`perf-gate.js` 和基准前必须清除 `Env:NODE_ENV`（`development` 会触发 `lib0/delta` `deepFreeze` 在 `Uint8Array` 上抛错）；**仅**在跑 `tests/index.js` 时设为 `development` 并在 `finally` 中清除。
@@ -162,12 +168,13 @@ Complete empirically-verified blueprint (from `DeepInvestigator` on Node `v24.19
 ## 4. Environment & Locked SHA-256 Fingerprints (13/13)
 - PowerShell 5.1: chain with `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.
 - `perf-gate`: V1 (`1,444,062 B`) `c082a9b4a84aa12083ba84aeae188e47d65a515cf31d55f4b1f822caee6ae1bc`, V2 (`1,145,996 B`) `699a1e052e48ba44c414116b18dc972ef4d0ed2c470735c4a3bcee3920757eb1`, Delta `0ab06886f46ee366a370fdaa52796ca034c3c7236c07599c779429b6fae10c4e`.
-- Plus 10 locked digests in `tests/lab/wire-compat-oracle.js` (`53/53 PASS` as of `43f9ee3`).
+- Plus 10 locked digests in `tests/lab/wire-compat-oracle.js` (`54/54 PASS` as of `e455750`).
 
-## 5. Sync Wave & Retained Subagents (2026-12-02)
-- **Sync Wave Complete (`6fec7af` `ENCODE-V2-FAST` + `43f9ee3` `DIFF-STREAM-1`, Audits R28–R29 APPROVE)**:
-  - Stateful V2 full encode: `1.64×–2.51×` faster (`-73%` to `-88%` transient alloc, `28–53 MB → 6–8 MB`), matching/beating V1 on all 3 tens-of-MB fixtures.
+## 5. Today's 3-Cut Wave & Retained Subagents (2026-12-02)
+- **3-Cut PR Wave Complete (`6fec7af` `ENCODE-V2-FAST` + `43f9ee3` `DIFF-STREAM-1` + `e455750` `GC-MERGE-1`, Audits R28–R30 APPROVE)**:
+  - Stateful V2 full encode: `1.84×–2.51×` faster (`-73%` to `-88%` transient alloc, `28–53 MB → 6–8 MB`), matching/beating V1 on all 3 tens-of-MB fixtures.
   - Stateless `diffUpdateV2` `0%`: `1.80×–2.54×` vs `d95e7ad` (`2.77×–3.09×` cumulative vs `6b75ca3`), slashing transient heap alloc by **`-87%` to `-90%`** (`127–185 MB → 16–24 MB`); V1 `0%` diff `-63%` to `-87%` alloc.
-  - Key TurboFan lesson: never stuff a 190-line Phase 2 loop into a 350-line Phase 1 function (exceeds inlining budget and cross-deopts `0%` vs `95%`); extract per-client loop (`streamClientStructsV2`) + out-of-line cold straddle helper (`emitStraddleItemV2`) + split-cold RLE refills.
-- **Retained Subagent**: `Sync V2 Encode Reviewer` (`7e26739f-fe92-417a-9a90-afe76287f834`, `DiffReviewer`, read-only) — completed Audits R28 & R29 cleanly; keep alive for related Sync/GC/Memory red-team audits per `D:\oss-labs\SUBAGENT_POLICY.md`.
+  - Large-doc GC & DeleteSet merge (`GC-MERGE-1`): `doc1_del50` `1.53×` (`-57.0%` alloc), `doc2_del50` `1.89×` (`cleanup` `2.28×`, `-48.5%` alloc), `mergeIdSets_800k` **`6.08×`** (`151.7 → 25.0 ms`), `diffIntersect_400k` `1.70×` (`-26.2%` alloc).
+  - Key lessons: (a) keep Phase 1 / Phase 2 / cold straddle helpers separate to respect TurboFan inlining budget; (b) bottom-up flat pairwise tournament beats 5-array min-heap by `6×` on overlapping DeleteSets (`25 ms` vs `151 ms`); (c) always guard `_setRanges instanceof IdRanges && !_setRanges._hasAttrs` because `insertIntoIdSet(idSet, idMap)` can place `AttrRanges` into `IdSet.clients`.
+- **Retained Subagent**: `Sync V2 Encode Reviewer` (`7e26739f-fe92-417a-9a90-afe76287f834`, `DiffReviewer`, read-only) — completed Audits R28, R29, & R30 cleanly (caught 2 real P1s in R30!); keep alive for future Sync/GC/Memory red-team audits per `D:\oss-labs\SUBAGENT_POLICY.md`.
 - **Subagent Policy (2026-12-02)**: 每个角色一个长期会话，**不按时间轮换**；只有上下文吃紧、连续两轮零产出、角色换赛道这三种情况才换，换之前在 MEMORY.md 写交接。详见 `D:\oss-labs\SUBAGENT_POLICY.md`。

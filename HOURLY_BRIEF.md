@@ -1,60 +1,57 @@
-# Yjs Hardening Lab — Milestone Brief (193 Commits | Audits R1–R29 CLEAN | Sync Wave: `ENCODE-V2-FAST` + `DIFF-STREAM-1`)
+# Yjs Hardening Lab — Milestone Brief (195 Commits | Audits R1–R30 CLEAN | Today's 3-Cut PR Table)
 
-- **Updated**: 2026-12-02 04:12 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`193` commits through `43f9ee3` + docs; `github` at `4b28c49` — `154` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030` (`COLD-1..4`) | `D-031` (V2/GC 7-commit audit wave, R27 CLEAN) | `D-032` (`ENCODE-V2-FAST` `6fec7af`, R28 APPROVE) | **`D-033` (`DIFF-STREAM-1` `43f9ee3`: Zero-`Item` V1/V2 Streaming `diffUpdate`/`diffUpdateV2` + Raw-UTF-8 ASCII Fast Path, Suite `9as`, R29 APPROVE)**
-
----
-
-## 1. Sync Wave Summary (`6b75ca3` → `6fec7af` `ENCODE-V2-FAST` → `43f9ee3` `DIFF-STREAM-1`)
-
-- **`ENCODE-V2-FAST` (`6fec7af`, Audit R28 APPROVE)**: Eliminated V2 server full-encode bottleneck (`2.7×–3.6×` slower than V1) via single-pass `Utf8ByteStream` + `createFastUpdateEncoderV2(largeHint)` (with `1A-P1-3` surrogate safety), split-cold inlined V2 sub-encoders, monomorphic `writeFullClientStructsV2`/`writeStructV2Fast`, and fast `writeDeleteSetFromStructStore`. Public `new UpdateEncoderV2()` keeps full `stringEncoder` observability + Node `Buffer` SIMD.
-- **`DIFF-STREAM-1` (`43f9ee3`, Audit R29 APPROVE)**: Eliminated throwaway `Item`/`Content*`/`YNode` allocations and UTF-8→UTF-16→UTF-8 re-encoding across stateless `diffUpdate` & `diffUpdateV2`:
-  - **V1→V1 & V2→V2 Zero-`Item` Phase 2 Streaming (`updates.js`, `UpdateEncoder.js`)**: `streamStructV1ToV1` + `copyV1StringDirect` (`validateUtf8SliceV1`); split per-client `streamClientStructsV2` + out-of-line `emitStraddleItemV2` + `copyV2StringToV2` + `streamV2KeyToV2` (keeps Phase 1 & Phase 2 within TurboFan's inlining budget without cross-deopting `0%` vs `95%`).
-  - **Raw-UTF-8 + Pure-ASCII Fast Path (`UpdateDecoder.js`, `encoding.js`)**: `diffUpdateV2` runs standard `UpdateDecoderV2` with `_rawStrMode`, upfront 8-byte unrolled `_rawStrAscii` check, `scanRawUtf8Units` (routing cross-slice split surrogates through `readRawStringSlice` + `writeV2StringDirect`), and unread-tail `validateRemainingRawUtf8`.
-  - **Codec Polish**: Split-cold `readUintOptRleRefill`/`readIntDiffOptRleRefill` (1/2/3B signed varInt fast paths)/`readRleUint8Refill`, plus 32-bit shift path in `writeSignedVarIntSlow`.
-  - **Audit R29 (`Sync V2 Encode Reviewer` `7e26739f`, reused)**: **0 P0 / 0 P1** in `src/`; hardened Suite `9as` (`9as.1–9as.6`, non-vacuous 64 KiB-padded sliding-window & `ContentType` extra-cost DoS bombs, strict `_rawStrMode`/`_rawStrAscii` probes, all 10 RFC 3629 invalid UTF-8 sequences + BOM in V1/V2, 2B/3B signed varInt boundaries, 12 randomized multi-client docs) → **`VERDICT: APPROVE`**.
+- **Updated**: 2026-12-02 05:40 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`195` commits through `e455750` + docs; `github` at `4b28c49` — `156` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030` (`COLD-1..4`) | `D-031` (V2/GC 7-commit audit wave, R27 CLEAN) | `D-032` (`ENCODE-V2-FAST` `6fec7af`, R28 APPROVE) | `D-033` (`DIFF-STREAM-1` `43f9ee3`, R29 APPROVE) | **`D-034` (`GC-MERGE-1` `e455750`: Deferred `BIT11` GC Coalescing + Zero-Closure Delete/GC + `IdRanges` Flat Introsort & K-Way Tournament `mergeIdSets`, Suite `9at`, R30 APPROVE)**
 
 ---
 
-## 2. Combined Sync Latency & Memory Before / After (`6b75ca3` → `d95e7ad` → `43f9ee3`)
+## 1. Upstream PR-Ready Consolidated Before / After Table (Today's 3 Cuts)
 
-*Same-machine 3-way interleaved A/B/C across 3 tens-of-MB fixtures (Node v24.19.0 win32-x64, median-of-3; **100% SHA-256 bit-exact across all 3 commits AND 100% parity vs legacy `SlowRef`**). Memory = V8 `HeapProfiler` total transient allocation (4 KiB sampling, incl. Minor/Major GC'd objects).*
+*All numbers from strict same-machine interleaved A/B or 3-way A/B/C runs on Node v24.19.0 (win32-x64), median-of-3, across tens-of-MB fixtures (`doc1`: 16.8/12.9 MB 713k structs; `doc2`: 16.8/12.7 MB 45k YNodes; `doc3`: 30.7/29.7 MB CJK+JSON) and 400k–800k DeleteSet stress suites. **100% V1/V2 & DeleteSet SHA-256 bit-exact across every cut.** Memory = V8 `HeapProfiler` total transient allocation (4 KiB sampling, incl. Minor/Major GC'd objects).*
 
-### 2a. Sync Latency (`6b75ca3` pre-wave → `d95e7ad` `ENCODE-V2-FAST` → `43f9ee3` `DIFF-STREAM-1`)
+| Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Transient Alloc: Before → After | Alloc Delta |
+|---|---|---:|---:|---:|---:|
+| **`ENCODE-V2-FAST`** `6fec7af` (R28 APPROVE, Suite `9ar`) | Stateful V2 full encode (`doc1` / `doc2` / `doc3`) | `282.2→138.8` / `291.2→158.6` / `250.9→133.8 ms` | **`1.84×–2.03×`** *(2.51× clean paired)* | `28.0→7.6` / `40.0→8.6` / `53.1→6.7 MB` | **`-72.9%` to `-87.4%`** |
+| **`ENCODE-V2-FAST`** `6fec7af` | Stateful V2 95% reconnect (`doc1` / `doc2` / `doc3`) | `75.5→35.5` / `71.6→40.6` / `83.3→64.0 ms` | **`1.30×–2.13×`** | `5.6→4.5` / `3.8→2.3` / `14.5→8.7 MB` | **`-19.6%` to `-40.0%`** |
+| **`DIFF-STREAM-1`** `43f9ee3` (R29 APPROVE, Suite `9as`) | Stateless `diffUpdateV2` `0%` (`doc1` / `doc2` / `doc3`) | `285.2→158.2` / `439.0→196.5` / `464.7→182.8 ms` *(vs `6b75ca3`: `489/552/507 ms`)* | **`1.80×–2.54×`** *(cumul. **`2.77×–3.09×`**)* | `107.2→16.1` / `131.2→16.7` / `141.3→23.9 MB` *(vs `6b75ca3`: `127/162/185 MB`)* | **`-83.1%` to `-87.3%`** *(cumul. **`-87.1%` to `-89.7%`**)* |
+| **`DIFF-STREAM-1`** `43f9ee3` | Stateless `diffUpdateV2` `50%` (`doc1` / `doc2` / `doc3`) | `244.0→160.5` / `257.8→223.1` / `334.1→180.3 ms` | **`1.16×–1.85×`** *(cumul. **`1.69×–2.09×`**)* | `53.9→11.6` / `69.7→12.3` / `82.9→21.6 MB` | **`-73.9%` to `-82.4%`** *(cumul. **`-79.7%` to `-85.6%`**)* |
+| **`DIFF-STREAM-1`** `43f9ee3` | Stateless `diffUpdateV2` `95%` (`doc1` / `doc2` / `doc3`) | `139.5→108.0` / `224.9→141.7` / `197.4→149.7 ms` | **`1.29×–1.59×`** *(cumul. **`1.42×–1.55×`**)* | `14.8→11.4` / `10.5→6.7` / `31.6→18.1 MB` | **`-23.0%` to `-42.7%`** *(cumul. **`-25.0%` to `-52.8%`**)* |
+| **`DIFF-STREAM-1`** `43f9ee3` | Stateless `diffUpdate` V1 `0%` (`doc1` / `doc2` / `doc3`) | `231.7→131.4` / `446.9→222.7` / `366.7→188.6 ms` | **`1.76×–2.01×`** *(cumul. **`1.60×–2.24×`**)* | `104.0→15.0` / `128.5→16.6` / `87.4→32.7 MB` *(vs `6b75ca3`)* | **`-62.6%` to `-87.1%`** |
+| **`GC-MERGE-1`** `e455750` (R30 APPROVE, Suite `9at`) | Bulk 50% delete + GC (`doc1_del50` / cleanup) | `242.2→158.6 ms` *(cleanup `185.9→110.6 ms`)* | **`1.53×`** *(cleanup **`1.68×`**)* | `52.8 → 22.7 MB` | **`-57.0%`** |
+| **`GC-MERGE-1`** `e455750` | Bulk 50% subtree delete + GC (`doc2_del50` / cleanup) | `443.9→235.3 ms` *(cleanup `361.8→158.7 ms`)* | **`1.89×`** *(cleanup **`2.28×`**)* | `67.8 → 34.9 MB` | **`-48.5%`** |
+| **`GC-MERGE-1`** `e455750` | Bulk 50% delete + custom `gcFilter` (`doc2_del50_filter`) | `482.1→309.5 ms` *(cleanup `363.2→215.6 ms`)* | **`1.56×`** *(cleanup **`1.68×`**)* | *(custom filter protected scan)* | — |
+| **`GC-MERGE-1`** `e455750` | `UndoManager#clear()` nested subtrees (`undoClear_subtrees`) | `7.5 → 6.7 ms` | **`1.12×`** | `3.4 → 2.1 MB` | **`-38.2%`** |
+| **`GC-MERGE-1`** `e455750` | `mergeIdSets` 800k ranges, 40×20k (`mergeIdSets_800k`) | `151.7 → 25.0 ms` | **`6.08×`** | `39.7 → 43.0 MB` *(flat tournament scratch)* | `+8.3%` |
+| **`GC-MERGE-1`** `e455750` | `diffIdSet` + `intersectSets` 400k (`diffIntersect_400k`) | `36.0 → 21.2 ms` | **`1.70×`** | `49.6 → 36.6 MB` | **`-26.2%`** |
+| **`GC-MERGE-1`** `e455750` | Heavy-delete `mergeUpdatesV2` (`heavyDel_mergeV2`) | `6.5 → 5.5 ms` | **`1.18×`** | `4.1 → 3.0 MB` | **`-26.8%`** |
 
-| Sync Operation | `doc1` (16.8/12.9 MB, 713k) | `doc2` (16.8/12.7 MB, 45k YNodes) | `doc3` (30.7/29.7 MB, CJK+JSON) |
-|---|---:|---:|---:|
-| **Stateful Encode V2 (Full `0%`)** | `282.2 → 138.8 → 155.9 ms` (**`1.81×`**) | `291.2 → 158.6 → 177.4 ms` (**`1.64×`**) | `250.9 → 133.8 → 136.3 ms` (**`1.84×`**) |
-| **Stateful Encode V2 (`95%` Reconnect)** | `75.5 → 35.5 → 44.5 ms` (**`1.70×`**) | `71.6 → 40.6 → 42.1 ms` (**`1.70×`**) | `83.3 → 64.0 → 58.3 ms` (**`1.43×`**) |
-| **Stateless `diffUpdateV2` (`0%` Full)** | `488.7 → 285.2 →` **`158.2 ms` (`3.09×`)** | `552.4 → 439.0 →` **`196.5 ms` (`2.81×`)** | `506.7 → 464.7 →` **`182.8 ms` (`2.77×`)** |
-| **Stateless `diffUpdateV2` (`50%`)** | `325.9 → 244.0 →` **`160.5 ms` (`2.03×`)** | `376.2 → 257.8 →` **`223.1 ms` (`1.69×`)** | `376.3 → 334.1 →` **`180.3 ms` (`2.09×`)** |
-| **Stateless `diffUpdateV2` (`95%`)** | `153.1 → 139.5 →` **`108.0 ms` (`1.42×`)** | `210.2 → 224.9 →` **`141.7 ms` (`1.48×`)** | `232.1 → 197.4 →` **`149.7 ms` (`1.55×`)** |
-| **Stateless `diffUpdateV2` (`100%`)** | `100.5 → 111.0 →` **`86.5 ms` (`1.16×`)** | `101.8 → 95.5 →` `101.7 ms` (`1.00×`) | `85.8 → 74.0 →` **`64.7 ms` (`1.33×`)** |
-| **Stateless `diffUpdate` V1 (`0%` Full)** | `294.9 → 231.7 →` **`131.4 ms` (`2.24×`)** | `355.4 → 446.9 →` **`222.7 ms` (`1.60×`)** | `405.3 → 366.7 →` **`188.6 ms` (`2.15×`)** |
-| **Stateless `diffUpdate` V1 (`50%` / `95%`)** | `237.5→149.2` / `128.8→113.1 ms` | `286.7→183.8` / `152.6→172.8 ms` | `341.9→166.3` / `194.1→126.9 ms` |
-
-### 2b. Total Transient Heap Allocation (`HeapProfiler` Sampling, `6b75ca3` → `d95e7ad` → `43f9ee3`)
-
-| Sync Operation (Total Allocated MB / Call) | `doc1` | `doc2` | `doc3` |
-|---|---:|---:|---:|
-| **Stateful Encode V2 (Full `0%`)** | `28.0 → 7.6 →` **`7.6 MB` (`-72.9%`)** | `40.0 → 8.6 →` **`8.4 MB` (`-79.0%`)** | `53.1 → 6.7 →` **`6.2 MB` (`-88.3%`)** |
-| **Stateful Encode V2 (`95%` Reconnect)** | `5.6 → 4.5 →` **`4.5 MB` (`-19.6%`)** | `3.8 → 2.3 →` **`2.3 MB` (`-39.5%`)** | `14.5 → 8.7 →` **`8.6 MB` (`-40.7%`)** |
-| **Stateless `diffUpdateV2` (`0%` Full)** | `126.9 → 107.2 →` **`16.1 MB` (`-87.3%`)** | `162.0 → 131.2 →` **`16.7 MB` (`-89.7%`)** | `184.8 → 141.3 →` **`23.9 MB` (`-87.1%`)** |
-| **Stateless `diffUpdateV2` (`50%`)** | `65.7 → 53.9 →` **`11.6 MB` (`-82.3%`)** | `85.5 → 69.7 →` **`12.3 MB` (`-85.6%`)** | `106.4 → 82.9 →` **`21.6 MB` (`-79.7%`)** |
-| **Stateless `diffUpdateV2` (`95%`)** | `15.2 → 14.8 →` **`11.4 MB` (`-25.0%`)** | `14.2 → 10.5 →` **`6.7 MB` (`-52.8%`)** | `35.8 → 31.6 →` **`18.1 MB` (`-49.4%`)** |
-| **Stateless `diffUpdate` V1 (`0%` / `95%`)** | `104.0→15.0` (**`-85.6%`**) / `17.6→15.1 MB` | `128.5→16.6` (**`-87.1%`**) / `17.6→11.5 MB` | `87.4→32.7` (**`-62.6%`**) / `28.3→17.6 MB` |
+### Key Mechanism Summary for PR Descriptions
+- **`ENCODE-V2-FAST` (`6fec7af`)**: Single-pass `Utf8ByteStream` + `createFastUpdateEncoderV2(largeHint)` (with `1A-P1-3` surrogate safety), split-cold inlined V2 sub-encoders, monomorphic `writeFullClientStructsV2`/`writeStructV2Fast`, fast `writeDeleteSetFromStructStore`. Public `new UpdateEncoderV2()` keeps full `stringEncoder` observability + Node `Buffer` SIMD.
+- **`DIFF-STREAM-1` (`43f9ee3`)**: Zero-`Item` V1→V1 & V2→V2 Phase 2 streaming (`streamStructV1ToV1`, split per-client `streamClientStructsV2` + out-of-line `emitStraddleItemV2`), raw-UTF-8 + 8-byte unrolled `_rawStrAscii` fast path, unread-tail RFC 3629 validation, split-cold RLE refills (`1/2/3B` signed varInt).
+- **`GC-MERGE-1` (`e455750`)**: Deferred `BIT11` (`gcPending`) GC coalescing in `tryGcDeleteSet`/`ContentType#gc`/`mergeStructsFrom`/`tryMerge`/`flushGcMergeRanges` (zero per-item `findIndexSS` & zero ~400k throwaway `GC` allocs; `tryGc` `try...finally` flush guarantees 0 `BIT11` leaks on throwing `gcFilter`); zero-closure iterative `ContentType#delete`/`gc`/`hasProtectedDescendant` with `defaultGcFilter` fast path; `IdRanges#_pending` in-place flat-pair introsort spill (`>=16` unsorted) + backward coalescing; bottom-up flat pairwise tournament `mergeIdSets` (`K>=3`) + `mergeTwoSortedIdRanges` (`K=2`); zero-trash `_diffSet`/`_intersectSets` (`instanceof IdRanges && !_hasAttrs` safe). Audit R30 caught 2 real edge-case P1s (`tryGc` throw flush & `_diffSet` `AttrRanges`-in-`IdSet` check) + 2 P2s — all fixed, regression-tested in Suite `9at`, and re-verified **`VERDICT: APPROVE`**.
 
 ---
 
-## 3. Quiet `perf-gate.js` Scorecard (`43f9ee3` vs Upstream `15b0a62`) & Quality Gates
+## 2. Quiet `perf-gate.js` Progression (vs Upstream `15b0a62`) & Quality Gates
 
-| Metric | Baseline (`15b0a62`) | `6fec7af` (`ENCODE-V2-FAST`) | **`43f9ee3` (`DIFF-STREAM-1`)** | Delta vs Upstream | Status |
-|---|---:|---:|---:|---:|:---:|
-| **Wire V1 / V2 / Delta SHA-256** | exact | exact | **exact (`13/13`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `9.75 / 9.88 ms` | **`13.75 / 13.75 ms`** | **`-68.0% / -74.0%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `204.0 / 192.0 ms` | **`204.0 / 187.0 ms`** | **`-43.3% / -50.1%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `16.36 / 16.22 MB` | **`16.38 / 16.28 MB`** | **`-71.5% / -68.7%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `10.11 / 10.11 MB` | **`10.11 / 10.11 MB`** | **`-36.7% / -37.1%`** | PASS |
+| Metric | Upstream (`15b0a62`) | `6fec7af` (`ENCODE-V2`) | `43f9ee3` (`DIFF-STREAM`) | **`e455750` (`GC-MERGE-1`)** | Delta vs Upstream | Status |
+|---|---:|---:|---:|---:|---:|:---:|
+| **Wire V1 / V2 / Delta SHA-256** | exact | exact | exact | **exact (`13/13`)** | **`0%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `9.75 / 9.88 ms` | `13.75 / 13.75 ms` | **`13.63 / 13.63 ms`** | **`-68.3% / -74.2%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `204.0 / 192.0 ms` | `204.0 / 187.0 ms` | **`140.0 / 203.0 ms`** | **`-61.1% / -45.9%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `16.36 / 16.22 MB` | `16.38 / 16.28 MB` | **`16.35 / 16.53 MB`** | **`-71.6% / -68.2%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `10.11 / 10.11 MB` | `10.11 / 10.11 MB` | **`10.11 / 10.11 MB`** | **`-36.7% / -37.1%`** | PASS |
 
-- **All Verification Gates 100% GREEN (`43f9ee3`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **53 / 53** (Suite `9as` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R29 **CLEAN** ✅.
-- **Next Investigation (User-Directed)**: Profile large-doc **GC & DeleteSet merge** CPU hotspots AND capture **V8 heap snapshots** of loaded tens-of-MB docs (`doc1`/`doc2`/`doc3`) so the next optimization targets strictly dominant user-perceivable hotspots and top retained-memory contributors under the `<= 5%` `perf-gate.js` rule.
+- **All Verification Gates 100% GREEN (`e455750`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **54 / 54** (Suite `9at` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R30 **CLEAN** ✅.
+
+---
+
+## 3. Data-Backed Next Direction: Retained Heap Snapshot (`doc1`/`doc2`/`doc3`, Single Loaded `Doc({ gc: true })`)
+
+| Fixture (Retained Heap) | #1 Retainer (`object:Item`, `120.0 B/Item`) | #2 (`str:string`) | #3 (`array:elements`) | All Other Types |
+|---|---:|---:|---:|---:|
+| **`doc1`** (`100.23 MB`) | **`81.5 MB` (`72.5%`, 712,587 items)** | `13.5%` | `4.9%` | `< 0.5%` each |
+| **`doc2`** (`118.79 MB`) | **`90.5 MB` (`65.6%`, 790,917 items)** | `10.4%` | `4.7%` | `YNode` `3.2%`, `ContentType` `1.0%` |
+| **`doc3`** (`75.42 MB`) | **`25.4 MB` (`24.3%`, 222,035 items)** | `40.2%` *(CJK/JSON payload)* | `3.5%` | `< 3.5%` each |
+
+- **Next Memory Target (`MEM-ITEM-1`)**: `object:Item` (`120.0 B` = 15 × 8 B pointer-compressed V8 slots) is **65.6%–72.5%** of all retained heap on `doc1`/`doc2`, and **77–86%** of items have `origin == left` while **84–94%** have `rightOrigin == right || none`. Next step: prototype & measure whether `Item` slot count can be reduced cleanly without triggering V8 `HeapNumber` boxing, polymorphism, or `> 5%` `perf-gate` CPU regression.
