@@ -22,8 +22,8 @@ import * as map from 'lib0/map'
 import * as math from 'lib0/math'
 import * as array from 'lib0/array'
 
-import { getStateVector, StructStore } from './StructStore.js'
-import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw, splitStruct } from './transaction-helpers.js'
+import { getStateVector, StructStore, _originPair } from './StructStore.js'
+import { findIndexSS, splitStruct } from './transaction-helpers.js'
 import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, readIdSetOrNull, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
 import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV1, scrubUpdateDecoderV2, createSubStreamPool, validateRemainingRawUtf8 } from './UpdateDecoder.js'
@@ -1211,12 +1211,119 @@ const getMissing = (struct, transaction, store, missingOut) => {
   if (struct.constructor !== Item) return false
   // we may not access these variables anymore after they have been written!
   const hasOrigin = (struct.info & binary.BIT8) !== 0
+  const hasRightOrigin = (struct.info & binary.BIT7) !== 0
+  const parent = struct.parent
+  const hasParentId = parent != null && parent.constructor === ID
+  if (!hasParentId) {
+    if (hasOrigin) {
+      if (!hasRightOrigin) {
+        const originClient = struct._originClient
+        const originClock = struct._originClock
+        const left = store._resolveCleanEndRaw(transaction, originClient, originClock)
+        if (left === null) {
+          missingOut.client = originClient
+          missingOut.clock = originClock
+          return true
+        }
+        struct.left = /** @type {Item} */ (left)
+        // canonicalize _originClient to reuse the store's client HeapNumber (for uint53 IDs)
+        struct._originClient = left._client
+        if (left.constructor === GC) {
+          struct.parent = null
+        } else if (parent == null) {
+          struct.parent = /** @type {Item} */ (left).parent
+          if (((/** @type {Item} */ (left).info | struct.info) & binary.BIT10) !== 0) {
+            struct.parentSub = /** @type {Item} */ (left).parentSub
+          }
+        } else if (typeof parent === 'string') {
+          struct.parent = transaction.doc.get(parent)
+        }
+        return false
+      }
+      const originClient = struct._originClient
+      const originClock = struct._originClock
+      const rightOriginClient = struct._rightOriginClient
+      const rightOriginClock = struct._rightOriginClock
+      if (!store._resolveOriginsPairRaw(transaction, originClient, originClock, rightOriginClient, rightOriginClock, missingOut)) {
+        return true
+      }
+      const left = /** @type {Item | GC} */ (_originPair.left)
+      const right = /** @type {Item | GC} */ (_originPair.right)
+      _originPair.left = null
+      _originPair.right = null
+      struct.left = /** @type {Item} */ (left)
+      struct._originClient = left._client
+      struct.right = /** @type {Item} */ (right)
+      struct._rightOriginClient = right._client
+      if (left.constructor === GC || right.constructor === GC) {
+        struct.parent = null
+      } else if (parent == null) {
+        if (left.constructor === Item) {
+          struct.parent = /** @type {Item} */ (left).parent
+          if (((/** @type {Item} */ (left).info | struct.info) & binary.BIT10) !== 0) {
+            struct.parentSub = /** @type {Item} */ (left).parentSub
+          }
+        } else if (right.constructor === Item) {
+          struct.parent = /** @type {Item} */ (right).parent
+          if (((/** @type {Item} */ (right).info | struct.info) & binary.BIT10) !== 0) {
+            struct.parentSub = /** @type {Item} */ (right).parentSub
+          }
+        }
+      } else if (typeof parent === 'string') {
+        struct.parent = transaction.doc.get(parent)
+      }
+      return false
+    }
+    if (hasRightOrigin) {
+      const rightOriginClient = struct._rightOriginClient
+      const rightOriginClock = struct._rightOriginClock
+      const right = store._resolveCleanStartRaw(transaction, rightOriginClient, rightOriginClock)
+      if (right === null) {
+        missingOut.client = rightOriginClient
+        missingOut.clock = rightOriginClock
+        return true
+      }
+      struct.right = /** @type {Item} */ (right)
+      struct._rightOriginClient = right._client
+      if (right.constructor === GC) {
+        struct.parent = null
+      } else if (parent == null) {
+        struct.parent = /** @type {Item} */ (right).parent
+        if (((/** @type {Item} */ (right).info | struct.info) & binary.BIT10) !== 0) {
+          struct.parentSub = /** @type {Item} */ (right).parentSub
+        }
+      } else if (typeof parent === 'string') {
+        struct.parent = transaction.doc.get(parent)
+      }
+      return false
+    }
+    if (typeof parent === 'string') {
+      struct.parent = transaction.doc.get(parent)
+    }
+    return false
+  }
+  const pid = /** @type {ID} */ (parent)
+  if (!hasOrigin && !hasRightOrigin) {
+    const parentItem = store._getNonSkipRaw(pid.client, pid.clock)
+    if (parentItem === null) {
+      missingOut.client = pid.client
+      missingOut.clock = pid.clock
+      return true
+    }
+    if (parentItem.constructor === GC) {
+      struct.parent = null
+    } else {
+      struct.parent = /** @type {ContentType} */ (/** @type {Item} */ (parentItem)._content).type
+    }
+    return false
+  }
+  // Rare synthetic combo: `(hasOrigin || hasRightOrigin) && hasParentId`.
+  // Verify all present dependencies read-only in exact `origin -> rightOrigin -> parent`
+  // priority BEFORE performing any split (zero dirty splits!).
   const originClient = struct._originClient
   const originClock = struct._originClock
-  const hasRightOrigin = (struct.info & binary.BIT7) !== 0
   const rightOriginClient = struct._rightOriginClient
   const rightOriginClock = struct._rightOriginClock
-  const parent = struct.parent
   if (hasOrigin && !store.hasNonSkipRaw(originClient, originClock)) {
     missingOut.client = originClient
     missingOut.clock = originClock
@@ -1227,45 +1334,28 @@ const getMissing = (struct, transaction, store, missingOut) => {
     missingOut.clock = rightOriginClock
     return true
   }
-  if (parent && parent.constructor === ID && !store.hasNonSkipRaw(parent.client, parent.clock)) {
-    missingOut.client = parent.client
-    missingOut.clock = parent.clock
+  const parentItem = store._getNonSkipRaw(pid.client, pid.clock)
+  if (parentItem === null) {
+    missingOut.client = pid.client
+    missingOut.clock = pid.clock
     return true
   }
-  // We have all missing ids, now find the items
   if (hasOrigin) {
-    struct.left = getItemCleanEndRaw(transaction, store, originClient, originClock)
-    // canonicalize _originClient to reuse the store's client HeapNumber (for uint53 IDs)
-    struct._originClient = struct.left._client
+    const left = /** @type {Item | GC} */ (store._resolveCleanEndRaw(transaction, originClient, originClock))
+    struct.left = /** @type {Item} */ (left)
+    struct._originClient = left._client
   }
   if (hasRightOrigin) {
-    struct.right = getItemCleanStartRaw(transaction, rightOriginClient, rightOriginClock)
-    struct._rightOriginClient = struct.right._client
+    const right = /** @type {Item | GC} */ (store._resolveCleanStartRaw(transaction, rightOriginClient, rightOriginClock))
+    struct.right = /** @type {Item} */ (right)
+    struct._rightOriginClient = right._client
   }
   if ((struct.left && struct.left.constructor === GC) || (struct.right && struct.right.constructor === GC)) {
     struct.parent = null
-  } else if (parent == null) {
-    // only set parent if this shouldn't be garbage collected
-    if (struct.left && struct.left.constructor === Item) {
-      struct.parent = struct.left.parent
-      if (((struct.left.info | struct.info) & binary.BIT10) !== 0) {
-        struct.parentSub = struct.left.parentSub
-      }
-    } else if (struct.right && struct.right.constructor === Item) {
-      struct.parent = struct.right.parent
-      if (((struct.right.info | struct.info) & binary.BIT10) !== 0) {
-        struct.parentSub = struct.right.parentSub
-      }
-    }
-  } else if (parent.constructor === ID) {
-    const parentItem = store.getItemRaw(parent.client, parent.clock)
-    if (parentItem.constructor === GC) {
-      struct.parent = null
-    } else {
-      struct.parent = /** @type {ContentType} */ (parentItem.content).type
-    }
-  } else if (typeof parent === 'string') {
-    struct.parent = transaction.doc.get(parent)
+  } else if (parentItem.constructor === GC) {
+    struct.parent = null
+  } else {
+    struct.parent = /** @type {ContentType} */ (/** @type {Item} */ (parentItem)._content).type
   }
   return false
 }

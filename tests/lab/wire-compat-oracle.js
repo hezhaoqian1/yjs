@@ -7,6 +7,7 @@ import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/ut
 import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import { IdSetEncoderV1, IdSetEncoderV2, UpdateEncoderV1, UpdateEncoderV2 } from '../../src/utils/UpdateEncoder.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
+import { _originPair } from '../../src/utils/StructStore.js'
 import { IdRange, IdRanges, readIdSet, writeIdSet } from '../../src/utils/ids.js'
 import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
@@ -11620,6 +11621,1268 @@ const runCold2DeleteSetGcTryMergeOracle = () => {
 }
 
 /**
+ * Suite 9ap: `COLD-3` `StructBTree` read-only descent + fused `getMissing` + batch-mode MRU
+ * & stride-32 compact clock anchor index oracle.
+ *
+ * @param {number} seed
+ */
+const runCold3BTreeFusedGetMissingAndAnchorOracle = seed => {
+  /**
+   * Encode explicit client struct arrays into a valid V2 update (with empty delete set).
+   *
+   * @param {Array<{ client: number, structs: Array<Y.Item | Y.GC | Y.Skip> }>} entries
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const encodeRawClientsV2 = entries => {
+    const enc = new UpdateEncoderV2()
+    encoding.writeVarUint(enc.restEncoder, entries.length)
+    for (let i = 0; i < entries.length; i++) {
+      const { client, structs } = entries[i]
+      encoding.writeVarUint(enc.restEncoder, structs.length)
+      enc.writeClient(client)
+      encoding.writeVarUint(enc.restEncoder, structs[0]._clock)
+      for (let j = 0; j < structs.length; j++) {
+        structs[j].write(enc, 0, 0)
+      }
+    }
+    encoding.writeVarUint(enc.restEncoder, 0)
+    return enc.toUint8Array()
+  }
+
+  /**
+   * Encode explicit client struct arrays into a valid V1 update (with empty delete set).
+   *
+   * @param {Array<{ client: number, structs: Array<Y.Item | Y.GC | Y.Skip> }>} entries
+   * @return {Uint8Array<ArrayBuffer>}
+   */
+  const encodeRawClientsV1 = entries => {
+    const enc = new UpdateEncoderV1()
+    encoding.writeVarUint(enc.restEncoder, entries.length)
+    for (let i = 0; i < entries.length; i++) {
+      const { client, structs } = entries[i]
+      encoding.writeVarUint(enc.restEncoder, structs.length)
+      enc.writeClient(client)
+      encoding.writeVarUint(enc.restEncoder, structs[0]._clock)
+      for (let j = 0; j < structs.length; j++) {
+        structs[j].write(enc, 0, 0)
+      }
+    }
+    encoding.writeVarUint(enc.restEncoder, 0)
+    return enc.toUint8Array()
+  }
+
+  /**
+   * Verify that every clock in `[firstClock, endClock)` on `client` resolves via `_getNonSkipRaw`
+   * to the exact struct in `expectedStructs` (or `null` when covered by a `Skip`).
+   *
+   * @param {Y.Doc} doc
+   * @param {number} client
+   * @param {string} label
+   */
+  const assertAllClocksResolve = (doc, client, label) => {
+    const store = doc.store
+    const tree = store._trees !== null ? store._trees.get(client) : undefined
+    const structs = tree !== undefined ? tree.toArray() : (store.clients.get(client) || [])
+    assertInvariant(structs.length > 0, `${label}: empty struct list for client ${client}`)
+    for (let i = 1; i < structs.length; i++) {
+      const prev = structs[i - 1]
+      const cur = structs[i]
+      assertInvariant(
+        prev._clock + prev.length === cur._clock,
+        `${label}: contiguity broken at idx ${i} (${prev._clock}+${prev.length} !== ${cur._clock})`
+      )
+    }
+    for (let i = 0; i < structs.length; i++) {
+      const s = structs[i]
+      const probeClocks = s.length > 2
+        ? [s._clock, s._clock + (s.length >>> 1), s._clock + s.length - 1]
+        : [s._clock, s._clock + s.length - 1]
+      for (let k = 0; k < probeClocks.length; k++) {
+        const c = probeClocks[k]
+        const got = store._getNonSkipRaw(client, c)
+        if (s instanceof Y.Skip) {
+          assertInvariant(got === null, `${label}: expected null for Skip clock ${c}`)
+        } else {
+          assertInvariant(
+            got !== null && got._clock === s._clock && got.length === s.length,
+            `${label}: clock ${c} resolved to wrong struct`
+          )
+        }
+      }
+    }
+  }
+
+  // 9ap.1: `hasOrigin && hasRightOrigin` zero-dirty-split (flat & promoted BTree, cross-client
+  // missing rightOrigin, same-client Skip rightOrigin, missing origin priority over mid-item rightOrigin)
+  {
+    // Build client 960: unsplit 40-char head [0..40) on 't' + 300 2-char items [40..640) on 't_tail'
+    // (separate root keeps [0..40) unmerged with [40..41) during cleanup so dirty-split check is exact)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c960 = [new Y.Item(Y.createID(960, 0), null, null, null, null, 't', null, 'a'.repeat(40))]
+    for (let i = 0; i < 300; i++) {
+      const clk = 40 + i * 2
+      c960.push(new Y.Item(Y.createID(960, clk), null, i === 0 ? null : Y.createID(960, clk - 1), null, null, i === 0 ? 't_tail' : null, null, 'xy'))
+    }
+    // Client 965: pulls all 301 items of 960 via 965:0 -> (960, 639), then splits early clocks 40..58
+    // to trigger BTree promotion while keeping Item(960, 0..40) completely unsplit.
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c965 = [new Y.Item(Y.createID(965, 0), null, Y.createID(960, 639), null, null, null, null, '!')]
+    for (let k = 0; k < 10; k++) {
+      const target = 40 + k * 2
+      c965.push(new Y.Item(Y.createID(965, 1 + k), null, Y.createID(960, target), null, Y.createID(960, target + 1), null, null, 'P'))
+    }
+    // Client 964: origin=(960, 10) (mid-item of 0..40), rightOrigin=(999, 0) (missing external client)
+    const c964 = [new Y.Item(Y.createID(964, 0), null, Y.createID(960, 10), null, Y.createID(999, 0), null, null, 'M')]
+    // Client 999 completion item (arrives later)
+    const c999 = [new Y.Item(Y.createID(999, 0), null, Y.createID(960, 10), null, null, null, null, 'Z')]
+
+    // Client 961: Item(0..20) + gap [20..50) (becomes Skip) + Item(50..60) on 't2' + 300 items [60..660)
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c961Part = [
+      new Y.Item(Y.createID(961, 0), null, null, null, null, 's1', null, 'b'.repeat(20)),
+      new Y.Skip(Y.createID(961, 20), 30),
+      new Y.Item(Y.createID(961, 50), null, null, null, null, 's2', null, 'c'.repeat(10))
+    ]
+    for (let i = 0; i < 300; i++) {
+      const clk = 60 + i * 2
+      c961Part.push(new Y.Item(Y.createID(961, clk), null, Y.createID(961, clk - 1), null, null, null, null, 'uv'))
+    }
+    // Client 966: forces 961 promotion to BTree while leaving Item(961, 0..20) unsplit & Skip(20..50) intact
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c966 = [new Y.Item(Y.createID(966, 0), null, Y.createID(961, 659), null, null, null, null, '!')]
+    for (let k = 0; k < 10; k++) {
+      const target = 60 + k * 2
+      c966.push(new Y.Item(Y.createID(966, 1 + k), null, Y.createID(961, target), null, Y.createID(961, target + 1), null, null, 'Q'))
+    }
+    // Client 962: same-client Skip rightOrigin=(961, 30) with mid-item origin=(961, 5)
+    const c962 = [new Y.Item(Y.createID(962, 0), null, Y.createID(961, 5), null, Y.createID(961, 30), null, null, 'S')]
+    // Completion for Skip(961, 20..50)
+    const c961Fill = [new Y.Item(Y.createID(961, 20), null, Y.createID(961, 19), null, null, null, null, 'm'.repeat(30))]
+
+    // 9ap.1a: Flat mode cross-client missing rightOrigin + same-client Skip rightOrigin
+    const dFlat = new Y.Doc({ gc: true })
+    const dFlatRef = new Y.Doc({ gc: true })
+    // 9ap.1b: Promoted BTree cross-client missing rightOrigin + same-client Skip rightOrigin
+    const dTree = new Y.Doc({ gc: true })
+    const dTreeRef = new Y.Doc({ gc: true })
+    // 9ap.1c: Missing origin priority over mid-item rightOrigin (cross-client & same-client Skip)
+    const dPrio = new Y.Doc({ gc: true })
+    try {
+      const uFlatInit = encodeRawClientsV2([
+        { client: 960, structs: [c960[0]] },
+        { client: 964, structs: c964 },
+        { client: 961, structs: c961Part.slice(0, 3) },
+        { client: 962, structs: c962 }
+      ])
+      Y.applyUpdateV2(dFlat, uFlatInit)
+      const s960Flat = dFlat.store.clients.get(960) || []
+      const s961Flat = dFlat.store.clients.get(961) || []
+      assertInvariant(
+        s960Flat.length === 1 && s960Flat[0]._clock === 0 && s960Flat[0].length === 40,
+        `9ap.1a: flat origin(960, 0..40) must NOT be dirtily split on missing rightOrigin (got len=${s960Flat.length}, firstLen=${s960Flat[0]?.length})`
+      )
+      assertInvariant(
+        s961Flat[0]._clock === 0 && s961Flat[0].length === 20,
+        `9ap.1a: flat origin(961, 0..20) must NOT be dirtily split on Skip rightOrigin (got firstLen=${s961Flat[0]?.length})`
+      )
+      assertInvariant(
+        dFlat.store.pendingStructs !== null &&
+        dFlat.store.pendingStructs.missing.get(999) === 0 &&
+        dFlat.store.pendingStructs.missing.get(961) === 30,
+        '9ap.1a: flat pendingStructs.missing mismatch'
+      )
+
+      const uComplete = encodeRawClientsV2([
+        { client: 999, structs: c999 },
+        { client: 961, structs: c961Fill }
+      ])
+      Y.applyUpdateV2(dFlat, uComplete)
+      Y.applyUpdateV2(dFlatRef, encodeRawClientsV2([
+        { client: 960, structs: [c960[0]] },
+        { client: 999, structs: c999 },
+        { client: 964, structs: c964 },
+        { client: 961, structs: [c961Part[0], c961Fill[0], c961Part[2]] },
+        { client: 962, structs: c962 }
+      ]))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFlat), Y.encodeStateAsUpdate(dFlatRef)), '9ap.1a: flat V1 convergence mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dFlat), Y.encodeStateAsUpdateV2(dFlatRef)), '9ap.1a: flat V2 convergence mismatch')
+      verifyDocInvariants(dFlat, { expectNoPending: true, label: '9ap.1a:dFlat' })
+
+      // 9ap.1b: Promoted BTree batch
+      const uTreeInit = encodeRawClientsV2([
+        { client: 960, structs: c960 },
+        { client: 965, structs: c965 },
+        { client: 964, structs: c964 },
+        { client: 961, structs: c961Part },
+        { client: 966, structs: c966 },
+        { client: 962, structs: c962 }
+      ])
+      Y.applyUpdateV2(dTree, uTreeInit)
+      const s960Tree = dTree.store.clients.get(960) || []
+      const s961Tree = dTree.store.clients.get(961) || []
+      assertInvariant(
+        s960Tree[0]._clock === 0 && s960Tree[0].length === 40,
+        `9ap.1b: BTree origin(960, 0..40) must NOT be dirtily split on missing cross-client rightOrigin (got firstLen=${s960Tree[0]?.length})`
+      )
+      assertInvariant(
+        s961Tree[0]._clock === 0 && s961Tree[0].length === 20,
+        `9ap.1b: BTree origin(961, 0..20) must NOT be dirtily split on same-client Skip rightOrigin (got firstLen=${s961Tree[0]?.length})`
+      )
+      assertInvariant(
+        dTree.store.pendingStructs !== null &&
+        dTree.store.pendingStructs.missing.get(999) === 0 &&
+        dTree.store.pendingStructs.missing.get(961) === 30,
+        '9ap.1b: BTree pendingStructs.missing mismatch'
+      )
+      Y.applyUpdateV2(dTree, uComplete)
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([
+        { client: 960, structs: c960 },
+        { client: 965, structs: c965 },
+        { client: 999, structs: c999 },
+        { client: 964, structs: c964 },
+        { client: 961, structs: [c961Part[0], c961Fill[0], ...c961Part.slice(2)] },
+        { client: 966, structs: c966 },
+        { client: 962, structs: c962 }
+      ]))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dTree), Y.encodeStateAsUpdate(dTreeRef)), '9ap.1b: BTree V1 convergence mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dTree), Y.encodeStateAsUpdateV2(dTreeRef)), '9ap.1b: BTree V2 convergence mismatch')
+      verifyDocInvariants(dTree, { expectNoPending: true, label: '9ap.1b:dTree' })
+
+      // 9ap.1c: Missing origin priority over mid-item rightOrigin (both cross-client & same-client Skip)
+      const uPrio = encodeRawClientsV2([
+        { client: 963, structs: [new Y.Item(Y.createID(963, 0), null, null, null, null, 'p', null, 'd'.repeat(20))] },
+        { client: 968, structs: [new Y.Item(Y.createID(968, 0), null, Y.createID(998, 7), null, Y.createID(963, 10), null, null, 'W')] },
+        { client: 961, structs: c961Part.slice(0, 3) },
+        { client: 969, structs: [new Y.Item(Y.createID(969, 0), null, Y.createID(961, 25), null, Y.createID(961, 55), null, null, 'R')] }
+      ])
+      Y.applyUpdateV2(dPrio, uPrio)
+      const s963 = dPrio.store.clients.get(963) || []
+      const s961Prio = dPrio.store.clients.get(961) || []
+      assertInvariant(s963.length === 1 && s963[0].length === 20, '9ap.1c: mid-item rightOrigin 963 must stay unsplit when origin 998 is missing')
+      assertInvariant(s961Prio[2]._clock === 50 && s961Prio[2].length === 10, '9ap.1c: mid-item rightOrigin 961:55 must stay unsplit when origin 961:25 is Skip')
+      assertInvariant(
+        dPrio.store.pendingStructs !== null &&
+        dPrio.store.pendingStructs.missing.get(998) === 7 &&
+        !dPrio.store.pendingStructs.missing.has(963) &&
+        dPrio.store.pendingStructs.missing.get(961) === 25,
+        '9ap.1c: origin must take priority over rightOrigin in pendingStructs.missing'
+      )
+    } finally {
+      dFlat.destroy(); dFlatRef.destroy(); dTree.destroy(); dTreeRef.destroy(); dPrio.destroy()
+    }
+  }
+
+  // 9ap.2: `GC` split semantics (`_resolveCleanEndRaw` NEVER splits GC, `_resolveCleanStartRaw` DOES split GC)
+  // + same-struct (`rightOrigin = origin + 1`, `rightOrigin > origin + 1`, reversed `rightOrigin < origin`)
+  // in both flat & promoted BTree
+  {
+    // 9ap.2a: Direct flat & promoted BTree GC split semantics
+    for (const promote of [false, true]) {
+      const doc = new Y.Doc({ gc: true })
+      try {
+        /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+        const structs = [new Y.GC(Y.createID(970, 0), 20)]
+        for (let i = 0; i < 300; i++) {
+          structs.push(new Y.Item(Y.createID(970, 20 + i * 2), null, null, null, null, 'g', null, 'ab'))
+        }
+        Y.applyUpdateV2(doc, encodeRawClientsV2([{ client: 970, structs }]))
+        doc.transact(tr => {
+          doc.store.beginBatch()
+          try {
+            if (promote) {
+              const arr = doc.store.clients.get(970) || []
+              const tree = doc.store._maybePromote(970, arr, 2000)
+              assertInvariant(tree !== null, '9ap.2a: expected promotion to StructBTree')
+            }
+            const endRes = doc.store._resolveCleanEndRaw(tr, 970, 5)
+            assertInvariant(
+              endRes instanceof Y.GC && endRes._clock === 0 && endRes.length === 20,
+              `9ap.2a(promote=${promote}): _resolveCleanEndRaw must NEVER split GC (got clock=${endRes?._clock}, len=${endRes?.length})`
+            )
+            const startRes = doc.store._resolveCleanStartRaw(tr, 970, 12)
+            assertInvariant(
+              startRes instanceof Y.GC && startRes._clock === 12 && startRes.length === 8,
+              `9ap.2a(promote=${promote}): _resolveCleanStartRaw must split GC at 12 (got clock=${startRes?._clock}, len=${startRes?.length})`
+            )
+            const leftHalf = doc.store._getNonSkipRaw(970, 5)
+            assertInvariant(
+              leftHalf instanceof Y.GC && leftHalf._clock === 0 && leftHalf.length === 12,
+              `9ap.2a(promote=${promote}): left GC half after split must be [0..12)`
+            )
+          } finally {
+            doc.store.endBatch()
+          }
+        })
+        verifyDocInvariants(doc, { expectNoPending: true, label: `9ap.2a(promote=${promote})` })
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // 9ap.2b: Wire-level GC origins + same-struct GC pair + same-struct Item (adj, gap, reversed)
+    const c970Gc = [new Y.GC(Y.createID(970, 0), 30)]
+    const c971 = [new Y.Item(Y.createID(971, 0), null, Y.createID(970, 5), null, null, null, null, 'g1')]
+    const c972 = [new Y.Item(Y.createID(972, 0), null, Y.createID(970, 5), null, Y.createID(970, 15), null, null, 'g2')]
+    const c973 = [new Y.Item(Y.createID(973, 0), null, null, null, Y.createID(970, 22), null, null, 'g3')]
+
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c974Base = [new Y.Item(Y.createID(974, 0), null, null, null, null, 'ss', null, '0123456789abcdefghij')]
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c974WithTail = [c974Base[0]]
+    for (let i = 0; i < 300; i++) {
+      const clk = 20 + i * 2
+      c974WithTail.push(new Y.Item(Y.createID(974, clk), null, Y.createID(974, clk - 1), null, null, null, null, 'zz'))
+    }
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c979Prom = [new Y.Item(Y.createID(979, 0), null, Y.createID(974, 619), null, null, null, null, '!')]
+    for (let k = 0; k < 10; k++) {
+      const target = 20 + k * 2
+      c979Prom.push(new Y.Item(Y.createID(979, 1 + k), null, Y.createID(974, target), null, Y.createID(974, target + 1), null, null, 'P'))
+    }
+    const c975Adj = [new Y.Item(Y.createID(975, 0), null, Y.createID(974, 3), null, Y.createID(974, 4), null, null, 'A')]
+    const c976Gap = [new Y.Item(Y.createID(976, 0), null, Y.createID(974, 6), null, Y.createID(974, 10), null, null, 'B')]
+    const c977Rev = [new Y.Item(Y.createID(977, 0), null, Y.createID(974, 16), null, Y.createID(974, 13), null, null, 'C')]
+
+    const dFlat = new Y.Doc({ gc: true })
+    const dFlatRef = new Y.Doc({ gc: true })
+    const dTree = new Y.Doc({ gc: true })
+    const dTreeRef = new Y.Doc({ gc: true })
+    try {
+      // Flat batch vs single-item incremental reference
+      Y.applyUpdateV2(dFlat, encodeRawClientsV2([
+        { client: 970, structs: c970Gc },
+        { client: 971, structs: c971 },
+        { client: 972, structs: c972 },
+        { client: 973, structs: c973 },
+        { client: 974, structs: c974Base },
+        { client: 975, structs: c975Adj },
+        { client: 976, structs: c976Gap },
+        { client: 977, structs: c977Rev }
+      ]))
+      const flatSteps = [
+        { client: 970, structs: c970Gc },
+        { client: 974, structs: c974Base },
+        { client: 977, structs: c977Rev },
+        { client: 976, structs: c976Gap },
+        { client: 975, structs: c975Adj },
+        { client: 973, structs: c973 },
+        { client: 972, structs: c972 },
+        { client: 971, structs: c971 }
+      ]
+      for (let i = 0; i < flatSteps.length; i++) {
+        Y.applyUpdateV2(dFlatRef, encodeRawClientsV2([flatSteps[i]]))
+      }
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFlat), Y.encodeStateAsUpdate(dFlatRef)), '9ap.2b: flat same-struct/GC V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dFlat), Y.encodeStateAsUpdateV2(dFlatRef)), '9ap.2b: flat same-struct/GC V2 mismatch')
+      compareStructStores(dFlat.store, dFlatRef.store, '9ap.2b:dFlat', '9ap.2b:dFlatRef')
+      verifyDocInvariants(dFlat, { expectNoPending: true, label: '9ap.2b:dFlat' })
+
+      // Promoted BTree batch vs incremental reference
+      Y.applyUpdateV2(dTree, encodeRawClientsV2([
+        { client: 974, structs: c974WithTail },
+        { client: 979, structs: c979Prom },
+        { client: 977, structs: c977Rev },
+        { client: 976, structs: c976Gap },
+        { client: 975, structs: c975Adj }
+      ]))
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 974, structs: c974WithTail }]))
+      for (let i = 0; i < c979Prom.length; i++) {
+        Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 979, structs: [c979Prom[i]] }]))
+      }
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 977, structs: c977Rev }]))
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 976, structs: c976Gap }]))
+      Y.applyUpdateV2(dTreeRef, encodeRawClientsV2([{ client: 975, structs: c975Adj }]))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dTree), Y.encodeStateAsUpdate(dTreeRef)), '9ap.2b: BTree same-struct V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dTree), Y.encodeStateAsUpdateV2(dTreeRef)), '9ap.2b: BTree same-struct V2 mismatch')
+      compareStructStores(dTree.store, dTreeRef.store, '9ap.2b:dTree', '9ap.2b:dTreeRef')
+      verifyDocInvariants(dTree, { expectNoPending: true, label: '9ap.2b:dTree' })
+    } finally {
+      dFlat.destroy(); dFlatRef.destroy(); dTree.destroy(); dTreeRef.destroy()
+    }
+  }
+
+  // 9ap.3: `uint53` & `> 0xFFFFFFFF` clock overflow (`Uint32Array -> Float64Array` upgrade)
+  {
+    const cHiA = 0x10000000101
+    const cHiB = 0x10000000102
+    const startClock = 0x100000005
+
+    // 9ap.3a: Starting at 0x100000005 (210 structs) + splits + BTree promotion
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const hiStructs = [new Y.Item(Y.createID(cHiA, startClock), null, null, null, null, 'hi', null, 'ab')]
+    for (let i = 1; i < 210; i++) {
+      const clk = startClock + i * 2
+      hiStructs.push(new Y.Item(Y.createID(cHiA, clk), null, Y.createID(cHiA, clk - 1), null, null, null, null, 'cd'))
+    }
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const hiSplits = [new Y.Item(Y.createID(cHiB, 0), null, Y.createID(cHiA, startClock + 209 * 2 + 1), null, null, null, null, '!')]
+    for (let k = 0; k < 12; k++) {
+      const target = startClock + k * 14
+      hiSplits.push(new Y.Item(Y.createID(cHiB, 1 + k), null, Y.createID(cHiA, target), null, Y.createID(cHiA, target + 1), null, null, 'H'))
+    }
+    const dHi = new Y.Doc({ gc: true })
+    const dHiRef = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdate(dHi, encodeRawClientsV1([
+        { client: cHiA, structs: hiStructs },
+        { client: cHiB, structs: hiSplits }
+      ]))
+      Y.applyUpdate(dHiRef, encodeRawClientsV1([{ client: cHiA, structs: hiStructs }]))
+      for (let i = 0; i < hiSplits.length; i++) {
+        Y.applyUpdate(dHiRef, encodeRawClientsV1([{ client: cHiB, structs: [hiSplits[i]] }]))
+      }
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dHi), Y.encodeStateAsUpdate(dHiRef)), '9ap.3a: >0xFFFFFFFF V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dHi), Y.encodeStateAsUpdateV2(dHiRef)), '9ap.3a: >0xFFFFFFFF V2 mismatch')
+      verifyDocInvariants(dHi, { expectNoPending: true, label: '9ap.3a:dHi' })
+    } finally {
+      dHi.destroy(); dHiRef.destroy()
+    }
+
+    // 9ap.3b: Mid-batch transition from low clock 0..200 across Skip(5_000_000_000) to 100 high-clock
+    // structs, verifying live Uint32Array -> Float64Array upgrade, splits, and BTree promotion
+    const cTrans = 0x10000000201
+    const jumpClock = 5_000_000_201
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const transStructs = [new Y.Item(Y.createID(cTrans, 0), null, null, null, null, 'tr', null, 'aa')]
+    for (let i = 1; i < 100; i++) {
+      const clk = i * 2
+      transStructs.push(new Y.Item(Y.createID(cTrans, clk), null, Y.createID(cTrans, clk - 1), null, null, null, null, 'bb'))
+    }
+    // Clock 200: mid-array split in low region (triggers Uint32Array anchor creation!)
+    transStructs.push(new Y.Item(Y.createID(cTrans, 200), null, Y.createID(cTrans, 24), null, Y.createID(cTrans, 25), null, null, 'L'))
+    // Skip of 5_000_000_000 jumping to 5_000_000_201
+    transStructs.push(new Y.Skip(Y.createID(cTrans, 201), 5_000_000_000))
+    transStructs.push(new Y.Item(Y.createID(cTrans, jumpClock), null, Y.createID(cTrans, 199), null, null, null, null, 'cc'))
+    for (let i = 1; i < 100; i++) {
+      const clk = jumpClock + i * 2
+      transStructs.push(new Y.Item(Y.createID(cTrans, clk), null, Y.createID(cTrans, clk - 1), null, null, null, null, 'dd'))
+    }
+    // Clock jumpClock+200: mid-array split in high region (triggers Uint32Array -> Float64Array upgrade!)
+    transStructs.push(new Y.Item(Y.createID(cTrans, jumpClock + 200), null, Y.createID(cTrans, jumpClock + 60), null, Y.createID(cTrans, jumpClock + 61), null, null, 'H'))
+    // Additional low & high mid-array splits pushing cumulative shiftWork past budget -> BTree promotion!
+    for (let k = 0; k < 12; k++) {
+      const clk = jumpClock + 201 + k
+      const target = k % 2 === 0 ? 10 + k * 2 : jumpClock + 10 + k * 2
+      transStructs.push(new Y.Item(Y.createID(cTrans, clk), null, Y.createID(cTrans, target), null, Y.createID(cTrans, target + 1), null, null, 'X'))
+    }
+
+    const dTrans = new Y.Doc({ gc: true })
+    const dTransRef = new Y.Doc({ gc: true })
+    const dUpgradeCheck = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdate(dTrans, encodeRawClientsV1([{ client: cTrans, structs: transStructs }]))
+      for (let i = 0; i < transStructs.length; i++) {
+        if (transStructs[i] instanceof Y.Skip) continue
+        Y.applyUpdate(dTransRef, encodeRawClientsV1([{ client: cTrans, structs: [transStructs[i]] }]))
+      }
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dTrans), Y.encodeStateAsUpdate(dTransRef)), '9ap.3b: mid-batch u32->f64 transition V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dTrans), Y.encodeStateAsUpdateV2(dTransRef)), '9ap.3b: mid-batch u32->f64 transition V2 mismatch')
+      verifyDocInvariants(dTrans, { expectNoPending: true, label: '9ap.3b:dTrans' })
+
+      // Explicit white-box check of live Uint32Array -> Float64Array anchor upgrade inside batch mode
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const lowUnmerged = []
+      for (let i = 0; i < 100; i++) {
+        lowUnmerged.push(new Y.Item(Y.createID(cTrans, i * 2), null, null, null, null, i % 2 === 0 ? 'u0' : 'u1', null, 'aa'))
+      }
+      Y.applyUpdate(dUpgradeCheck, encodeRawClientsV1([{ client: cTrans, structs: lowUnmerged }]))
+      dUpgradeCheck.transact(() => {
+        const st = dUpgradeCheck.store
+        st.beginBatch()
+        try {
+          assertInvariant(st._getNonSkipRaw(cTrans, 10) !== null, '9ap.3b: expected low-clock hit')
+          const bidx = st._batchIdx !== null ? st._batchIdx.get(cTrans) : undefined
+          if (bidx === undefined) throw new Error('9ap.3b: expected ClientBatchIndex')
+          assertInvariant(bidx.anchors instanceof Uint32Array && !bidx.isFloat64, '9ap.3b: expected Uint32Array anchors before high clocks')
+          st.add(new Y.Skip(Y.createID(cTrans, 200), 5_000_000_000))
+          for (let i = 0; i < 40; i++) {
+            st.add(new Y.Item(Y.createID(cTrans, 5_000_000_200 + i * 2), null, null, null, null, 'u0', null, 'ee'))
+          }
+          const hiHit = st._getNonSkipRaw(cTrans, 5_000_000_220)
+          assertInvariant(hiHit !== null && hiHit._clock === 5_000_000_220, '9ap.3b: high-clock lookup after upgrade failed')
+          assertInvariant(bidx.anchors instanceof Float64Array && bidx.isFloat64, '9ap.3b: anchors must upgrade from Uint32Array to Float64Array')
+          assertAllClocksResolve(dUpgradeCheck, cTrans, '9ap.3b:upgrade')
+        } finally {
+          st.endBatch()
+        }
+      })
+    } finally {
+      dTrans.destroy(); dTransRef.destroy(); dUpgradeCheck.destroy()
+    }
+  }
+
+  // 9ap.4: Stride-32 anchor invalidation across exact bucket boundaries (0, 31, 32, 63, 64, tail),
+  // `replaceFlatSkipRange` (all 4 shapes incl. straddling 31..32), and mid-batch BTree promotion
+  {
+    const makeFlat100 = () => {
+      const doc = new Y.Doc({ gc: true })
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const items = []
+      for (let i = 0; i < 100; i++) {
+        items.push(new Y.Item(Y.createID(980, i * 4), null, null, null, null, i % 2 === 0 ? 'b0' : 'b1', null, 'abcd'))
+      }
+      Y.applyUpdateV2(doc, encodeRawClientsV2([{ client: 980, structs: items }]))
+      assertInvariant((doc.store.clients.get(980) || []).length === 100, '9ap.4: expected 100 unmerged structs')
+      return doc
+    }
+
+    // 9ap.4a: Exact bucket-boundary splits: tail, 64, 63, 32, 31 (staying flat) + promotion on 6th split,
+    // plus dedicated flat split at index 0
+    const dBounds = makeFlat100()
+    const dIdx0 = makeFlat100()
+    try {
+      dBounds.transact(tr => {
+        const st = dBounds.store
+        st.beginBatch()
+        try {
+          assertInvariant(st._getNonSkipRaw(980, 12) !== null, '9ap.4a: prime anchors')
+          const bidx = st._batchIdx !== null ? st._batchIdx.get(980) : undefined
+          if (bidx === undefined) throw new Error('9ap.4a: expected ClientBatchIndex')
+          assertInvariant(bidx.anchors instanceof Uint32Array && bidx.anchorLen === 4, '9ap.4a: expected 4 anchors')
+
+          const boundaries = [
+            { idx: 99, maxValidBuckets: 4, label: 'tail' },
+            { idx: 64, maxValidBuckets: 3, label: 'idx64' },
+            { idx: 63, maxValidBuckets: 2, label: 'idx63' },
+            { idx: 32, maxValidBuckets: 2, label: 'idx32' },
+            { idx: 31, maxValidBuckets: 1, label: 'idx31' }
+          ]
+          for (let i = 0; i < boundaries.length; i++) {
+            const b = boundaries[i]
+            const arr = st.clients.get(980) || []
+            const splitClock = arr[b.idx]._clock + 1
+            const res = st._resolveCleanEndRaw(tr, 980, splitClock)
+            assertInvariant(res !== null && res._clock + res.length - 1 === splitClock, `9ap.4a(${b.label}): cleanEnd split failed`)
+            assertInvariant(st._trees === null, `9ap.4a(${b.label}): should still be flat before promotion threshold`)
+            assertInvariant(bidx.anchorLen <= b.maxValidBuckets, `9ap.4a(${b.label}): expected anchorLen <= ${b.maxValidBuckets}, got ${bidx.anchorLen}`)
+            assertAllClocksResolve(dBounds, 980, `9ap.4a:${b.label}`)
+          }
+          // Next early split at idx 0 crosses shift budget -> promotes client 980 to StructBTree
+          const promotedRes = st._resolveCleanEndRaw(tr, 980, 1)
+          assertInvariant(promotedRes !== null && promotedRes.length === 2, '9ap.4a: split at idx0 failed')
+          assertInvariant(
+            st._trees !== null && st._trees.has(980) && (st._batchIdx === null || !st._batchIdx.has(980)) && st._lastIdx === null,
+            '9ap.4a: promotion must clear client from _batchIdx and _lastIdx'
+          )
+          assertAllClocksResolve(dBounds, 980, '9ap.4a:post-promote')
+        } finally {
+          st.endBatch()
+        }
+      })
+      verifyDocInvariants(dBounds, { expectNoPending: true, label: '9ap.4a:dBounds' })
+
+      // Dedicated flat split at exact index 0 (stays flat!)
+      dIdx0.transact(tr => {
+        const st = dIdx0.store
+        st.beginBatch()
+        try {
+          st._getNonSkipRaw(980, 8)
+          const bidx = st._batchIdx !== null ? st._batchIdx.get(980) : undefined
+          if (bidx === undefined) throw new Error('9ap.4a(idx0): expected ClientBatchIndex')
+          assertInvariant(bidx.anchorLen === 4, '9ap.4a(idx0): expected 4 anchors')
+          st._resolveCleanEndRaw(tr, 980, 1)
+          assertInvariant(st._trees === null && bidx.anchorLen === 1, `9ap.4a(idx0): expected flat anchorLen === 1, got ${bidx.anchorLen}`)
+          assertAllClocksResolve(dIdx0, 980, '9ap.4a:idx0')
+        } finally {
+          st.endBatch()
+        }
+      })
+      verifyDocInvariants(dIdx0, { expectNoPending: true, label: '9ap.4a:dIdx0' })
+    } finally {
+      dBounds.destroy(); dIdx0.destroy()
+    }
+
+    // 9ap.4b: `replaceFlatSkipRange` across all 4 shapes including `repCount === delCount === 2` straddling 31..32
+    const dSkip = new Y.Doc({ gc: true })
+    const dSkipHi = new Y.Doc({ gc: true })
+    try {
+      const st = dSkip.store
+      const root = dSkip.get('r')
+      for (let i = 0; i < 30; i++) {
+        st.add(new Y.Item(Y.createID(981, i * 2), null, null, null, null, root, null, 'aa'))
+      }
+      st.add(new Y.Skip(Y.createID(981, 60), 10)) // idx 30
+      st.add(new Y.Skip(Y.createID(981, 70), 10)) // idx 31
+      st.add(new Y.Skip(Y.createID(981, 80), 10)) // idx 32 (bucket 1 anchor!)
+      st.add(new Y.Skip(Y.createID(981, 90), 10)) // idx 33
+      st.add(new Y.Skip(Y.createID(981, 100), 10)) // idx 34
+      for (let i = 0; i < 10; i++) {
+        st.add(new Y.Item(Y.createID(981, 110 + i * 2), null, null, null, null, root, null, 'bb'))
+      }
+      st.add(new Y.Skip(Y.createID(981, 130), 20)) // idx 45
+      for (let i = 0; i < 34; i++) {
+        st.add(new Y.Item(Y.createID(981, 150 + i * 2), null, null, null, null, root, null, 'cc'))
+      }
+      st.beginBatch()
+      try {
+        assertInvariant(st._getNonSkipRaw(981, 10) !== null, '9ap.4b: prime anchors')
+        const bidx = st._batchIdx !== null ? st._batchIdx.get(981) : undefined
+        if (bidx === undefined || bidx.anchors === null) throw new Error('9ap.4b: expected ClientBatchIndex with anchors')
+        assertInvariant(bidx.anchorLen === 3 && bidx.anchors[1] === 80, '9ap.4b: expected anchor[1] === 80')
+
+        // (1) repCount === delCount === 2 straddling 31..32 -> updates anchor[1] in-place from 80 -> 84
+        st.add(new Y.Item(Y.createID(981, 70), null, null, null, null, root, null, 'a'.repeat(14)))
+        assertInvariant(bidx.anchorLen === 3 && bidx.anchors[1] === 84, `9ap.4b(2===2): expected in-place anchor[1]===84, got len=${bidx.anchorLen}, a1=${bidx.anchors[1]}`)
+        assertAllClocksResolve(dSkip, 981, '9ap.4b:rep2del2')
+
+        // (2) repCount === delCount === 1 (exact Skip replacement at idx 30)
+        st.add(new Y.Item(Y.createID(981, 60), null, null, null, null, root, null, 'b'.repeat(10)))
+        assertInvariant(bidx.anchorLen === 3, '9ap.4b(1===1): anchorLen must remain 3')
+        assertAllClocksResolve(dSkip, 981, '9ap.4b:rep1del1')
+
+        // (3) repCount < delCount (replaces 3 Skips [84..110) with 1 Item -> shifts tail left by 2)
+        st.add(new Y.Item(Y.createID(981, 84), null, null, null, null, root, null, 'c'.repeat(26)))
+        assertInvariant(bidx.anchorLen === 2, `9ap.4b(1<3): expected anchorLen === 2, got ${bidx.anchorLen}`)
+        assertAllClocksResolve(dSkip, 981, '9ap.4b:rep1del3')
+
+        // (4) repCount > delCount (splits single Skip [130..150) into [Skip(130,5), Item(135,6), Skip(141,9)])
+        st.add(new Y.Item(Y.createID(981, 135), null, null, null, null, root, null, 'd'.repeat(6)))
+        assertInvariant(bidx.anchorLen === 2, `9ap.4b(3>1): expected anchorLen === 2, got ${bidx.anchorLen}`)
+        assertAllClocksResolve(dSkip, 981, '9ap.4b:rep3del1')
+      } finally {
+        st.endBatch()
+      }
+      assertInvariant(
+        st.skips.has(981, 130) && st.skips.has(981, 134) && !st.skips.has(981, 135) && !st.skips.has(981, 140) && st.skips.has(981, 141) && st.skips.has(981, 149),
+        '9ap.4b: endBatch rebuilt skips mismatch'
+      )
+
+      // (5) repCount === delCount === 2 straddling 31..32 crossing > 0xFFFFFFFF -> truncates anchorLen & upgrades to Float64Array
+      const stHi = dSkipHi.store
+      const rootHi = dSkipHi.get('r')
+      for (let i = 0; i < 31; i++) {
+        stHi.add(new Y.Item(Y.createID(982, i * 2), null, null, null, null, rootHi, null, 'aa'))
+      }
+      stHi.add(new Y.Skip(Y.createID(982, 62), 0xffffff00 - 62)) // idx 31: [62 .. 0xffffff00)
+      stHi.add(new Y.Skip(Y.createID(982, 0xffffff00), 0x400)) // idx 32: [0xffffff00 .. 0x100000300) (anchor[1] <= MAX_UINT32!)
+      for (let i = 0; i < 35; i++) {
+        stHi.add(new Y.Item(Y.createID(982, 0x100000300 + i * 2), null, null, null, null, rootHi, null, 'zz'))
+      }
+      stHi.beginBatch()
+      try {
+        // Force anchors only up to bucket 1 first? Actually bucket 2 is at idx 64 (> MAX_UINT32), so keep total len = 64 (buckets 0 & 1 only -> Uint32Array!)
+        const arr64 = stHi.clients.get(982)
+        if (arr64 !== undefined) arr64.length = 64
+        assertInvariant(stHi._getNonSkipRaw(982, 10) !== null, '9ap.4b(hi): prime Uint32Array anchors')
+        const bidxHi = stHi._batchIdx !== null ? stHi._batchIdx.get(982) : undefined
+        if (bidxHi === undefined) throw new Error('9ap.4b(hi): expected ClientBatchIndex')
+        assertInvariant(bidxHi.anchors instanceof Uint32Array && bidxHi.anchorLen === 2, '9ap.4b(hi): expected 2 Uint32Array anchors')
+        // Replace Skip[31] + partial Skip[32] so new Skip[32] starts at 0x100000100 (> MAX_UINT32)!
+        stHi.add(new Y.Item(Y.createID(982, 62), null, null, null, null, rootHi, null, new Y.ContentDeleted(0x100000100 - 62)))
+        assertInvariant(bidxHi.anchorLen === 1, `9ap.4b(hi): expected anchorLen truncated to 1 on u32 overflow, got ${bidxHi.anchorLen}`)
+        const hitHi = stHi._getNonSkipRaw(982, 0x100000310)
+        assertInvariant(hitHi !== null && hitHi._clock === 0x100000310 && bidxHi.anchors instanceof Float64Array, '9ap.4b(hi): must upgrade to Float64Array after u32 overflow in replaceFlatSkipRange')
+        assertAllClocksResolve(dSkipHi, 982, '9ap.4b:hi-straddle')
+      } finally {
+        stHi.endBatch()
+      }
+    } finally {
+      dSkip.destroy(); dSkipHi.destroy()
+    }
+  }
+
+  // 9ap.5: `StructBTree` leaf overflow (> 128) & multi-level split (> 9,000 structs, depth >= 3)
+  // via `getCleanEnd`, `getCleanStart`, `resolveOriginsPair` (same-leaf & cross-leaf `leftLeaf.next`),
+  // and Skip replacement
+  {
+    const doc = new Y.Doc({ gc: true })
+    try {
+      // Seed client 985 with 8,550 unmergeable 3-char items (alternating roots -> 0 coalescing)
+      // plus a 200-unit Skip block inside leaf 5
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const seedStructs = []
+      let clk = 0
+      for (let i = 0; i < 350; i++) {
+        seedStructs.push(new Y.Item(Y.createID(985, clk), null, null, null, null, i % 2 === 0 ? 'bt0' : 'bt1', null, 'abc'))
+        clk += 3
+      }
+      const skipStart = clk // clock 1050 (item idx 350 -> leaf 5)
+      seedStructs.push(new Y.Skip(Y.createID(985, skipStart), 200))
+      clk += 200
+      for (let i = 0; i < 8200; i++) {
+        seedStructs.push(new Y.Item(Y.createID(985, clk), null, null, null, null, i % 2 === 0 ? 'bt2' : 'bt3', null, 'def'))
+        clk += 3
+      }
+      Y.applyUpdateV2(doc, encodeRawClientsV2([{ client: 985, structs: seedStructs }]))
+
+      const mId = Y.createID(0, 0)
+      doc.transact(tr => {
+        const st = doc.store
+        st.beginBatch()
+        try {
+          const rawArr = st.clients.get(985) || []
+          assertInvariant(rawArr.length === 8551, `9ap.5: expected 8551 unmerged structs, got ${rawArr.length}`)
+          const tree = st._maybePromote(985, rawArr, rawArr.length + 1000)
+          if (tree === null) throw new Error('9ap.5: expected promotion to StructBTree')
+          const countLeaves = () => {
+            let n = 0
+            /** @type {typeof tree.firstLeaf | null} */
+            let lf = tree.firstLeaf
+            while (lf !== null) {
+              n++
+              lf = lf.next
+            }
+            return n
+          }
+          const leaves0 = countLeaves()
+
+          // (1) Leaf overflow (> 128) via getCleanEnd on leaf 0 (64 3-char items -> 128, +1 split = 129 -> leaf split!)
+          for (let i = 0; i < 64; i++) {
+            const c = i * 3
+            const r = st._resolveCleanEndRaw(tr, 985, c)
+            assertInvariant(r !== null && r._clock === c && r.length === 1, `9ap.5(cleanEnd): split failed at clock ${c}`)
+          }
+          const rOverEnd = st._resolveCleanEndRaw(tr, 985, 1)
+          assertInvariant(rOverEnd !== null && rOverEnd._clock === 1 && rOverEnd.length === 1, '9ap.5(cleanEnd): overflow split failed')
+          const leaves1 = countLeaves()
+          assertInvariant(leaves1 > leaves0, `9ap.5(cleanEnd): expected leaf split (${leaves0} -> ${leaves1})`)
+
+          // (2) Leaf overflow (> 128) via getCleanStart on leaf covering items [128..191] (clocks 384..576)
+          for (let i = 0; i < 64; i++) {
+            const c = 384 + i * 3 + 1
+            const r = st._resolveCleanStartRaw(tr, 985, c)
+            assertInvariant(r !== null && r._clock === c && r.length === 2, `9ap.5(cleanStart): split failed at clock ${c}`)
+          }
+          const rOverStart = st._resolveCleanStartRaw(tr, 985, 386)
+          assertInvariant(rOverStart !== null && rOverStart._clock === 386 && rOverStart.length === 1, '9ap.5(cleanStart): overflow split failed')
+          const leaves2 = countLeaves()
+          assertInvariant(leaves2 > leaves1, `9ap.5(cleanStart): expected leaf split (${leaves1} -> ${leaves2})`)
+
+          const takeOriginPair = () => {
+            const left = _originPair.left
+            const right = _originPair.right
+            _originPair.left = null
+            _originPair.right = null
+            return { left, right }
+          }
+          // (3) Leaf overflow (> 128) via resolveOriginsPair — same-leaf splits across items [192..255] (clocks 576..768)
+          for (let i = 0; i < 64; i++) {
+            const c = 576 + i * 3
+            const ok = st._resolveOriginsPairRaw(tr, 985, c, 985, c + 1, mId)
+            const { left: pL, right: pR } = takeOriginPair()
+            if (!ok || pL === null || pR === null) throw new Error(`9ap.5(sameLeafPair): failed at ${c}`)
+            assertInvariant(pL._clock === c && pR._clock === c + 1, `9ap.5(sameLeafPair): wrong pair at ${c}`)
+          }
+          const okOverSame = st._resolveOriginsPairRaw(tr, 985, 577, 985, 578, mId)
+          const { left: pOverL, right: pOverR } = takeOriginPair()
+          assertInvariant(okOverSame && pOverL !== null && pOverR !== null, '9ap.5(sameLeafPair): overflow split failed')
+          const leaves3 = countLeaves()
+          assertInvariant(leaves3 > leaves2, `9ap.5(sameLeafPair): expected leaf split (${leaves2} -> ${leaves3})`)
+
+          // (4) Cross-leaf `leftLeaf.next` resolveOriginsPair + leaf overflow on `leftLeaf.next`!
+          let curLeaf = tree.firstLeaf
+          for (let step = 0; step < 20 && curLeaf.next !== null; step++) {
+            curLeaf = curLeaf.next
+          }
+          const nextLeaf = curLeaf.next
+          if (nextLeaf === null || nextLeaf === tree.lastLeaf) throw new Error('9ap.5: expected mid-tree leaf with next')
+          const lastInCur = curLeaf.items[curLeaf.items.length - 1]
+          const firstNextClk = nextLeaf.items[0]._clock
+          // Cross-leaf pair: origin = end of lastInCur (!leftNeedsSplit), rightOrigin = mid of first item in nextLeaf (hits mruLeaf.next!)
+          const okCross = st._resolveOriginsPairRaw(tr, 985, lastInCur._clock + lastInCur.length - 1, 985, firstNextClk + 1, mId)
+          const { left: pCrossL, right: pCrossR } = takeOriginPair()
+          if (!okCross || pCrossL !== lastInCur || pCrossR === null) throw new Error('9ap.5(crossLeaf): failed')
+          assertInvariant(pCrossR._clock === firstNextClk + 1, '9ap.5(crossLeaf): wrong right clock')
+          // Now split all 64 3-char items of curLeaf.next twice via O(1) adjacent + cross-leaf pairs -> guaranteed leaf overflow
+          const okCross2 = st._resolveOriginsPairRaw(tr, 985, firstNextClk, 985, firstNextClk + 2, mId)
+          const { left: pCross2L, right: pCross2R } = takeOriginPair()
+          assertInvariant(okCross2 && pCross2L !== null && pCross2R !== null, '9ap.5(crossLeaf2): failed')
+          for (let i = 1; i < 64; i++) {
+            const base = firstNextClk + i * 3
+            const okA = st._resolveOriginsPairRaw(tr, 985, base - 1, 985, base + 1, mId)
+            const pairA = takeOriginPair()
+            assertInvariant(okA && pairA.left !== null && pairA.right !== null, `9ap.5(crossLeafOverflowA): failed at i=${i}`)
+            const okB = st._resolveOriginsPairRaw(tr, 985, base, 985, base + 2, mId)
+            const pairB = takeOriginPair()
+            assertInvariant(okB && pairB.left !== null && pairB.right !== null, `9ap.5(crossLeafOverflowB): failed at i=${i}`)
+          }
+          const leaves4 = countLeaves()
+          assertInvariant(leaves4 > leaves3, `9ap.5(crossLeafPair): expected leaf split (${leaves3} -> ${leaves4})`)
+
+          // (5) Skip replacement leaf overflow (> 128) inside Skip(1050..1250)
+          for (let i = 0; i < 80; i++) {
+            const c = skipStart + i * 2
+            st.add(new Y.Item(Y.createID(985, c), null, null, null, null, doc.get('bt2'), null, 'k'))
+          }
+          const leaves5 = countLeaves()
+          assertInvariant(leaves5 > leaves4, `9ap.5(skipReplace): expected leaf split (${leaves4} -> ${leaves5})`)
+
+          // (6) Append 400 tail items pushing total count well past 9,000
+          for (let i = 0; i < 400; i++) {
+            st.add(new Y.Item(Y.createID(985, clk), null, null, null, null, doc.get('bt2'), null, 't'))
+            clk++
+          }
+
+          // Verify BTree depth >= 3, count > 9000, leaf bounds <= 128, strict key ordering
+          let depth = 1
+          let node = tree.root
+          while ('children' in node) {
+            depth++
+            assertInvariant(node.keys.length === node.children.length && node.children.length <= 64, '9ap.5: internal node invariant violated')
+            for (let k = 1; k < node.keys.length; k++) {
+              assertInvariant(node.keys[k - 1] < node.keys[k], '9ap.5: internal keys not strictly ascending')
+            }
+            node = node.children[0]
+          }
+          assertInvariant(depth >= 3, `9ap.5: expected BTree depth >= 3, got ${depth}`)
+          assertInvariant(tree.count > 9000, `9ap.5: expected tree.count > 9000, got ${tree.count}`)
+          let walkedCount = 0
+          let prevEnd = -1
+          /** @type {typeof tree.firstLeaf | null} */
+          let lf = tree.firstLeaf
+          while (lf !== null) {
+            assertInvariant(lf.items.length > 0 && lf.items.length <= 128, `9ap.5: leaf size ${lf.items.length} out of bounds`)
+            for (let i = 0; i < lf.items.length; i++) {
+              const s = lf.items[i]
+              if (prevEnd !== -1) {
+                assertInvariant(s._clock === prevEnd, `9ap.5: leaf contiguity broken (${prevEnd} !== ${s._clock})`)
+              }
+              prevEnd = s._clock + s.length
+              walkedCount++
+            }
+            lf = lf.next
+          }
+          assertInvariant(walkedCount === tree.count, `9ap.5: walkedCount ${walkedCount} !== tree.count ${tree.count}`)
+        } finally {
+          st.endBatch()
+        }
+      })
+      const flatAfter = doc.store.clients.get(985) || []
+      assertInvariant(flatAfter.length > 9000, '9ap.5: flattened array length mismatch')
+      for (let i = 1; i < flatAfter.length; i++) {
+        assertInvariant(flatAfter[i - 1]._clock + flatAfter[i - 1].length === flatAfter[i]._clock, '9ap.5: flattened contiguity broken')
+      }
+      assertInvariant(doc.store.skips.has(985, skipStart + 1), '9ap.5: expected Skip gap after partial Skip replacements')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ap.6: Zero retained batch state & exception safety (normal load AND forced throw mid-batch)
+  {
+    /**
+     * @param {Y.Doc} d
+     * @param {string} label
+     */
+    const assertCleanBatchState = (d, label) => {
+      const st = d.store
+      assertInvariant(st._batchActive === false, `${label}: _batchActive must be false`)
+      assertInvariant(st._trees === null, `${label}: _trees must be null`)
+      assertInvariant(st._shiftWork === null, `${label}: _shiftWork must be null`)
+      assertInvariant(st._skipDirtyClients === null, `${label}: _skipDirtyClients must be null`)
+      assertInvariant(st._batchIdx === null, `${label}: _batchIdx must be null`)
+      assertInvariant(st._lastIdx === null, `${label}: _lastIdx must be null`)
+      assertInvariant(_originPair.left === null && _originPair.right === null, `${label}: _originPair must be cleared`)
+    }
+
+    // Build an update that populates _batchIdx, _lastIdx, _shiftWork, _trees (promotion), and _skipDirtyClients
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c988 = [new Y.Item(Y.createID(988, 0), null, null, null, null, 'ex', null, 'abcd')]
+    for (let i = 0; i < 300; i++) {
+      const clk = 4 + i * 2
+      c988.push(new Y.Item(Y.createID(988, clk), null, Y.createID(988, clk - 1), null, null, null, null, 'ef'))
+    }
+    /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+    const c989 = [new Y.Item(Y.createID(989, 0), null, Y.createID(988, 603), null, null, null, null, '!')]
+    for (let k = 0; k < 10; k++) {
+      const target = 4 + k * 2
+      c989.push(new Y.Item(Y.createID(989, 1 + k), null, Y.createID(988, target), null, Y.createID(988, target + 1), null, null, 'S'))
+    }
+    // Client 990 (higher ID -> runs first) has a Skip so _skipDirtyClients is also active before throw
+    const c990Skip = [new Y.Item(Y.createID(990, 5), null, null, null, null, 'exSkip', null, 'z')]
+    // Final split hitting clock 0 of 988 (where forced throw will trigger AFTER promotion!)
+    const c987 = [new Y.Item(Y.createID(987, 0), null, Y.createID(988, 1), null, Y.createID(988, 2), null, null, 'T')]
+    const uHeavy = encodeRawClientsV2([
+      { client: 990, structs: c990Skip },
+      { client: 988, structs: c988 },
+      { client: 989, structs: c989 },
+      { client: 987, structs: c987 }
+    ])
+
+    const dNormal = new Y.Doc({ gc: true })
+    const dErr = new Y.Doc({ gc: true })
+    try {
+      // Normal heavy cold load
+      Y.applyUpdateV2(dNormal, uHeavy)
+      assertCleanBatchState(dNormal, '9ap.6:normal')
+      verifyDocInvariants(dNormal, { expectNoPending: true, label: '9ap.6:dNormal' })
+
+      // Forced throw mid-batch AFTER BTree promotion & _batchIdx usage
+      const origSplit = Y.Item.prototype.split
+      let threw = false
+      try {
+        /**
+         * @this {Y.Item}
+         * @param {Transaction | null} tr
+         * @param {number} diff
+         * @return {Y.Item}
+         */
+        Y.Item.prototype.split = function (tr, diff) {
+          if (this._client === 988 && this._clock === 0) {
+            throw new Error('forced-cold3-mid-batch-throw')
+          }
+          return origSplit.call(this, tr, diff)
+        }
+        try {
+          Y.applyUpdateV2(dErr, uHeavy)
+        } catch (e) {
+          threw = e instanceof Error && e.message === 'forced-cold3-mid-batch-throw'
+        }
+      } finally {
+        Y.Item.prototype.split = origSplit
+      }
+      assertInvariant(threw, '9ap.6: expected forced throw mid-batch')
+      assertCleanBatchState(dErr, '9ap.6:post-throw')
+
+      // Second forced-throw check: throw on the SECOND (rightOrigin) split of a same-struct gap
+      // (`origin = 997:0`, `rightOrigin = 997:2` on 4-char item [0..4)) -> `_originPair.left` MUST stay null!
+      const dPairThrow = new Y.Doc({ gc: true })
+      try {
+        const uPairThrow = encodeRawClientsV2([
+          { client: 997, structs: [new Y.Item(Y.createID(997, 0), null, null, null, null, 'pt', null, 'abcd')] },
+          { client: 996, structs: [new Y.Item(Y.createID(996, 0), null, Y.createID(997, 0), null, Y.createID(997, 2), null, null, 'X')] }
+        ])
+        let pairThrew = false
+        try {
+          /**
+           * @this {Y.Item}
+           * @param {Transaction | null} tr
+           * @param {number} diff
+           * @return {Y.Item}
+           */
+          Y.Item.prototype.split = function (tr, diff) {
+            if (this._client === 997 && this._clock === 1) {
+              throw new Error('forced-cold3-second-split-throw')
+            }
+            return origSplit.call(this, tr, diff)
+          }
+          try {
+            Y.applyUpdateV2(dPairThrow, uPairThrow)
+          } catch (e) {
+            pairThrew = e instanceof Error && e.message === 'forced-cold3-second-split-throw'
+          }
+        } finally {
+          Y.Item.prototype.split = origSplit
+        }
+        assertInvariant(pairThrew, '9ap.6: expected forced throw on second (rightOrigin) split')
+        assertCleanBatchState(dPairThrow, '9ap.6:post-second-split-throw')
+      } finally {
+        dPairThrow.destroy()
+      }
+
+      // Subsequent valid applyUpdate on dErr must succeed cleanly
+      const followUp = new Y.Doc({ gc: true })
+      followUp.clientID = 986
+      followUp.get('other').insert(0, 'recovery-ok')
+      Y.applyUpdateV2(dErr, Y.encodeStateAsUpdateV2(followUp))
+      assertInvariant(dErr.get('other').toString() === 'recovery-ok', '9ap.6: subsequent applyUpdate failed after throw')
+      assertCleanBatchState(dErr, '9ap.6:post-recovery')
+      verifyDocInvariants(dErr, { expectNoPending: true, label: '9ap.6:dErr' })
+      followUp.destroy()
+    } finally {
+      dNormal.destroy(); dErr.destroy()
+    }
+  }
+
+  // 9ap.7: Multi-author rich-text + `YNode` tree mini-oracle (6 uint53 authors, 120 YNodes,
+  // ~8,000 structs, formats, deletes: full V1, full V2, chunked out-of-order -> bit-identical)
+  {
+    const gen = prng.create(seed + 90300)
+    const authorIds = [
+      0x20000000101,
+      0x20000000102,
+      0x20000000103,
+      0x20000000104,
+      0x20000000105,
+      0x20000000106
+    ]
+    const authors = authorIds.map(id => {
+      const d = new Y.Doc({ gc: true })
+      d.clientID = id
+      return d
+    })
+    /** @type {Array<Uint8Array<ArrayBuffer>>} */
+    const chunks = []
+    const src = new Y.Doc({ gc: true })
+    const dV1 = new Y.Doc({ gc: true })
+    const dV2 = new Y.Doc({ gc: true })
+    try {
+      // Phase 1: 6 authors create 20 YNodes each = 120 YNodes with attrs & initial text
+      for (let a = 0; a < authors.length; a++) {
+        const doc = authors[a]
+        const svBefore = Y.encodeStateVector(doc)
+        const tree = doc.get('doc')
+        doc.transact(() => {
+          const nodes = []
+          for (let j = 0; j < 20; j++) {
+            const n = new Y.Node(j % 4 === 0 ? 'h2' : 'p')
+            n.setAttr('author', a)
+            n.setAttr('idx', j)
+            n.setAttr('rev', 0)
+            n.insert(0, `a${a}_n${j}_seed_text_block_0123456789`)
+            nodes.push(n)
+          }
+          tree.insert(tree.length, nodes)
+        })
+        const deltaU2 = Y.encodeStateAsUpdateV2(doc, svBefore)
+        chunks.push(deltaU2)
+        Y.applyUpdateV2(src, deltaU2)
+      }
+      // Sync initial 120 YNodes to all authors so concurrent rich-text edits target all 120 YNodes
+      const baseAll = Y.encodeStateAsUpdateV2(src)
+      for (let a = 0; a < authors.length; a++) {
+        Y.applyUpdateV2(authors[a], baseAll)
+      }
+
+      // Phase 2: 4 rounds x 6 authors = 24 concurrent chunks (~8,000 total structs with splits, formats, deletes, attr overwrites)
+      const fmts = [{ bold: true }, { italic: true }, { bold: null }, { color: '#06c' }, { color: null }]
+      for (let round = 0; round < 4; round++) {
+        /** @type {Array<Uint8Array<ArrayBuffer>>} */
+        const roundChunks = []
+        for (let a = 0; a < authors.length; a++) {
+          const doc = authors[a]
+          const svBefore = Y.encodeStateVector(doc)
+          const rootArr = doc.get('doc').toArray()
+          const nodeCount = rootArr.length
+          for (let step = 0; step < 100; step++) {
+            const node = /** @type {Y.Node<any>} */ (rootArr[prng.uint32(gen, 0, nodeCount - 1)])
+            const curLen = node.length
+            const roll = prng.uint32(gen, 0, 99)
+            if (roll < 40) {
+              // Mid-string split insert with optional formatting
+              const pos = curLen > 0 ? prng.uint32(gen, 0, curLen) : 0
+              const s = `r${round}a${a}`
+              if (roll < 18) {
+                node.insert(pos, s, prng.oneOf(gen, fmts))
+              } else {
+                node.insert(pos, s)
+              }
+            } else if (roll < 62 && curLen > 2) {
+              const pos = prng.uint32(gen, 0, curLen - 2)
+              const span = math.min(prng.uint32(gen, 1, 4), curLen - pos)
+              node.format(pos, span, prng.oneOf(gen, fmts))
+            } else if (roll < 80 && curLen > 4) {
+              const pos = prng.uint32(gen, 0, curLen - 2)
+              const span = math.min(prng.uint32(gen, 1, 3), curLen - pos)
+              node.delete(pos, span)
+            } else {
+              node.setAttr('rev', round * 100 + step)
+              if (roll > 90) {
+                node.setAttr(`tag_${step % 5}`, `v_${a}_${round}`)
+              }
+            }
+          }
+          const deltaU2 = Y.encodeStateAsUpdateV2(doc, svBefore)
+          roundChunks.push(deltaU2)
+          chunks.push(deltaU2)
+        }
+        // Sync round into src and into half the authors (leaving real concurrency across rounds)
+        for (let i = 0; i < roundChunks.length; i++) {
+          Y.applyUpdateV2(src, roundChunks[i])
+        }
+        if (round % 2 === 0) {
+          const syncSnap = Y.encodeStateAsUpdateV2(src)
+          for (let a = 0; a < authors.length; a++) {
+            Y.applyUpdateV2(authors[a], syncSnap)
+          }
+        }
+      }
+
+      let totalStructs = 0
+      src.store.clients.forEach(arr => { totalStructs += arr.length })
+      assertInvariant(totalStructs >= 4000, `9ap.7: expected >= 4000 structs across 6 authors, got ${totalStructs}`)
+
+      const fullV1 = Y.encodeStateAsUpdate(src)
+      const fullV2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdate(dV1, fullV1)
+      Y.applyUpdateV2(dV2, fullV2)
+
+      // Full V1 & V2 cold load with default cleanupFormatting:true must match src bit-for-bit
+      const expectedSv = Y.encodeStateVector(src)
+      for (const [label, target] of /** @type {Array<[string, Y.Doc]>} */ ([['dV1', dV1], ['dV2', dV2]])) {
+        assertInvariant(equalBytes(Y.encodeStateVector(target), expectedSv), `9ap.7(${label}): StateVector mismatch`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(target), fullV1), `9ap.7(${label}): V1 wire mismatch`)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(target), fullV2), `9ap.7(${label}): V2 wire mismatch`)
+        compareStructStores(src.store, target.store, '9ap.7:src', `9ap.7:${label}`)
+        verifyDocInvariants(target, { expectNoPending: true, label: `9ap.7:${label}` })
+      }
+
+      // Deterministic Fisher-Yates shuffle for out-of-order chunk delivery (with `isSuggestionDoc: true`
+      // so local order-dependent `cleanupFormatting` deletes do not mask pure CRDT convergence)
+      const dOrdered = new Y.Doc({ gc: true, isSuggestionDoc: true })
+      const dShuffled = new Y.Doc({ gc: true, isSuggestionDoc: true })
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          Y.applyUpdateV2(dOrdered, chunks[i])
+        }
+        const shuffled = chunks.slice()
+        for (let i = shuffled.length - 1; i > 0; i--) {
+          const j = prng.uint32(gen, 0, i)
+          const tmp = shuffled[i]
+          shuffled[i] = shuffled[j]
+          shuffled[j] = tmp
+        }
+        for (let i = 0; i < shuffled.length; i++) {
+          Y.applyUpdateV2(dShuffled, shuffled[i])
+        }
+        assertInvariant(equalBytes(Y.encodeStateVector(dShuffled), Y.encodeStateVector(dOrdered)), '9ap.7(dOoo): StateVector mismatch')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(dShuffled), Y.encodeStateAsUpdate(dOrdered)), '9ap.7(dOoo): V1 wire mismatch')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dShuffled), Y.encodeStateAsUpdateV2(dOrdered)), '9ap.7(dOoo): V2 wire mismatch')
+        compareStructStores(dOrdered.store, dShuffled.store, '9ap.7:dOrdered', '9ap.7:dOoo')
+        verifyDocInvariants(dShuffled, { expectNoPending: true, label: '9ap.7:dOoo' })
+      } finally {
+        dOrdered.destroy(); dShuffled.destroy()
+      }
+    } finally {
+      for (let a = 0; a < authors.length; a++) authors[a].destroy()
+      src.destroy(); dV1.destroy(); dV2.destroy()
+    }
+  }
+
+  // 9ap.8: `parent = ID` edge cases (GC parent, missing parent = ID, valid ContentType),
+  // non-batch live sync (`!_batchActive`, `_trees === null && _batchIdx === null` across repeated splits),
+  // and `NaN`/negative clock guards
+  {
+    // 9ap.8a: `parent = ID` edge cases
+    const dParent = new Y.Doc({ gc: true })
+    const dParentRef = new Y.Doc({ gc: true })
+    try {
+      // Valid ContentType parent at (990, 0), child with parent = ID(990, 0)
+      const parentSrc = new Y.Doc({ gc: true })
+      parentSrc.clientID = 990
+      const sec = new Y.Node('section')
+      parentSrc.get('root').insert(0, [sec])
+      const uParentNode = Y.encodeStateAsUpdateV2(parentSrc)
+      const svAfterParent = Y.encodeStateVector(parentSrc)
+      sec.insert(0, 'child-text')
+      const uChild = Y.diffUpdateV2(Y.encodeStateAsUpdateV2(parentSrc), svAfterParent)
+
+      // Deliver child BEFORE parent (missing parent = ID) -> must defer with missing.get(990) === 0
+      Y.applyUpdateV2(dParent, uChild)
+      assertInvariant(
+        dParent.store.pendingStructs !== null && dParent.store.pendingStructs.missing.get(990) === 0,
+        '9ap.8a: missing parent=ID must defer with missing(990) === 0'
+      )
+      // Now deliver parent -> child attaches cleanly to section YNode
+      Y.applyUpdateV2(dParent, uParentNode)
+      assertInvariant(dParent.store.pendingStructs === null, '9ap.8a: pendingStructs should clear after parent arrives')
+      const attached = /** @type {Y.Node<any>} */ (dParent.get('root').toArray()[0])
+      assertInvariant(attached.toString() === '<section>child-text</section>', '9ap.8a: child failed to attach to valid ContentType parent')
+
+      // parent = ID pointing to TRUE GC (nested YNode inside deleted outer YNode -> ContentType#gc replaces inner
+      // with GC struct!) AND deleted root-level YNode (`Item(ContentDeleted)`):
+      const gcParentSrc = new Y.Doc({ gc: true })
+      gcParentSrc.clientID = 992
+      const outer = new Y.Node('outer')
+      const doomed = new Y.Node('doomed')
+      outer.insert(0, [doomed])
+      gcParentSrc.get('root').insert(0, [outer])
+      const svBeforeDel = Y.encodeStateVector(gcParentSrc)
+      // Fork concurrent client 994 inserting into both outer (deleted Item) and doomed (true GC!) before deletion
+      const childDoc = new Y.Doc({ gc: true })
+      childDoc.clientID = 994
+      Y.applyUpdateV2(childDoc, Y.encodeStateAsUpdateV2(gcParentSrc))
+      const svChildBefore = Y.encodeStateVector(childDoc)
+      const childOuter = /** @type {Y.Node<any>} */ (childDoc.get('root').toArray()[0])
+      const childDoomed = /** @type {Y.Node<any>} */ (childOuter.toArray()[0])
+      childDoomed.insert(0, 'orphan-into-true-gc')
+      childOuter.insert(0, 'orphan-into-deleted-outer')
+      const uOrphan = Y.encodeStateAsUpdateV2(childDoc, svChildBefore)
+      // Delete outer on gcParentSrc -> outer becomes Item(ContentDeleted) or GC, and doomed becomes TRUE GC struct!
+      gcParentSrc.get('root').delete(0, 1)
+      const uGcParent = Y.encodeStateAsUpdateV2(gcParentSrc)
+      assertInvariant(svBeforeDel.byteLength > 0, '9ap.8a: sanity')
+
+      Y.applyUpdateV2(dParent, uGcParent)
+      const s992 = dParent.store.clients.get(992) || []
+      assertInvariant(s992.some(s => s instanceof Y.GC), '9ap.8a: expected true GC struct for deleted inner YNode on client 992')
+      Y.applyUpdateV2(dParent, uOrphan)
+      Y.applyUpdateV2(dParentRef, Y.mergeUpdatesV2([uParentNode, uChild, uGcParent, uOrphan]))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dParent), Y.encodeStateAsUpdate(dParentRef)), '9ap.8a: parent=GC V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dParent), Y.encodeStateAsUpdateV2(dParentRef)), '9ap.8a: parent=GC V2 mismatch')
+      verifyDocInvariants(dParent, { expectNoPending: true, label: '9ap.8a:dParent' })
+      parentSrc.destroy(); gcParentSrc.destroy(); childDoc.destroy()
+    } finally {
+      dParent.destroy(); dParentRef.destroy()
+    }
+
+    // 9ap.8b: Non-batch live sync (`!_batchActive`) — repeated mid-item splits must NEVER allocate `_trees` or `_batchIdx`
+    const dLive = new Y.Doc({ gc: true })
+    const dBatch = new Y.Doc({ gc: true })
+    try {
+      const baseItem = new Y.Item(Y.createID(993, 0), null, null, null, null, 'live', null, 'x'.repeat(400))
+      const uBase = encodeRawClientsV2([{ client: 993, structs: [baseItem] }])
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const liveUpdates = [uBase]
+      Y.applyUpdateV2(dLive, uBase)
+      for (let i = 0; i < 80; i++) {
+        const target = i * 4
+        const item = new Y.Item(Y.createID(995, i), null, Y.createID(993, target), null, Y.createID(993, target + 1), null, null, 'L')
+        const uOne = encodeRawClientsV2([{ client: 995, structs: [item] }])
+        liveUpdates.push(uOne)
+        Y.applyUpdateV2(dLive, uOne)
+        assertInvariant(
+          dLive.store._batchActive === false &&
+          dLive.store._trees === null &&
+          dLive.store._batchIdx === null &&
+          dLive.store._lastIdx === null,
+          `9ap.8b(step ${i}): non-batch live sync must keep _trees/_batchIdx/_lastIdx strictly null`
+        )
+      }
+      Y.applyUpdateV2(dBatch, Y.mergeUpdatesV2(liveUpdates))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dLive), Y.encodeStateAsUpdate(dBatch)), '9ap.8b: live vs batch V1 mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dLive), Y.encodeStateAsUpdateV2(dBatch)), '9ap.8b: live vs batch V2 mismatch')
+      verifyDocInvariants(dLive, { expectNoPending: true, label: '9ap.8b:dLive' })
+    } finally {
+      dLive.destroy(); dBatch.destroy()
+    }
+
+    // 9ap.8c: `NaN` / negative / infinite clock guards across flat AND promoted BTree
+    const dGuard = new Y.Doc({ gc: true })
+    try {
+      /** @type {Array<Y.Item | Y.GC | Y.Skip>} */
+      const gItems = []
+      for (let i = 0; i < 100; i++) {
+        gItems.push(new Y.Item(Y.createID(996, i * 2), null, null, null, null, i % 2 === 0 ? 'g0' : 'g1', null, 'ab'))
+      }
+      Y.applyUpdateV2(dGuard, encodeRawClientsV2([{ client: 996, structs: gItems }]))
+      assertInvariant((dGuard.store.clients.get(996) || []).length === 100, '9ap.8c: expected 100 unmerged structs')
+      const mOut = Y.createID(0, 0)
+      const badClocks = [NaN, -1, -Infinity, Infinity, 999999]
+      for (const promote of [false, true]) {
+        dGuard.transact(tr => {
+          const st = dGuard.store
+          st.beginBatch()
+          try {
+            if (promote) {
+              const arr = st.clients.get(996) || []
+              assertInvariant(st._maybePromote(996, arr, 2000) !== null, '9ap.8c: expected promotion')
+            } else {
+              assertInvariant(st._getNonSkipRaw(996, 10) !== null, '9ap.8c: prime _lastIdx & anchors')
+            }
+            for (let i = 0; i < badClocks.length; i++) {
+              const bc = badClocks[i]
+              assertInvariant(st.hasNonSkipRaw(996, bc) === false, `9ap.8c(promote=${promote}): hasNonSkipRaw(${bc}) must be false`)
+              assertInvariant(st._getNonSkipRaw(996, bc) === null, `9ap.8c(promote=${promote}): _getNonSkipRaw(${bc}) must be null`)
+              assertInvariant(st._resolveCleanStartRaw(tr, 996, bc) === null, `9ap.8c(promote=${promote}): _resolveCleanStartRaw(${bc}) must be null`)
+              assertInvariant(st._resolveCleanEndRaw(tr, 996, bc) === null, `9ap.8c(promote=${promote}): _resolveCleanEndRaw(${bc}) must be null`)
+              assertInvariant(st._resolveOriginsPairRaw(tr, 996, bc, 996, 0, mOut) === false, `9ap.8c(promote=${promote}): pair(left=${bc}) must be false`)
+              assertInvariant(st._resolveOriginsPairRaw(tr, 996, 0, 996, bc, mOut) === false, `9ap.8c(promote=${promote}): pair(right=${bc}) must be false`)
+              assertInvariant(st._resolveOriginsPairRaw(tr, 996, 0, 997, bc, mOut) === false, `9ap.8c(promote=${promote}): cross-pair(right=${bc}) must be false`)
+            }
+          } finally {
+            st.endBatch()
+          }
+        })
+      }
+      verifyDocInvariants(dGuard, { expectNoPending: true, label: '9ap.8c:dGuard' })
+    } finally {
+      dGuard.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -11699,7 +12962,8 @@ if (isMain) {
     { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() },
     { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() },
     { name: 'cold-1-v2-raw-utf8-streaming-oracle', fn: () => runCold1V2RawUtf8StreamingOracle() },
-    { name: 'cold-2-deleteset-gc-trymerge-gallop-oracle', fn: () => runCold2DeleteSetGcTryMergeOracle() }
+    { name: 'cold-2-deleteset-gc-trymerge-gallop-oracle', fn: () => runCold2DeleteSetGcTryMergeOracle() },
+    { name: 'cold-3-btree-fused-getmissing-and-anchor-index-oracle', fn: () => runCold3BTreeFusedGetMissingAndAnchorOracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

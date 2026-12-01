@@ -80,7 +80,7 @@ export const findIndexSS = (structs, clock) => {
     } else {
       right = midindex - 1
     }
-    midindex = math.floor((left + right) / 2)
+    midindex = (left + right) >>> 1
   }
   // Always check state before looking for a struct in StructStore
   // Therefore the case of not finding a struct is unexpected
