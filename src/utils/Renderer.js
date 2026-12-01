@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
 import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
-import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createItemRaw, splitStringLeft, splitStringRight } from '../structs/Item.js'
+import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
 import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
 import { UpdateEncoderV1 } from './UpdateEncoder.js'
@@ -366,6 +366,34 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
 }
 
 /**
+ * Restore temporarily rehydrated GC'd tombstones back to `ContentDeleted` before
+ * `nextDoc` observers/cleanup run, preserving `.redone` (`BIT5`), `deleted` (`BIT3`),
+ * and structural links while detaching empty rehydrated `YNode` shells.
+ *
+ * @param {StructStore} store
+ * @param {IdSet} rehydratedDeletes
+ */
+const restoreRehydratedDeletes = (store, rehydratedDeletes) => {
+  rehydratedDeletes.forEach((range, client) => {
+    const structs = store.clients.get(client)
+    if (structs == null || structs.length === 0) return
+    const endClock = range.clock + range.len
+    for (let si = findIndexSS(structs, range.clock); si < structs.length; si++) {
+      const s = structs[si]
+      if (s._clock >= endClock) break
+      if (s instanceof Item && s.deleted && s._clock >= range.clock && s._clock + s.length <= endClock) {
+        const sc = s._content
+        if (typeof sc !== 'string' && sc instanceof ContentType) {
+          sc.type._item = null
+        }
+        s._content = createContentDeleted(s.length)
+        s.info &= ~(binary.BIT2 | binary.BIT6)
+      }
+    }
+  })
+}
+
+/**
  * Rehydrate a deleted attributed clock slice `[sClock, sClock + sLen)` in `nextDoc` from
  * `renderer._prevDocStore`. Records non-GC'd `ContentType` subtrees in `deletedTypesStack`
  * (for recursive descendant delete collection) and GC'd `ContentType`s in `rehydratedTypes`
@@ -378,8 +406,9 @@ const cloneTypeSubtree = (tr, srcType, dstType) => {
  * @param {number} sLen
  * @param {Array<import('../ynode.js').YNode>} deletedTypesStack
  * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
+ * @param {IdSet | null} [rehydratedDeletes]
  */
-const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTypesStack, rehydratedTypes) => {
+const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTypesStack, rehydratedTypes, rehydratedDeletes = null) => {
   let cClock = sClock
   const endClock = sClock + sLen
   while (cClock < endClock) {
@@ -410,6 +439,9 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
     if (clen < splicedItem.length) {
       // prevDoc split this item into smaller fragments; split splicedItem to preserve length === content.getLength()
       getItemCleanStartRaw(tr, itemClient, cClock + clen)
+    }
+    if (rehydratedDeletes !== null) {
+      rehydratedDeletes.add(itemClient, cClock, clen)
     }
     splicedItem.content = content
     if (!isStr && content instanceof ContentType) {
@@ -448,8 +480,9 @@ const rehydrateDeletedSlice = (tr, renderer, itemClient, sClock, sLen, deletedTy
  * @param {Array<import('../ynode.js').YNode>} deletedTypesStack
  * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
  * @param {IdSet | null} rejectedDeletedInserts
+ * @param {IdSet | null} [rehydratedDeletes]
  */
-const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts) => {
+const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes = null) => {
   const itemClient = item._client
   const insSlice = renderer.inserts.slice(itemClient, item._clock, item.length)
   for (let ii = insSlice.length - 1; ii >= 0; ii--) {
@@ -470,7 +503,7 @@ const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, delet
         const ds = delSlice[di]
         if (ds.attrs != null) {
           deletes.add(itemClient, ds.clock, ds.len)
-          rehydrateDeletedSlice(tr, renderer, itemClient, ds.clock, ds.len, deletedTypesStack, rehydratedTypes)
+          rehydrateDeletedSlice(tr, renderer, itemClient, ds.clock, ds.len, deletedTypesStack, rehydratedTypes, rehydratedDeletes)
         } else {
           getItemCleanStartRaw(tr, itemClient, ds.clock)
         }
@@ -491,8 +524,9 @@ const processDeletedItemForReject = (tr, renderer, item, inserts, deletes, delet
  * @param {IdSet} deletes
  * @param {Array<{ item: Item, prevType: import('../ynode.js').YNode }> | null} rehydratedTypes
  * @param {IdSet | null} rejectedDeletedInserts
+ * @param {IdSet | null} [rehydratedDeletes]
  */
-const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts) => {
+const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes = null) => {
   while (deletedTypesStack.length > 0) {
     const type = /** @type {import('../ynode.js').YNode} */ (deletedTypesStack.pop())
     /** @type {Array<Item | null>} */
@@ -503,7 +537,7 @@ const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes
       while (item !== null) {
         const nextItem = item.parentSub !== null ? item.left : item.right
         if (item.deleted) {
-          processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts)
+          processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes)
         }
         item = nextItem
       }
@@ -599,8 +633,9 @@ const getCurrentFormatValue = (item, key) => {
  * @param {Array<{ item: Item, inserts: IdSet, deletes: IdSet }> | null} [rejectedInsertSubtrees]
  * @param {IdSet | null} [rejectedDeletedInserts]
  * @param {IdSet | null} [ignoreFormatOpenInserts]
+ * @param {IdSet | null} [rehydratedDeletes]
  */
-const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydratedTypes = null, rejectedInsertSubtrees = null, rejectedDeletedInserts = null, ignoreFormatOpenInserts = null) => {
+const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydratedTypes = null, rejectedInsertSubtrees = null, rejectedDeletedInserts = null, ignoreFormatOpenInserts = null, rehydratedDeletes = null) => {
   const inserts = createIdSet()
   const deletes = createIdSet()
   const store = renderer._nextDoc.store
@@ -740,7 +775,7 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
         }
       }
       if (tr != null && !collectAll) {
-        processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts)
+        processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes)
       } else {
         const slice = renderer.deletes.slice(itemClient, item._clock, item.length)
         // item probably gc'd content. Need to split item and fill with content again
@@ -756,7 +791,7 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
           }
           if (tr != null) {
             if (s.attrs != null) {
-              rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes)
+              rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes, rehydratedDeletes)
             } else {
               getItemCleanStartRaw(tr, itemClient, s.clock)
             }
@@ -823,7 +858,7 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
     item = nextRight
   }
   if (tr != null && deletedTypesStack.length > 0) {
-    collectDeletedSubtree(tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts)
+    collectDeletedSubtree(tr, renderer, deletedTypesStack, inserts, deletes, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes)
   }
   return { inserts, deletes }
 }
@@ -984,8 +1019,9 @@ const followRedoneRange = (store, client, clock, maxLen) => {
  * @param {IdSet} keptRedoneInserts
  * @param {IdSet} rejectedDeletedInserts
  * @param {IdSet} rejectedRedoneDeletes
+ * @param {IdSet | null} [rehydratedDeletes]
  */
-const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes) => {
+const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes, rehydratedDeletes = null) => {
   const store = tr.doc.store
   const prevStore = renderer._prevDocStore
   /** @type {Set<import('../ynode.js').YNode>} */
@@ -1202,6 +1238,9 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
         if (clen < splicedTarget.length) {
           getItemCleanStartRaw(tr, tClient, tClock + off + clen)
         }
+        if (rehydratedDeletes !== null) {
+          rehydratedDeletes.add(tClient, tClock + off, clen)
+        }
         splicedTarget.content = content
         if (typeof content !== 'string' && content instanceof ContentType) {
           content.type._integrate(tr.doc, splicedTarget)
@@ -1240,7 +1279,7 @@ const resolveRedoneDeletesForReject = (tr, renderer, inserts, deletes, rehydrate
       }
       if (unstrippedPrevTypes.length > 0) {
         const prevHopDraftInserts = createIdSet()
-        collectDeletedSubtree(tr, renderer, unstrippedPrevTypes, prevHopDraftInserts, discoveredDeletes, rehydratedTypes, rejectedDeletedInserts)
+        collectDeletedSubtree(tr, renderer, unstrippedPrevTypes, prevHopDraftInserts, discoveredDeletes, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes)
         if (!prevHopDraftInserts.isEmpty()) {
           prevHopDraftInserts.forEach((range, client) => {
             let off = 0
@@ -1957,43 +1996,50 @@ export class DiffRenderer extends ObservableV2 {
     this._nextDoc.transact(tr => {
       /** @type {Array<{ item: Item, prevType: import('../ynode.js').YNode }>} */
       const rehydratedTypes = []
-      const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts)
-      rejectedSuggestedInserts = inserts
-      resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes)
-      rejectedSuggestedDeletes = deletes
-      const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
+      const rehydratedDeletes = createIdSet()
       try {
-        um.undoStack.push(new StackItem(inserts, deletes))
-        um.undo()
-        /** @type {Set<Item> | null} */
-        let clonedTargets = null
-        for (let i = 0; i < rehydratedTypes.length; i++) {
-          const { item, prevType } = rehydratedTypes[i]
-          /** @type {Item | null} */
-          let target = item
-          while (target !== null && target.redone !== null) {
-            const next = tr.doc.store.get(target.redone)
-            target = next instanceof Item ? next : null
-          }
-          if (target !== null && !target.deleted && tr.insertSet.has(target._client, target._clock) && typeof target._content !== 'string' && target._content instanceof ContentType) {
-            if (rehydratedTypes.length > 1) {
-              if (clonedTargets === null) {
-                clonedTargets = new Set()
-              }
-              if (clonedTargets.has(target)) {
-                continue
-              }
-              clonedTargets.add(target)
+        const { inserts, deletes } = collectSuggestedChanges(tr, this, start, end, false, rehydratedTypes, rejectedInsertSubtrees, rejectedDeletedInserts, null, rehydratedDeletes)
+        rejectedSuggestedInserts = inserts
+        resolveRedoneDeletesForReject(tr, this, inserts, deletes, rehydratedTypes, keptRedoneInserts, rejectedDeletedInserts, rejectedRedoneDeletes, rehydratedDeletes)
+        rejectedSuggestedDeletes = deletes
+        const um = new UndoManager(this._nextDoc, { ignoreRemoteAttributeChanges: true })
+        try {
+          um.undoStack.push(new StackItem(inserts, deletes))
+          um.undo()
+          /** @type {Set<Item> | null} */
+          let clonedTargets = null
+          for (let i = 0; i < rehydratedTypes.length; i++) {
+            const { item, prevType } = rehydratedTypes[i]
+            /** @type {Item | null} */
+            let target = item
+            while (target !== null && target.redone !== null) {
+              const next = tr.doc.store.get(target.redone)
+              target = next instanceof Item ? next : null
             }
-            cloneTypeSubtree(tr, prevType, target._content.type)
+            if (target !== null && !target.deleted && tr.insertSet.has(target._client, target._clock) && typeof target._content !== 'string' && target._content instanceof ContentType) {
+              if (rehydratedTypes.length > 1) {
+                if (clonedTargets === null) {
+                  clonedTargets = new Set()
+                }
+                if (clonedTargets.has(target)) {
+                  continue
+                }
+                clonedTargets.add(target)
+              }
+              cloneTypeSubtree(tr, prevType, target._content.type)
+            }
           }
+        } finally {
+          um.clear()
+          um.destroy()
         }
+        rejectTrInserts = tr.insertSet
+        rejectTrDeletes = tr.deleteSet
       } finally {
-        um.clear()
-        um.destroy()
+        if (!rehydratedDeletes.isEmpty()) {
+          restoreRehydratedDeletes(tr.doc.store, rehydratedDeletes)
+        }
       }
-      rejectTrInserts = tr.insertSet
-      rejectTrDeletes = tr.deleteSet
     }, diffRendererRejectOrigin)
     const { inserts, deletes } = collectSuggestedChanges(null, this, start, end, true, null, null, null, rejectTrInserts)
     const trIns = /** @type {IdSet | null} */ (rejectTrInserts)

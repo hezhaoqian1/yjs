@@ -2545,23 +2545,31 @@ export const REPRODUCERS = [
           const nextPItem = nextDoc.store.get(Y.createID(1, 1))
           if (
             !(prevPItem instanceof Y.Item) || !(prevPItem.content instanceof Y.ContentType) ||
-            !(nextPItem instanceof Y.Item) || !(nextPItem.content instanceof Y.ContentType)
+            !(nextPItem instanceof Y.Item)
           ) {
-            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(C): expected ContentType Item(1,1) in both prevDoc and nextDoc')
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(C): expected Item(1,1) in both prevDoc and nextDoc')
           }
           const prevPContent = prevPItem.content
-          const nextPContent = nextPItem.content
+          assertInvariant(
+            nextPItem.content instanceof Y.ContentDeleted && nextPItem.redone !== null,
+            `BUG-DIFFRENDERER-CONTENT-ALIAS(C): expected deleted nextPItem(1,1) restored to ContentDeleted with redone, got ${nextPItem.content.constructor.name}`
+          )
+          const nextRedone = nextPItem.redone !== null ? nextDoc.store.get(nextPItem.redone) : null
+          if (!(nextRedone instanceof Y.Item) || !(nextRedone.content instanceof Y.ContentType)) {
+            throw new InvariantError('BUG-DIFFRENDERER-CONTENT-ALIAS(C): expected restored live ContentType at nextPItem.redone')
+          }
+          const nextPContent = nextRedone.content
           assertInvariant(
             nextPContent !== prevPContent && nextPContent.type !== prevPContent.type,
-            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): nextDoc Item(1,1) aliases prevDoc live ContentType / YNode!'
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): restored nextDoc ContentType aliases prevDoc live ContentType / YNode!'
           )
           assertInvariant(
             prevPContent.type._item === prevPItem && prevPContent.type.doc === prevDoc,
             'BUG-DIFFRENDERER-CONTENT-ALIAS(C): prevDoc ContentType ownership pointers were corrupted'
           )
           assertInvariant(
-            nextPContent.type._item === nextPItem && nextPContent.type.doc === nextDoc,
-            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): rehydrated nextDoc ContentType must be integrated (doc===nextDoc && _item===nextPItem)'
+            nextPContent.type._item === nextRedone && nextPContent.type.doc === nextDoc,
+            'BUG-DIFFRENDERER-CONTENT-ALIAS(C): restored nextDoc ContentType must be integrated (doc===nextDoc && _item===nextRedone)'
           )
           verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:C:nextDoc:afterReject' })
           verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-DIFFRENDERER-CONTENT-ALIAS:C:prevDoc:afterReject' })
@@ -18212,6 +18220,327 @@ export const REPRODUCERS = [
         } finally {
           customR.destroy()
           doc.destroy()
+        }
+      }
+    }
+  },
+  {
+    id: 'BUG-GC-REJECT',
+    title: 'DiffRenderer#rejectChanges leaves empty ContentType shells and leaked rehydrated payloads on GCd tombstones in nextDoc',
+    targetPr: 'FIX-GC-3-REJECT',
+    run: () => {
+      /**
+       * Verify every deleted `Item` in `doc.store` for `client` overlapping `[startClock, endClock)`
+       * is a `ContentDeleted` (with optional `countable === false` and `redone !== null` checks),
+       * ensuring zero leftover `ContentType` shells or rehydrated string/format payloads.
+       *
+       * @param {Y.Doc} doc
+       * @param {number} client
+       * @param {number} startClock
+       * @param {number} endClock
+       * @param {boolean} expectCountableFalse
+       * @param {boolean} expectRedone
+       * @param {string} label
+       */
+      const assertDeletedRangeClean = (doc, client, startClock, endClock, expectCountableFalse, expectRedone, label) => {
+        const structs = doc.store.clients.get(client)
+        assertInvariant(structs !== undefined, `${label}: missing client ${client} in store`)
+        if (structs === undefined) return
+        let checked = 0
+        for (let i = 0; i < structs.length; i++) {
+          const s = structs[i]
+          if (s._clock + s.length <= startClock || s._clock >= endClock) continue
+          if (!(s instanceof Y.Item)) continue
+          checked++
+          assertInvariant(s.deleted, `${label}: expected struct (${client},${s._clock}) deleted`)
+          assertInvariant(
+            s.content instanceof Y.ContentDeleted,
+            `${label}: leaked non-ContentDeleted tombstone (${client},${s._clock},len=${s.length}): ${s.content.constructor.name}`
+          )
+          if (expectCountableFalse) {
+            assertInvariant(
+              s.countable === false,
+              `${label}: deleted ContentDeleted tombstone (${client},${s._clock}) left countable=true`
+            )
+          }
+          if (expectRedone) {
+            assertInvariant(
+              s.redone !== null,
+              `${label}: expected deleted tombstone (${client},${s._clock}) to keep redone !== null`
+            )
+          }
+        }
+        assertInvariant(checked > 0, `${label}: expected at least 1 deleted Item in [${startClock}, ${endClock})`)
+      }
+
+      // T3a: Nested ContentType (<box>hi</box>) + formatted text under gc:true AND gc:false with wire-decoded ContentDeleted
+      for (const nextGc of [true, false]) {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        const root1 = prevDoc.get('root')
+        const box = new Y.Node('box')
+        root1.insert(0, [box])
+        box.insert(0, 'hi')
+        root1.applyDelta(delta.create().retain(1).insert('bold', { bold: true }).done())
+
+        const tmpGc = new Y.Doc({ gc: true })
+        tmpGc.clientID = 2
+        Y.applyUpdate(tmpGc, Y.encodeStateAsUpdate(prevDoc))
+        tmpGc.get('root').delete(0, 5)
+
+        const nextDoc = nextGc ? tmpGc : new Y.Doc({ gc: false })
+        if (!nextGc) {
+          nextDoc.clientID = 3
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(tmpGc))
+        }
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          diff.rejectChanges(Y.createID(1, 0), Y.createID(1, 8))
+          assertInvariant(
+            nextDoc.get('root').toDeltaDeep().equals(prevDoc.get('root').toDeltaDeep()),
+            `T3a(gc=${nextGc}): restored root mismatch: ${JSON.stringify(nextDoc.get('root').toDeltaDeep().toJSON())}`
+          )
+          assertDeletedRangeClean(nextDoc, 1, 0, 1, true, true, `T3a(gc=${nextGc}):box`)
+          assertDeletedRangeClean(nextDoc, 1, 3, 9, true, true, `T3a(gc=${nextGc}):bold`)
+          nextDoc.store.clients.forEach((structs, c) => {
+            for (let i = 0; i < structs.length; i++) {
+              const s = structs[i]
+              if (s instanceof Y.Item && s.deleted) {
+                assertInvariant(
+                  s.content instanceof Y.ContentDeleted && s.countable === false,
+                  `T3a(gc=${nextGc}): leaked deleted payload at (${c},${s._clock}): ${s.content.constructor.name} countable=${s.countable}`
+                )
+              }
+            }
+          })
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-GC-REJECT:T3a:prev:${nextGc}` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-GC-REJECT:T3a:next:${nextGc}` })
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+          if (!nextGc) tmpGc.destroy()
+        }
+      }
+
+      // T3b: Split on a rehydrated ContentString (sub-slice reject & multi-fragment split under gc:true & gc:false)
+      for (const nextGc of [true, false]) {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        prevDoc.get('t').insert(0, 'abcdef')
+
+        const tmpGc = new Y.Doc({ gc: true })
+        tmpGc.clientID = 2
+        Y.applyUpdate(tmpGc, Y.encodeStateAsUpdate(prevDoc))
+        tmpGc.get('t').delete(0, 6)
+
+        prevDoc.get('t').delete(0, 2)
+        prevDoc.get('t').delete(2, 2)
+
+        const nextDoc = nextGc ? tmpGc : new Y.Doc({ gc: false })
+        if (!nextGc) {
+          nextDoc.clientID = 3
+          Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(tmpGc))
+        }
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          diff.rejectChanges(Y.createID(1, 2))
+          assertInvariant(
+            nextDoc.get('t').toString() === 'cd',
+            `T3b-subslice(gc=${nextGc}): expected 'cd', got ${JSON.stringify(nextDoc.get('t').toString())}`
+          )
+          assertDeletedRangeClean(nextDoc, 1, 0, 6, true, false, `T3b-subslice(gc=${nextGc})`)
+          assertDeletedRangeClean(nextDoc, 1, 2, 4, true, true, `T3b-subslice-redone(gc=${nextGc})`)
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: `BUG-GC-REJECT:T3b1:prev:${nextGc}` })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: `BUG-GC-REJECT:T3b1:next:${nextGc}` })
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+          if (!nextGc) tmpGc.destroy()
+        }
+
+        const prev2 = new Y.Doc({ gc: true })
+        prev2.clientID = 1
+        prev2.get('t').insert(0, 'abcdef')
+
+        const tmp2 = new Y.Doc({ gc: true })
+        tmp2.clientID = 2
+        Y.applyUpdate(tmp2, Y.encodeStateAsUpdate(prev2))
+        const umTmp = new Y.UndoManager(tmp2.get('t'), { captureTimeout: 0 })
+        tmp2.get('t').delete(0, 6)
+        umTmp.undo()
+        tmp2.get('t').delete(0, 6)
+        umTmp.clear()
+        umTmp.destroy()
+
+        prev2.get('t').delete(2, 2)
+
+        const next2 = nextGc ? tmp2 : new Y.Doc({ gc: false })
+        if (!nextGc) {
+          next2.clientID = 3
+          Y.applyUpdate(next2, Y.encodeStateAsUpdate(tmp2))
+        }
+        const diff2 = Y.createDiffRenderer(prev2, next2)
+        try {
+          diff2.rejectChanges(Y.createID(1, 0), Y.createID(1, 5))
+          assertInvariant(
+            next2.get('t').toString() === 'abef',
+            `T3b-split(gc=${nextGc}): expected 'abef', got ${JSON.stringify(next2.get('t').toString())}`
+          )
+          assertDeletedRangeClean(next2, 1, 0, 6, true, false, `T3b-split(gc=${nextGc}):c1`)
+          assertDeletedRangeClean(next2, 2, 0, 6, true, false, `T3b-split(gc=${nextGc}):c2`)
+          if (nextGc) {
+            assertDeletedRangeClean(next2, 2, 0, 2, true, true, 'T3b-split(gc=true):c2-ab')
+            assertDeletedRangeClean(next2, 2, 4, 6, true, true, 'T3b-split(gc=true):c2-ef')
+          } else {
+            assertDeletedRangeClean(next2, 1, 0, 2, true, true, 'T3b-split(gc=false):c1-ab')
+            assertDeletedRangeClean(next2, 1, 4, 6, true, true, 'T3b-split(gc=false):c1-ef')
+          }
+          verifyDocInvariants(prev2, { expectNoPending: true, label: `BUG-GC-REJECT:T3b2:prev:${nextGc}` })
+          verifyDocInvariants(next2, { expectNoPending: true, label: `BUG-GC-REJECT:T3b2:next:${nextGc}` })
+        } finally {
+          diff2.destroy()
+          prev2.destroy()
+          next2.destroy()
+          if (!nextGc) tmp2.destroy()
+        }
+      }
+
+      // T3c: Multi-hop .redone chain (resolveRedoneDeletesForReject) with nextDoc-only GC'd hops (string + ContentType)
+      {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        prevDoc.get('t').insert(0, 'hello')
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const umNext = new Y.UndoManager(nextDoc.get('t'), { captureTimeout: 0 })
+        nextDoc.get('t').delete(0, 5)
+        umNext.undo()
+        nextDoc.get('t').delete(0, 5)
+        umNext.undo()
+        nextDoc.get('t').delete(0, 5)
+        umNext.clear()
+        umNext.destroy()
+
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          diff.rejectChanges(Y.createID(1, 0))
+          assertInvariant(
+            nextDoc.get('t').toString() === 'hello',
+            `T3c-str: expected 'hello', got ${JSON.stringify(nextDoc.get('t').toString())}`
+          )
+          assertDeletedRangeClean(nextDoc, 1, 0, 5, true, true, 'T3c-str:hop0')
+          assertDeletedRangeClean(nextDoc, 2, 0, 5, true, true, 'T3c-str:hop1')
+          assertDeletedRangeClean(nextDoc, 2, 5, 10, true, true, 'T3c-str:hop2')
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-GC-REJECT:T3c-str:prev' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-GC-REJECT:T3c-str:next' })
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
+        }
+
+        const prevBox = new Y.Doc({ gc: true })
+        prevBox.clientID = 1
+        const b0 = new Y.Node('box')
+        prevBox.get('root').insert(0, [b0])
+        b0.insert(0, 'hi')
+
+        const nextBox = new Y.Doc({ gc: true })
+        nextBox.clientID = 2
+        Y.applyUpdate(nextBox, Y.encodeStateAsUpdate(prevBox))
+        const umBox = new Y.UndoManager(nextBox.get('root'), { captureTimeout: 0 })
+        nextBox.get('root').delete(0, 1)
+        umBox.undo()
+        nextBox.get('root').delete(0, 1)
+        umBox.undo()
+        nextBox.get('root').delete(0, 1)
+        umBox.clear()
+        umBox.destroy()
+
+        const diffBox = Y.createDiffRenderer(prevBox, nextBox)
+        try {
+          /** @type {Array<{ c: number, clock: number, len: number }>} */
+          const preDeletedGcd = []
+          nextBox.store.clients.forEach((structs, c) => {
+            for (let i = 0; i < structs.length; i++) {
+              const s = structs[i]
+              if (s instanceof Y.Item && s.deleted && s.content instanceof Y.ContentDeleted) {
+                preDeletedGcd.push({ c, clock: s._clock, len: s.length })
+              }
+            }
+          })
+          assertInvariant(
+            preDeletedGcd.some(e => e.c === 2 && e.clock === 3),
+            'T3c-box: expected final hop (2,3) to be GCd ContentDeleted before rejectChanges'
+          )
+          diffBox.rejectChanges(Y.createID(1, 0))
+          assertInvariant(
+            nextBox.get('root').toDeltaDeep().equals(prevBox.get('root').toDeltaDeep()),
+            `T3c-box: restored <box>hi</box> mismatch: ${JSON.stringify(nextBox.get('root').toDeltaDeep().toJSON())}`
+          )
+          assertDeletedRangeClean(nextBox, 2, 3, 4, true, true, 'T3c-box:hop2')
+          for (let i = 0; i < preDeletedGcd.length; i++) {
+            const e = preDeletedGcd[i]
+            assertDeletedRangeClean(nextBox, e.c, e.clock, e.clock + e.len, true, false, `T3c-box:preGcd(${e.c},${e.clock})`)
+          }
+          verifyDocInvariants(prevBox, { expectNoPending: true, label: 'BUG-GC-REJECT:T3c-box:prev' })
+          verifyDocInvariants(nextBox, { expectNoPending: true, label: 'BUG-GC-REJECT:T3c-box:next' })
+        } finally {
+          diffBox.destroy()
+          prevBox.destroy()
+          nextBox.destroy()
+        }
+      }
+
+      // T3d: Partial reject with withheldLive restores tombstones & preserves readContent/delta
+      {
+        const prevDoc = new Y.Doc({ gc: true })
+        prevDoc.clientID = 1
+        prevDoc.get('t').insert(0, 'AB')
+
+        const nextDoc = new Y.Doc({ gc: true })
+        nextDoc.clientID = 2
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const t2 = nextDoc.get('t')
+        const diff = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          t2.useRenderer(diff)
+          const initD = t2.delta
+          assertInvariant(initD.equals(t2.toDeltaDeep()), 'T3d: initial delta mismatch')
+          t2.insert(1, 'X')
+          t2.format(1, 1, { bold: true })
+          t2.delete(2, 1)
+          diff.rejectChanges(Y.createID(1, 1))
+          assertInvariant(
+            prevDoc.get('t').toString() === 'AB',
+            `T3d: expected withheldLive to leave prevDoc intact as 'AB', got ${JSON.stringify(prevDoc.get('t').toString())}`
+          )
+          assertDeletedRangeClean(nextDoc, 1, 1, 2, true, true, 'T3d:withheldLive')
+          const slotB = nextDoc.store.getRaw(1, 1)
+          assertInvariant(slotB instanceof Y.Item, 'T3d: expected Item at (1,1)')
+          if (slotB instanceof Y.Item) {
+            /** @type {Parameters<Y.DiffRenderer['readContent']>[0]} */
+            const cs = []
+            diff.readContent(cs, 1, 1, true, slotB.content, 1)
+            assertInvariant(
+              cs.length === 1 && cs[0].content instanceof Y.ContentString && cs[0].content.str === 'B',
+              `T3d: diff.readContent failed after reject: ${cs.length}`
+            )
+          }
+          assertInvariant(
+            t2.delta.equals(t2.toDeltaDeep()),
+            `T3d: t2.delta drifted after withheldLive reject: cached=${JSON.stringify(t2.delta.toJSON())} fresh=${JSON.stringify(t2.toDeltaDeep().toJSON())}`
+          )
+          verifyDocInvariants(prevDoc, { expectNoPending: true, label: 'BUG-GC-REJECT:T3d:prev' })
+          verifyDocInvariants(nextDoc, { expectNoPending: true, label: 'BUG-GC-REJECT:T3d:next' })
+        } finally {
+          diff.destroy()
+          prevDoc.destroy()
+          nextDoc.destroy()
         }
       }
     }
