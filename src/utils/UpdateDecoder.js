@@ -1493,6 +1493,21 @@ export const resetUpdateDecoderV1 = (dec, update) => {
   dec._cfObjArr = null
 }
 
+/**
+ * Scrub all input-buffer references from a pooled `UpdateDecoderV1` before returning it to
+ * the module pool so incoming `Uint8Array.buffer`s can be reclaimed immediately by GC.
+ *
+ * @param {UpdateDecoderV1} dec
+ * @private
+ */
+export const scrubUpdateDecoderV1 = dec => {
+  dec.restDecoder.arr = EMPTY_UINT8ARRAY
+  dec.restDecoder.pos = 0
+  dec._cfObjCache = null
+  dec._cfObjCacheSize = 0
+  dec._cfObjArr = null
+}
+
 const SUBSTREAM_POOL_SLOTS = 9
 const SUBSTREAM_POOL_MAX_LEN = 64
 
@@ -1646,4 +1661,35 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null) => {
   tr.arr = readPooledSubStream(rest, subPool, 7); tr.pos = 0; tr.s = 0; tr.count = 0
   const ln = dec.lenDecoder
   ln.arr = readPooledSubStream(rest, subPool, 8); ln.pos = 0; ln.s = 0; ln.count = 0
+}
+
+/**
+ * Scrub all input-buffer, sub-stream, key-table, and decoded-string references from a pooled
+ * `UpdateDecoderV2` (including after a partial/throwing header reset) so incoming `Uint8Array`
+ * buffers and V2 string tables are immediately reclaimable before `ydoc.transact` runs.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @private
+ */
+export const scrubUpdateDecoderV2 = dec => {
+  dec.restDecoder.arr = EMPTY_UINT8ARRAY
+  dec.restDecoder.pos = 0
+  dec.resetDsCurVal()
+  dec.keys.length = 0
+  dec._keyCount = 0
+  dec._discardKeys = false
+  dec._cfObjCache = null
+  dec._cfObjCacheSize = 0
+  dec._cfObjArr = null
+  dec.keyClockDecoder.arr = EMPTY_UINT8ARRAY
+  dec.clientDecoder.arr = EMPTY_UINT8ARRAY
+  dec.leftClockDecoder.arr = EMPTY_UINT8ARRAY
+  dec.rightClockDecoder.arr = EMPTY_UINT8ARRAY
+  dec.infoDecoder.arr = EMPTY_UINT8ARRAY
+  dec.stringDecoder.decoder.arr = EMPTY_UINT8ARRAY
+  dec.stringDecoder.str = ''
+  dec.stringDecoder.spos = 0
+  dec.parentInfoDecoder.arr = EMPTY_UINT8ARRAY
+  dec.typeRefDecoder.arr = EMPTY_UINT8ARRAY
+  dec.lenDecoder.arr = EMPTY_UINT8ARRAY
 }

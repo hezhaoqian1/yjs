@@ -1409,16 +1409,18 @@ export const applyDeleteSet = (ds, transaction, store) => {
   if (ds.clients.size === 0) {
     return null
   }
-  const unappliedDS = new IdSet()
-  ds.clients.forEach((idRanges, client) => {
+  /** @type {IdSet | null} */
+  let unappliedDS = null
+  for (const [client, idRanges] of ds.clients) {
     const ranges = idRanges.getIds()
     const structs = store.clients.get(client)
     if (structs === undefined || structs.length === 0) {
+      const target = unappliedDS ?? (unappliedDS = new IdSet())
       for (let i = 0; i < ranges.length; i++) {
         const range = ranges[i]
-        unappliedDS.add(client, range.clock, range.len)
+        target.add(client, range.clock, range.len)
       }
-      return
+      continue
     }
     const state = store.getClock(client)
     /**
@@ -1440,7 +1442,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
       const clockEnd = clock + range.len
       if (clock < state) {
         if (state < clockEnd) {
-          unappliedDS.add(client, state, clockEnd - state)
+          ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, state, clockEnd - state)
         }
         if (out === null) {
           let index = findIndexSS(structs, clock)
@@ -1488,7 +1490,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
                     struct.delete(transaction)
                   } else { // is a Skip - add range to unappliedDS
                     const c = math.max(struct._clock, clock)
-                    unappliedDS.add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
+                    ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
                   }
                 }
               } else {
@@ -1532,7 +1534,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
               cur.delete(transaction)
             } else { // is a Skip - add range to unappliedDS
               const c = math.max(cur._clock, clock)
-              unappliedDS.add(client, c, math.min(cur._clock + cur.length, clockEnd) - c)
+              ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, c, math.min(cur._clock + cur.length, clockEnd) - c)
             }
           }
           if (cur._clock + cur.length > clockEnd) {
@@ -1544,7 +1546,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
           cur = readIdx < structs.length ? structs[readIdx++] : null
         }
       } else {
-        unappliedDS.add(client, clock, clockEnd - clock)
+        ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, clock, clockEnd - clock)
       }
     }
     if (out !== null) {
@@ -1556,14 +1558,32 @@ export const applyDeleteSet = (ds, transaction, store) => {
       }
       store.clients.set(client, out)
     }
-  })
-  if (unappliedDS.clients.size > 0) {
+  }
+  if (unappliedDS !== null && unappliedDS.clients.size > 0) {
     const dsEncoder = new UpdateEncoderV2()
     encoding.writeVarUint(dsEncoder.restEncoder, 0) // encode 0 structs
     writeIdSet(dsEncoder, unappliedDS)
     return dsEncoder.toUint8Array()
   }
   return null
+}
+
+/**
+ * Decode an `IdSet` (delete set) returning `null` without allocating an `IdSet` or `Map`
+ * when the next byte in `decoder.restDecoder` is `0x00` (empty delete set). Truncated
+ * buffers and overlong zero varUints fall through to `readIdSet` for exact error parity.
+ *
+ * @param {IdSetDecoderV1 | IdSetDecoderV2} decoder
+ * @return {IdSet | null}
+ * @private
+ */
+export const readIdSetOrNull = decoder => {
+  const rest = decoder.restDecoder
+  if (rest.pos < rest.arr.length && rest.arr[rest.pos] === 0) {
+    rest.pos++
+    return null
+  }
+  return readIdSet(decoder)
 }
 
 /**
@@ -1575,8 +1595,10 @@ export const applyDeleteSet = (ds, transaction, store) => {
  * @private
  * @function
  */
-export const readAndApplyDeleteSet = (decoder, transaction, store) =>
-  applyDeleteSet(readIdSet(decoder), transaction, store)
+export const readAndApplyDeleteSet = (decoder, transaction, store) => {
+  const ds = readIdSetOrNull(decoder)
+  return ds === null ? null : applyDeleteSet(ds, transaction, store)
+}
 
 /**
  * @template Attrs

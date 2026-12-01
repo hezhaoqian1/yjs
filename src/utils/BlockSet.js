@@ -55,18 +55,12 @@ const trimBlockRangeSkips = (clients, client, blockRange) => {
 
 /**
  * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder The decoder object to read data from.
+ * @param {number} numOfStateUpdates Pre-read client count.
  * @return {BlockSet}
- *
- * @private
- * @function
  */
-export const readBlockSet = (decoder) => {
+const readBlockSetBody = (decoder, numOfStateUpdates) => {
   const clientRefs = new BlockSet()
   const restDecoder = decoder.restDecoder
-  const numOfStateUpdates = readSafeVarUint(restDecoder)
-  if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
-    throw error.create('Unexpected end of array')
-  }
   const isV1 = decoder instanceof UpdateDecoderV1
   const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
   const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
@@ -228,6 +222,285 @@ export const readBlockSet = (decoder) => {
   }
   clientRefs.clients.forEach((blockRange, client) => trimBlockRangeSkips(clientRefs.clients, client, blockRange))
   return clientRefs
+}
+
+/**
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder The decoder object to read data from.
+ * @return {BlockSet}
+ *
+ * @private
+ * @function
+ */
+export const readBlockSet = (decoder) => {
+  const restDecoder = decoder.restDecoder
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  return readBlockSetBody(decoder, numOfStateUpdates)
+}
+
+/**
+ * Decode update structs with a zero-`BlockSet` / zero-`Map` fast path for empty (`0` clients)
+ * and single-client (`1` client) incremental sync updates:
+ * - returns `null` when no non-`Skip` blocks exist,
+ * - returns `Item | GC` directly when a single client has exactly 1 non-`Skip` block,
+ * - returns `Array<GC | Item | Skip>` (trimmed of leading/trailing `Skip`s) for a single client
+ *   with `>= 2` blocks (`< 1024` blocks on untrusted V2, preserving exact V2 RLE DoS budgets),
+ * - returns `BlockSet` for multi-client updates or untrusted V2 updates with `>= 1024` blocks.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} decoder
+ * @return {Item | GC | Array<GC | Item | Skip> | BlockSet | null}
+ * @private
+ */
+export const readUpdateStructs = decoder => {
+  const restDecoder = decoder.restDecoder
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > restDecoder.arr.length - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (numOfStateUpdates === 0) {
+    return null
+  }
+  if (numOfStateUpdates > 1) {
+    return readBlockSetBody(decoder, numOfStateUpdates)
+  }
+  const isV1 = decoder instanceof UpdateDecoderV1
+  const posBeforeCount = restDecoder.pos
+  const numberOfBlocks = readSafeVarUint(restDecoder)
+  if (!isV1 && numberOfBlocks >= 1024 && !isTrustedV2Decoder(decoder)) {
+    restDecoder.pos = posBeforeCount
+    return readBlockSetBody(decoder, 1)
+  }
+  const client = decoder.readClient()
+  let clock = readSafeVarUint(restDecoder)
+  if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER) {
+    throw error.unexpectedCase()
+  }
+  if (isV1 && numberOfBlocks * 2 > restDecoder.arr.length - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (numberOfBlocks === 0) {
+    return null
+  }
+  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
+  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  if (numberOfBlocks === 1) {
+    const info = decoder.readInfo()
+    const ref = binary.BITS5 & info
+    if (ref === 0) {
+      const len = decoder.readLen()
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      return createGCRaw(client, clock, len)
+    }
+    if (ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      return null
+    }
+    const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+    const hasOrigin = (info & binary.BIT8) === binary.BIT8
+    let originClient = 0
+    let originClock = 0
+    if (hasOrigin) {
+      if (fastLeftV1) {
+        originClient = readSafeVarUint(restDecoder)
+        originClock = readSafeVarUint(restDecoder)
+      } else if (fastLeftV2) {
+        const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+        originClient = readUintOptRle(d2.clientDecoder)
+        originClock = readIntDiffOptRle(d2.leftClockDecoder)
+      } else {
+        const oid = decoder.readLeftID()
+        originClient = oid.client
+        originClock = oid.clock
+      }
+      if (originClient > 0x3fffffff && originClient === client) {
+        originClient = client
+      }
+    }
+    const hasRightOrigin = (info & binary.BIT7) === binary.BIT7
+    let rightOriginClient = 0
+    let rightOriginClock = 0
+    if (hasRightOrigin) {
+      if (fastRightV1) {
+        rightOriginClient = readSafeVarUint(restDecoder)
+        rightOriginClock = readSafeVarUint(restDecoder)
+      } else if (fastRightV2) {
+        const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+        rightOriginClient = readUintOptRle(d2.clientDecoder)
+        rightOriginClock = readIntDiffOptRle(d2.rightClockDecoder)
+      } else {
+        const roid = decoder.readRightID()
+        rightOriginClient = roid.client
+        rightOriginClock = roid.clock
+      }
+      if (rightOriginClient > 0x3fffffff) {
+        if (rightOriginClient === client) {
+          rightOriginClient = client
+        } else if (hasOrigin && rightOriginClient === originClient) {
+          rightOriginClient = originClient
+        }
+      }
+    }
+    const block = createItemRaw(
+      client,
+      clock,
+      null,
+      originClient,
+      originClock,
+      hasOrigin,
+      null,
+      rightOriginClient,
+      rightOriginClock,
+      hasRightOrigin,
+      cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null,
+      cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null,
+      readItemContentRaw(decoder, info)
+    )
+    if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
+      throw error.unexpectedCase()
+    }
+    return block
+  }
+  /** @type {Map<number, number> | null} */
+  let clientCache = null
+  /** @type {Array<GC | Item | Skip>} */
+  const refs = []
+  let lastNonSkipLen = 0
+  for (let j = 0; j < numberOfBlocks; j++) {
+    const info = decoder.readInfo()
+    const ref = binary.BITS5 & info
+    if (ref === 0) {
+      const len = decoder.readLen()
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      refs.push(createGCRaw(client, clock, len))
+      lastNonSkipLen = refs.length
+      clock += len
+    } else if (ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      if (refs.length > 0) {
+        refs.push(createSkipRaw(client, clock, len))
+      }
+      clock += len
+    } else {
+      const cantCopyParentInfo = (info & (binary.BIT7 | binary.BIT8)) === 0
+      const hasOrigin = (info & binary.BIT8) === binary.BIT8
+      let originClient = 0
+      let originClock = 0
+      if (hasOrigin) {
+        if (fastLeftV1) {
+          originClient = readSafeVarUint(restDecoder)
+          originClock = readSafeVarUint(restDecoder)
+        } else if (fastLeftV2) {
+          const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+          originClient = readUintOptRle(d2.clientDecoder)
+          originClock = readIntDiffOptRle(d2.leftClockDecoder)
+        } else {
+          const oid = decoder.readLeftID()
+          originClient = oid.client
+          originClock = oid.clock
+        }
+        if (originClient > 0x3fffffff) {
+          if (originClient === client) {
+            originClient = client
+          } else {
+            if (clientCache === null) clientCache = new Map()
+            const cached = clientCache.get(originClient)
+            if (cached !== undefined) {
+              originClient = cached
+            } else {
+              clientCache.set(originClient, originClient)
+            }
+          }
+        }
+      }
+      const hasRightOrigin = (info & binary.BIT7) === binary.BIT7
+      let rightOriginClient = 0
+      let rightOriginClock = 0
+      if (hasRightOrigin) {
+        if (fastRightV1) {
+          rightOriginClient = readSafeVarUint(restDecoder)
+          rightOriginClock = readSafeVarUint(restDecoder)
+        } else if (fastRightV2) {
+          const d2 = /** @type {UpdateDecoderV2} */ (decoder)
+          rightOriginClient = readUintOptRle(d2.clientDecoder)
+          rightOriginClock = readIntDiffOptRle(d2.rightClockDecoder)
+        } else {
+          const roid = decoder.readRightID()
+          rightOriginClient = roid.client
+          rightOriginClock = roid.clock
+        }
+        if (rightOriginClient > 0x3fffffff) {
+          if (rightOriginClient === client) {
+            rightOriginClient = client
+          } else {
+            if (clientCache === null) clientCache = new Map()
+            const cached = clientCache.get(rightOriginClient)
+            if (cached !== undefined) {
+              rightOriginClient = cached
+            } else {
+              clientCache.set(rightOriginClient, rightOriginClient)
+            }
+          }
+        }
+      }
+      const block = createItemRaw(
+        client,
+        clock,
+        null,
+        originClient,
+        originClock,
+        hasOrigin,
+        null,
+        rightOriginClient,
+        rightOriginClock,
+        hasRightOrigin,
+        cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null,
+        cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null,
+        readItemContentRaw(decoder, info)
+      )
+      if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      refs.push(block)
+      lastNonSkipLen = refs.length
+      clock += block.length
+    }
+  }
+  if (lastNonSkipLen === 0) {
+    return null
+  }
+  if (lastNonSkipLen < refs.length) {
+    refs.length = lastNonSkipLen
+  }
+  return refs.length === 1 ? /** @type {Item | GC} */ (refs[0]) : refs
+}
+
+/**
+ * Wrap a single-client struct slice into a `BlockSet` for fallback handoff to `integrateStructs`
+ * or `BlockSet#exclude`.
+ *
+ * @param {number} client
+ * @param {Array<GC | Item | Skip>} refs
+ * @return {BlockSet}
+ * @private
+ */
+export const createSingleClientBlockSet = (client, refs) => {
+  const bs = new BlockSet()
+  bs.clients.set(client, new BlockRange(refs))
+  return bs
 }
 
 /**

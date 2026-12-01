@@ -23,13 +23,13 @@ import * as math from 'lib0/math'
 import * as array from 'lib0/array'
 
 import { getStateVector, StructStore } from './StructStore.js'
-import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw } from './transaction-helpers.js'
-import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
+import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw, splitStruct } from './transaction-helpers.js'
+import { applyDeleteSet, createIdSet, IdRange, readAndApplyDeleteSet, readIdSet, readIdSetInto, readIdSetOrNull, writeDeleteSetFromStructStore, writeIdSet } from './ids.js'
 import { createID, ID } from './ID.js'
-import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, createSubStreamPool } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, IdSetDecoderV1, enableV2KeyDiscard, readSafeVarUint, resetUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV1, scrubUpdateDecoderV2, createSubStreamPool } from './UpdateDecoder.js'
 import { UpdateEncoderV1, UpdateEncoderV2, IdSetEncoderV1, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { convertUpdateFormat, diffStructsToWriter, LazyStructReader, LazyStructWriter, writeStructToLazyStructWriter, finishLazyStructWriting, markTrustedV2Decoder } from './updates.js'
-import { readBlockSet, readBlockSetIntoRuns, writeMergedRuns } from './BlockSet.js'
+import { BlockSet, createSingleClientBlockSet, readBlockSetIntoRuns, readUpdateStructs, writeMergedRuns } from './BlockSet.js'
 import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
@@ -465,6 +465,339 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
 }
 
 /**
+ * Minimal valid 11-byte empty V2 update shell (`[1, 0]` for empty `stringDecoder` sub-stream)
+ * used once to lazily construct the pooled `UpdateDecoderV2` instance.
+ */
+const _v2EmptyShell = new Uint8Array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+
+/**
+ * Recursion-safe module-level decoder pool for standard untrusted `applyUpdate` (V1) and
+ * `applyUpdateV2` (V2). Never shared with `TrustedUpdateDecoderV2` or custom `YDecoder`
+ * subclasses, and always scrubbed + released in `finally` BEFORE entering `ydoc.transact`.
+ *
+ * @type {UpdateDecoderV1 | null}
+ */
+let _pooledV1 = null
+let _pooledV1InUse = false
+/** @type {UpdateDecoderV2 | null} */
+let _pooledV2 = null
+/** @type {import('./UpdateDecoder.js').SubStreamPool | null} */
+let _pooledV2SubPool = null
+let _pooledV2InUse = false
+
+/**
+ * Reusable scratch `ID` for `getMissing` on the single-client fast path (`getMissing` never
+ * invokes user code and never retains `missingOut`).
+ */
+const _scratchMissingId = createID(0, 0)
+
+/**
+ * Verify Lamport clock monotonicity for a single `Item`: an Item can never depend on itself
+ * or a future clock of its own client.
+ *
+ * @param {Item} item
+ * @param {number} client
+ */
+const validateLamportItem = (item, client) => {
+  const clock = item._clock
+  const hasOrigin = (item.info & binary.BIT8) !== 0
+  const hasRightOrigin = (item.info & binary.BIT7) !== 0
+  const parent = item.parent
+  if (
+    (hasOrigin && item._originClient === client && item._originClock >= clock) ||
+    (hasRightOrigin && item._rightOriginClient === client && item._rightOriginClock >= clock) ||
+    (parent instanceof ID && parent.client === client && parent.clock >= clock)
+  ) {
+    throw error.create('Malformed update: item depends on same-client future or self ID')
+  }
+}
+
+/**
+ * Apply already-decoded update structs and optional delete set to `ydoc`, preserving exact
+ * atomicity, Lamport validation, `clientID` collision detection, `pendingStructs`/`pendingDs`
+ * retry semantics, and `wasEmptyStore` compaction while avoiding `BlockSet`/`IdSet`/`Map`/`Set`
+ * allocations on the common single-client in-order incremental sync path.
+ *
+ * @param {Doc} ydoc
+ * @param {Item | GC | Array<GC | Item | Skip> | BlockSet | null} decoded
+ * @param {import('./ids.js').IdSet | null} ds
+ * @param {any} transactionOrigin
+ */
+const applyDecodedUpdate = (ydoc, decoded, ds, transactionOrigin) => {
+  // Lamport clock monotonicity: validate all decoded Items BEFORE starting a transaction.
+  if (decoded !== null) {
+    if (decoded.constructor === Item) {
+      validateLamportItem(/** @type {Item} */ (decoded), /** @type {Item} */ (decoded)._client)
+    } else if (Array.isArray(decoded)) {
+      const client = decoded[0]._client
+      for (let i = 0; i < decoded.length; i++) {
+        const s = decoded[i]
+        if (s.constructor === Item) {
+          validateLamportItem(/** @type {Item} */ (s), client)
+        }
+      }
+    } else if (decoded.constructor === BlockSet) {
+      for (const [client, blockRange] of /** @type {BlockSet} */ (decoded).clients) {
+        const refs = blockRange.refs
+        for (let i = 0; i < refs.length; i++) {
+          const s = refs[i]
+          if (s.constructor === Item) {
+            validateLamportItem(/** @type {Item} */ (s), client)
+          }
+        }
+      }
+    }
+  }
+  let wasEmptyStore = false
+  ydoc.transact(transaction => {
+    // force that transaction.local is set to non-local
+    transaction.local = false
+    let retry = false
+    const doc = transaction.doc
+    const store = doc.store
+    wasEmptyStore = store.clients.size === 0 && store.pendingStructs === null
+    const pending = store.pendingStructs
+
+    if (decoded !== null) {
+      /** @type {BlockSet | null} */
+      let bs = decoded.constructor === BlockSet ? /** @type {BlockSet} */ (decoded) : null
+      if (bs === null) {
+        /** @type {Item | GC | null} */
+        let singleBlock = Array.isArray(decoded) ? null : /** @type {Item | GC} */ (decoded)
+        /** @type {Array<GC | Item | Skip> | null} */
+        let singleRefs = Array.isArray(decoded) ? /** @type {Array<GC | Item | Skip>} */ (decoded) : null
+        const client = singleBlock !== null ? singleBlock._client : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._client
+        // Zero-knownState overlap check & in-place prefix trim when `!store.skips.clients.has(client)`
+        if (!wasEmptyStore) {
+          const storeStructs = store.clients.get(client)
+          if (storeStructs !== undefined && storeStructs.length > 0) {
+            const last = storeStructs[storeStructs.length - 1]
+            const storeClock = last._clock + last.length
+            const firstClock = singleBlock !== null ? singleBlock._clock : /** @type {Array<GC | Item | Skip>} */ (singleRefs)[0]._clock
+            if (firstClock < storeClock) {
+              if (!store.skips.clients.has(client)) {
+                if (singleBlock !== null) {
+                  if (singleBlock._clock + singleBlock.length <= storeClock) {
+                    singleBlock = null
+                  } else {
+                    singleBlock = /** @type {Item | GC} */ (splitStruct(null, singleBlock, storeClock - singleBlock._clock))
+                  }
+                } else {
+                  const refs = /** @type {Array<GC | Item | Skip>} */ (singleRefs)
+                  const len = refs.length
+                  let idx = 0
+                  while (idx < len && refs[idx]._clock + refs[idx].length <= storeClock) {
+                    idx++
+                  }
+                  if (idx < len && refs[idx]._clock < storeClock) {
+                    if (refs[idx].constructor === Skip) {
+                      idx++
+                    } else {
+                      refs[idx] = splitStruct(null, refs[idx], storeClock - refs[idx]._clock)
+                    }
+                  }
+                  while (idx < len && refs[idx].constructor === Skip) {
+                    idx++
+                  }
+                  if (idx >= len) {
+                    singleRefs = null
+                  } else if (idx === len - 1) {
+                    singleBlock = /** @type {Item | GC} */ (refs[idx])
+                    singleRefs = null
+                  } else if (idx > 0) {
+                    singleRefs = refs.slice(idx)
+                  }
+                }
+              } else {
+                // Client has Skip holes in store: delegate overlap exclusion to BlockSet#exclude
+                bs = createSingleClientBlockSet(client, singleBlock !== null ? [singleBlock] : /** @type {Array<GC | Item | Skip>} */ (singleRefs))
+                singleBlock = null
+                singleRefs = null
+              }
+            }
+          }
+        }
+        if (bs === null) {
+          let didIntegrate = false
+          /** @type {{ missing: Map<number, number>, update: Uint8Array<ArrayBuffer> } | null} */
+          let restStructs = null
+          /** @type {Set<number> | null} */
+          let integratedClients = null
+          if (singleBlock !== null) {
+            if (client === doc.clientID) {
+              transaction._clientIdCollision = true
+            }
+            if (getMissing(/** @type {any} */ (singleBlock), transaction, store, _scratchMissingId)) {
+              integratedClients = pending !== null ? new Set() : null
+              restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, [singleBlock]), integratedClients)
+            } else {
+              const localClock = store.getClock(client)
+              if (localClock < singleBlock._clock) {
+                createSkipRaw(client, localClock, singleBlock._clock - localClock).integrate(transaction, 0)
+              }
+              singleBlock.integrate(transaction, 0)
+              didIntegrate = true
+            }
+          } else if (singleRefs !== null) {
+            if (client === doc.clientID) {
+              transaction._clientIdCollision = true
+            }
+            let localClock = store.getClock(client)
+            let fallbackIdx = -1
+            const startedBatch = !store._batchActive
+            if (startedBatch) {
+              store.beginBatch()
+            }
+            try {
+              for (let i = 0; i < singleRefs.length; i++) {
+                const s = singleRefs[i]
+                if (s.constructor === Skip) {
+                  continue
+                }
+                if (getMissing(/** @type {any} */ (s), transaction, store, _scratchMissingId)) {
+                  fallbackIdx = i
+                  break
+                }
+                if (localClock < s._clock) {
+                  createSkipRaw(client, localClock, s._clock - localClock).integrate(transaction, 0)
+                }
+                s.integrate(transaction, 0)
+                const endClock = s._clock + s.length
+                if (endClock > localClock) {
+                  localClock = endClock
+                }
+                didIntegrate = true
+              }
+            } finally {
+              if (startedBatch) {
+                store.endBatch()
+              }
+            }
+            if (fallbackIdx >= 0) {
+              integratedClients = pending !== null ? new Set() : null
+              if (didIntegrate && integratedClients !== null) {
+                integratedClients.add(client)
+              }
+              restStructs = integrateStructs(transaction, store, createSingleClientBlockSet(client, singleRefs.slice(fallbackIdx)), integratedClients)
+            }
+          }
+          if (pending !== null) {
+            for (const [mClient, mClock] of pending.missing) {
+              if (
+                (integratedClients !== null ? integratedClients.has(mClient) : (didIntegrate && mClient === client)) ||
+                (mClock < store.getClock(mClient) && !store.skips.has(mClient, mClock))
+              ) {
+                retry = true
+                break
+              }
+            }
+            if (restStructs !== null) {
+              for (const [mClient, mClock] of restStructs.missing) {
+                const prevClock = pending.missing.get(mClient)
+                if (prevClock == null || prevClock > mClock) {
+                  pending.missing.set(mClient, mClock)
+                }
+              }
+              pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
+            }
+          } else {
+            store.pendingStructs = restStructs
+          }
+        }
+      }
+      if (bs !== null) {
+        if (!wasEmptyStore) {
+          /** @type {import('./ids.js').IdSet | null} */
+          let knownState = null
+          for (const [client, blockRange] of bs.clients) {
+            const storeStructs = store.clients.get(client)
+            if (storeStructs !== undefined && storeStructs.length > 0 && blockRange.refs.length > 0) {
+              const last = storeStructs[storeStructs.length - 1]
+              const storeClock = last._clock + last.length
+              if (blockRange.refs[0]._clock < storeClock) {
+                if (knownState === null) {
+                  knownState = createIdSet()
+                }
+                knownState.add(client, 0, storeClock)
+                const skipsForClient = store.skips.clients.get(client)
+                if (skipsForClient !== undefined) {
+                  const skipRanges = skipsForClient.getIds()
+                  for (let k = 0; k < skipRanges.length; k++) {
+                    const idrange = skipRanges[k]
+                    knownState.delete(client, idrange.clock, idrange.len)
+                  }
+                }
+              }
+            }
+          }
+          if (knownState !== null) {
+            bs.exclude(knownState)
+          }
+        }
+        /** @type {Set<number> | null} */
+        const integratedClients = pending !== null ? new Set() : null
+        const restStructs = integrateStructs(transaction, store, bs, integratedClients)
+        if (pending !== null) {
+          for (const [client, clock] of pending.missing) {
+            if (
+              /** @type {Set<number>} */ (integratedClients).has(client) ||
+              (clock < store.getClock(client) && !store.skips.has(client, clock))
+            ) {
+              retry = true
+              break
+            }
+          }
+          if (restStructs) {
+            for (const [client, clock] of restStructs.missing) {
+              const mclock = pending.missing.get(client)
+              if (mclock == null || mclock > clock) {
+                pending.missing.set(client, clock)
+              }
+            }
+            pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
+          }
+        } else {
+          store.pendingStructs = restStructs
+        }
+      }
+    }
+
+    const dsRest = ds !== null ? applyDeleteSet(ds, transaction, store) : null
+    if (store.pendingDs) {
+      // @todo we could make a lower-bound state-vector check as we do above
+      const pendingDSUpdate = new UpdateDecoderV2(decoding.createDecoder(store.pendingDs))
+      readSafeVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
+      const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store)
+      if (dsRest && dsRest2) {
+        // case 1: ds1 != null && ds2 != null
+        store.pendingDs = mergeUpdatesV2([dsRest, dsRest2])
+      } else {
+        // case 2: ds1 != null
+        // case 3: ds2 != null
+        // case 4: ds1 == null && ds2 == null
+        store.pendingDs = dsRest || dsRest2
+      }
+    } else {
+      // Either dsRest == null && pendingDs == null OR dsRest != null
+      store.pendingDs = dsRest
+    }
+
+    if (retry) {
+      const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
+      store.pendingStructs = null
+      applyUpdateV2(transaction.doc, update, undefined, TrustedUpdateDecoderV2)
+    }
+  }, transactionOrigin, false)
+  if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
+    ydoc.store.clients.forEach((structs, client) => {
+      if (structs.length >= 64) {
+        ydoc.store.clients.set(client, structs.slice())
+      }
+    })
+  }
+}
+
+/**
  * Read and apply a document update.
  *
  * This function has the same effect as `applyUpdate` but accepts a decoder.
@@ -484,131 +817,13 @@ export const readUpdateV2 = (decoder, ydoc, transactionOrigin, structDecoder) =>
   }
   // Decode the full update (both structs and delete set) before starting a transaction or
   // mutating `doc.store`, so malformed/truncated updates fail atomically without partial state.
-  const ss = readBlockSet(structDecoder)
-  const ds = readIdSet(structDecoder)
+  const decoded = readUpdateStructs(structDecoder)
+  const ds = readIdSetOrNull(structDecoder)
   // Release decoder references (including V2's upfront stringDecoder.str & sub-stream views)
   // before ydoc.transact / integrateStructs so young-gen GC can reclaim them immediately.
   structDecoder = /** @type {any} */ (null)
   decoder = /** @type {any} */ (null)
-  // Lamport clock monotonicity: an Item can never depend on itself or a future clock of its own client.
-  ss.clients.forEach((blockRange, client) => {
-    const refs = blockRange.refs
-    for (let i = 0; i < refs.length; i++) {
-      const struct = refs[i]
-      if (struct.constructor === Item) {
-        const item = /** @type {Item} */ (struct)
-        const clock = item._clock
-        const hasOrigin = (item.info & binary.BIT8) !== 0
-        const hasRightOrigin = (item.info & binary.BIT7) !== 0
-        const parent = item.parent
-        if (
-          (hasOrigin && item._originClient === client && item._originClock >= clock) ||
-          (hasRightOrigin && item._rightOriginClient === client && item._rightOriginClock >= clock) ||
-          (parent instanceof ID && parent.client === client && parent.clock >= clock)
-        ) {
-          throw error.create('Malformed update: item depends on same-client future or self ID')
-        }
-      }
-    }
-  })
-  let wasEmptyStore = false
-  ydoc.transact(transaction => {
-    // force that transaction.local is set to non-local
-    transaction.local = false
-    let retry = false
-    const doc = transaction.doc
-    const store = doc.store
-    wasEmptyStore = store.clients.size === 0 && store.pendingStructs === null
-    if (!wasEmptyStore) {
-      // let start = performance.now()
-      const knownState = createIdSet()
-      ss.clients.forEach((_, client) => {
-        const storeStructs = store.clients.get(client)
-        if (storeStructs) {
-          const last = storeStructs[storeStructs.length - 1]
-          knownState.add(client, 0, last._clock + last.length)
-          // remove known items from ss
-          store.skips.clients.get(client)?.getIds().forEach(idrange => {
-            knownState.delete(client, idrange.clock, idrange.len)
-          })
-        }
-      })
-      // remove known items from ss
-      ss.exclude(knownState)
-    }
-    // console.log('time to read structs: ', performance.now() - start) // @todo remove
-    // start = performance.now()
-    // console.log('time to merge: ', performance.now() - start) // @todo remove
-    // start = performance.now()
-    const pending = store.pendingStructs
-    /**
-     * @type {Set<number> | null}
-     */
-    const integratedClients = pending !== null ? new Set() : null
-    const restStructs = integrateStructs(transaction, store, ss, integratedClients)
-    if (pending !== null) {
-      // check if we can apply something
-      for (const [client, clock] of pending.missing) {
-        if (
-          /** @type {Set<number>} */ (integratedClients).has(client) ||
-          (clock < store.getClock(client) && !store.skips.has(client, clock))
-        ) {
-          retry = true
-          break
-        }
-      }
-      if (restStructs) {
-        // merge restStructs into store.pending
-        for (const [client, clock] of restStructs.missing) {
-          const mclock = pending.missing.get(client)
-          if (mclock == null || mclock > clock) {
-            pending.missing.set(client, clock)
-          }
-        }
-        pending.update = mergeUpdatesV2([pending.update, restStructs.update], TrustedUpdateDecoderV2)
-      }
-    } else {
-      store.pendingStructs = restStructs
-    }
-    // console.log('time to integrate: ', performance.now() - start) // @todo remove
-    // start = performance.now()
-    const dsRest = applyDeleteSet(ds, transaction, store)
-    if (store.pendingDs) {
-      // @todo we could make a lower-bound state-vector check as we do above
-      const pendingDSUpdate = new UpdateDecoderV2(decoding.createDecoder(store.pendingDs))
-      readSafeVarUint(pendingDSUpdate.restDecoder) // read 0 structs, because we only encode deletes in pendingdsupdate
-      const dsRest2 = readAndApplyDeleteSet(pendingDSUpdate, transaction, store)
-      if (dsRest && dsRest2) {
-        // case 1: ds1 != null && ds2 != null
-        store.pendingDs = mergeUpdatesV2([dsRest, dsRest2])
-      } else {
-        // case 2: ds1 != null
-        // case 3: ds2 != null
-        // case 4: ds1 == null && ds2 == null
-        store.pendingDs = dsRest || dsRest2
-      }
-    } else {
-      // Either dsRest == null && pendingDs == null OR dsRest != null
-      store.pendingDs = dsRest
-    }
-    // console.log('time to cleanup: ', performance.now() - start) // @todo remove
-    // start = performance.now()
-
-    // console.log('time to resume delete readers: ', performance.now() - start) // @todo remove
-    // start = performance.now()
-    if (retry) {
-      const update = /** @type {{update: Uint8Array}} */ (store.pendingStructs).update
-      store.pendingStructs = null
-      applyUpdateV2(transaction.doc, update, undefined, TrustedUpdateDecoderV2)
-    }
-  }, transactionOrigin, false)
-  if (wasEmptyStore && ydoc._transaction === null && ydoc._transactionCleanups.length === 0) {
-    ydoc.store.clients.forEach((structs, client) => {
-      if (structs.length >= 64) {
-        ydoc.store.clients.set(client, structs.slice())
-      }
-    })
-  }
+  applyDecodedUpdate(ydoc, decoded, ds, transactionOrigin)
 }
 
 /**
@@ -637,6 +852,43 @@ export const readUpdate = (decoder, ydoc, transactionOrigin) => readUpdateV2(dec
  * @function
  */
 export const applyUpdateV2 = (ydoc, update, transactionOrigin, YDecoder = UpdateDecoderV2) => {
+  if (YDecoder === UpdateDecoderV1 && !_pooledV1InUse) {
+    _pooledV1InUse = true
+    let decoded = null
+    let ds = null
+    const dec = _pooledV1 ?? (_pooledV1 = new UpdateDecoderV1(decoding.createDecoder(update)))
+    try {
+      resetUpdateDecoderV1(dec, update)
+      decoded = readUpdateStructs(dec)
+      ds = readIdSetOrNull(dec)
+    } finally {
+      scrubUpdateDecoderV1(dec)
+      _pooledV1InUse = false
+    }
+    applyDecodedUpdate(ydoc, decoded, ds, transactionOrigin)
+    return
+  }
+  if (YDecoder === UpdateDecoderV2 && !_pooledV2InUse) {
+    _pooledV2InUse = true
+    let decoded = null
+    let ds = null
+    if (_pooledV2 === null) {
+      _pooledV2 = new UpdateDecoderV2(decoding.createDecoder(_v2EmptyShell))
+      _pooledV2SubPool = createSubStreamPool()
+    }
+    const dec = _pooledV2
+    try {
+      resetUpdateDecoderV2(dec, update, _pooledV2SubPool)
+      enableV2KeyDiscard(dec)
+      decoded = readUpdateStructs(dec)
+      ds = readIdSetOrNull(dec)
+    } finally {
+      scrubUpdateDecoderV2(dec)
+      _pooledV2InUse = false
+    }
+    applyDecodedUpdate(ydoc, decoded, ds, transactionOrigin)
+    return
+  }
   const decoder = decoding.createDecoder(update)
   readUpdateV2(decoder, ydoc, transactionOrigin, YDecoder === UpdateDecoderV2 ? undefined : new YDecoder(decoder))
 }

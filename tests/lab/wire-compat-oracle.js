@@ -10780,6 +10780,202 @@ const runYNodeSlimLayoutAndAuxLifecycleOracle = () => {
 }
 
 /**
+ * Suite 9am (SYNC-APPLY-1): Verify recursion-safe V1/V2 decoder pooling, empty-DS peek,
+ * zero-knownState overlap trim, and single-client direct integration across in-order typing,
+ * partial overlaps (including surrogate pairs), out-of-order pendingStructs/retry, Skip-hole
+ * fills, reentrant nested applyUpdate/V2, throwing malformed updates, clientID collisions,
+ * custom YDecoder subclasses, and pendingDs unblocking when ds === null.
+ */
+const runSyncApplyFastPathAndPoolOracle = () => {
+  // 9am.1 Single-client V1/V2 incremental typing + deletes + overlap prefix trim (incl. surrogate pair)
+  {
+    const src = new Y.Doc({ gc: true })
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    src.clientID = 901
+    d1.clientID = 902
+    d2.clientID = 903
+    try {
+      const t = src.get('t')
+      /** @type {Array<Uint8Array>} */
+      const u1s = []
+      /** @type {Array<Uint8Array>} */
+      const u2s = []
+      src.on('update', u => u1s.push(u))
+      src.on('updateV2', u => u2s.push(u))
+      t.insert(0, 'A🚀B')
+      t.insert(4, '🎉C')
+      t.delete(1, 2) // delete emoji 🚀
+      t.insert(1, 'hello')
+      for (let i = 0; i < u1s.length; i++) {
+        Y.applyUpdate(d1, u1s[i])
+        Y.applyUpdateV2(d2, u2s[i])
+      }
+      // Full duplicate replay + partial overlapping prefix (straddling 'hello')
+      const fullV1 = Y.encodeStateAsUpdate(src)
+      const fullV2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdate(d1, fullV1)
+      Y.applyUpdateV2(d2, fullV2)
+      t.insert(t.length, 'world')
+      const partialV1 = Y.encodeStateAsUpdate(src, Y.encodeStateVector(new Map([[901, 5]])))
+      const partialV2 = Y.encodeStateAsUpdateV2(src, Y.encodeStateVector(new Map([[901, 5]])))
+      Y.applyUpdate(d1, partialV1)
+      Y.applyUpdateV2(d2, partialV2)
+      assertInvariant(d1.get('t').toString() === src.get('t').toString(), '9am.1: V1 sync diverged')
+      assertInvariant(d2.get('t').toString() === src.get('t').toString(), '9am.1: V2 sync diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), Y.encodeStateAsUpdate(src)), '9am.1: V1 wire mismatch')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d2), Y.encodeStateAsUpdateV2(src)), '9am.1: V2 wire mismatch')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9am.1:d1' })
+      verifyDocInvariants(d2, { expectNoPending: true, label: '9am.1:d2' })
+    } finally {
+      src.destroy()
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9am.2 Out-of-order single-client updates (pendingStructs fallback + zero-Set retry + pendingDs unblock on ds===null) + Skip-hole fill
+  {
+    const src = new Y.Doc({ gc: true })
+    const dst = new Y.Doc({ gc: true })
+    src.clientID = 910
+    dst.clientID = 911
+    try {
+      const t = src.get('t')
+      /** @type {Array<Uint8Array>} */
+      const ups = []
+      src.on('updateV2', u => ups.push(u))
+      t.insert(0, 'abc') // [0..3)
+      t.insert(3, 'def') // [3..6), depends on (910, 2)
+      t.insert(6, 'ghi') // [6..9), depends on (910, 5)
+      t.delete(0, 3) // delete-only DS for [0..3)
+      // Apply delete FIRST (goes to pendingDs), then u2 (pendingStructs), then u1 (pendingStructs), then u0 (ds===null! unblocks BOTH pendingStructs AND pendingDs!)
+      Y.applyUpdateV2(dst, ups[3])
+      assertInvariant(dst.store.pendingDs !== null, '9am.2: expected pendingDs')
+      Y.applyUpdateV2(dst, ups[2])
+      assertInvariant(dst.store.pendingStructs !== null, '9am.2: expected pendingStructs')
+      Y.applyUpdateV2(dst, ups[1])
+      Y.applyUpdateV2(dst, ups[0])
+      assertInvariant(dst.get('t').toString() === 'defghi', `9am.2: expected 'defghi', got '${dst.get('t').toString()}'`)
+      verifyDocInvariants(dst, { expectNoPending: true, label: '9am.2:dst' })
+
+      // Skip-hole creation + fill via single-client update overlapping store.skips
+      const dSkipSrc = new Y.Doc({ gc: true })
+      const dSkipDst = new Y.Doc({ gc: true })
+      dSkipSrc.clientID = 912
+      dSkipDst.clientID = 913
+      try {
+        dSkipSrc.get('a').insert(0, 'first') // [0..5)
+        const s0 = Y.encodeStateAsUpdateV2(dSkipSrc)
+        const sv0 = Y.encodeStateVector(dSkipSrc)
+        dSkipSrc.get('b').insert(0, 'second') // [5..11) independent root -> integrates leaving Skip [0..5)!
+        const s1 = Y.encodeStateAsUpdateV2(dSkipSrc, sv0)
+        Y.applyUpdateV2(dSkipDst, s1)
+        assertInvariant(dSkipDst.store.skips.clients.has(912), '9am.2: expected Skip hole in store.skips')
+        // Now apply overlapping update containing [0..11) -> must fill Skip hole [0..5) without skipping [0..5)!
+        Y.applyUpdateV2(dSkipDst, s0)
+        Y.applyUpdateV2(dSkipDst, Y.encodeStateAsUpdateV2(dSkipSrc))
+        assertInvariant(dSkipDst.get('a').toString() === 'first' && dSkipDst.get('b').toString() === 'second', '9am.2: Skip-hole fill failed')
+        verifyDocInvariants(dSkipDst, { expectNoPending: true, label: '9am.2:dSkipDst' })
+      } finally {
+        dSkipSrc.destroy()
+        dSkipDst.destroy()
+      }
+    } finally {
+      src.destroy()
+      dst.destroy()
+    }
+  }
+
+  // 9am.3 Reentrant nested applyUpdate / applyUpdateV2 inside observers + throwing corrupt updates recover pool cleanly
+  {
+    const s1 = new Y.Doc({ gc: true })
+    const s2 = new Y.Doc({ gc: true })
+    const dst = new Y.Doc({ gc: true })
+    s1.clientID = 920
+    s2.clientID = 921
+    dst.clientID = 922
+    try {
+      s1.get('t').insert(0, 'outer')
+      s2.get('t').insert(0, 'inner')
+      const outerV1 = Y.encodeStateAsUpdate(s1)
+      const outerV2 = Y.encodeStateAsUpdateV2(s1)
+      const innerV1 = Y.encodeStateAsUpdate(s2)
+      const innerV2 = Y.encodeStateAsUpdateV2(s2)
+      let nestedFired = 0
+      dst.get('t').observe(() => {
+        if (nestedFired === 0) {
+          nestedFired++
+          Y.applyUpdate(dst, innerV1)
+        } else if (nestedFired === 1) {
+          nestedFired++
+          Y.applyUpdateV2(dst, innerV2)
+        }
+      })
+      Y.applyUpdate(dst, outerV1)
+      assertInvariant(nestedFired === 2 && dst.get('t').toString().includes('outer') && dst.get('t').toString().includes('inner'), '9am.3: reentrant nested applyUpdate failed')
+
+      // Corrupt truncated V1 & V2 updates must throw without poisoning pooled decoders
+      for (const bad of [new Uint8Array(0), new Uint8Array([1, 1]), outerV1.subarray(0, 4), outerV1.subarray(0, outerV1.length - 1)]) {
+        let threwV1 = false
+        try { Y.applyUpdate(dst, bad) } catch (_) { threwV1 = true }
+        assertInvariant(threwV1, '9am.3: truncated V1 update must throw')
+      }
+      for (const bad of [new Uint8Array(0), outerV2.subarray(0, 4), outerV2.subarray(0, outerV2.length - 1)]) {
+        let threwV2 = false
+        try { Y.applyUpdateV2(dst, bad) } catch (_) { threwV2 = true }
+        assertInvariant(threwV2, '9am.3: truncated V2 update must throw')
+      }
+      // Subsequent valid V1 and V2 updates must succeed cleanly on the recovered pooled decoders
+      s1.get('t').insert(5, '!')
+      const nextV1 = Y.encodeStateAsUpdate(s1)
+      const nextV2 = Y.encodeStateAsUpdateV2(s1)
+      Y.applyUpdate(dst, nextV1)
+      Y.applyUpdateV2(dst, nextV2)
+      assertInvariant(dst.get('t').toString().includes('outer!'), '9am.3: pooled decoder did not recover after throwing')
+      verifyDocInvariants(dst, { expectNoPending: true, label: '9am.3:dst' })
+    } finally {
+      s1.destroy()
+      s2.destroy()
+      dst.destroy()
+    }
+  }
+
+  // 9am.4 clientID collision on single-client non-Skip vs Skip-only + custom YDecoder bypass + empty [0, 0] tx hooks
+  {
+    const src = new Y.Doc({ gc: true })
+    const dst = new Y.Doc({ gc: true })
+    src.clientID = 930
+    dst.clientID = 930
+    try {
+      // Empty update [0, 0] must still invoke beforeTransaction/afterTransaction hooks
+      let txCount = 0
+      dst.on('afterTransaction', () => { txCount++ })
+      Y.applyUpdate(dst, new Uint8Array([0, 0]))
+      assertInvariant(txCount === 1 && dst.clientID === 930, '9am.4: empty [0, 0] update must still run transaction hooks without changing clientID')
+
+      // Custom YDecoder subclass must bypass pool and invoke custom hook
+      let customReadCalls = 0
+      class CountingV1Decoder extends UpdateDecoderV1 {
+        readClient () {
+          customReadCalls++
+          return super.readClient()
+        }
+      }
+      src.get('x').insert(0, 'hi')
+      const u1 = Y.encodeStateAsUpdate(src)
+      Y.applyUpdateV2(dst, u1, 'custom', CountingV1Decoder)
+      assertInvariant(customReadCalls === 1, `9am.4: custom YDecoder must bypass pool (calls=${customReadCalls})`)
+      assertInvariant(dst.clientID !== 930, '9am.4: single-client non-Skip collision must randomize doc.clientID')
+      verifyDocInvariants(dst, { expectNoPending: true, label: '9am.4:dst' })
+    } finally {
+      src.destroy()
+      dst.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -10856,7 +11052,8 @@ if (isMain) {
     { name: 'v2-substream-and-merge-decoder-reuse-oracle', fn: () => runV2SubStreamAndMergeReuseOracle() },
     { name: 'merge-stream-zero-throwaway-oracle', fn: () => runMergeStreamZeroThrowawayOracle() },
     { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() },
-    { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() }
+    { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() },
+    { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
