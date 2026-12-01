@@ -10,7 +10,7 @@ import * as array from 'lib0/array'
 import * as map from 'lib0/map'
 import * as s from 'lib0/schema'
 
-import { iterateStructs, findIndexSS, iterateStructsWithoutSplits, tryGc } from './transaction-helpers.js'
+import { iterateStructs, findIndexSSFrom, iterateStructsWithoutSplits, tryGc } from './transaction-helpers.js'
 import { UpdateEncoderV2, IdSetEncoderV2 } from './UpdateEncoder.js'
 import { IdSetDecoderV2, readSafeAny, readSafeVarUint, readFastVarString } from './UpdateDecoder.js'
 
@@ -1436,6 +1436,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
     let cur = null
     let readIdx = 0
     let shiftWork = 0
+    let cursor = 0
     for (let i = 0; i < ranges.length; i++) {
       const range = ranges[i]
       const clock = range.clock
@@ -1445,7 +1446,7 @@ export const applyDeleteSet = (ds, transaction, store) => {
           ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, state, clockEnd - state)
         }
         if (out === null) {
-          let index = findIndexSS(structs, clock)
+          let index = findIndexSSFrom(structs, clock, cursor)
           /**
            * We can ignore the case of GC and Delete structs, because we are going to skip them
            * @type {Item | GC | Skip}
@@ -1468,22 +1469,23 @@ export const applyDeleteSet = (ds, transaction, store) => {
           }
           if (out === null) {
             while (index < structs.length) {
-              struct = structs[index++]
+              struct = structs[index]
               if (struct._clock < clockEnd) {
                 if (!struct.deleted) {
                   if (struct.isItem) {
                     if (clockEnd < struct._clock + struct.length) {
                       const right = /** @type {Item} */ (struct).split(transaction, clockEnd - struct._clock)
-                      const tail = structs.length - index
+                      const tail = structs.length - (index + 1)
                       const budget = structs.length > 256 ? structs.length : 256
                       struct.delete(transaction)
                       if (shiftWork + tail > budget) {
-                        out = structs.slice(0, index)
+                        out = structs.slice(0, index + 1)
                         cur = right
-                        readIdx = index
+                        readIdx = index + 1
                       } else {
                         shiftWork += tail
-                        structs.splice(index, 0, right)
+                        structs.splice(index + 1, 0, right)
+                        cursor = index + 1
                       }
                       break
                     }
@@ -1493,9 +1495,18 @@ export const applyDeleteSet = (ds, transaction, store) => {
                     ;(unappliedDS ?? (unappliedDS = new IdSet())).add(client, c, math.min(struct._clock + struct.length, clockEnd) - c)
                   }
                 }
+                if (struct._clock + struct.length >= clockEnd) {
+                  cursor = index
+                  break
+                }
+                index++
               } else {
+                cursor = index > 0 ? index - 1 : 0
                 break
               }
+            }
+            if (out === null && index >= structs.length) {
+              cursor = structs.length - 1
             }
             continue
           }

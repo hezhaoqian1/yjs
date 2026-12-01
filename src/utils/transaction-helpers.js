@@ -88,6 +88,111 @@ export const findIndexSS = (structs, clock) => {
 }
 
 /**
+ * Forward galloping search in a sorted StructStore array starting from `startIdx`, where the
+ * caller guarantees `0 <= startIdx < structs.length` and `clock >= structs[startIdx]._clock`.
+ * Exploits monotone ascending access (e.g. `applyDeleteSet`) for O(1) adjacent hits and
+ * O(log(delta)) cache-local lookups instead of full-array binary search.
+ *
+ * @param {Array<Item|GC|Skip>} structs
+ * @param {number} clock
+ * @param {number} startIdx
+ * @return {number}
+ *
+ * @private
+ * @function
+ */
+export const findIndexSSFrom = (structs, clock, startIdx) => {
+  const len = structs.length
+  const s0 = structs[startIdx]
+  if (clock < s0._clock + s0.length) {
+    return startIdx
+  }
+  let lo = startIdx + 1
+  if (lo < len) {
+    const s1 = structs[lo]
+    if (clock < s1._clock + s1.length) {
+      return lo
+    }
+  }
+  let step = 2
+  let hi = lo + step
+  while (hi < len && structs[hi]._clock <= clock) {
+    lo = hi
+    step *= 2
+    hi = lo + step
+  }
+  if (hi >= len) {
+    hi = len - 1
+  }
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const s = structs[mid]
+    const sc = s._clock
+    if (sc <= clock) {
+      if (clock < sc + s.length) {
+        return mid
+      }
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  throw error.unexpectedCase()
+}
+
+/**
+ * Backward galloping search in a sorted StructStore array starting from `endIdx`, where the
+ * caller guarantees `0 <= endIdx < structs.length` and `clock < structs[endIdx]._clock + structs[endIdx].length`.
+ * Exploits monotone descending access (e.g. `tryGcDeleteSet`, `tryMerge`) for O(1) adjacent hits
+ * and O(log(delta)) cache-local lookups.
+ *
+ * @param {Array<Item|GC|Skip>} structs
+ * @param {number} clock
+ * @param {number} endIdx
+ * @return {number}
+ *
+ * @private
+ * @function
+ */
+export const findIndexSSBackward = (structs, clock, endIdx) => {
+  const s0 = structs[endIdx]
+  if (clock >= s0._clock) {
+    return endIdx
+  }
+  let hi = endIdx - 1
+  if (hi >= 0) {
+    const s1 = structs[hi]
+    if (clock >= s1._clock) {
+      return hi
+    }
+  }
+  let step = 2
+  let lo = hi - step
+  while (lo > 0 && structs[lo]._clock > clock) {
+    hi = lo
+    step *= 2
+    lo = hi - step
+  }
+  if (lo < 0) {
+    lo = 0
+  }
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const s = structs[mid]
+    const sc = s._clock
+    if (sc <= clock) {
+      if (clock < sc + s.length) {
+        return mid
+      }
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  throw error.unexpectedCase()
+}
+
+/**
  * @param {Transaction?} transaction
  * @param {Array<Item|GC|Skip>} structs
  * @param {number} clock
@@ -358,27 +463,29 @@ export const tryToMergeWithLefts = (structs, pos, capKeptMerge = false) => {
 }
 
 /**
- * Single-pass left-to-right compaction of mergeable adjacent structs starting from
- * `max(firstIdx - 1, 0)`. Returns `true` when the array shrank significantly enough
- * (`oldLen >= 64 && newLen <= oldLen * 0.75`) that the caller should shrink backing
- * storage via `structs.slice()`.
+ * Single-pass left-to-right compaction of mergeable adjacent structs over
+ * `[max(firstIdx - 1, 0) .. endIdx]` (defaulting to the end of `structs`). Returns `true` when
+ * the array shrank significantly enough (`oldLen >= 64 && newLen <= oldLen * 0.75`) that the
+ * caller should shrink backing storage via `structs.slice()`.
  *
  * @param {Array<GC | Item | Skip>} structs
  * @param {number} firstIdx
  * @param {boolean} [capKeptMerge=false]
+ * @param {number} [endIdx=structs.length - 1]
  * @return {boolean}
  */
-export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false) => {
+export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false, endIdx = structs.length - 1) => {
   const oldLen = structs.length
   if (oldLen <= 1) {
     return false
   }
   let writeIdx = math.max(firstIdx - 1, 0)
-  if (writeIdx >= oldLen - 1) {
+  const limit = endIdx < oldLen - 1 ? endIdx : oldLen - 1
+  if (writeIdx >= limit) {
     return false
   }
   let left = structs[writeIdx]
-  for (let readIdx = writeIdx + 1; readIdx < oldLen; readIdx++) {
+  for (let readIdx = writeIdx + 1; readIdx <= limit; readIdx++) {
     const right = structs[readIdx]
     if (
       left.deleted === right.deleted &&
@@ -401,8 +508,11 @@ export const mergeStructsFrom = (structs, firstIdx, capKeptMerge = false) => {
       left = right
     }
   }
-  const newLen = writeIdx + 1
-  if (newLen < oldLen) {
+  if (writeIdx < limit) {
+    for (let k = limit + 1; k < oldLen; k++) {
+      structs[++writeIdx] = structs[k]
+    }
+    const newLen = writeIdx + 1
     structs.length = newLen
     return oldLen >= 64 && newLen <= oldLen * 0.75
   }
@@ -422,20 +532,23 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
    * @type {Set<YNode>|null}
    */
   let protectedTypes = null
-  for (const [client, _deleteItems] of ds.clients.entries()) {
+  for (const [client, _deleteItems] of ds.clients) {
     const deleteItems = _deleteItems.getIds()
     const structs = /** @type {Array<Item>} */ (tr.doc.store.clients.get(client))
     if (structs == null || structs.length === 0) continue
     const firstClock = structs[0]._clock
     const lastStruct = structs[structs.length - 1]
     const nextClock = lastStruct._clock + lastStruct.length
+    let cursor = structs.length - 1
     for (let di = deleteItems.length - 1; di >= 0; di--) {
       const deleteItem = deleteItems[di]
       const startClock = math.max(deleteItem.clock, firstClock)
       const endDeleteItemClock = math.min(deleteItem.clock + deleteItem.len, nextClock)
       if (startClock >= endDeleteItemClock) continue
+      const firstSi = findIndexSSBackward(structs, startClock, cursor)
+      cursor = firstSi
       for (
-        let si = findIndexSS(structs, startClock), struct = structs[si];
+        let si = firstSi, struct = structs[si];
         si < structs.length && struct._clock < endDeleteItemClock;
         struct = structs[++si]
       ) {
@@ -452,40 +565,101 @@ export const tryGcDeleteSet = (tr, ds, gcFilter) => {
 }
 
 /**
+ * Smallest inserted clock for `client` in `tr`, or `Infinity` if none.
+ *
+ * @param {Transaction} tr
+ * @param {number} client
+ * @return {number}
+ */
+export const getTxFirstInsertedClock = (tr, client) => {
+  const insSet = tr._insertSet
+  if (insSet === null) {
+    return tr._insClient === client ? tr._insClock : Infinity
+  }
+  const insIds = insSet.clients.get(client)
+  if (insIds === undefined) return Infinity
+  const ranges = insIds.getIds()
+  return ranges.length > 0 ? ranges[0].clock : Infinity
+}
+
+/**
  * @param {IdSet} ds
  * @param {StructStore} store
  * @param {boolean} [capKeptMerge=false]
+ * @param {Transaction | null} [skipCoveredByTx=null]
  */
-export const tryMerge = (ds, store, capKeptMerge = false) => {
+export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null) => {
   // try to merge deleted / gc'd items
-  // merge from right to left for better efficiency and so we don't miss any merge targets
-  ds.clients.forEach((_deleteItems, client) => {
+  // merge from right to left for small delete sets, switching to single-pass O(N) range
+  // compaction (`mergeStructsFrom`) on bulk deletes or high splice shift cost.
+  for (const [client, _deleteItems] of ds.clients) {
     const deleteItems = _deleteItems.getIds()
+    if (deleteItems.length === 0) continue
     const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
-    if (structs == null || structs.length === 0) return
+    if (structs == null || structs.length <= 1) continue
+    if (skipCoveredByTx !== null && getTxFirstInsertedClock(skipCoveredByTx, client) <= deleteItems[0].clock) {
+      // cleanupTransactions will immediately run `mergeStructsFrom(structs, firstChangePos)`
+      // starting at `max(firstChangePos - 1, 0)`, which is a strict superset of all ranges in `ds`.
+      continue
+    }
     const oldLen = structs.length
     const firstClock = structs[0]._clock
-    const lastStruct = structs[structs.length - 1]
+    const lastStruct = structs[oldLen - 1]
     const nextClock = lastStruct._clock + lastStruct.length
+    const firstStartClock = math.max(deleteItems[0].clock, firstClock)
+    if (firstStartClock >= nextClock) continue
+    if (deleteItems.length >= 64) {
+      const lastDi = deleteItems[deleteItems.length - 1]
+      const lastEndClock = math.min(lastDi.clock + lastDi.len, nextClock)
+      if (firstStartClock < lastEndClock) {
+        const firstIdx = findIndexSS(structs, firstStartClock)
+        const endIdx = math.min(oldLen - 1, 1 + findIndexSS(structs, lastEndClock - 1))
+        if (mergeStructsFrom(structs, firstIdx, capKeptMerge, endIdx)) {
+          store.clients.set(client, structs.slice())
+        }
+      }
+      continue
+    }
+    let cursor = oldLen - 1
+    let shiftWork = 0
+    const shiftBudget = oldLen > 256 ? oldLen : 256
+    let switchedToBulk = false
     for (let di = deleteItems.length - 1; di >= 0; di--) {
       const deleteItem = deleteItems[di]
       const startClock = math.max(deleteItem.clock, firstClock)
       const endClock = math.min(deleteItem.clock + deleteItem.len, nextClock)
       if (startClock >= endClock) continue
+      if (cursor >= structs.length) {
+        cursor = structs.length - 1
+      }
       // start with merging the item next to the last deleted item
-      const mostRightIndexToCheck = math.min(structs.length - 1, 1 + findIndexSS(structs, endClock - 1))
+      const endPos = findIndexSSBackward(structs, endClock - 1, cursor)
+      const mostRightIndexToCheck = math.min(structs.length - 1, 1 + endPos)
       for (
         let si = mostRightIndexToCheck, struct = structs[si];
         si > 0 && struct._clock >= startClock;
         struct = structs[si]
       ) {
-        si -= 1 + tryToMergeWithLefts(structs, si, capKeptMerge)
+        const merged = tryToMergeWithLefts(structs, si, capKeptMerge)
+        if (merged > 0) {
+          shiftWork += structs.length - (si + 1 - merged)
+        }
+        si -= 1 + merged
+        if (shiftWork > shiftBudget && (di > 0 || (si > 0 && structs[si]._clock >= startClock))) {
+          const firstIdx = findIndexSS(structs, firstStartClock)
+          const limitIdx = si >= 0 ? math.min(structs.length - 1, si + 1) : 0
+          mergeStructsFrom(structs, firstIdx, capKeptMerge, limitIdx)
+          switchedToBulk = true
+          break
+        }
       }
+      if (switchedToBulk) break
+      cursor = endPos < structs.length ? endPos : structs.length - 1
     }
     if (oldLen >= 64 && structs.length <= oldLen * 0.75) {
       store.clients.set(client, structs.slice())
     }
-  })
+  }
 }
 
 /**

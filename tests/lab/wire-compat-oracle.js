@@ -11272,6 +11272,354 @@ const runCold1V2RawUtf8StreamingOracle = () => {
 }
 
 /**
+ * Suite 9ao: `COLD-2` DeleteSet / GC / TryMerge monotone galloping cursor & O(N) compaction oracle.
+ */
+const runCold2DeleteSetGcTryMergeOracle = () => {
+  // 9ao.1: applyDeleteSet monotone cursor over-advance hazard (multiple ranges inside same GC/Skip/Item,
+  // prefix/suffix splits, and copy-on-split transition)
+  {
+    const src = new Y.Doc({ gc: true })
+    src.clientID = 950
+    const t = src.get('t')
+    // Build a 400-char contiguous run, delete 0..100 so client 950 starts with GC(0..100) + Item(100..400)
+    t.insert(0, 'x'.repeat(400))
+    t.delete(0, 100)
+    const baseU2 = Y.encodeStateAsUpdateV2(src)
+
+    // Second client 953 with an integrated Skip(10..100) hole between independent root types 't' and 't2'
+    const skipSrc = new Y.Doc({ gc: true })
+    skipSrc.clientID = 953
+    skipSrc.get('t').insert(0, 'a'.repeat(10)) // clock 0..10
+    const skipPart1 = Y.encodeStateAsUpdateV2(skipSrc)
+    const sv10 = Y.encodeStateVector(skipSrc)
+    skipSrc.get('t').insert(10, 'b'.repeat(90)) // clock 10..100 (held back to form Skip)
+    const sv100 = Y.encodeStateVector(skipSrc)
+    const skipMiddle = Y.diffUpdateV2(Y.encodeStateAsUpdateV2(skipSrc), sv10)
+    skipSrc.get('t2').insert(0, 'c'.repeat(10)) // clock 100..110 (origin=null -> integrates after Skip(10..100))
+    const skipPart3 = Y.diffUpdateV2(Y.encodeStateAsUpdateV2(skipSrc), sv100)
+
+    // Craft a DeleteSet with multiple disjoint ranges inside the SAME GC(0..100), inside the SAME
+    // Skip(10..100) on client 953, AND many splits inside Item(100..400)
+    const ds = Y.createIdSet()
+    ds.add(950, 10, 5)
+    ds.add(950, 20, 5)
+    ds.add(950, 80, 10)
+    for (let c = 102; c < 390; c += 4) {
+      ds.add(950, c, 2)
+    }
+    // Also add an out-of-range tail delete to exercise unappliedDS
+    ds.add(950, 398, 20)
+    // 3 disjoint delete ranges hitting the SAME integrated Skip(10..100) on client 953
+    ds.add(953, 20, 5)
+    ds.add(953, 40, 5)
+    ds.add(953, 80, 5)
+    const dsEnc = new Y.UpdateEncoderV2()
+    encoding.writeVarUint(dsEnc.restEncoder, 0) // 0 structs
+    Y.writeIdSet(dsEnc, ds)
+    const dsUpdate = dsEnc.toUint8Array()
+
+    const dFast = new Y.Doc({ gc: true })
+    const dRef = new Y.Doc({ gc: true })
+    try {
+      Y.applyUpdateV2(dFast, baseU2)
+      Y.applyUpdateV2(dFast, skipPart1)
+      Y.applyUpdateV2(dFast, skipPart3)
+      assertInvariant(
+        (dFast.store.clients.get(953) || []).some(s => s instanceof Y.Skip),
+        '9ao.1: expected integrated Skip on client 953'
+      )
+      Y.applyUpdateV2(dFast, dsUpdate)
+      // Reference: apply same deletes one range at a time
+      Y.applyUpdateV2(dRef, baseU2)
+      Y.applyUpdateV2(dRef, skipPart1)
+      Y.applyUpdateV2(dRef, skipPart3)
+      for (const [cid, idRanges] of ds.clients) {
+        for (const r of idRanges.getIds()) {
+          const oneDs = Y.createIdSet()
+          oneDs.add(cid, r.clock, r.len)
+          const e = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(e.restEncoder, 0)
+          Y.writeIdSet(e, oneDs)
+          Y.applyUpdateV2(dRef, e.toUint8Array())
+        }
+      }
+      assertInvariant(
+        dFast.get('t').toString() === dRef.get('t').toString(),
+        '9ao.1: applyDeleteSet monotone cursor diverged on text content'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(dFast), Y.encodeStateAsUpdate(dRef)),
+        '9ao.1: applyDeleteSet monotone cursor V1 wire diverged'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dFast), Y.encodeStateAsUpdateV2(dRef)),
+        '9ao.1: applyDeleteSet monotone cursor V2 wire diverged'
+      )
+      // Verify pendingDs captured unapplied [400..418) and Skip(10..100) deletes identically
+      assertInvariant(dFast.store.pendingDs !== null && dRef.store.pendingDs !== null, '9ao.1: expected pendingDs')
+      // Deliver missing middle [10..100) so pendingDs replays on the former Skip hole
+      Y.applyUpdateV2(dFast, skipMiddle)
+      Y.applyUpdateV2(dRef, skipMiddle)
+      assertInvariant(
+        dFast.get('t').toString() === dRef.get('t').toString(),
+        '9ao.1: post-Skip-fill pendingDs replay diverged on text content'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dFast), Y.encodeStateAsUpdateV2(dRef)),
+        '9ao.1: post-Skip-fill pendingDs replay V2 wire diverged'
+      )
+      verifyDocInvariants(dFast, { expectNoPending: false, label: '9ao.1:dFast' })
+    } finally {
+      src.destroy(); skipSrc.destroy(); dFast.destroy(); dRef.destroy()
+    }
+  }
+
+  // 9ao.2: tryGcDeleteSet backward cursor + ContentType#gc local hint + gcFilter protection & _map cleanup
+  {
+    const keepIds = new Set([5, 17, 42, 88])
+    const makeDoc = () => new Y.Doc({
+      gc: true,
+      gcFilter: item => !(item.content instanceof Y.ContentType && item.content.type.name === 'keep_p')
+    })
+    const src = makeDoc()
+    src.clientID = 951
+    const root = src.get('blocks')
+    src.transact(() => {
+      const nodes = []
+      for (let i = 0; i < 120; i++) {
+        const n = new Y.Node(keepIds.has(i) ? 'keep_p' : 'p')
+        n.setAttr('keepId', i)
+        // Multiple overwrites on the same key exercise ContentType#gc backward `_map` (`mItem = mItem.left`) chain
+        n.setAttr('tag', `t${i}_v1`)
+        n.setAttr('tag', `t${i}_v2`)
+        n.setAttr('tag', `t${i}_v3`)
+        n.insert(0, `block-${i}-body`)
+        nodes.push(n)
+      }
+      root.insert(0, nodes)
+    })
+    // Delete every odd block + every block in keepIds via disjoint deletes
+    src.transact(() => {
+      for (let i = root.length - 1; i >= 0; i--) {
+        if (i % 2 === 1 || keepIds.has(i)) {
+          root.delete(i, 1)
+        }
+      }
+    })
+    const u2 = Y.encodeStateAsUpdateV2(src)
+    const dst = makeDoc()
+    try {
+      Y.applyUpdateV2(dst, u2)
+      assertInvariant(dst.get('blocks').length === src.get('blocks').length, '9ao.2: alive block count mismatch')
+      // Protected deleted YNodes must remain Item(ContentType), unprotected must be GC'd
+      let protectedFound = 0
+      let unprotectedLeaked = 0
+      const structs = dst.store.clients.get(951) || []
+      for (let i = 0; i < structs.length; i++) {
+        const s = structs[i]
+        if (s instanceof Y.Item && s.deleted && s.content instanceof Y.ContentType) {
+          if (s.content.type.name === 'keep_p') protectedFound++
+          else unprotectedLeaked++
+        }
+      }
+      assertInvariant(protectedFound === keepIds.size, `9ao.2: expected ${keepIds.size} protected deleted YNodes, got ${protectedFound}`)
+      assertInvariant(unprotectedLeaked === 0, `9ao.2: ${unprotectedLeaked} unprotected deleted YNodes were not GC'd`)
+      verifyDocInvariants(dst, { expectNoPending: true, label: '9ao.2:dst' })
+    } finally {
+      src.destroy(); dst.destroy()
+    }
+  }
+
+  // 9ao.3: tryMerge Tier 1 spillover, Tier 2 bulk >=64-range O(N) compaction, bounded endIdx tail copy,
+  // 0.75 array shrink, _map head-pointer update, cold-load skipCoveredByTx, and prepareTailMergeHint safety
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 952
+    const m = doc.get('m')
+    // 2 consecutive overwrites on same key `'hot'` (clock 0 deleted + clock 1 live head) so deleting
+    // clock 1 under `gc: false` merges adjacent deleted map Items and updates `pMap.set('hot', left)`.
+    m.setAttr('hot', 'v0')
+    m.setAttr('hot', 'v1')
+    const t = doc.get('t')
+    // Insert 1200 chars then delete every even 2-char slice so client 952 has ~600 alternating
+    // [deleted(len=2), live('xx', len=2)] structs on the SAME parent `t` -> deleting any live gap
+    // merges left+center+right (2 structs eliminated per range!).
+    t.insert(0, 'x'.repeat(1200))
+    doc.transact(() => {
+      for (let pos = 1196; pos >= 0; pos -= 4) {
+        t.delete(pos, 2)
+      }
+    })
+    const baseU2 = Y.encodeStateAsUpdateV2(doc)
+
+    // 9ao.3a: Bulk >= 150 disjoint deletes strictly inside first ~65% of structs (leaving ~200 trailing
+    // structs untouched -> exercises bounded endIdx tail copy, <= 0.75 shrink, and _map head update)
+    const dBulkGc = new Y.Doc({ gc: true })
+    const dBulkNoGc = new Y.Doc({ gc: false })
+    const dBulkGcRef = new Y.Doc({ gc: true })
+    const dBulkNoGcRef = new Y.Doc({ gc: false })
+    const dCold = new Y.Doc({ gc: true })
+    /** @type {Array<Uint8Array>} */
+    const emittedV1 = []
+    /** @type {Array<Uint8Array>} */
+    const emittedV2 = []
+    try {
+      Y.applyUpdateV2(dBulkGc, baseU2)
+      Y.applyUpdateV2(dBulkNoGc, baseU2)
+      Y.applyUpdateV2(dBulkGcRef, baseU2)
+      Y.applyUpdateV2(dBulkNoGcRef, baseU2)
+      const structsGcBefore = (dBulkGc.store.clients.get(952) || []).length
+      const structsNoGcBefore = (dBulkNoGc.store.clients.get(952) || []).length
+      assertInvariant(structsGcBefore >= 550 && structsNoGcBefore >= 550, '9ao.3a: expected >= 550 alternating structs')
+      const bulkDs = Y.createIdSet()
+      const structsNoGc = dBulkNoGc.store.clients.get(952) || []
+      // Delete live map head `'hot'` (clock 1) + 150 live `'xx'` text gaps strictly in the first 65%
+      bulkDs.add(952, 1, 1)
+      let addedTextRanges = 0
+      const maxIdx = Math.floor(structsNoGc.length * 0.65)
+      for (let i = 2; i < maxIdx && addedTextRanges < 150; i++) {
+        const s = structsNoGc[i]
+        if (s instanceof Y.Item && !s.deleted) {
+          bulkDs.add(952, s._clock, s.length)
+          addedTextRanges++
+        }
+      }
+      assertInvariant(addedTextRanges === 150, `9ao.3a: expected 150 live text ranges, got ${addedTextRanges}`)
+      const enc = new Y.UpdateEncoderV2()
+      encoding.writeVarUint(enc.restEncoder, 0)
+      Y.writeIdSet(enc, bulkDs)
+      const bulkDelU2 = enc.toUint8Array()
+      Y.applyUpdateV2(dBulkGc, bulkDelU2)
+      Y.applyUpdateV2(dBulkNoGc, bulkDelU2)
+
+      // Single-range reference for both gc:true and gc:false
+      const bulkRanges = bulkDs.clients.get(952)
+      if (bulkRanges === undefined) throw new Error('9ao.3a: expected client 952 bulk ranges')
+      for (const r of bulkRanges.getIds()) {
+        const one = Y.createIdSet()
+        one.add(952, r.clock, r.len)
+        const e = new Y.UpdateEncoderV2()
+        encoding.writeVarUint(e.restEncoder, 0)
+        Y.writeIdSet(e, one)
+        const oneU2 = e.toUint8Array()
+        Y.applyUpdateV2(dBulkGcRef, oneU2)
+        Y.applyUpdateV2(dBulkNoGcRef, oneU2)
+      }
+
+      const structsGcAfter = (dBulkGc.store.clients.get(952) || []).length
+      const structsNoGcAfter = (dBulkNoGc.store.clients.get(952) || []).length
+      assertInvariant(
+        structsGcAfter <= Math.floor(structsGcBefore * 0.75),
+        `9ao.3a (gc:true): expected <= 0.75 shrink (${Math.floor(structsGcBefore * 0.75)}), got ${structsGcAfter} from ${structsGcBefore}`
+      )
+      assertInvariant(
+        structsNoGcAfter <= Math.floor(structsNoGcBefore * 0.75),
+        `9ao.3a (gc:false): expected <= 0.75 shrink (${Math.floor(structsNoGcBefore * 0.75)}), got ${structsNoGcAfter} from ${structsNoGcBefore}`
+      )
+      assertInvariant(dBulkNoGc.get('m').getAttr('hot') === undefined, '9ao.3a: map key hot must be deleted')
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(dBulkGc), Y.encodeStateAsUpdate(dBulkGcRef)) &&
+        equalBytes(Y.encodeStateAsUpdateV2(dBulkGc), Y.encodeStateAsUpdateV2(dBulkGcRef)),
+        '9ao.3a (gc:true): Tier 2 bulk compaction diverged from single-range reference'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(dBulkNoGc), Y.encodeStateAsUpdate(dBulkNoGcRef)) &&
+        equalBytes(Y.encodeStateAsUpdateV2(dBulkNoGc), Y.encodeStateAsUpdateV2(dBulkNoGcRef)),
+        '9ao.3a (gc:false): Tier 2 bulk compaction / _map update diverged from single-range reference'
+      )
+      verifyDocInvariants(dBulkGc, { expectNoPending: true, label: '9ao.3a:dBulkGc' })
+      verifyDocInvariants(dBulkNoGc, { expectNoPending: true, label: '9ao.3a:dBulkNoGc' })
+
+      // 9ao.3b: Cold-load combined update with update/updateV2 listeners attached (tests skipCoveredByTx)
+      dCold.on('update', u => emittedV1.push(u))
+      dCold.on('updateV2', u => emittedV2.push(u))
+      const combined = Y.mergeUpdatesV2([baseU2, bulkDelU2])
+      Y.applyUpdateV2(dCold, combined)
+      assertInvariant(emittedV1.length === 1 && emittedV2.length === 1, '9ao.3b: expected 1 V1 + 1 V2 emitted update')
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(dCold), Y.encodeStateAsUpdate(dBulkGc)),
+        '9ao.3b: cold-load skipCoveredByTx diverged from incremental bulk delete (V1)'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dCold), Y.encodeStateAsUpdateV2(dBulkGc)),
+        '9ao.3b: cold-load skipCoveredByTx diverged from incremental bulk delete (V2)'
+      )
+      verifyDocInvariants(dCold, { expectNoPending: true, label: '9ao.3b:dCold' })
+
+      // 9ao.3c: Mixed transaction deleting early clocks (< firstInsertedClock) while appending tail text
+      // with update listener active (exercises bounded endIdx + prepareTailMergeHint safety)
+      dCold.clientID = 952
+      dCold.transact(() => {
+        dCold.get('t').delete(0, 4)
+        dCold.get('t').insert(dCold.get('t').length, 'tail_append')
+      })
+      const dReplay = new Y.Doc({ gc: true })
+      for (const u of emittedV1) Y.applyUpdate(dReplay, u)
+      assertInvariant(
+        dReplay.get('t').toString() === dCold.get('t').toString(),
+        '9ao.3c: emitted V1 replay diverged after mixed early-delete + tail-append tx'
+      )
+      verifyDocInvariants(dReplay, { expectNoPending: true, label: '9ao.3c:dReplay' })
+      dReplay.destroy()
+
+      // 9ao.3d: 25 disjoint ranges (< 64 bulk threshold) deleting live gaps in the first half of
+      // client 952 so each merge shifts ~350-550 trailing elements, exceeding shiftBudget (~600) by
+      // range #2 and triggering Tier 1 -> Tier 2 spillover with limitIdx < structs.length - 1.
+      const dSpill = new Y.Doc({ gc: true })
+      const dSpillRef = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdateV2(dSpill, baseU2)
+        Y.applyUpdateV2(dSpillRef, baseU2)
+        const s952 = dSpill.store.clients.get(952) || []
+        const spillBefore = s952.length
+        const spillDs = Y.createIdSet()
+        let added = 0
+        for (let i = 2; i < Math.floor(s952.length * 0.45) && added < 25; i++) {
+          const s = s952[i]
+          if (s instanceof Y.Item && !s.deleted) {
+            spillDs.add(952, s._clock, s.length)
+            added++
+          }
+        }
+        assertInvariant(added === 25, `9ao.3d: expected 25 live ranges, got ${added}`)
+        const encSpill = new Y.UpdateEncoderV2()
+        encoding.writeVarUint(encSpill.restEncoder, 0)
+        Y.writeIdSet(encSpill, spillDs)
+        Y.applyUpdateV2(dSpill, encSpill.toUint8Array())
+        const spillRanges = spillDs.clients.get(952)
+        if (spillRanges === undefined) throw new Error('9ao.3d: expected client 952 ranges')
+        for (const r of spillRanges.getIds()) {
+          const one = Y.createIdSet()
+          one.add(952, r.clock, r.len)
+          const e = new Y.UpdateEncoderV2()
+          encoding.writeVarUint(e.restEncoder, 0)
+          Y.writeIdSet(e, one)
+          Y.applyUpdateV2(dSpillRef, e.toUint8Array())
+        }
+        const spillAfter = (dSpill.store.clients.get(952) || []).length
+        assertInvariant(
+          spillAfter <= spillBefore - 40,
+          `9ao.3d: expected >= 40 structs merged in Tier 1->2 spillover, got ${spillBefore} -> ${spillAfter}`
+        )
+        assertInvariant(
+          equalBytes(Y.encodeStateAsUpdate(dSpill), Y.encodeStateAsUpdate(dSpillRef)),
+          '9ao.3d: Tier 1->2 spillover V1 wire diverged from single-range reference'
+        )
+        assertInvariant(
+          equalBytes(Y.encodeStateAsUpdateV2(dSpill), Y.encodeStateAsUpdateV2(dSpillRef)),
+          '9ao.3d: Tier 1->2 spillover V2 wire diverged from single-range reference'
+        )
+        verifyDocInvariants(dSpill, { expectNoPending: true, label: '9ao.3d:dSpill' })
+      } finally {
+        dSpill.destroy(); dSpillRef.destroy()
+      }
+    } finally {
+      doc.destroy(); dBulkGc.destroy(); dBulkNoGc.destroy(); dBulkGcRef.destroy(); dBulkNoGcRef.destroy(); dCold.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -11350,7 +11698,8 @@ if (isMain) {
     { name: 'item-sparse-parentSub-invariants', fn: () => runItemSparseParentSubOracle() },
     { name: 'ynode-slim-layout-and-aux-lifecycle', fn: () => runYNodeSlimLayoutAndAuxLifecycleOracle() },
     { name: 'sync-apply-fast-path-and-decoder-pool-invariants', fn: () => runSyncApplyFastPathAndPoolOracle() },
-    { name: 'cold-1-v2-raw-utf8-streaming-oracle', fn: () => runCold1V2RawUtf8StreamingOracle() }
+    { name: 'cold-1-v2-raw-utf8-streaming-oracle', fn: () => runCold1V2RawUtf8StreamingOracle() },
+    { name: 'cold-2-deleteset-gc-trymerge-gallop-oracle', fn: () => runCold2DeleteSetGcTryMergeOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

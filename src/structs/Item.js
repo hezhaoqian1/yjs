@@ -11,6 +11,9 @@ import { writeLeftIDRaw, writeRightIDRaw } from '../utils/UpdateEncoder.js'
 
 import {
   replaceStruct,
+  findIndexSS,
+  findIndexSSFrom,
+  findIndexSSBackward,
   getItemCleanEndRaw,
   addChangedTypeToTransaction
 } from '../utils/transaction-helpers.js'
@@ -2452,6 +2455,13 @@ export class ContentType {
      * @type {Array<import('../ynode.js').YNode>}
      */
     const stack = [this.type]
+    const clients = tr.doc.store.clients
+    /** @type {Array<AbstractStruct> | null} */
+    let mergeStructs = tr._mergeStructsArr
+    let lastClient = -1
+    /** @type {Array<GC | Item> | null} */
+    let lastStructs = null
+    let lastIdx = 0
     /**
      * @param {Item} item
      */
@@ -2467,7 +2477,35 @@ export class ContentType {
           c.gc(tr)
         }
       }
-      replaceStruct(tr, item, createGCRaw(item._client, item._clock, item.length))
+      const client = item._client
+      const clock = item._clock
+      /** @type {Array<GC | Item>} */
+      let structs
+      let idx
+      if (client === lastClient && lastStructs !== null) {
+        structs = lastStructs
+        if (lastIdx + 1 < structs.length && structs[lastIdx + 1] === item) {
+          idx = lastIdx + 1
+        } else if (lastIdx > 0 && structs[lastIdx - 1] === item) {
+          idx = lastIdx - 1
+        } else if (clock >= structs[lastIdx]._clock) {
+          idx = findIndexSSFrom(structs, clock, lastIdx)
+        } else {
+          idx = findIndexSSBackward(structs, clock, lastIdx)
+        }
+      } else {
+        structs = /** @type {Array<GC | Item>} */ (clients.get(client))
+        idx = findIndexSS(structs, clock)
+        lastClient = client
+        lastStructs = structs
+      }
+      lastIdx = idx
+      const gcStruct = createGCRaw(client, clock, item.length)
+      structs[idx] = gcStruct
+      if (mergeStructs === null) {
+        mergeStructs = tr._mergeStructs
+      }
+      mergeStructs.push(gcStruct)
     }
     while (stack.length > 0) {
       const type = /** @type {import('../ynode.js').YNode} */ (stack.pop())

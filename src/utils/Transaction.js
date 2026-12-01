@@ -10,7 +10,7 @@ import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { UpdateEncoderV1, UpdateEncoderV2 } from './UpdateEncoder.js'
-import { NULL_SUB_SET, findIndexSS, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
+import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
 export const generateNewClientId = random.uint53
@@ -733,25 +733,6 @@ const prepareTailMergeHint = (transaction, structs, firstChangePos, rClock, rLen
 }
 
 /**
- * Smallest inserted clock for `client` in `transaction`, or `Infinity` if none.
- * Avoids materializing `transaction._insertSet` on single-range transactions.
- *
- * @param {Transaction} transaction
- * @param {number} client
- * @return {number}
- */
-const getFirstInsertedClock = (transaction, client) => {
-  const insSet = transaction._insertSet
-  if (insSet === null) {
-    return transaction._insClient === client ? transaction._insClock : Infinity
-  }
-  const insIds = insSet.clients.get(client)
-  if (insIds === undefined) return Infinity
-  const ranges = insIds.getIds()
-  return ranges.length > 0 ? ranges[0].clock : Infinity
-}
-
-/**
  * @param {Array<Transaction>} transactionCleanups
  * @param {number} startIndex
  */
@@ -966,10 +947,10 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       try {
         const capKeptMerge = doc.gc
         if (ds !== null && !ds.isEmpty()) {
-          tryMerge(ds, store, capKeptMerge)
+          tryMerge(ds, store, capKeptMerge, transaction)
         }
         if (gcIds !== null && !gcIds.isEmpty()) {
-          tryMerge(gcIds, store, capKeptMerge)
+          tryMerge(gcIds, store, capKeptMerge, transaction)
         }
 
         // on all affected store.clients props, try to merge
@@ -1018,7 +999,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           if (mergeStructs.length <= 8) {
             for (let j = mergeStructs.length - 1; j >= 0; j--) {
               const mergeStruct = mergeStructs[j]
-              if (getFirstInsertedClock(transaction, mergeStruct._client) <= mergeStruct._clock) {
+              if (getTxFirstInsertedClock(transaction, mergeStruct._client) <= mergeStruct._clock) {
                 continue
               }
               const structs = store.clients.get(mergeStruct._client)
@@ -1044,7 +1025,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               }
             }
             for (const [client, minClock] of minClockByClient) {
-              if (getFirstInsertedClock(transaction, client) <= minClock) {
+              if (getTxFirstInsertedClock(transaction, client) <= minClock) {
                 continue
               }
               const structs = store.clients.get(client)
