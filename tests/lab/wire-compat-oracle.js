@@ -17165,6 +17165,542 @@ const runMemItem1Oracle = seed => {
 }
 
 /**
+ * Suite 9av (`TYPING-1`): Modified-child O(1) fast-start + early-exit + marker seeding in
+ * `renderUnformattedChildren` / `renderFormattedChildren`, formatted-doc `_toDeltaSingleInsert`
+ * parity & zero `tr._insertSet`/`tr._changed` materialization, and `UndoManager` single-range
+ * scalar append when `tr._insertSet !== null`.
+ *
+ * @param {number} seed
+ */
+export const runTyping1Oracle = seed => {
+  const gen = prng.create(seed ^ 0x54595031)
+
+  // 9av.1 Nested observeDeep & on('delta'): unformatted + formatted container, >64 siblings,
+  // marker seeding, multi-child (>32 cap), mixed insert/delete/modify, deleted modified child,
+  // map+list children, 3-level recursive nesting, and remote marker invalidation.
+  for (const formattedContainer of [false, true]) {
+    const docFast = new Y.Doc({ gc: true })
+    const docRef = new Y.Doc({ gc: true })
+    docFast.clientID = 81001
+    docRef.clientID = 81001
+    try {
+      const rootF = docFast.get('root')
+      const rootR = docRef.get('root')
+      rootR._searchMarker = null // Reference forces full-scan without search markers
+      /** @param {Y.Doc} doc */
+      const initNodes = doc => {
+        const root = doc.get('root')
+        doc.transact(() => {
+          const children = []
+          for (let i = 0; i < 220; i++) {
+            const p = new Y.Node('p')
+            p.insert(0, `para_${i}_content`)
+            children.push(p)
+          }
+          root.insert(0, children)
+          const leaf = new Y.Node('span')
+          leaf.insert(0, 'deep_leaf_text')
+          root.get(150).insert(root.get(150).length, [leaf])
+          if (formattedContainer) {
+            root.format(20, 40, { section: 'a' })
+            root.format(140, 30, { section: 'b' })
+          }
+          const mapChild = new Y.Node('meta')
+          mapChild.insert(0, 'meta_init')
+          root.setAttr('meta', mapChild)
+        })
+      }
+      initNodes(docFast)
+      initNodes(docRef)
+      // Ensure rootF starts with empty search markers (cold loaded container)
+      if (rootF._searchMarker && rootF._searchMarker.length > 0) {
+        rootF._searchMarker.forEach(m => { m.p.marker = false })
+        rootF._searchMarker.length = 0
+      }
+
+      /** @type {Array<string>} */
+      const fastDeepEvents = []
+      /** @type {Array<string>} */
+      const refDeepEvents = []
+      /** @type {Array<string>} */
+      const fastDeltaEvents = []
+      /** @type {Array<string>} */
+      const refDeltaEvents = []
+
+      rootF.observeDeep(e => { fastDeepEvents.push(JSON.stringify(e.deltaDeep.toJSON())) })
+      rootR.observeDeep(e => { refDeepEvents.push(JSON.stringify(e.deltaDeep.toJSON())) })
+      rootF.on('delta', d => { fastDeltaEvents.push(JSON.stringify(d.toJSON())) })
+      rootR.on('delta', d => { refDeltaEvents.push(JSON.stringify(d.toJSON())) })
+
+      /**
+       * @param {string} label
+       * @param {(root: Y.Node<any>, doc: Y.Doc) => void} fn
+       */
+      const runBoth = (label, fn) => {
+        fastDeepEvents.length = 0
+        refDeepEvents.length = 0
+        fastDeltaEvents.length = 0
+        refDeltaEvents.length = 0
+        fn(rootF, docFast)
+        fn(rootR, docRef)
+        assertInvariant(
+          JSON.stringify(fastDeepEvents) === JSON.stringify(refDeepEvents),
+          `9av.1(fmt=${formattedContainer},${label}): deltaDeep mismatch\nfast=${JSON.stringify(fastDeepEvents)}\nref=${JSON.stringify(refDeepEvents)}`
+        )
+        assertInvariant(
+          JSON.stringify(fastDeltaEvents) === JSON.stringify(refDeltaEvents),
+          `9av.1(fmt=${formattedContainer},${label}): on('delta') mismatch\nfast=${JSON.stringify(fastDeltaEvents)}\nref=${JSON.stringify(refDeltaEvents)}`
+        )
+      }
+
+      // (a) First edit at child #150 seeds a search marker on rootF; second edit hits marker directly
+      runBoth('single-child-150-first', (root, doc) => {
+        doc.transact(() => { root.get(150).insert(5, 'A') })
+      })
+      assertInvariant(rootF._searchMarker !== null && rootF._searchMarker.length > 0, `9av.1(fmt=${formattedContainer}): expected marker seeded on child #150`)
+      runBoth('single-child-150-second', (root, doc) => {
+        doc.transact(() => { root.get(150).insert(6, 'B') })
+      })
+
+      // (b) 3-level nested edit (root -> child #150 -> leaf) verifying _cmcItems re-entrancy
+      runBoth('3-level-leaf', (root, doc) => {
+        const p150 = root.get(150)
+        const leaf = p150.get(p150.length - 1)
+        doc.transact(() => { leaf.insert(4, '_NESTED_') })
+      })
+
+      // (c) Multi-child (>32 cap: 36 children in one tx)
+      runBoth('multi-36-children', (root, doc) => {
+        doc.transact(() => {
+          for (let k = 0; k < 36; k++) {
+            root.get(5 + k * 5).insert(0, `m${k}`)
+          }
+        })
+      })
+
+      // (d) Mixed sibling insert before, modify mid, sibling delete after + map child edit + new child with prelim
+      runBoth('mixed-insert-modify-delete-map', (root, doc) => {
+        doc.transact(() => {
+          const added = new Y.Node('p')
+          added.insert(0, 'fresh_para')
+          root.insert(2, [added])
+          root.get(151).insert(0, 'Z')
+          root.delete(190, 2)
+          root.getAttr('meta').insert(0, 'M')
+        })
+      })
+
+      // (e) Modify child AND delete that same child in one transaction
+      runBoth('modify-and-delete-same-child', (root, doc) => {
+        doc.transact(() => {
+          const c = root.get(120)
+          c.insert(0, 'doomed')
+          root.delete(120, 1)
+        })
+      })
+
+      // (e2) Formatted container: combine root.format(...) + child YNode modification in the same tx
+      // (verifies changedFormatsCount > 0 blocks premature early-exit after remainingModifiedChildren hits 0)
+      if (formattedContainer) {
+        runBoth('format-and-modify-child-same-tx', (root, doc) => {
+          doc.transact(() => {
+            root.format(142, 18, { highlight: 'yellow' })
+            root.get(144).insert(0, 'F')
+          })
+        })
+      }
+
+      // (f) Remote update inserting a sibling at index 0 invalidates markers cleanly; follow-up edit matches
+      const peer = new Y.Doc({ gc: true })
+      peer.clientID = 81999
+      try {
+        Y.applyUpdateV2(peer, Y.encodeStateAsUpdateV2(docFast))
+        const uRem = (() => {
+          /** @type {Uint8Array} */
+          let out = new Uint8Array(0)
+          const h = (/** @type {Uint8Array} */ u) => { out = u }
+          peer.on('updateV2', h)
+          peer.transact(() => {
+            const rp = new Y.Node('p')
+            rp.insert(0, 'remote_head')
+            peer.get('root').insert(0, [rp])
+          })
+          peer.off('updateV2', h)
+          return out
+        })()
+        runBoth('remote-head-insert', (_root, doc) => { Y.applyUpdateV2(doc, uRem) })
+        runBoth('post-remote-edit-152', (root, doc) => {
+          doc.transact(() => { root.get(152).insert(2, 'R') })
+        })
+      } finally {
+        peer.destroy()
+      }
+
+      verifyDocInvariants(docFast, { label: `9av.1(fmt=${formattedContainer},fast)` })
+      verifyDocInvariants(docRef, { label: `9av.1(fmt=${formattedContainer},ref)` })
+      assertInvariant(
+        JSON.stringify(rootF.toDeltaDeep().toJSON()) === JSON.stringify(rootR.toDeltaDeep().toJSON()),
+        `9av.1(fmt=${formattedContainer}): final deep delta diverged`
+      )
+    } finally {
+      docFast.destroy()
+      docRef.destroy()
+    }
+  }
+
+  // 9av.2 Formatted-doc `_toDeltaSingleInsert` parity + zero tr._insertSet/tr._changed materialization
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 82001
+    try {
+      const text = doc.get('text')
+      doc.transact(() => {
+        text.setAttr('id', 'chapter-1')
+        text.setAttr('level', 2)
+        for (let i = 0; i < 80; i++) {
+          if (i % 4 === 0) {
+            text.insert(text.length, `bold_${i}_`, { bold: true })
+          } else if (i % 4 === 1) {
+            text.insert(text.length, `link_${i}_`, { link: { href: `https://ex/${i}` } })
+          } else if (i % 4 === 2) {
+            text.insert(text.length, `both_${i}_`, { bold: true, italic: true })
+          } else {
+            text.insert(text.length, `plain_${i}_`)
+          }
+        }
+      })
+      assertInvariant(text._hasFormatting && text._map.size === 2, '9av.2: setup requires formatted text with attrs')
+
+      const lastObs = { fastJson: '', refJson: '', insMat: false, chMat: false, fired: false }
+      text.observe((e, tr) => {
+        const fastDelta = e.delta
+        const insMat = tr._insertSet !== null
+        const chMat = tr._changed !== null
+        // Now compute reference via full renderFormattedChildren path (explicitly materializing)
+        const refDelta = text.toDelta({
+          renderer: null,
+          itemsToRender: tr.insertSet,
+          retainDeletes: true,
+          insertedItems: tr.insertSet,
+          deep: false,
+          modified: tr.changed
+        }).done()
+        lastObs.fastJson = JSON.stringify(fastDelta.toJSON())
+        lastObs.refJson = JSON.stringify(refDelta.toJSON())
+        lastObs.insMat = insMat
+        lastObs.chMat = chMat
+        lastObs.fired = true
+      })
+
+      /**
+       * Exact child-list string offset (ignoring XML attribute markup from `YNode#toString()`).
+       * @param {Y.Node<any>} n
+       * @param {string} needle
+       */
+      const findTextOffset = (n, needle) => {
+        let s = ''
+        for (let it = n._start; it !== null; it = it.right) {
+          if (!it.deleted && typeof it._content === 'string') s += it._content
+        }
+        const pos = s.indexOf(needle)
+        assertInvariant(pos >= 0, `9av.2: ${needle} marker not found`)
+        return pos
+      }
+
+      // (a) Plain insert in unformatted region (must stay on zero-alloc fast path: _insertSet === null && _changed === null!)
+      const plainIdx = findTextOffset(text, 'plain_43_') + 3
+      lastObs.fired = false
+      doc.transact(() => { text.insert(plainIdx, 'X') })
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(plain): delta mismatch ${JSON.stringify(lastObs)}`)
+      assertInvariant(!lastObs.insMat && !lastObs.chMat, '9av.2(plain): expected zero tr._insertSet/tr._changed materialization')
+
+      // (b) Insert matching enclosing bold format (no format markers added -> !tr._hasFormatChange -> fast path!)
+      const boldIdx = findTextOffset(text, 'bold_40_') + 3
+      lastObs.fired = false
+      doc.transact(() => { text.insert(boldIdx, 'Y', { bold: true }) })
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(same-bold): delta mismatch ${JSON.stringify(lastObs)}`)
+      assertInvariant(!lastObs.insMat && !lastObs.chMat, '9av.2(same-bold): expected zero materialization')
+
+      // (c) Insert matching enclosing object-valued link format
+      const linkIdx = findTextOffset(text, 'link_41_') + 3
+      lastObs.fired = false
+      doc.transact(() => { text.insert(linkIdx, 'L', { link: { href: 'https://ex/41' } }) })
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(same-link): delta mismatch ${JSON.stringify(lastObs)}`)
+      assertInvariant(!lastObs.insMat && !lastObs.chMat, '9av.2(same-link): expected zero materialization')
+
+      // (d) Insert at index 0 (before any search marker) with matching bold format
+      lastObs.fired = false
+      doc.transact(() => { text.insert(1, 'H', { bold: true }) })
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(head-bold): delta mismatch ${JSON.stringify(lastObs)}`)
+      assertInvariant(!lastObs.insMat && !lastObs.chMat, '9av.2(head-bold): expected zero materialization')
+
+      // (e) Insert changing format (must fall back cleanly to renderFormattedChildren, exact parity)
+      lastObs.fired = false
+      doc.transact(() => { text.insert(plainIdx + 2, 'I', { italic: true }) })
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(fmt-change): delta mismatch ${JSON.stringify(lastObs)}`)
+
+      // (f) Insert child YNode with preliminary text inside formatted span (deep & shallow parity)
+      let deepFastJson = ''
+      let deepRefJson = ''
+      const onDeep = (/** @type {Y.YEvent<any>} */ e, /** @type {Y.Transaction} */ tr) => {
+        deepFastJson = JSON.stringify(e.getDelta({ deep: true }).done().toJSON())
+        deepRefJson = JSON.stringify(text.toDelta({
+          renderer: null,
+          itemsToRender: tr.insertSet,
+          retainDeletes: true,
+          insertedItems: tr.insertSet,
+          deep: true,
+          modified: tr.changed
+        }).done().toJSON())
+      }
+      text.observeDeep(onDeep)
+      lastObs.fired = false
+      doc.transact(() => {
+        const emb = new Y.Node('badge')
+        emb.insert(0, 'ok')
+        text.insert(boldIdx + 2, [emb], { bold: true })
+      })
+      text.unobserveDeep(onDeep)
+      assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, '9av.2(child-shallow): mismatch')
+      assertInvariant(deepFastJson === deepRefJson && deepFastJson.length > 0, `9av.2(child-deep): mismatch ${deepFastJson} vs ${deepRefJson}`)
+
+      // (g) Remote single insert into bold span (markers cleared -> walk from _start -> exact parity)
+      const peer = new Y.Doc({ gc: true })
+      peer.clientID = 82002
+      try {
+        Y.applyUpdateV2(peer, Y.encodeStateAsUpdateV2(doc))
+        /** @type {Uint8Array} */
+        let remUpd = new Uint8Array(0)
+        peer.on('updateV2', u => { remUpd = u })
+        const pText = peer.get('text')
+        const pBoldIdx = findTextOffset(pText, 'bold_60_') + 3
+        peer.transact(() => { pText.insert(pBoldIdx, 'REMOTE', { bold: true }) })
+        lastObs.fired = false
+        Y.applyUpdateV2(doc, remUpd)
+        assertInvariant(lastObs.fired && lastObs.fastJson === lastObs.refJson, `9av.2(remote-bold): mismatch ${JSON.stringify(lastObs)}`)
+        assertInvariant(!lastObs.insMat && !lastObs.chMat, '9av.2(remote-bold): expected zero materialization')
+      } finally {
+        peer.destroy()
+      }
+
+      // (h) Multi-insert single-range transactions crossing existing ContentFormat boundaries
+      // (Audit R32 P0-1 regression: dHasFormats must stay distinct from usingCurrentFormats so
+      // intervening retains clear d.usedFormats(null) and live text.delta never diverges!)
+      {
+        const mDoc = new Y.Doc({ gc: true })
+        mDoc.clientID = 82101
+        try {
+          const mText = mDoc.get('text')
+          mDoc.transact(() => {
+            mText.insert(0, 'AAAA', { bold: true })
+            mText.insert(4, 'BBBB')
+            mText.insert(8, 'CCCC', { bold: true, italic: true })
+            mText.insert(12, 'DDDD')
+          })
+          const liveCache = mText.delta
+          const mObs = { fastJson: '', refJson: '', insMat: false, chMat: false, fired: false }
+          mText.observe((e, tr) => {
+            const fd = e.delta
+            mObs.insMat = tr._insertSet !== null
+            mObs.chMat = tr._changed !== null
+            const rd = mText.toDelta({
+              renderer: null,
+              itemsToRender: tr.insertSet,
+              retainDeletes: true,
+              insertedItems: tr.insertSet,
+              deep: false,
+              modified: tr.changed
+            }).done()
+            mObs.fastJson = JSON.stringify(fd.toJSON())
+            mObs.refJson = JSON.stringify(rd.toJSON())
+            mObs.fired = true
+          })
+          // Cross { bold: true } -> plain {} in one single-range transaction (no format markers added)
+          mObs.fired = false
+          mDoc.transact(() => {
+            mText.insert(2, 'X', { bold: true })
+            mText.insert(7, 'Y')
+          })
+          assertInvariant(mObs.fired && mObs.fastJson === mObs.refJson, `9av.2(multi-bold-to-plain): mismatch ${JSON.stringify(mObs)}`)
+          assertInvariant(!mObs.insMat && !mObs.chMat, '9av.2(multi-bold-to-plain): expected zero materialization')
+          assertInvariant(JSON.stringify(liveCache.toJSON()) === JSON.stringify(mText.toDeltaDeep().toJSON()), '9av.2(multi-bold-to-plain): live delta cache diverged')
+
+          // Cross { bold: true } -> { bold: true, italic: true } -> plain {} in one tx
+          mObs.fired = false
+          mDoc.transact(() => {
+            mText.insert(1, 'P', { bold: true })
+            mText.insert(12, 'Q', { bold: true, italic: true })
+            mText.insert(18, 'R')
+          })
+          assertInvariant(mObs.fired && mObs.fastJson === mObs.refJson, `9av.2(multi-bold-to-bi-to-plain): mismatch ${JSON.stringify(mObs)}`)
+          assertInvariant(!mObs.insMat && !mObs.chMat, '9av.2(multi-bold-to-bi-to-plain): expected zero materialization')
+          assertInvariant(JSON.stringify(liveCache.toJSON()) === JSON.stringify(mText.toDeltaDeep().toJSON()), '9av.2(multi-bold-to-bi-to-plain): live delta cache diverged')
+
+          // cov === 2 partial-overlap single-insert crossing a ContentFormat boundary via queued observer tx
+          let queuedDone = false
+          const qObs = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ _tr) => {
+            if (!queuedDone) {
+              queuedDone = true
+              // Queued follow-up tx whose first insert appends right onto tx1's bold string item (merged by tx1!)
+              // and whose second insert crosses into the plain region
+              mDoc.transact(() => {
+                mText.insert(3, 'K', { bold: true })
+                mText.insert(10, 'W')
+              })
+            }
+          }
+          mText.observe(qObs)
+          mObs.fired = false
+          mDoc.transact(() => {
+            mText.insert(2, 'J', { bold: true })
+          })
+          mText.unobserve(qObs)
+          assertInvariant(queuedDone && mObs.fired && mObs.fastJson === mObs.refJson, `9av.2(cov2-cross-fmt): mismatch ${JSON.stringify(mObs)}`)
+          assertInvariant(JSON.stringify(liveCache.toJSON()) === JSON.stringify(mText.toDeltaDeep().toJSON()), '9av.2(cov2-cross-fmt): live delta cache diverged')
+          verifyDocInvariants(mDoc, { label: '9av.2(multi-fmt)' })
+        } finally {
+          mDoc.destroy()
+        }
+      }
+      verifyDocInvariants(doc, { label: '9av.2' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9av.3 UndoManager single-range scalar append when tr._insertSet !== null + stack-item-updated immutability
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 83001
+    try {
+      const root = doc.get('root')
+      const child = new Y.Node('p')
+      doc.transact(() => {
+        root.insert(0, [child])
+        child.insert(0, 'hello ', { bold: true })
+        child.insert(child.length, 'world')
+      })
+      const beforeJson = JSON.stringify(root.toDeltaDeep().toJSON())
+      // root.observeDeep materializes tr._insertSet on every child edit before UndoManager runs
+      let deepSeen = 0
+      root.observeDeep(e => { deepSeen += e.deltaDeep.children.len })
+      const um = new Y.UndoManager(root, { trackedOrigins: new Set(['u']), captureTimeout: 60000 })
+      try {
+        for (let i = 0; i < 15; i++) {
+          doc.transact(() => {
+            child.insert(child.length, String.fromCharCode(97 + i))
+          }, 'u')
+        }
+        assertInvariant(deepSeen >= 15, `9av.3: expected observeDeep to fire at least 15 times, got ${deepSeen}`)
+        assertInvariant(um.undoStack.length === 1, `9av.3: expected 1 merged stack item, got ${um.undoStack.length}`)
+        assertInvariant(
+          um.undoStack[0]._inserts === null && um.undoStack[0]._insClient === 83001 && um.undoStack[0]._insLen === 15,
+          `9av.3: expected scalar StackItem fast path even with materialized tr._insertSet (got _inserts=${um.undoStack[0]._inserts}, client=${um.undoStack[0]._insClient}, len=${um.undoStack[0]._insLen})`
+        )
+        // Formatted typing + backspace inside same captureTimeout must still undo/redo cleanly
+        doc.transact(() => { child.insert(child.length, '!', { italic: true }) }, 'u')
+        doc.transact(() => { child.delete(child.length - 1, 1) }, 'u')
+        doc.transact(() => { child.insert(child.length, '?', { bold: true }) }, 'u')
+        const afterJson = JSON.stringify(root.toDeltaDeep().toJSON())
+        um.undo()
+        assertInvariant(JSON.stringify(root.toDeltaDeep().toJSON()) === beforeJson, '9av.3: undo did not restore exact state')
+        um.redo()
+        assertInvariant(JSON.stringify(root.toDeltaDeep().toJSON()) === afterJson, '9av.3: redo did not restore exact state')
+
+        // Direct read of stackItem.inserts WITHOUT any stack-item-* listeners must still preserve
+        // reference immutability on a subsequent edit within captureTimeout
+        um.stopCapturing()
+        doc.transact(() => { child.insert(child.length, 'a') }, 'u')
+        const heldStackItem = um.undoStack[um.undoStack.length - 1]
+        const heldInserts = heldStackItem.inserts
+        const heldBytesBefore = Y.encodeIdSet(heldInserts)
+        doc.transact(() => { child.insert(child.length, 'b') }, 'u')
+        assertInvariant(heldStackItem.inserts !== heldInserts, '9av.3: direct held inserts reference must not be mutated in place')
+        assertInvariant(equalBytes(Y.encodeIdSet(heldInserts), heldBytesBefore), '9av.3: direct held inserts IdSet contents mutated')
+
+        // Listener holding previous stackItem.inserts reference must see fresh IdSet on stack-item-updated
+        um.stopCapturing()
+        /** @type {Array<Y.IdSet>} */
+        const seenInserts = []
+        um.on('stack-item-added', ev => { seenInserts.push(ev.stackItem.inserts) })
+        um.on('stack-item-updated', ev => { seenInserts.push(ev.stackItem.inserts) })
+        doc.transact(() => { child.insert(child.length, '1') }, 'u')
+        doc.transact(() => { child.insert(child.length, '2') }, 'u')
+        assertInvariant(seenInserts.length === 2 && seenInserts[0] !== seenInserts[1], '9av.3: stack-item-updated must not mutate held inserts IdSet')
+      } finally {
+        um.destroy()
+      }
+      verifyDocInvariants(doc, { label: '9av.3' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9av.4 Randomized multi-peer nested formatted/unformatted observeDeep + on('delta') cache parity
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    d1.clientID = 84001
+    d2.clientID = 84002
+    try {
+      const r1 = d1.get('root')
+      const r2 = d2.get('root')
+      r2._searchMarker = null
+      d1.transact(() => {
+        const items = []
+        for (let i = 0; i < 90; i++) {
+          const p = new Y.Node('p')
+          p.insert(0, `item_${i}`)
+          items.push(p)
+        }
+        r1.insert(0, items)
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1))
+      // Materialize live maintained delta caches on both roots
+      assertInvariant(r1.delta.children.len > 0 && r2.delta.children.len > 0 && r1.length === 90 && r2.length === 90, '9av.4: initial live delta mismatch')
+      for (let step = 0; step < 60; step++) {
+        const peer = (step & 1) === 0 ? d1 : d2
+        const root = peer.get('root')
+        /** @type {Uint8Array} */
+        let upd = new Uint8Array(0)
+        const h = (/** @type {Uint8Array} */ u) => { upd = u }
+        peer.on('updateV2', h)
+        peer.transact(() => {
+          const op = prng.uint32(gen, 0, 5)
+          if (op <= 3 && root.length > 0) {
+            const idx = prng.uint32(gen, 0, root.length - 1)
+            const c = root.get(idx)
+            const pos = prng.uint32(gen, 0, c.length)
+            c.insert(pos, `s${step}`, (step % 3 === 0) ? { bold: true } : undefined)
+          } else if (op === 4) {
+            const np = new Y.Node('p')
+            np.insert(0, `new_${step}`)
+            root.insert(prng.uint32(gen, 0, root.length), [np])
+          } else if (root.length > 5) {
+            root.delete(prng.uint32(gen, 0, root.length - 1), 1)
+          }
+        })
+        peer.off('updateV2', h)
+        Y.applyUpdateV2(peer === d1 ? d2 : d1, upd)
+      }
+      assertInvariant(
+        JSON.stringify(r1.delta.toJSON()) === JSON.stringify(r1.toDeltaDeep().toJSON()),
+        '9av.4: r1 maintained live delta cache drifted from fresh toDeltaDeep'
+      )
+      assertInvariant(
+        JSON.stringify(r1.delta.toJSON()) === JSON.stringify(r2.delta.toJSON()),
+        '9av.4: r1 vs r2 maintained delta cache diverged'
+      )
+      verifyDocInvariants(d1, { label: '9av.4(d1)' })
+      verifyDocInvariants(d2, { label: '9av.4(d2)' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -17250,7 +17786,8 @@ if (isMain) {
     { name: 'encode-v2-fast-direct-utf8-and-monomorphic-oracle', fn: () => runEncodeV2FastOracle() },
     { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) },
     { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) },
-    { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) }
+    { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) },
+    { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

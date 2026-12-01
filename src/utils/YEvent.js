@@ -124,8 +124,7 @@ export class YEvent {
       tr._changed === null &&
       tr._changedType === this.target &&
       tr._changedSub === null &&
-      !this.target._hasFormatting &&
-      this.target._map.size === 0
+      !tr._hasFormatChange
     ) {
       return /** @type {any} */ (this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep)))
     }

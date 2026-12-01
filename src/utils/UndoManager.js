@@ -130,6 +130,21 @@ export class StackItem {
 }
 
 /**
+ * Check whether `(client, clock)` was inserted by `stackItem` without materializing `_inserts`
+ * on single-range stack items.
+ *
+ * @param {StackItem} stackItem
+ * @param {number} client
+ * @param {number} clock
+ * @return {boolean}
+ */
+const stackItemHasInsert = (stackItem, client, clock) => {
+  const ins = stackItem._inserts
+  if (ins !== null) return ins.has(client, clock)
+  return stackItem._insClient === client && clock >= stackItem._insClock && clock < stackItem._insClock + stackItem._insLen
+}
+
+/**
  * Create a `StackItem` with optional inline single-range `inserts` (`insertions === null`) and
  * optional lazy empty `deletes` (`deletions === null`). Because the first property read of
  * `StackItem#inserts` materializes `_inserts`, subsequent `captureTimeout` merges detect any
@@ -1437,7 +1452,11 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
     for (let i = cSlices.length - 1; i >= 0; i--) {
       const cs = cSlices[i]
       if (cs.exists) {
-        const dSlices = targetStackItem.deletes.slice(item._client, cs.clock, cs.len)
+        const del = targetStackItem._deletes
+        if (del === null) {
+          return cs.clock + cs.len - 1
+        }
+        const dSlices = del.slice(item._client, cs.clock, cs.len)
         for (let j = dSlices.length - 1; j >= 0; j--) {
           if (!dSlices[j].exists) {
             return dSlices[j].clock + dSlices[j].len - 1
@@ -1511,18 +1530,18 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
             const curContent = cur._content
             if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === key) {
               if (hitRemoteDeletedCloser) {
-                if (!transaction.insertSet.has(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.has(cur._client, cur._clock)))) {
+                if (!transaction._hasInsert(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction._deleteSet !== null && transaction._deleteSet.has(cur._client, cur._clock)))) {
                   extVal = (/** @type {ContentFormat} */ (curContent)).value
                   break
                 }
               } else {
                 const isCloser = closersForKey !== null && closersForKey.has(cur._client, cur._clock)
-                const isExternal = !targetStackItem.inserts.has(cur._client, cur._clock)
+                const isExternal = !stackItemHasInsert(targetStackItem, cur._client, cur._clock)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
                     extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
-                  } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
+                  } else if (isCloser && (targetStackItem._deletes === null || !targetStackItem._deletes.has(cur._client, cur._clock))) {
                     // A remote peer deleted this StackItem's earlier closer, adopting the exact
                     // format value that was live immediately before that closer at the moment of
                     // the remote deletion (falling back to pre-tx live value if unrecorded).
@@ -1532,7 +1551,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                       break
                     }
                     hitRemoteDeletedCloser = true
-                  } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
+                  } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
                     extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
                   }
@@ -1598,18 +1617,18 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                     addCloserToMeta(m, cf.key, cur._client, cur._clock)
                   }
                 }
-                if (!transaction.insertSet.has(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction.deleteSet.has(cur._client, cur._clock)))) {
+                if (!transaction._hasInsert(cur._client, cur._clock) && (!cur.deleted || (cur.redone === null && transaction._deleteSet !== null && transaction._deleteSet.has(cur._client, cur._clock)))) {
                   st.preTxLiveVal = cf.value
                 }
                 const isCloser = m.closers !== null && m.closers.has(cur._client, cur._clock)
-                const isExternal = !targetStackItem.inserts.has(cur._client, cur._clock)
+                const isExternal = !stackItemHasInsert(targetStackItem, cur._client, cur._clock)
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
                     st.extVal = cf.value
-                  } else if (isCloser && !targetStackItem.deletes.has(cur._client, cur._clock)) {
+                  } else if (isCloser && (targetStackItem._deletes === null || !targetStackItem._deletes.has(cur._client, cur._clock))) {
                     const rec = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(cur._client)?.get(cur._clock) : undefined
                     st.extVal = rec !== undefined ? rec.val : st.preTxLiveVal
-                  } else if (cur.redone === null && targetStackItem.deletes.has(cur._client, cur._clock)) {
+                  } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
                     st.extVal = cf.value
                   }
                 }
@@ -2290,8 +2309,29 @@ export class UndoManager extends ObservableV2 {
               }
             } else {
               const txInsSet = transaction._insertSet
-              const hasSingleIns = txInsSet === null && transaction._insClient !== -1
-              const hasAnyIns = txInsSet !== null ? !txInsSet.isEmpty() : hasSingleIns
+              let hasSingleIns = false
+              let singleInsClient = -1
+              let singleInsClock = 0
+              let singleInsLen = 0
+              if (txInsSet === null) {
+                if (transaction._insClient !== -1) {
+                  hasSingleIns = true
+                  singleInsClient = transaction._insClient
+                  singleInsClock = transaction._insClock
+                  singleInsLen = transaction._insLen
+                }
+              } else if (txInsSet.clients.size === 1) {
+                for (const [c, r] of txInsSet.clients) {
+                  const ids = r.getIds()
+                  if (ids.length === 1 && !r._hasAttrs) {
+                    hasSingleIns = true
+                    singleInsClient = c
+                    singleInsClock = ids[0].clock
+                    singleInsLen = ids[0].len
+                  }
+                }
+              }
+              const hasAnyIns = hasSingleIns || (txInsSet !== null && !txInsSet.isEmpty())
               const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
               const now = time.getUnixTime()
               let didAdd = false
@@ -2320,15 +2360,12 @@ export class UndoManager extends ObservableV2 {
                     lastOp.inserts = mergeIdSets([lastOp.inserts])
                   }
                 } else if (!hasStackObs && hasSingleIns && lastOp._inserts === null) {
-                  const insClient = transaction._insClient
-                  const insClock = transaction._insClock
-                  const insLen = transaction._insLen
                   if (lastOp._insClient === -1) {
-                    lastOp._insClient = insClient
-                    lastOp._insClock = insClock
-                    lastOp._insLen = insLen
-                  } else if (lastOp._insClient === insClient && lastOp._insClock + lastOp._insLen === insClock) {
-                    lastOp._insLen += insLen
+                    lastOp._insClient = singleInsClient
+                    lastOp._insClock = singleInsClock
+                    lastOp._insLen = singleInsLen
+                  } else if (lastOp._insClient === singleInsClient && lastOp._insClock + lastOp._insLen === singleInsClock) {
+                    lastOp._insLen += singleInsLen
                   } else {
                     lastOp.inserts = mergeIdSets([lastOp.inserts, transaction.insertSet])
                   }
@@ -2338,12 +2375,12 @@ export class UndoManager extends ObservableV2 {
               } else {
                 // create a new stack op
                 const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : null
-                if (txInsSet === null) {
+                if (hasSingleIns || !hasAnyIns) {
                   stack.push(createInternalStackItem(
                     null,
-                    hasSingleIns ? transaction._insClient : -1,
-                    hasSingleIns ? transaction._insClock : 0,
-                    hasSingleIns ? transaction._insLen : 0,
+                    hasSingleIns ? singleInsClient : -1,
+                    hasSingleIns ? singleInsClock : 0,
+                    hasSingleIns ? singleInsLen : 0,
                     del
                   ))
                 } else {
