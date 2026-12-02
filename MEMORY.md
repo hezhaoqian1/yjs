@@ -2,10 +2,15 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`415869c` + docs（已完成六刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → **`TYPING-2` `415869c` R33**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `202` 提交）。
+- **最新提交 `HEAD`**：`cd34b4b` + docs（已完成七刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → **`RECONNECT-1` `cd34b4b` R34**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `204` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R33 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R34 `CLEAN`）
+- **大文档离线重连同步合并第一刀 `RECONNECT-1`（`cd34b4b`，Suite `9ax`，Audit R34 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-038`）**：
+  - `src/utils/ids.js`（`applyDeleteSet`）：移除 copy-on-split `out.push` 模式与多态 `.deleted` getter，改用零拷贝只读 `findIndexSSFrom` 游标扫描（`(info & 4) === 0` / `ref === 10`）+ `(tailIdx, tailStruct)` 追踪单 Item 多次切分与跨项尾段，收集 `(splitPositions, splitItems)` 并在 `finally` 内按移位代价走反向 `splice` 或一次性精确大小打包数组拷贝合并。
+  - `src/utils/transaction-helpers.js` + `src/utils/Transaction.js`（`tryMerge` & `tryMergeClocks`）：替换 `tryMerge`（`deleteItems.length >= 64`）与 `mergeStructs`（`> 8`）的全区间 `mergeStructsFrom`（原在 `doc1`/`doc2` 触发 527k 次无效 `Item#mergeWith`），改为定点空洞压实（仅合并受影响 `[pos-1..pos+1]` / `[startIdx-1..endPos+1]`，类型别名 `arr` 标 `null`、`finally` 单遍线性压实 + `>=25%` 缩容；保留 `gcRange !== undefined` 的 `BIT11` 路径）。
+  - `src/structs/Item.js` + `src/ynode.js` + `src/utils/Transaction.js`（`cleanupYTextFormatting`）：启用 `YNode#_flags` bit 5（`32`，`YNODE_FLAG_HAS_NONCOUNTABLE`，在 `Item#integrate` 中严格置于 `this._content.integrate(...)` 之后避免 `ContentDeleted` 误标）；`(type._flags & 32) === 0` 时清完头部空隙即 `O(1)` 返回（100% 保持上游 `BUG-RT-2` 行为与事务事件，消除 `doc1` `33%` CPU / `22 MB`）；回退路径改用 `null` 原地覆写与惰性脏键同步。
+  - **同机 3 轮交错 A/B（`6d70126 → cd34b4b`，`ALL_HASH_MATCH=true`）**：`R1c`（`doc1` 6.23M 无头重连 V2）**`260.55→93.80 ms (2.78×, -61.6% alloc)`**、`R2c`（`doc2` 45k 无头重连 V2）**`209.24→107.27 ms (1.95×, -58.4% alloc)`**、`R5a`（8 端并发冲突风暴 live）**`203.01→128.94 ms (1.57×, -43.2% alloc)`**、`R2b`（`doc2` live）**`289.28→193.87 ms (1.49×, -54.6% alloc)`**、`R1b`（`doc1` live）**`444.04→332.45 ms (1.34×, -59.6% alloc)`**、`R3c`/`R3b`（`perf112p` V1/V2 live）**`1.22×`/`1.15×` (`-36.1%`/`-32.6%` alloc)**；`perf-gate` `13/13 PASS`（`v1/v2.coldLoadAlloc` 创历史新低 **`13.41/13.36 MB`** `-76.7%/-74.3%`，`v1/v2.coldLoadCpuMs 233/234 ms`，`3/3` SHA-256）、Native `353/353`、`wire-compat-oracle` `58/58`。
 - **大文档打字延迟第二刀 `TYPING-2`（`415869c`，Suite `9aw`，Audit R33 首轮 0/0/0 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-037`）**：
   - `src/utils/UpdateEncoder.js` + `src/utils/Transaction.js`：内部 1 槽可重入安全小事务 V1/V2 编码器池（`TX_POOL_MAX_BUF = 16384`，全量重置含 `infoEncoder.s = null`/`parentInfoEncoder.s = null`/`dsCurrVal`/`keyClock`/`keyMap`/`_strBytes`，`finally` 内严格在 `doc.emit` 前归还，绝不导出到 `src/index.js`）。
   - `src/utils/Transaction.js` + `src/ynode.js` + `src/utils/YEvent.js`：单事件零 `Map` 祖先遍历（移除 `callTypeObservers` 冗余 `hasAncestorDeepOrDelta` 提前物化，完整保留惰性 `tr.changedParentTypes` 及遍历中 `.delete()`）+ `findListItemIndex` / `YNode#_toDeltaSingleInsertNested` 零 `IdSet`/零 `Map` 祖先深层 delta。
@@ -46,8 +51,8 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R33，R33 首轮 0/0/0 `APPROVE`）；15 分钟静默心跳守护任务（`task-2413`）正在运行。
-2. **下一刀调研中（从用户能直接感知的大文档交互场景出发）**：重点录基线对比：(a) 富文本大文档 Undo / Redo 与格式化（含 `S6` 中暴露占 8.2% CPU 的 `UndoManager.js:1599` `recordStackItemFormatMeta` `byParent` O(N) 全表扫描）；(b) 多人协同实时远端编辑爆发（`applyUpdateV2` + `observe`/`observeDeep`/`on('delta')` + `UndoManager` + 50 远端 `RelativePosition` 光标重映射）；(c) 大文档大段粘贴 / `applyDelta` / `format()` / `toDelta()` / `DiffRenderer`。
+1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R34，R34 二轮复审 0/0/0 `APPROVE`）；15 分钟静默心跳守护任务（`task-2413`）正在运行。
+2. **离线重连后续候选（`RECONNECT-2`）**：(a) live 重连 `renderFormattedChildren`（`R1b` 占 `41.7%` CPU，`R5a` 占 `29.2%` CPU）；(b) `R1c`/`R2c` 剩余 `StructBTree.fromArray`（`13%–21%` CPU）或无状态大文档离线合并 `mergeUpdatesV2/V1`（`R4c`/`R4d` `360–447 ms / 140 MB`）。
 3. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
 4. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
 5. **已缓存的大文档基准与二进制样本**：
