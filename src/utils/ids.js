@@ -259,6 +259,57 @@ export class IdRanges {
     this._pending = null
     const ids = this._ids
     const oldLen = ids.length
+    const nPending = pending.length >>> 1
+    // Fast path: when existing `this._ids` is already strictly sorted and larger than the pending
+    // spill, sort only `pending` (O(P log P)) and 2-way merge via `mergeTwoSortedIdRanges`
+    // (O(oldLen + P)), reusing immutable existing `IdRange` objects without re-sorting `ids`.
+    if (oldLen >= 16 && nPending > 0 && nPending < oldLen) {
+      let idsStrictlySorted = ids[0].len > 0
+      if (idsStrictlySorted) {
+        let prevEnd = ids[0].clock + ids[0].len
+        for (let i = 1; i < oldLen; i++) {
+          const r = ids[i]
+          if (r.len <= 0 || r.clock <= prevEnd) {
+            idsStrictlySorted = false
+            break
+          }
+          prevEnd = r.clock + r.len
+        }
+      }
+      if (idsStrictlySorted) {
+        if (nPending > 1) {
+          sortFlatIdPairs(pending, nPending)
+        }
+        /** @type {Array<IdRange>} */
+        const pendingRanges = []
+        let curClock = pending[0]
+        let curLen = pending[1]
+        for (let i = 1; i < nPending; i++) {
+          const c = pending[i * 2]
+          const l = pending[i * 2 + 1]
+          if (curClock + curLen >= c) {
+            const r = c + l - curClock
+            if (curLen < r) {
+              curLen = r
+            }
+          } else if (curLen <= 0) {
+            curClock = c
+            curLen = l
+          } else {
+            pendingRanges.push(new IdRange(curClock, curLen))
+            curClock = c
+            curLen = l
+          }
+        }
+        if (curLen > 0) {
+          pendingRanges.push(new IdRange(curClock, curLen))
+        }
+        this._ids = mergeTwoSortedIdRanges(ids, pendingRanges, true)
+        this.sorted = true
+        this._lastIsUsed = true
+        return
+      }
+    }
     for (let i = 0; i < oldLen; i++) {
       const r = ids[i]
       pending.push(r.clock, r.len)
@@ -292,6 +343,29 @@ export class IdRanges {
         ids.push(new IdRange(curClock, curLen))
       }
     }
+    this.sorted = true
+    this._lastIsUsed = true
+  }
+
+  /**
+   * Internal helper for `readIdSetInto`: true when galloping subsumption against sorted `getIds()`
+   * is amortized linear and avoids overhead on tiny 1-few-range streaming updates.
+   *
+   * @param {number} incomingCount
+   * @return {boolean}
+   */
+  _canScanSubsumption (incomingCount) {
+    return !this._hasAttrs && incomingCount >= 16 && this._ids.length >= 16 && (this._pending === null || incomingCount >= (this._ids.length >>> 2))
+  }
+
+  /**
+   * Internal helper for `readIdSetInto`: 2-way merge strictly sorted, non-overlapping, non-adjacent
+   * positive-length `newRanges` into this already-sorted pure `IdRanges`.
+   *
+   * @param {Array<IdRange>} newRanges
+   */
+  _mergePureSorted (newRanges) {
+    this._ids = mergeTwoSortedIdRanges(this._ids, newRanges, true)
     this.sorted = true
     this._lastIsUsed = true
   }
@@ -2165,6 +2239,110 @@ export const readIdSetInto = (decoder, targetDs, seenClients) => {
         ranges.sorted = isSorted
         targetDs.clients.set(client, ranges)
       } else {
+        if (ranges._canScanSubsumption(numberOfDeletes)) {
+          const existing = ranges.getIds()
+          const eLen = existing.length
+          if (eLen > 0) {
+            /** @type {Array<IdRange> | null} */
+            let newRanges = null
+            let ai = 0
+            let prevClock = -1
+            let j = 0
+            for (; j < numberOfDeletes; j++) {
+              const clock = decoder.readDsClock()
+              const len = decoder.readDsLen()
+              if (!(clock >= 0 && clock <= number.MAX_SAFE_INTEGER && len > 0 && len <= number.MAX_SAFE_INTEGER - clock)) {
+                if (useSeenSet) seenClients.clear()
+                throw error.unexpectedCase()
+              }
+              if (clock < prevClock) {
+                // Out-of-order wire DeleteSet: flush collected ranges and fall back to ranges.add
+                if (newRanges !== null) {
+                  for (let k = 0; k < newRanges.length; k++) {
+                    const nr = newRanges[k]
+                    ranges.add(nr.clock, nr.len)
+                  }
+                  newRanges = null
+                }
+                ranges.add(clock, len)
+                j++
+                break
+              }
+              prevClock = clock
+              // Advance galloping cursor to first existing range with end > clock
+              if (ai < eLen && existing[ai].clock + existing[ai].len <= clock) {
+                ai++
+                if (ai < eLen && existing[ai].clock + existing[ai].len <= clock) {
+                  let step = 1
+                  let lo = ai
+                  let hi = ai + step
+                  while (hi < eLen && existing[hi].clock + existing[hi].len <= clock) {
+                    lo = hi
+                    step *= 2
+                    hi = lo + step
+                  }
+                  if (hi > eLen) hi = eLen
+                  lo++
+                  while (lo < hi) {
+                    const mid = (lo + hi) >>> 1
+                    const r = existing[mid]
+                    if (r.clock + r.len <= clock) {
+                      lo = mid + 1
+                    } else {
+                      hi = mid
+                    }
+                  }
+                  ai = lo
+                }
+              }
+              // Subsumed by existing[ai] -> zero-alloc skip
+              if (ai < eLen) {
+                const ex = existing[ai]
+                if (ex.clock <= clock && clock + len <= ex.clock + ex.len) {
+                  continue
+                }
+              }
+              if (newRanges === null) {
+                newRanges = [new IdRange(clock, len)]
+              } else {
+                const last = newRanges[newRanges.length - 1]
+                const lastEnd = last.clock + last.len
+                if (clock <= lastEnd) {
+                  const newEnd = clock + len
+                  if (newEnd > lastEnd) {
+                    last.len = newEnd - last.clock
+                  }
+                } else {
+                  newRanges.push(new IdRange(clock, len))
+                }
+              }
+            }
+            if (j < numberOfDeletes) {
+              for (; j < numberOfDeletes; j++) {
+                const clock = decoder.readDsClock()
+                const len = decoder.readDsLen()
+                if (!(clock >= 0 && clock <= number.MAX_SAFE_INTEGER && len > 0 && len <= number.MAX_SAFE_INTEGER - clock)) {
+                  if (useSeenSet) seenClients.clear()
+                  throw error.unexpectedCase()
+                }
+                ranges.add(clock, len)
+              }
+            } else if (newRanges !== null) {
+              const lastEx = existing[eLen - 1]
+              if (newRanges[0].clock >= lastEx.clock + lastEx.len) {
+                ranges.appendIds(newRanges, true)
+              } else if (numberOfDeletes >= (eLen >>> 2)) {
+                ranges._mergePureSorted(newRanges)
+              } else {
+                for (let k = 0; k < newRanges.length; k++) {
+                  const nr = newRanges[k]
+                  ranges.add(nr.clock, nr.len)
+                }
+              }
+            }
+            continue
+          }
+        }
         for (let j = 0; j < numberOfDeletes; j++) {
           const clock = decoder.readDsClock()
           const len = decoder.readDsLen()

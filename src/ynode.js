@@ -1207,6 +1207,60 @@ const _cmcItems = []
 let _initFmtTarget = null
 
 /**
+ * Sentinel value stored in `prevDiffMap` to represent a synced entry without calling `Map#delete`.
+ * @type {any}
+ */
+const FMT_SYNCED = {}
+
+/** @type {delta.Formats | null} */
+let _matFmtTarget = null
+
+/**
+ * Zero-closure `Map#forEach` callback materializing entries from an active format or diff `Map`
+ * into `_matFmtTarget` preserving exact JS property insertion order.
+ *
+ * @param {any} v
+ * @param {string} k
+ */
+const _materializeFmtEntry = (v, k) => {
+  setOwnProp(/** @type {delta.Formats} */ (_matFmtTarget), k, v)
+}
+
+/**
+ * Materialize an immutable fast-properties `delta.Formats` object from `fmtMap` preserving
+ * exact key insertion order (matching `delete obj[k]` + `setOwnProp(obj, k, v)`).
+ *
+ * @param {Map<string, any>} fmtMap
+ * @return {delta.Formats}
+ */
+const materializeFormatObj = fmtMap => {
+  /** @type {delta.Formats} */
+  const out = {}
+  _matFmtTarget = out
+  try {
+    fmtMap.forEach(_materializeFmtEntry)
+  } finally {
+    _matFmtTarget = null
+  }
+  return out
+}
+
+/** @type {Map<string, any> | null} */
+let _seedFmtMapTarget = null
+
+/**
+ * Zero-closure `Map#forEach` callback copying non-null entries from `sm.formats` into `_seedFmtMapTarget`.
+ *
+ * @param {any} v
+ * @param {string} k
+ */
+const _seedFmtFromMarker = (v, k) => {
+  if (v != null) {
+    /** @type {Map<string, any>} */ (_seedFmtMapTarget).set(k, v)
+  }
+}
+
+/**
  * Zero-closure `Map#forEach` callback copying non-null marker formats into `_initFmtTarget`.
  *
  * @param {any} v
@@ -1256,11 +1310,13 @@ const _collectModifiedChild = (_subs, mnode) => {
  * @param {number} singleMax
  * @param {number} singleStart
  * @param {number} singleEnd
+ * @param {Set<YNode<any>> | null} [modifiedParents=null]
  * @return {number}
  */
-const collectModifiedChildren = (node, modified, itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd) => {
+const collectModifiedChildren = (node, modified, itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd, modifiedParents = null) => {
   _cmcItems.length = 0
   if (modified === null || modified.size === 0) return 0
+  if (modifiedParents !== null && !modifiedParents.has(node)) return 0
   if (modified.size === 1 && modified.has(node)) return 0
   _cmcTarget = node
   _cmcRenderSet = itemsToRender
@@ -1308,6 +1364,45 @@ const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
       }
     }
   }
+  if (searchMarker === EMPTY_SEARCH_MARKERS) {
+    node._searchMarker = [new ArraySearchMarker(item, index, storeFormats)]
+    return
+  }
+  /** @type {ArraySearchMarker | null} */
+  let nearest = null
+  let nearestDist = node._length / maxSearchMarker
+  for (let i = 0; i < searchMarker.length; i++) {
+    const m = searchMarker[i]
+    const dist = math.abs(m.index - index)
+    if (dist < nearestDist) {
+      nearestDist = dist
+      nearest = m
+    }
+  }
+  if (nearest !== null) {
+    overwriteMarker(nearest, item, index, storeFormats)
+  } else {
+    markPosition(searchMarker, item, index, storeFormats)
+  }
+}
+
+/**
+ * Seed a formatted search marker on `node` directly from a `Map<string, any>` of active formats,
+ * avoiding throwaway plain format object allocation.
+ *
+ * @param {YNode<any>} node
+ * @param {Item} item
+ * @param {number} index
+ * @param {Map<string, any>} fmtMap
+ */
+const seedSearchMarkerFromMap = (node, item, index, fmtMap) => {
+  const searchMarker = node._searchMarker
+  if (node._updatingMarkers || searchMarker === null || (item.info & 4) !== 0 || !item.countable || item.marker) {
+    return
+  }
+  const storeFormats = ((node._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 && fmtMap.size > 0)
+    ? new Map(fmtMap)
+    : null
   if (searchMarker === EMPTY_SEARCH_MARKERS) {
     node._searchMarker = [new ArraySearchMarker(item, index, storeFormats)]
     return
@@ -1707,6 +1802,520 @@ const itemCoverageFast = (itemsToRender, singleClient, singleRanges, singleMin, 
 }
 
 /**
+ * Zero-allocation `IdSet` metadata extraction slots (strictly synchronous; populated by
+ * `extractIdSetMeta` and consumed immediately by the caller).
+ */
+let _ismEmpty = true
+let _ismMulti = false
+let _ismMinClient = 0
+let _ismMaxClient = -1
+let _ismTotalIds = 0
+/** @type {Array<import('./utils/ids.js').IdRange> | null} */
+let _ismSingleRanges = null
+let _ismSingleMin = 0
+let _ismSingleMax = 0
+let _ismSingleOnly = false
+
+/**
+ * Zero-closure `Map#forEach` callback computing client ID bounds and total ID count for
+ * multi-client `IdSet`s.
+ *
+ * @param {import('./utils/ids.js').IdRanges} dr
+ * @param {number} client
+ */
+const _scanIdSetClient = (dr, client) => {
+  const sr = dr.getIds()
+  const len = sr.length
+  if (len === 0) return
+  if (client < _ismMinClient) _ismMinClient = client
+  if (client > _ismMaxClient) _ismMaxClient = client
+  for (let i = 0; i < len; i++) {
+    _ismTotalIds += sr[i].len
+  }
+}
+
+/**
+ * Extract fast lookup bounds and total ID count from `idSet` into module-level `_ism*` slots.
+ *
+ * @param {IdSet | null} idSet
+ */
+const extractIdSetMeta = idSet => {
+  _ismSingleRanges = null
+  _ismSingleMin = 0
+  _ismSingleMax = 0
+  _ismSingleOnly = false
+  _ismTotalIds = 0
+  if (idSet === null || idSet.clients.size === 0) {
+    _ismEmpty = true
+    _ismMulti = false
+    _ismMinClient = 1
+    _ismMaxClient = 0
+    return
+  }
+  const nClients = idSet.clients.size
+  if (nClients === 1) {
+    _firstClientVal = null
+    idSet.clients.forEach(_captureFirstClient)
+    const firstVal = /** @type {import('./utils/ids.js').IdRanges | null} */ (_firstClientVal)
+    _firstClientVal = null
+    if (firstVal === null) {
+      _ismEmpty = true
+      _ismMulti = false
+      _ismMinClient = 1
+      _ismMaxClient = 0
+      return
+    }
+    const sr = firstVal.getIds()
+    if (sr.length === 0) {
+      _ismEmpty = true
+      _ismMulti = false
+      _ismMinClient = 1
+      _ismMaxClient = 0
+      return
+    }
+    _ismEmpty = false
+    _ismMulti = false
+    _ismMinClient = _firstClientKey
+    _ismMaxClient = _firstClientKey
+    _ismSingleRanges = sr
+    _ismSingleMin = sr[0].clock
+    const lastR = sr[sr.length - 1]
+    _ismSingleMax = lastR.clock + lastR.len
+    _ismSingleOnly = sr.length === 1
+    if (_ismSingleOnly) {
+      _ismTotalIds = _ismSingleMax - _ismSingleMin
+    } else {
+      let tot = 0
+      for (let i = 0; i < sr.length; i++) tot += sr[i].len
+      _ismTotalIds = tot
+    }
+    return
+  }
+  _ismMinClient = Infinity
+  _ismMaxClient = -1
+  idSet.clients.forEach(_scanIdSetClient)
+  if (_ismTotalIds === 0) {
+    _ismEmpty = true
+    _ismMulti = false
+    _ismMinClient = 1
+    _ismMaxClient = 0
+  } else {
+    _ismEmpty = false
+    _ismMulti = true
+  }
+}
+
+/**
+ * Classify overlap of `[clock, clock + len)` against pre-extracted sorted `ranges`.
+ *
+ * @param {Array<import('./utils/ids.js').IdRange>} ranges
+ * @param {number} min
+ * @param {number} max
+ * @param {boolean} single
+ * @param {number} clock
+ * @param {number} len
+ * @return {0 | 1 | 2}
+ */
+const lookupInRanges = (ranges, min, max, single, clock, len) => {
+  if (clock >= max || clock + len <= min) return 0
+  if (single) {
+    return (clock >= min && clock + len <= max) ? 1 : 2
+  }
+  const idx = findRangeStartInIdRanges(ranges, clock)
+  if (idx === null) return 0
+  const r = ranges[idx]
+  if (r.clock >= clock + len) return 0
+  return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
+}
+
+/**
+ * Lazy format-diff state for `renderFormattedPlainChange`, allocated only when a rendered
+ * `ContentFormat` (or an untouched live `value === undefined` marker) is encountered.
+ *
+ * @typedef {{
+ *   prevDiffMap: Map<string, any>,
+ *   changedMap: Map<string, any> | null,
+ *   cachedObj: delta.Formats | null
+ * }} PlainDiffState
+ */
+
+/**
+ * @return {PlainDiffState}
+ */
+const createPlainDiffState = () => ({
+  prevDiffMap: new Map(),
+  changedMap: null,
+  cachedObj: null
+})
+
+/**
+ * @param {PlainDiffState} ds
+ * @return {delta.Formats}
+ */
+const getPlainChangedFmtObj = ds => {
+  if (ds.cachedObj === null) {
+    ds.cachedObj = materializeFormatObj(/** @type {Map<string, any>} */ (ds.changedMap))
+  }
+  return ds.cachedObj
+}
+
+/**
+ * Cold helper: update `PlainDiffState` on an untouched live `ContentFormat` once a rendered
+ * `ContentFormat` (or `value === undefined`) has activated diff tracking.
+ *
+ * @param {PlainDiffState} ds
+ * @param {string} key
+ * @param {any} value
+ * @return {number} updated `changedMap.size`
+ */
+const syncUntouchedPlainFormat = (ds, key, value) => {
+  if (value === undefined) {
+    ds.prevDiffMap.set(key, undefined)
+  } else if (ds.prevDiffMap.get(key) !== FMT_SYNCED) {
+    ds.prevDiffMap.set(key, FMT_SYNCED)
+  }
+  if (ds.changedMap !== null && ds.changedMap.size > 0 && ds.changedMap.delete(key)) {
+    ds.cachedObj = null
+  }
+  return ds.changedMap === null ? 0 : ds.changedMap.size
+}
+
+/**
+ * Cold helper: update `PlainDiffState` on a rendered (`cov !== 0`) `ContentFormat`.
+ *
+ * @param {PlainDiffState} ds
+ * @param {string} key
+ * @param {any} prevCur normalized prior value in `fmtMap` (`null` if absent)
+ * @param {any} value raw `ContentFormat#value`
+ * @param {boolean} itemDeleted
+ * @return {number} updated `changedMap.size`
+ */
+const applyRenderedPlainFormat = (ds, key, prevCur, value, itemDeleted) => {
+  const prevDiffMap = ds.prevDiffMap
+  let curVal
+  let prevVal
+  if (itemDeleted) {
+    prevVal = value
+    prevDiffMap.set(key, value)
+    curVal = prevCur
+  } else {
+    const pd = prevDiffMap.get(key)
+    if (pd === FMT_SYNCED || (pd === undefined && !prevDiffMap.has(key))) {
+      prevVal = prevCur
+      prevDiffMap.set(key, prevVal)
+    } else {
+      prevVal = pd
+    }
+    curVal = value == null ? null : value
+  }
+  if (curVal === prevVal || equalFormats(curVal, prevVal)) {
+    if (ds.changedMap !== null && ds.changedMap.size > 0 && ds.changedMap.delete(key)) {
+      ds.cachedObj = null
+    }
+  } else {
+    let changedMap = ds.changedMap
+    if (changedMap === null) {
+      changedMap = new Map()
+      ds.changedMap = changedMap
+    }
+    if (changedMap.get(key) !== curVal) {
+      changedMap.set(key, curVal)
+      ds.cachedObj = null
+    }
+  }
+  return ds.changedMap === null ? 0 : ds.changedMap.size
+}
+
+/**
+ * Cold helper: emit `d.delete` ops for a partially overlapping (`cov === 2`) deleted item.
+ * Caller flushes `pendingRetain` beforehand (guaranteed non-empty exists range).
+ *
+ * @param {delta.DeltaBuilderAny} d
+ * @param {IdSet} renderSet
+ * @param {Item} item
+ * @return {number} number of rendered IDs consumed
+ */
+const emitDeletedSlice = (d, renderSet, item) => {
+  const rslice = renderSet.slice(item._client, item._clock, item.length)
+  let consumed = 0
+  for (let ir = 0; ir < rslice.length; ir++) {
+    const idrange = rslice[ir]
+    if (idrange.exists) {
+      d.delete(idrange.len)
+      consumed += idrange.len
+    }
+  }
+  return consumed
+}
+
+/**
+ * Synchronous out-slots for `emitFormattedStringSlice` (never invokes user callbacks).
+ */
+let _fssPendingRetain = 0
+/** @type {delta.Formats | null} */
+let _fssAppliedFmt = null
+/** @type {delta.Formats | null} */
+let _fssCachedFmt = null
+
+/**
+ * Cold helper: emit partial overlap (`cov === 2`) for a live `string` item in
+ * `renderFormattedPlainChange`. Returns consumed render IDs and updates `_fss*` slots.
+ *
+ * @param {delta.DeltaBuilderAny} d
+ * @param {IdSet} liveSet
+ * @param {Item} item
+ * @param {string} rawContent
+ * @param {Map<string, any>} fmtMap
+ * @param {delta.Formats | null} cachedFmtObj
+ * @param {delta.Formats | null} appliedFmt
+ * @param {number} pendingRetain
+ * @param {PlainDiffState | null} diffState
+ * @param {number} changedFormatsCount
+ * @return {number}
+ */
+const emitFormattedStringSlice = (d, liveSet, item, rawContent, fmtMap, cachedFmtObj, appliedFmt, pendingRetain, diffState, changedFormatsCount) => {
+  const rslice = liveSet.slice(item._client, item._clock, item.length)
+  let str = rawContent
+  let consumed = 0
+  for (let ir = 0; ir < rslice.length; ir++) {
+    const idrange = rslice[ir]
+    const isLast = ir === rslice.length - 1
+    if (!idrange.exists) {
+      if (changedFormatsCount === 0) {
+        pendingRetain += idrange.len
+      } else {
+        if (pendingRetain > 0) {
+          if (appliedFmt !== null) {
+            d.useFormats(null)
+            appliedFmt = null
+          }
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        const cfmt = getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState))
+        if (appliedFmt !== cfmt) {
+          d.useFormats(cfmt)
+          appliedFmt = cfmt
+        }
+        d.retain(idrange.len)
+      }
+      if (!isLast) str = splitStringRight(str, idrange.len)
+    } else {
+      if (pendingRetain > 0) {
+        if (appliedFmt !== null) {
+          d.useFormats(null)
+          appliedFmt = null
+        }
+        d.retain(pendingRetain)
+        pendingRetain = 0
+      }
+      let fmt = null
+      if (fmtMap.size > 0) {
+        if (cachedFmtObj === null) {
+          cachedFmtObj = materializeFormatObj(fmtMap)
+        }
+        fmt = cachedFmtObj
+      }
+      if (appliedFmt !== fmt) {
+        d.useFormats(fmt)
+        appliedFmt = fmt
+      }
+      const curStr = isLast ? str : splitStringLeft(str, idrange.len)
+      if (!isLast) str = splitStringRight(str, idrange.len)
+      d.insert(curStr)
+      consumed += idrange.len
+    }
+  }
+  _fssPendingRetain = pendingRetain
+  _fssAppliedFmt = appliedFmt
+  _fssCachedFmt = cachedFmtObj
+  return consumed
+}
+
+/**
+ * Cold helper: emit a live non-string, non-`ContentFormat` item (`ContentType`, `ContentEmbed`,
+ * `ContentAny`, etc.) inside `renderFormattedPlainChange`. Re-entrancy safe across recursive
+ * `child.toDelta(...)` calls.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {Object} opts
+ * @param {any} optsAll
+ * @param {IdSet | null} liveSet
+ * @param {Item} item
+ * @param {import('./structs/Item.js').AbstractContent} rawContent
+ * @param {0 | 1 | 2} cov
+ * @param {boolean} deep
+ * @param {Map<YNode, Set<string | null>> | null} modified
+ * @param {Map<string, any>} fmtMap
+ * @param {delta.Formats | null} cachedFmtObj
+ * @param {delta.Formats | null} appliedFmt
+ * @param {number} pendingRetain
+ * @param {PlainDiffState | null} diffState
+ * @param {number} changedFormatsCount
+ * @param {boolean} exactIndexValid
+ * @param {number} walkedSteps
+ * @return {{ pendingRetain: number, appliedFmt: delta.Formats | null, cachedFmtObj: delta.Formats | null, optsAll: any, exactIndexValid: boolean, consumedIds: number, consumedMod: number }}
+ */
+const emitFormattedOtherItem = (node, d, opts, optsAll, liveSet, item, rawContent, cov, deep, modified, fmtMap, cachedFmtObj, appliedFmt, pendingRetain, diffState, changedFormatsCount, exactIndexValid, walkedSteps) => {
+  let consumedIds = 0
+  let consumedMod = 0
+  if (cov === 0) {
+    if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
+      if (exactIndexValid) {
+        if (walkedSteps >= 64 && changedFormatsCount === 0) {
+          seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+        }
+        exactIndexValid = false
+      }
+      if (pendingRetain > 0) {
+        if (appliedFmt !== null) {
+          d.useFormats(null)
+          appliedFmt = null
+        }
+        d.retain(pendingRetain)
+        pendingRetain = 0
+      }
+      const cfmt = changedFormatsCount > 0 ? getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState)) : null
+      if (appliedFmt !== cfmt) {
+        d.useFormats(cfmt)
+        appliedFmt = cfmt
+      }
+      d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll ?? (optsAll = object.assign({}, opts, { renderer: null, modified }))))
+      consumedMod = 1
+    } else if (changedFormatsCount === 0) {
+      pendingRetain += item.length
+    } else {
+      exactIndexValid = false
+      if (pendingRetain > 0) {
+        if (appliedFmt !== null) {
+          d.useFormats(null)
+          appliedFmt = null
+        }
+        d.retain(pendingRetain)
+        pendingRetain = 0
+      }
+      const cfmt = getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState))
+      if (appliedFmt !== cfmt) {
+        d.useFormats(cfmt)
+        appliedFmt = cfmt
+      }
+      d.retain(item.length)
+    }
+  } else if (cov === 1) {
+    if (exactIndexValid) {
+      if (walkedSteps >= 64 && changedFormatsCount === 0) {
+        seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+      }
+      exactIndexValid = false
+    }
+    if (pendingRetain > 0) {
+      if (appliedFmt !== null) {
+        d.useFormats(null)
+        appliedFmt = null
+      }
+      d.retain(pendingRetain)
+      pendingRetain = 0
+    }
+    let fmt = null
+    if (fmtMap.size > 0) {
+      if (cachedFmtObj === null) {
+        cachedFmtObj = materializeFormatObj(fmtMap)
+      }
+      fmt = cachedFmtObj
+    }
+    if (appliedFmt !== fmt) {
+      d.useFormats(fmt)
+      appliedFmt = fmt
+    }
+    if (deep && rawContent.constructor === ContentType) {
+      d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
+    } else {
+      d.insert(rawContent.getContent())
+    }
+    consumedIds = item.length
+  } else {
+    if (exactIndexValid) {
+      if (walkedSteps >= 64 && changedFormatsCount === 0) {
+        seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+      }
+      exactIndexValid = false
+    }
+    const rslice = /** @type {IdSet} */ (liveSet).slice(item._client, item._clock, item.length)
+    let itemContent = rslice.length > 1 ? rawContent.copy() : rawContent
+    for (let ir = 0; ir < rslice.length; ir++) {
+      const idrange = rslice[ir]
+      const c = itemContent
+      if (ir !== rslice.length - 1) {
+        itemContent = itemContent.splice(idrange.len)
+      }
+      if (!idrange.exists) {
+        if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
+          if (pendingRetain > 0) {
+            if (appliedFmt !== null) {
+              d.useFormats(null)
+              appliedFmt = null
+            }
+            d.retain(pendingRetain)
+            pendingRetain = 0
+          }
+          const cfmt = changedFormatsCount > 0 ? getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState)) : null
+          if (appliedFmt !== cfmt) {
+            d.useFormats(cfmt)
+            appliedFmt = cfmt
+          }
+          d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(optsAll ?? (optsAll = object.assign({}, opts, { renderer: null, modified }))))
+        } else if (changedFormatsCount === 0) {
+          pendingRetain += idrange.len
+        } else {
+          if (pendingRetain > 0) {
+            if (appliedFmt !== null) {
+              d.useFormats(null)
+              appliedFmt = null
+            }
+            d.retain(pendingRetain)
+            pendingRetain = 0
+          }
+          const cfmt = getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState))
+          if (appliedFmt !== cfmt) {
+            d.useFormats(cfmt)
+            appliedFmt = cfmt
+          }
+          d.retain(idrange.len)
+        }
+      } else {
+        if (pendingRetain > 0) {
+          if (appliedFmt !== null) {
+            d.useFormats(null)
+            appliedFmt = null
+          }
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        let fmt = null
+        if (fmtMap.size > 0) {
+          if (cachedFmtObj === null) {
+            cachedFmtObj = materializeFormatObj(fmtMap)
+          }
+          fmt = cachedFmtObj
+        }
+        if (appliedFmt !== fmt) {
+          d.useFormats(fmt)
+          appliedFmt = fmt
+        }
+        if (deep && rawContent.constructor === ContentType) {
+          d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
+        } else {
+          d.insert(c.getContent())
+        }
+        consumedIds += idrange.len
+      }
+    }
+  }
+  return { pendingRetain, appliedFmt, cachedFmtObj, optsAll, exactIndexValid, consumedIds, consumedMod }
+}
+
+/**
  * Lightweight zero-closure, zero-format-object child renderer for `YNode.prototype.toDelta`
  * when `renderer === null && !node._hasFormatting && !retainInserts`.
  *
@@ -1717,11 +2326,15 @@ const itemCoverageFast = (itemsToRender, singleClient, singleRanges, singleMin, 
  * @param {Map<YNode, Set<string | null>> | null} modified
  * @param {Object} opts
  * @param {any} optsAll
+ * @param {boolean} [splitRender=false]
+ * @param {IdSet | null} [liveSet=null]
+ * @param {IdSet | null} [delSet=null]
+ * @param {Set<YNode<any>> | null} [modifiedParents=null]
  */
-const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts, optsAll) => {
+const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts, optsAll, splitRender = false, liveSet = null, delSet = null, modifiedParents = null) => {
   if (itemsToRender === null) {
     for (let item = node._start; item !== null; item = item.right) {
-      if (item.deleted) continue
+      if ((item.info & 4) !== 0) continue
       const rawContent = item._content
       if (typeof rawContent === 'string') {
         d.insert(rawContent)
@@ -1733,54 +2346,54 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
     }
     return
   }
-  let singleClient = -1
-  /** @type {Array<import('./utils/ids.js').IdRange> | null} */
-  let singleRanges = null
-  let singleMin = 0
-  let singleMax = 0
-  let singleStart = 0
-  let singleEnd = 0
-  let remainingRenderIds = 0
-  const clientCount = itemsToRender.clients.size
-  if (clientCount === 0) {
-    singleClient = -2
-  } else if (clientCount === 1) {
-    _firstClientVal = null
-    itemsToRender.clients.forEach(_captureFirstClient)
-    const firstVal = /** @type {import('./utils/ids.js').IdRanges | null} */ (_firstClientVal)
-    _firstClientVal = null
-    if (firstVal !== null) {
-      const sr = firstVal.getIds()
-      if (sr.length === 0) {
-        singleClient = -2
-      } else {
-        singleClient = _firstClientKey
-        singleRanges = sr
-        singleMin = sr[0].clock
-        const lastR = sr[sr.length - 1]
-        singleMax = lastR.clock + lastR.len
-        if (sr.length === 1) {
-          singleStart = singleMin
-          singleEnd = singleMax
-          remainingRenderIds = singleEnd - singleStart
-        } else {
-          for (let i = 0; i < sr.length; i++) {
-            remainingRenderIds += sr[i].len
-          }
-        }
-      }
-    } else {
-      singleClient = -2
-    }
-  } else {
-    _summedClientIds = 0
-    itemsToRender.clients.forEach(_accumulateClientIds)
-    remainingRenderIds = _summedClientIds
-    if (remainingRenderIds === 0) {
-      singleClient = -2
-    }
+  const effLiveSet = splitRender ? liveSet : itemsToRender
+  const effDelSet = splitRender ? delSet : itemsToRender
+  extractIdSetMeta(effLiveSet)
+  let hasLive = !_ismEmpty
+  const liveMulti = _ismMulti
+  const liveMinC = _ismMinClient
+  const liveMaxC = _ismMaxClient
+  let liveCovC = liveMulti ? -1 : liveMinC
+  let liveCovR = _ismSingleRanges
+  let liveCovMin = _ismSingleMin
+  let liveCovMax = _ismSingleMax
+  let liveCovSingle = _ismSingleOnly
+  const liveTotal = _ismTotalIds
+  _ismSingleRanges = null
+  let hasDel = hasLive
+  let delMulti = liveMulti
+  let delMinC = liveMinC
+  let delMaxC = liveMaxC
+  let delCovC = liveCovC
+  let delCovR = liveCovR
+  let delCovMin = liveCovMin
+  let delCovMax = liveCovMax
+  let delCovSingle = liveCovSingle
+  let remainingRenderIds = liveTotal
+  if (splitRender) {
+    extractIdSetMeta(effDelSet)
+    hasDel = !_ismEmpty
+    delMulti = _ismMulti
+    delMinC = _ismMinClient
+    delMaxC = _ismMaxClient
+    delCovC = delMulti ? -1 : delMinC
+    delCovR = _ismSingleRanges
+    delCovMin = _ismSingleMin
+    delCovMax = _ismSingleMax
+    delCovSingle = _ismSingleOnly
+    remainingRenderIds += _ismTotalIds
+    _ismSingleRanges = null
   }
-  let remainingModifiedChildren = collectModifiedChildren(node, modified, itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd)
+  const singleClient = remainingRenderIds === 0
+    ? -2
+    : (itemsToRender.clients.size === 1 ? (hasLive && !liveMulti ? liveMinC : (hasDel && !delMulti ? delMinC : -1)) : -1)
+  const singleRanges = singleClient >= 0
+    ? (hasLive && !liveMulti && (!hasDel || !splitRender) ? liveCovR : (hasDel && !delMulti && !hasLive ? delCovR : null))
+    : null
+  const singleMin = singleRanges !== null ? singleRanges[0].clock : 0
+  const singleMax = singleRanges !== null ? singleRanges[singleRanges.length - 1].clock + singleRanges[singleRanges.length - 1].len : 0
+  const fastSingleClient = singleRanges !== null ? singleClient : (remainingRenderIds === 0 ? -2 : -1)
+  let remainingModifiedChildren = collectModifiedChildren(node, modified, itemsToRender, fastSingleClient, singleRanges, singleMin, singleMax, singleMin, singleMax, modifiedParents)
   if (remainingRenderIds === 0 && remainingModifiedChildren === 0) {
     _cmcItems.length = 0
     return
@@ -1793,7 +2406,7 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
   let pendingRetain = 0
   let earlyReturn = false
   try {
-    if (findChangeRenderStart(node, itemsToRender, singleClient, singleRanges, _cmcItems, remainingModifiedChildren)) {
+    if (findChangeRenderStart(node, itemsToRender, fastSingleClient, singleRanges, _cmcItems, remainingModifiedChildren)) {
       const localIds = _crsLocalIds
       const sm = _crsMarker
       _crsMarker = null
@@ -1801,6 +2414,10 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
         earlyReturn = true
       } else {
         remainingRenderIds = localIds
+        if (localIds === 0) {
+          hasLive = false
+          hasDel = false
+        }
         if (sm !== null) {
           refreshMarkerTimestamp(sm)
           startItem = sm.p
@@ -1818,81 +2435,44 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
   let walkedSteps = 0
   let exactIndexValid = true
   for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
+    const itemDeleted = (item.info & 4) !== 0
     const rawContent = item._content
-    if (typeof rawContent === 'string') {
-      const cov = itemCoverageFast(itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd, item._client, item._clock, item.length)
-      if (item.deleted) {
-        if (cov === 1) {
-          exactIndexValid = false
-          if (pendingRetain > 0) {
-            d.retain(pendingRetain)
-            pendingRetain = 0
-          }
-          d.delete(item.length)
-          remainingRenderIds -= item.length
-          if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
-        } else if (cov === 2) {
-          exactIndexValid = false
-          const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-          for (let ir = 0; ir < rslice.length; ir++) {
-            const idrange = rslice[ir]
-            if (idrange.exists) {
-              if (pendingRetain > 0) {
-                d.retain(pendingRetain)
-                pendingRetain = 0
-              }
-              d.delete(idrange.len)
-              remainingRenderIds -= idrange.len
-            }
-          }
-          if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
-        }
-      } else if (cov === 0) {
-        pendingRetain += rawContent.length
-      } else if (cov === 1) {
-        if (exactIndexValid) {
-          if (walkedSteps >= 64) {
-            seedSearchMarkerInternal(node, item, pendingRetain, null)
-          }
-          exactIndexValid = false
-        }
-        if (pendingRetain > 0) {
-          d.retain(pendingRetain)
-          pendingRetain = 0
-        }
-        d.insert(rawContent)
-        remainingRenderIds -= item.length
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
-      } else {
-        if (exactIndexValid) {
-          if (walkedSteps >= 64) {
-            seedSearchMarkerInternal(node, item, pendingRetain, null)
-          }
-          exactIndexValid = false
-        }
-        const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-        let str = rawContent
-        for (let ir = 0; ir < rslice.length; ir++) {
-          const idrange = rslice[ir]
-          const isLast = ir === rslice.length - 1
-          if (!idrange.exists) {
-            pendingRetain += idrange.len
-            if (!isLast) str = splitStringRight(str, idrange.len)
-          } else {
-            if (pendingRetain > 0) {
-              d.retain(pendingRetain)
-              pendingRetain = 0
-            }
-            const curStr = isLast ? str : splitStringLeft(str, idrange.len)
-            if (!isLast) str = splitStringRight(str, idrange.len)
-            d.insert(curStr)
-            remainingRenderIds -= idrange.len
-          }
-        }
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
+    if (itemDeleted) {
+      if (!hasDel) {
+        walkedSteps++
+        continue
       }
-    } else if (item.deleted) {
-      const cov = itemCoverageFast(itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd, item._client, item._clock, item.length)
+      const ic = item._client
+      if (ic < delMinC || ic > delMaxC) {
+        walkedSteps++
+        continue
+      }
+      let cov = 0
+      if (delMulti) {
+        if (ic !== delCovC) {
+          delCovC = ic
+          const dr = /** @type {IdSet} */ (effDelSet).clients.get(ic)
+          if (dr === undefined) {
+            delCovR = null
+          } else {
+            const sr = dr.getIds()
+            if (sr.length === 0) {
+              delCovR = null
+            } else {
+              delCovR = sr
+              delCovMin = sr[0].clock
+              const lastR = sr[sr.length - 1]
+              delCovMax = lastR.clock + lastR.len
+              delCovSingle = sr.length === 1
+            }
+          }
+        }
+        if (delCovR !== null) {
+          cov = lookupInRanges(delCovR, delCovMin, delCovMax, delCovSingle, item._clock, item.length)
+        }
+      } else if (delCovR !== null) {
+        cov = lookupInRanges(delCovR, delCovMin, delCovMax, delCovSingle, item._clock, item.length)
+      }
       if (cov === 1) {
         exactIndexValid = false
         if (pendingRetain > 0) {
@@ -1901,26 +2481,110 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
         }
         d.delete(item.length)
         remainingRenderIds -= item.length
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0) break
+        }
       } else if (cov === 2) {
         exactIndexValid = false
-        const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-        for (let ir = 0; ir < rslice.length; ir++) {
-          const idrange = rslice[ir]
-          if (idrange.exists) {
-            if (pendingRetain > 0) {
-              d.retain(pendingRetain)
-              pendingRetain = 0
-            }
-            d.delete(idrange.len)
-            remainingRenderIds -= idrange.len
-          }
+        if (pendingRetain > 0) {
+          d.retain(pendingRetain)
+          pendingRetain = 0
         }
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
+        remainingRenderIds -= emitDeletedSlice(d, /** @type {IdSet} */ (effDelSet), item)
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0) break
+        }
       }
     } else {
-      const cov = itemCoverageFast(itemsToRender, singleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd, item._client, item._clock, item.length)
-      if (cov === 0) {
+      let cov = 0
+      if (hasLive) {
+        const ic = item._client
+        if (ic >= liveMinC && ic <= liveMaxC) {
+          if (liveMulti) {
+            if (ic !== liveCovC) {
+              liveCovC = ic
+              const dr = /** @type {IdSet} */ (effLiveSet).clients.get(ic)
+              if (dr === undefined) {
+                liveCovR = null
+              } else {
+                const sr = dr.getIds()
+                if (sr.length === 0) {
+                  liveCovR = null
+                } else {
+                  liveCovR = sr
+                  liveCovMin = sr[0].clock
+                  const lastR = sr[sr.length - 1]
+                  liveCovMax = lastR.clock + lastR.len
+                  liveCovSingle = sr.length === 1
+                }
+              }
+            }
+            if (liveCovR !== null) {
+              cov = lookupInRanges(liveCovR, liveCovMin, liveCovMax, liveCovSingle, item._clock, item.length)
+            }
+          } else if (liveCovR !== null) {
+            cov = lookupInRanges(liveCovR, liveCovMin, liveCovMax, liveCovSingle, item._clock, item.length)
+          }
+        }
+      }
+      if (typeof rawContent === 'string') {
+        if (cov === 0) {
+          pendingRetain += rawContent.length
+        } else if (cov === 1) {
+          if (exactIndexValid) {
+            if (walkedSteps >= 64) {
+              seedSearchMarkerInternal(node, item, pendingRetain, null)
+            }
+            exactIndexValid = false
+          }
+          if (pendingRetain > 0) {
+            d.retain(pendingRetain)
+            pendingRetain = 0
+          }
+          d.insert(rawContent)
+          remainingRenderIds -= item.length
+          if (remainingRenderIds <= 0) {
+            hasLive = false
+            hasDel = false
+            if (remainingModifiedChildren <= 0) break
+          }
+        } else {
+          if (exactIndexValid) {
+            if (walkedSteps >= 64) {
+              seedSearchMarkerInternal(node, item, pendingRetain, null)
+            }
+            exactIndexValid = false
+          }
+          const rslice = /** @type {IdSet} */ (effLiveSet).slice(item._client, item._clock, item.length)
+          let str = rawContent
+          for (let ir = 0; ir < rslice.length; ir++) {
+            const idrange = rslice[ir]
+            const isLast = ir === rslice.length - 1
+            if (!idrange.exists) {
+              pendingRetain += idrange.len
+              if (!isLast) str = splitStringRight(str, idrange.len)
+            } else {
+              if (pendingRetain > 0) {
+                d.retain(pendingRetain)
+                pendingRetain = 0
+              }
+              const curStr = isLast ? str : splitStringLeft(str, idrange.len)
+              if (!isLast) str = splitStringRight(str, idrange.len)
+              d.insert(curStr)
+              remainingRenderIds -= idrange.len
+            }
+          }
+          if (remainingRenderIds <= 0) {
+            hasLive = false
+            hasDel = false
+            if (remainingModifiedChildren <= 0) break
+          }
+        }
+      } else if (cov === 0) {
         if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
           if (exactIndexValid) {
             if (walkedSteps >= 64) {
@@ -1955,7 +2619,11 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
           d.insert(rawContent.getContent())
         }
         remainingRenderIds -= item.length
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0) break
+        }
       } else {
         if (exactIndexValid) {
           if (walkedSteps >= 64) {
@@ -1963,7 +2631,7 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
           }
           exactIndexValid = false
         }
-        const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+        const rslice = /** @type {IdSet} */ (effLiveSet).slice(item._client, item._clock, item.length)
         let itemContent = rslice.length > 1 ? rawContent.copy() : rawContent
         for (let ir = 0; ir < rslice.length; ir++) {
           const idrange = rslice[ir]
@@ -1994,8 +2662,429 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
             remainingRenderIds -= idrange.len
           }
         }
-        if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0) break
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0) break
+        }
       }
+    }
+    walkedSteps++
+  }
+}
+
+/**
+ * Compact full-state (`itemsToRender === null`) formatted child renderer for `YNode.prototype.toDelta`
+ * when `renderer === null && !retainInserts && _prevStore === null`.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {boolean} deep
+ */
+const renderFormattedFull = (node, d, deep) => {
+  /** @type {Map<string, any>} */
+  const fmtMap = new Map()
+  /** @type {delta.Formats | null} */
+  let cachedFmtObj = null
+  /** @type {delta.Formats | null} */
+  let appliedFmt = null
+  for (let item = node._start; item !== null; item = item.right) {
+    if ((item.info & 4) !== 0) continue
+    const rawContent = item._content
+    if (typeof rawContent === 'string') {
+      let fmt = null
+      if (fmtMap.size > 0) {
+        if (cachedFmtObj === null) {
+          cachedFmtObj = materializeFormatObj(fmtMap)
+        }
+        fmt = cachedFmtObj
+      }
+      if (appliedFmt !== fmt) {
+        d.useFormats(fmt)
+        appliedFmt = fmt
+      }
+      d.insert(rawContent)
+    } else if (rawContent.constructor === ContentFormat) {
+      const key = /** @type {ContentFormat} */ (rawContent).key
+      const value = /** @type {ContentFormat} */ (rawContent).value
+      if (value == null) {
+        if (fmtMap.size > 0 && fmtMap.delete(key)) {
+          cachedFmtObj = null
+        }
+      } else if (fmtMap.get(key) !== value) {
+        fmtMap.set(key, value)
+        cachedFmtObj = null
+      }
+    } else {
+      let fmt = null
+      if (fmtMap.size > 0) {
+        if (cachedFmtObj === null) {
+          cachedFmtObj = materializeFormatObj(fmtMap)
+        }
+        fmt = cachedFmtObj
+      }
+      if (appliedFmt !== fmt) {
+        d.useFormats(fmt)
+        appliedFmt = fmt
+      }
+      if (deep && rawContent.constructor === ContentType) {
+        d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
+      } else {
+        d.insert(rawContent.getContent())
+      }
+    }
+  }
+}
+
+/**
+ * Compact change-scoped formatted child renderer for `YNode.prototype.toDelta` when
+ * `renderer === null && !retainInserts && _prevStore === null && itemsToRender !== null`.
+ * Cold branches (`cov === 2`, rendered `ContentFormat`, non-text items) are kept out-of-line
+ * so the hot loop stays small and optimizes cleanly in V8 Maglev/TurboFan.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {Object} opts
+ * @param {any} optsAll
+ * @param {IdSet} itemsToRender
+ * @param {boolean} splitRender
+ * @param {IdSet | null} liveSet
+ * @param {IdSet | null} delSet
+ * @param {boolean} deep
+ * @param {Map<YNode, Set<string | null>> | null} modified
+ * @param {Set<YNode<any>> | null} modifiedParents
+ */
+const renderFormattedPlainChange = (node, d, opts, optsAll, itemsToRender, splitRender, liveSet, delSet, deep, modified, modifiedParents) => {
+  const effLiveSet = splitRender ? liveSet : itemsToRender
+  const effDelSet = splitRender ? delSet : itemsToRender
+  extractIdSetMeta(effLiveSet)
+  let hasLive = !_ismEmpty
+  const liveMulti = _ismMulti
+  const liveMinC = _ismMinClient
+  const liveMaxC = _ismMaxClient
+  let liveCovC = liveMulti ? -1 : liveMinC
+  let liveCovR = _ismSingleRanges
+  let liveCovMin = _ismSingleMin
+  let liveCovMax = _ismSingleMax
+  let liveCovSingle = _ismSingleOnly
+  const liveTotal = _ismTotalIds
+  _ismSingleRanges = null
+  let hasDel = hasLive
+  let delMulti = liveMulti
+  let delMinC = liveMinC
+  let delMaxC = liveMaxC
+  let delCovC = liveCovC
+  let delCovR = liveCovR
+  let delCovMin = liveCovMin
+  let delCovMax = liveCovMax
+  let delCovSingle = liveCovSingle
+  let remainingRenderIds = liveTotal
+  if (splitRender) {
+    extractIdSetMeta(effDelSet)
+    hasDel = !_ismEmpty
+    delMulti = _ismMulti
+    delMinC = _ismMinClient
+    delMaxC = _ismMaxClient
+    delCovC = delMulti ? -1 : delMinC
+    delCovR = _ismSingleRanges
+    delCovMin = _ismSingleMin
+    delCovMax = _ismSingleMax
+    delCovSingle = _ismSingleOnly
+    remainingRenderIds += _ismTotalIds
+    _ismSingleRanges = null
+  }
+  const singleClient = remainingRenderIds === 0
+    ? -2
+    : (itemsToRender.clients.size === 1 ? (hasLive && !liveMulti ? liveMinC : (hasDel && !delMulti ? delMinC : -1)) : -1)
+  const singleRanges = singleClient >= 0
+    ? (hasLive && !liveMulti && (!hasDel || !splitRender) ? liveCovR : (hasDel && !delMulti && !hasLive ? delCovR : null))
+    : null
+  const singleMin = singleRanges !== null ? singleRanges[0].clock : 0
+  const singleMax = singleRanges !== null ? singleRanges[singleRanges.length - 1].clock + singleRanges[singleRanges.length - 1].len : 0
+  const fastSingleClient = singleRanges !== null ? singleClient : (remainingRenderIds === 0 ? -2 : -1)
+  let remainingModifiedChildren = collectModifiedChildren(node, modified, itemsToRender, fastSingleClient, singleRanges, singleMin, singleMax, singleMin, singleMax, modifiedParents)
+  if (remainingRenderIds === 0 && remainingModifiedChildren === 0) {
+    _cmcItems.length = 0
+    return
+  }
+  let startItem = node._start
+  if (startItem === null) {
+    _cmcItems.length = 0
+    return
+  }
+  /** @type {Map<string, any>} */
+  const fmtMap = new Map()
+  /** @type {delta.Formats | null} */
+  let cachedFmtObj = null
+  /** @type {delta.Formats | null} */
+  let appliedFmt = null
+  let pendingRetain = 0
+  let earlyReturn = false
+  try {
+    if (findChangeRenderStart(node, itemsToRender, fastSingleClient, singleRanges, _cmcItems, remainingModifiedChildren)) {
+      const localIds = _crsLocalIds
+      const sm = _crsMarker
+      _crsMarker = null
+      if (localIds === 0 && remainingModifiedChildren === 0) {
+        earlyReturn = true
+      } else {
+        remainingRenderIds = localIds
+        if (localIds === 0) {
+          hasLive = false
+          hasDel = false
+        }
+        if (sm !== null) {
+          refreshMarkerTimestamp(sm)
+          startItem = sm.p
+          pendingRetain = sm.index
+          if (sm.formats !== null && sm.formats.size > 0) {
+            _seedFmtMapTarget = fmtMap
+            try {
+              sm.formats.forEach(_seedFmtFromMarker)
+            } finally {
+              _seedFmtMapTarget = null
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    _cmcItems.length = 0
+    _crsMarker = null
+  }
+  if (earlyReturn) {
+    return
+  }
+  /** @type {PlainDiffState | null} */
+  let diffState = null
+  let changedFormatsCount = 0
+  let walkedSteps = 0
+  let exactIndexValid = true
+  for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
+    const itemDeleted = (item.info & 4) !== 0
+    const rawContent = item._content
+    if (itemDeleted) {
+      if (!hasDel) {
+        walkedSteps++
+        continue
+      }
+      const ic = item._client
+      if (ic < delMinC || ic > delMaxC) {
+        walkedSteps++
+        continue
+      }
+      let cov = 0
+      if (delMulti) {
+        if (ic !== delCovC) {
+          delCovC = ic
+          const dr = /** @type {IdSet} */ (effDelSet).clients.get(ic)
+          if (dr === undefined) {
+            delCovR = null
+          } else {
+            const sr = dr.getIds()
+            if (sr.length === 0) {
+              delCovR = null
+            } else {
+              delCovR = sr
+              delCovMin = sr[0].clock
+              const lastR = sr[sr.length - 1]
+              delCovMax = lastR.clock + lastR.len
+              delCovSingle = sr.length === 1
+            }
+          }
+        }
+        if (delCovR !== null) {
+          cov = lookupInRanges(delCovR, delCovMin, delCovMax, delCovSingle, item._clock, item.length)
+        }
+      } else if (delCovR !== null) {
+        cov = lookupInRanges(delCovR, delCovMin, delCovMax, delCovSingle, item._clock, item.length)
+      }
+      if (cov === 0) {
+        walkedSteps++
+        continue
+      }
+      exactIndexValid = false
+      if (typeof rawContent !== 'string' && rawContent.constructor === ContentFormat) {
+        const cf = /** @type {ContentFormat} */ (rawContent)
+        const prevCurRaw = fmtMap.get(cf.key)
+        changedFormatsCount = applyRenderedPlainFormat(diffState ?? (diffState = createPlainDiffState()), cf.key, prevCurRaw === undefined ? null : prevCurRaw, cf.value, true)
+        remainingRenderIds -= 1
+      } else {
+        if (pendingRetain > 0) {
+          if (appliedFmt !== null) {
+            d.useFormats(null)
+            appliedFmt = null
+          }
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        if (cov === 1) {
+          d.delete(item.length)
+          remainingRenderIds -= item.length
+        } else {
+          remainingRenderIds -= emitDeletedSlice(d, /** @type {IdSet} */ (effDelSet), item)
+        }
+      }
+      if (remainingRenderIds <= 0) {
+        hasLive = false
+        hasDel = false
+        if (remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
+      }
+      walkedSteps++
+      continue
+    }
+    /** @type {0 | 1 | 2} */
+    let cov = 0
+    if (hasLive) {
+      const ic = item._client
+      if (ic >= liveMinC && ic <= liveMaxC) {
+        if (liveMulti) {
+          if (ic !== liveCovC) {
+            liveCovC = ic
+            const dr = /** @type {IdSet} */ (effLiveSet).clients.get(ic)
+            if (dr === undefined) {
+              liveCovR = null
+            } else {
+              const sr = dr.getIds()
+              if (sr.length === 0) {
+                liveCovR = null
+              } else {
+                liveCovR = sr
+                liveCovMin = sr[0].clock
+                const lastR = sr[sr.length - 1]
+                liveCovMax = lastR.clock + lastR.len
+                liveCovSingle = sr.length === 1
+              }
+            }
+          }
+          if (liveCovR !== null) {
+            cov = lookupInRanges(liveCovR, liveCovMin, liveCovMax, liveCovSingle, item._clock, item.length)
+          }
+        } else if (liveCovR !== null) {
+          cov = lookupInRanges(liveCovR, liveCovMin, liveCovMax, liveCovSingle, item._clock, item.length)
+        }
+      }
+    }
+    if (typeof rawContent === 'string') {
+      if (cov === 0) {
+        if (changedFormatsCount === 0) {
+          pendingRetain += rawContent.length
+        } else {
+          exactIndexValid = false
+          if (pendingRetain > 0) {
+            if (appliedFmt !== null) {
+              d.useFormats(null)
+              appliedFmt = null
+            }
+            d.retain(pendingRetain)
+            pendingRetain = 0
+          }
+          const cfmt = getPlainChangedFmtObj(/** @type {PlainDiffState} */ (diffState))
+          if (appliedFmt !== cfmt) {
+            d.useFormats(cfmt)
+            appliedFmt = cfmt
+          }
+          d.retain(rawContent.length)
+        }
+      } else if (cov === 1) {
+        if (exactIndexValid) {
+          if (walkedSteps >= 64 && changedFormatsCount === 0) {
+            seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+          }
+          exactIndexValid = false
+        }
+        if (pendingRetain > 0) {
+          if (appliedFmt !== null) {
+            d.useFormats(null)
+            appliedFmt = null
+          }
+          d.retain(pendingRetain)
+          pendingRetain = 0
+        }
+        let fmt = null
+        if (fmtMap.size > 0) {
+          if (cachedFmtObj === null) {
+            cachedFmtObj = materializeFormatObj(fmtMap)
+          }
+          fmt = cachedFmtObj
+        }
+        if (appliedFmt !== fmt) {
+          d.useFormats(fmt)
+          appliedFmt = fmt
+        }
+        d.insert(rawContent)
+        remainingRenderIds -= item.length
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
+        }
+      } else {
+        if (exactIndexValid) {
+          if (walkedSteps >= 64 && changedFormatsCount === 0) {
+            seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+          }
+          exactIndexValid = false
+        }
+        const consumed = emitFormattedStringSlice(d, /** @type {IdSet} */ (effLiveSet), item, rawContent, fmtMap, cachedFmtObj, appliedFmt, pendingRetain, diffState, changedFormatsCount)
+        pendingRetain = _fssPendingRetain
+        appliedFmt = _fssAppliedFmt
+        cachedFmtObj = _fssCachedFmt
+        _fssAppliedFmt = null
+        _fssCachedFmt = null
+        remainingRenderIds -= consumed
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
+        }
+      }
+    } else if (rawContent.constructor === ContentFormat) {
+      const key = /** @type {ContentFormat} */ (rawContent).key
+      const value = /** @type {ContentFormat} */ (rawContent).value
+      const prevRaw = fmtMap.get(key)
+      if (value == null) {
+        if (prevRaw !== undefined) {
+          fmtMap.delete(key)
+          cachedFmtObj = null
+        }
+      } else if (prevRaw !== value) {
+        fmtMap.set(key, value)
+        cachedFmtObj = null
+      }
+      if (cov === 0) {
+        if (diffState !== null || value === undefined) {
+          changedFormatsCount = syncUntouchedPlainFormat(diffState ?? (diffState = createPlainDiffState()), key, value)
+          if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
+        }
+      } else {
+        exactIndexValid = false
+        remainingRenderIds -= 1
+        changedFormatsCount = applyRenderedPlainFormat(diffState ?? (diffState = createPlainDiffState()), key, prevRaw === undefined ? null : prevRaw, value, false)
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+          if (remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
+        }
+      }
+    } else {
+      const res = emitFormattedOtherItem(node, d, opts, optsAll, effLiveSet, item, rawContent, cov, deep, modified, fmtMap, cachedFmtObj, appliedFmt, pendingRetain, diffState, changedFormatsCount, exactIndexValid, walkedSteps)
+      pendingRetain = res.pendingRetain
+      appliedFmt = res.appliedFmt
+      cachedFmtObj = res.cachedFmtObj
+      optsAll = res.optsAll
+      exactIndexValid = res.exactIndexValid
+      if (res.consumedIds > 0) {
+        remainingRenderIds -= res.consumedIds
+        if (remainingRenderIds <= 0) {
+          hasLive = false
+          hasDel = false
+        }
+      }
+      if (res.consumedMod > 0) {
+        remainingModifiedChildren -= res.consumedMod
+      }
+      if (remainingRenderIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
     }
     walkedSteps++
   }
@@ -3931,13 +5020,17 @@ export class YNode extends ObservableV2 {
    * @param {Map<YNode,Set<string|null>>|null} [opts.modified] - set of types that should be rendered as modified children
    * @param {Deep} [opts.deep] - render child types as delta
    * @param {StructStore?} [opts._prevStore] - internal: baseline store used by `diffDocsToDelta(..., { renderer: null })` to recover pre-GC format/countability boundaries on `ContentDeleted` tombstones
+   * @param {boolean} [opts._splitRender] - internal: true when `YEvent#getDelta` provides disjoint `_liveSet` and `_delSet` for an unmodified post-transaction snapshot
+   * @param {IdSet?} [opts._liveSet] - internal: live-only render `IdSet` (`I \ D`) paired with `_splitRender`
+   * @param {IdSet?} [opts._delSet] - internal: deleted-only render `IdSet` (`D \ I`) paired with `_splitRender`
+   * @param {Set<YNode<any>>?} [opts._modifiedParents] - internal: set of direct parents of entries in `modified` (for O(1) leaf skip)
    * @return {Deep extends true ? delta.Delta<DConf> : delta.Delta<DeltaConfDeltaToYNode<DConf>>} The Delta representation of this type.
    *
    * @public
    */
   toDelta (opts = {}) {
     const defaultRenderer = this._aux !== null ? this._aux.renderer : null
-    const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false, _prevStore = null } = opts
+    const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false, _prevStore = null, _splitRender = false, _liveSet = null, _delSet = null, _modifiedParents = null } = opts
     const { modified = (deep && itemsToRender) ? computeModifiedFromItems(/** @type {Doc} */ (this.doc).store, itemsToRender) : null } = opts
     // change-scoped render (`itemsToRender` given): a type that is neither in `modified` nor itself
     // inserted by the change holds nothing of the change — render no attrs instead of falling back
@@ -3958,8 +5051,14 @@ export class YNode extends ObservableV2 {
       nodeMapGetDelta(d, /** @type {any} */ (this), renderAttrs, renderer, deep, modified, itemsToRender, oa, oa)
     }
     if (renderChildren) {
-      if (renderer === null && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0 && !retainInserts && _prevStore === null) {
-        renderUnformattedChildren(this, d, itemsToRender, deep, modified, opts, optsAll)
+      if (renderer === null && !retainInserts && _prevStore === null) {
+        if ((this._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+          renderUnformattedChildren(this, d, itemsToRender, deep, modified, opts, optsAll, _splitRender, _liveSet, _delSet, _modifiedParents)
+        } else if (itemsToRender === null) {
+          renderFormattedFull(this, d, deep)
+        } else {
+          renderFormattedPlainChange(this, d, opts, optsAll, itemsToRender, _splitRender, _liveSet, _delSet, deep, modified, _modifiedParents)
+        }
       } else {
         renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore)
       }

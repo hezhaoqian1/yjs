@@ -40,7 +40,7 @@ import {
 } from '../../src/utils/UpdateEncoder.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
-import { _originPair } from '../../src/utils/StructStore.js'
+import { _originPair, StructStore } from '../../src/utils/StructStore.js'
 import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
 import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
@@ -18499,6 +18499,701 @@ const runReconnect1Oracle = seed => {
 }
 
 /**
+ * Suite 9ay (RECONNECT-2): `renderFormattedFull` / `renderFormattedPlainChange` / split
+ * `_liveSet`+`_delSet` / `_modifiedParents` / `Transaction` observer render cache parity,
+ * `readIdSetInto` galloping subsumption + `IdRanges#_flushPending` sorted-`_ids` 2-way merge,
+ * and `mergeUpdatesV2` large-buffer (`>= 4096 B`) 2/3-way bit-exact parity.
+ *
+ * @param {number} seed
+ */
+const runReconnect2Oracle = seed => {
+  // 9ay.1(a): Prototype-polluting keys ('__proto__', 'constructor', 'toString'), object marks,
+  // multi-key format toggles back to prevVal (changedFormatsCount -> 0), and exact parity vs
+  // fallback `renderFormattedChildren` (triggered via `_prevStore: emptyStore` with gc:false).
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    const emptyStore = new StructStore()
+    d1.clientID = 101
+    d2.clientID = 202
+    try {
+      const t1 = d1.get('t')
+      const t2 = d2.get('t')
+      /** @type {any} */
+      const protoFmt = {}
+      Object.defineProperty(protoFmt, '__proto__', { value: 'protoVal', enumerable: true, configurable: true, writable: true })
+      protoFmt.constructor = 'ctorVal'
+      protoFmt.toString = 'strVal'
+      protoFmt.link = { href: 'https://yjs.dev', id: 1 }
+      t1.insert(0, 'alpha ')
+      t1.insert(6, 'beta ', protoFmt)
+      t1.insert(11, 'gamma ', { bold: true, italic: true })
+      t1.insert(17, 'reord ', { italic: true })
+      t1.insert(23, 'both ', { italic: true, bold: true }) // bold deleted then re-inserted -> must stay { italic, bold }
+      t1.insert(28, 'delta')
+      // Full render parity (renderFormattedFull vs renderFormattedChildren) including exact JSON key order!
+      const fullFast = t1.toDelta()
+      const fullRef = t1.toDelta({ _prevStore: emptyStore })
+      assertInvariant(JSON.stringify(fullFast.toJSON()) === JSON.stringify(fullRef.toJSON()), '9ay.1(a): full formatted toDelta JSON/key-order diverged from reference')
+      let sawProtoOp = false
+      for (const op of fullFast.children) {
+        if (delta.$textOp.check(op) && op.insert === 'beta ') {
+          /** @type {any} */
+          const opFmt = op.format
+          if (opFmt == null) throw new InvariantError('9ay.1(a): expected format on beta op')
+          assertInvariant(Object.getPrototypeOf(opFmt) === Object.prototype, '9ay.1(a): __proto__ mutated Object prototype')
+          const protoDesc = Object.getOwnPropertyDescriptor(opFmt, '__proto__')
+          assertInvariant(protoDesc !== undefined && protoDesc.value === 'protoVal', '9ay.1(a): own __proto__ format lost')
+          assertInvariant(opFmt.constructor === 'ctorVal' && opFmt.toString === 'strVal', '9ay.1(a): constructor/toString format lost')
+          sawProtoOp = true
+        }
+      }
+      assertInvariant(sawProtoOp, '9ay.1(a): expected formatted beta op')
+
+      // Sync to d2 and maintain incremental delta cache via observe()
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1))
+      const liveCache = delta.create(t2.name)
+      liveCache.isFinal = true
+      liveCache.apply(t2.toDelta())
+      let observedCount = 0
+      t2.observe((ev, tr) => {
+        observedCount++
+        const evDelta = ev.delta
+        // Also compare direct non-split symmetric-difference itemsToRender against fallback renderFormattedChildren
+        const changeSet = Y.mergeIdSets([
+          Y.diffIdSet(tr.insertSet, tr.deleteSet),
+          Y.diffIdSet(tr.deleteSet, tr.insertSet)
+        ])
+        const refDelta = t2.toDelta({ itemsToRender: changeSet, _prevStore: emptyStore })
+        assertInvariant(
+          JSON.stringify(evDelta.toJSON()) === JSON.stringify(refDelta.toJSON()),
+          `9ay.1(a): observe delta #${observedCount} JSON/key-order diverged from reference`
+        )
+        liveCache.apply(evDelta)
+      })
+
+      // Multi-op transaction: toggle formats on, overwrite object mark, toggle back to prevVal, insert + delete
+      const sv0 = Y.encodeStateVector(d1)
+      d1.transact(() => {
+        const clearProto = {}
+        Object.defineProperty(clearProto, '__proto__', { value: null, enumerable: true, configurable: true, writable: true })
+        t1.format(6, 5, clearProto) // clear __proto__
+        t1.format(6, 5, { link: { href: 'https://yjs.dev', id: 2 }, bold: true }) // overwrite object mark + add bold
+        t1.format(11, 6, { bold: null, italic: null }) // clear bold + italic
+        t1.insert(8, 'INS', { color: '#f00' })
+        t1.delete(0, 3)
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1, sv0))
+      assertInvariant(observedCount === 1, '9ay.1(a): expected 1 observe call')
+      assertInvariant(deepEqualValues(liveCache.toJSON(), t2.toDelta().toJSON()).equal, '9ay.1(a): liveCache diverged after format/insert/delete')
+
+      // Format toggle back to exact previous value inside a single transaction (changedFormatsCount -> 0)
+      const sv1 = Y.encodeStateVector(d1)
+      d1.transact(() => {
+        t1.format(3, 4, { bold: true })
+        t1.format(3, 4, { bold: null })
+        t1.format(3, 4, { italic: true })
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1, sv1))
+      assertInvariant(deepEqualValues(liveCache.toJSON(), t2.toDelta().toJSON()).equal, '9ay.1(a): liveCache diverged after toggle-back')
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9ay.1(b): Re-entrant observer mutation invalidates split live/del render (`doc._txSeq !== tr._seq`)
+  // and `cleanupTransactions` resets `_inObservers`, `_plainRenderCache`, `_modifiedParents`.
+  {
+    const dSrc = new Y.Doc({ gc: false })
+    const dDst = new Y.Doc({ gc: false })
+    const emptyStore = new StructStore()
+    dSrc.clientID = 301
+    dDst.clientID = 302
+    try {
+      const s0 = dSrc.get('c0')
+      const s1 = dSrc.get('c1')
+      s0.insert(0, 'seed0 ', { bold: true })
+      s1.insert(0, 'seed1 ', { italic: true })
+      Y.applyUpdateV2(dDst, Y.encodeStateAsUpdateV2(dSrc))
+      const baseSV = Y.encodeStateVector(dSrc)
+      dSrc.transact(() => {
+        s0.insert(6, 'new0')
+        s1.insert(6, 'new1-target')
+      })
+      const remoteDelta = Y.encodeStateAsUpdateV2(dSrc, baseSV)
+
+      const c0 = dDst.get('c0')
+      const c1 = dDst.get('c1')
+      /** @type {Array<Y.Transaction>} */
+      const outerTrs = []
+      let sawC0 = false
+      let sawC1 = false
+      c0.observe((ev, tr) => {
+        if (tr.origin !== 'reentrant-test') return
+        outerTrs.push(tr)
+        sawC0 = true
+        assertInvariant(!ev.delta.isEmpty(), '9ay.1(b): expected non-empty c0 delta') // populates tr._plainRenderCache during observer phase
+        assertInvariant(tr._inObservers === true, '9ay.1(b): expected _inObservers === true inside observer')
+        assertInvariant(tr._plainRenderCache !== null, '9ay.1(b): expected _plainRenderCache populated on first e.delta')
+        // Mutate c1 in a nested transaction (increments doc._txSeq and deletes item inserted by outerTr!)
+        dDst.transact(() => {
+          c1.delete(6, 4) // deletes 'new1' which was inserted by outerTr!
+        }, 'nested-mut')
+      })
+      c1.observe((ev, tr) => {
+        if (tr.origin !== 'reentrant-test') return
+        sawC1 = true
+        const got = ev.delta
+        // Reference fallback renderFormattedChildren on current post-nested-mutation store
+        const itemsToRender = Y.mergeIdSets([
+          Y.diffIdSet(tr.insertSet, tr.deleteSet),
+          Y.diffIdSet(tr.deleteSet, tr.insertSet)
+        ])
+        const ref = c1.toDelta({ itemsToRender, _prevStore: emptyStore })
+        assertInvariant(
+          deepEqualValues(got.toJSON(), ref.toJSON()).equal,
+          '9ay.1(b): re-entrant observer mutation caused split-render divergence on sibling observer'
+        )
+      })
+      Y.applyUpdateV2(dDst, remoteDelta, 'reentrant-test')
+      assertInvariant(sawC0 && sawC1 && outerTrs.length === 1, '9ay.1(b): expected both observers to run')
+      const trDone = outerTrs[0]
+      assertInvariant(
+        trDone._inObservers === false && trDone._plainRenderCache === null && trDone._modifiedParents === null,
+        '9ay.1(b): transaction observer render cache was not cleared after cleanupTransactions'
+      )
+    } finally {
+      dSrc.destroy()
+      dDst.destroy()
+    }
+  }
+
+  // 9ay.1(c): Partial-slice (`cov === 2`) on live string, deleted string, and live ContentAny +
+  // ContentType modified child under active changedFormats + `walkedSteps >= 64` formatted
+  // ArraySearchMarker seeding (`sm.formats`) + `> 16` modified nodes (`_modifiedParents` active
+  // on both leaf nodes and parent container) + `ContentFormat(k, undefined)`.
+  {
+    const doc = new Y.Doc({ gc: false })
+    const emptyStore = new StructStore()
+    doc.clientID = 401
+    try {
+      const root = doc.get('root')
+      /** @type {Array<Y.Node<any>>} */
+      const paras = []
+      for (let i = 0; i < 22; i++) {
+        const p = new Y.Node('p')
+        root.insert(root.length, [p])
+        if (i === 0) {
+          // > 80 distinct items so walkedSteps >= 64 triggers seedSearchMarkerFromMap
+          for (let k = 0; k < 45; k++) {
+            p.insert(p.length, `s${k}_`, k % 2 === 0 ? { bold: true } : { italic: true })
+          }
+          p.insert(p.length, 'ABCDEFGHIJ', { color: '#0a0' })
+          const nested = new Y.Node('span')
+          p.insert(p.length, [nested])
+          nested.insert(0, 'nested-child', { bold: true })
+          p.insert(p.length, [10, 20, 30, 40], { bold: true })
+          p.insert(p.length, 'DELETED_SLICE_TARGET')
+          p.delete(p.length - 20, 20)
+        } else {
+          p.insert(0, `para-${i}-text`, i % 2 === 0 ? { bold: true } : undefined)
+        }
+        paras.push(p)
+      }
+
+      // Direct cov === 2 partial slice test on paras[0] (live string, deleted string, ContentAny) +
+      // rendered ContentFormat + modified ContentType child under active changedFormats
+      const p0 = paras[0]
+      /** @type {Y.Item | null} */
+      let liveStrItem = null
+      /** @type {Y.Item | null} */
+      let delStrItem = null
+      /** @type {Y.Item | null} */
+      let anyItem = null
+      /** @type {Y.Item | null} */
+      let fmtBeforeNested = null
+      /** @type {Y.Node<any> | null} */
+      let nestedNode = null
+      for (let it = p0._start; it !== null; it = it.right) {
+        if (!it.deleted && typeof it._content === 'string' && it._content === 'ABCDEFGHIJ') liveStrItem = it
+        if (it.deleted && typeof it._content === 'string' && it._content === 'DELETED_SLICE_TARGET') delStrItem = it
+        if (!it.deleted && typeof it._content !== 'string' && it._content.constructor === Y.ContentAny && it.length === 4) anyItem = it
+        if (!it.deleted && typeof it._content !== 'string' && it._content.constructor === Y.ContentFormat && liveStrItem !== null && fmtBeforeNested === null) fmtBeforeNested = it
+        if (!it.deleted && typeof it._content !== 'string' && it._content.constructor === Y.ContentType) nestedNode = /** @type {Y.ContentType} */ (it._content).type
+      }
+      if (liveStrItem === null || delStrItem === null || anyItem === null || nestedNode === null) {
+        throw new InvariantError('9ay.1(c): failed to locate target items for cov===2 / ContentType test')
+      }
+      // Edit nestedNode so we can also test `modified` child under active changedFormats
+      nestedNode.insert(nestedNode.length, '-edited')
+      const sliceIds = Y.createIdSet()
+      // Partial slice [2..7) of 'ABCDEFGHIJ' (len 10) -> cov === 2!
+      sliceIds.add(liveStrItem._client, liveStrItem._clock + 2, 5)
+      // Partial slice [3..9) of 'DELETED_SLICE_TARGET' (len 20) -> cov === 2!
+      sliceIds.add(delStrItem._client, delStrItem._clock + 3, 6)
+      // Partial slice [1..3) of [10,20,30,40] (len 4) -> cov === 2!
+      sliceIds.add(anyItem._client, anyItem._clock + 1, 2)
+      if (fmtBeforeNested !== null) {
+        sliceIds.add(fmtBeforeNested._client, fmtBeforeNested._clock, 1)
+      }
+      // Clear any markers populated by setup inserts so walkedSteps >= 64 genuinely triggers seedSearchMarkerFromMap
+      const smBefore = p0._searchMarker
+      if (smBefore !== null && smBefore.length > 0) {
+        for (let m = 0; m < smBefore.length; m++) smBefore[m].p.marker = false
+        smBefore.length = 0
+      }
+      assertInvariant(p0._searchMarker !== null && p0._searchMarker.length === 0, '9ay.1(c): expected empty search markers before change render')
+      /** @type {Map<Y.Node<any>, Set<string | null>>} */
+      const modMap = new Map([[nestedNode, new Set([null])]])
+      const gotSlice = p0.toDelta({ itemsToRender: sliceIds, deep: true, modified: modMap })
+      const refSlice = p0.toDelta({ itemsToRender: sliceIds, deep: true, modified: modMap, _prevStore: emptyStore })
+      assertInvariant(
+        JSON.stringify(gotSlice.toJSON()) === JSON.stringify(refSlice.toJSON()),
+        '9ay.1(c): cov===2 + modified ContentType delta diverged from reference'
+      )
+      // Verify walkedSteps >= 64 genuinely seeded a formatted ArraySearchMarker and subsequent change render using it matches reference
+      const smArr = p0._searchMarker
+      assertInvariant(smArr !== null && smArr.length > 0 && smArr.some(m => m.formats !== null), '9ay.1(c): expected formatted search marker seeded')
+      const tailIds = Y.createIdSet()
+      tailIds.add(anyItem._client, anyItem._clock + 2, 2)
+      const gotFromMarker = p0.toDelta({ itemsToRender: tailIds })
+      const refFromMarker = p0.toDelta({ itemsToRender: tailIds, _prevStore: emptyStore })
+      assertInvariant(
+        JSON.stringify(gotFromMarker.toJSON()) === JSON.stringify(refFromMarker.toJSON()),
+        '9ay.1(c): change render seeded from sm.formats diverged from reference'
+      )
+
+      // Test > 16 modified nodes in one transaction (`_modifiedParents` active on both leaf paras and parent root!)
+      let rootEvents = 0
+      let rootShallowEvents = 0
+      let leafEvents = 0
+      const rootCache = delta.create(root.name)
+      rootCache.isFinal = true
+      rootCache.apply(root.toDelta({ deep: true }))
+      root.observe((ev, tr) => {
+        rootShallowEvents++
+        const shallowDelta = ev.delta
+        const sym = Y.mergeIdSets([
+          Y.diffIdSet(tr.insertSet, tr.deleteSet),
+          Y.diffIdSet(tr.deleteSet, tr.insertSet)
+        ])
+        const refShallow = root.toDelta({ itemsToRender: sym, modified: tr.changed, _prevStore: emptyStore })
+        assertInvariant(
+          JSON.stringify(shallowDelta.toJSON()) === JSON.stringify(refShallow.toJSON()),
+          '9ay.1(c): root shallow ev.delta with _modifiedParents.has(root)===true diverged from reference'
+        )
+      })
+      root.observeDeep(ev => {
+        if (ev.target === root) {
+          rootEvents++
+          rootCache.apply(ev.deltaDeep)
+        }
+      })
+      for (let i = 0; i < paras.length; i++) {
+        paras[i].observe(ev => {
+          leafEvents++
+          assertInvariant(!ev.delta.isEmpty(), `9ay.1(c): expected non-empty leaf delta on para ${i}`)
+        })
+      }
+      doc.transact(() => {
+        for (let i = 1; i <= 19; i++) {
+          paras[i].insert(0, 'M', i % 2 === 0 ? { italic: true } : undefined)
+          paras[i].delete(paras[i].length - 2, 2)
+        }
+        // Also touch root directly so root's shallow observe (`modifiedParents.has(root) === true`) + deep observe both run with > 16 modified nodes
+        const extra = new Y.Node('p')
+        extra.insert(0, 'extra-para', { bold: true })
+        root.insert(root.length, [extra])
+      })
+      assertInvariant(
+        rootEvents === 1 && rootShallowEvents === 1 && leafEvents === 19,
+        `9ay.1(c): expected 1 rootDeep + 1 rootShallow + 19 leaf events, got ${rootEvents}/${rootShallowEvents}/${leafEvents}`
+      )
+      assertInvariant(deepEqualValues(rootCache.toJSON(), root.toDelta({ deep: true }).toJSON()).equal, '9ay.1(c): rootCache diverged with >16 modified nodes')
+
+      // Test `ContentFormat(k, undefined)` parity vs renderFormattedChildren — BOTH rendered (`cov === 1`)
+      // AND untouched (`cov === 0`, exercising `syncUntouchedPlainFormat` with `value === undefined`
+      // followed by a rendered `ContentFormat('bold', null)` before untouched text!)
+      const dUndef = new Y.Doc({ gc: false })
+      dUndef.clientID = 409
+      try {
+        const tu = dUndef.get('tu')
+        tu.insert(0, 'ab')
+        let cfNullClock = -1
+        dUndef.transact(tr => {
+          const textStart = tu._start
+          if (textStart === null) throw new InvariantError('9ay.1(c): expected tu._start')
+          // Insert untouched CF('bold', undefined) BEFORE 'ab'
+          const cfUndef = new Y.Item(Y.createID(409, dUndef.store.getClock(409)), null, null, textStart, textStart.id, tu, null, Y.createContentFormat('bold', /** @type {any} */ (undefined)))
+          cfUndef.integrate(tr, 0)
+          // Insert rendered CF('bold', null) immediately after cfUndef and before 'ab'
+          cfNullClock = dUndef.store.getClock(409)
+          const cfNull = new Y.Item(Y.createID(409, cfNullClock), cfUndef, cfUndef.lastId, textStart, textStart.id, tu, null, Y.createContentFormat('bold', null))
+          cfNull.integrate(tr, 0)
+        })
+        // Case 1: all items rendered (cov === 1 on CF(undefined))
+        const allIds = Y.createIdSet()
+        allIds.add(409, 0, dUndef.store.getClock(409))
+        const gotUAll = tu.toDelta({ itemsToRender: allIds })
+        const refUAll = tu.toDelta({ itemsToRender: allIds, _prevStore: emptyStore })
+        assertInvariant(JSON.stringify(gotUAll.toJSON()) === JSON.stringify(refUAll.toJSON()), '9ay.1(c): rendered ContentFormat(k, undefined) diverged from reference')
+        // Case 2: ONLY cfNull rendered -> cfUndef takes untouched cov === 0 (`value === undefined`) path!
+        const onlyNullIds = Y.createIdSet()
+        onlyNullIds.add(409, cfNullClock, 1)
+        const gotUUntouched = tu.toDelta({ itemsToRender: onlyNullIds })
+        const refUUntouched = tu.toDelta({ itemsToRender: onlyNullIds, _prevStore: emptyStore })
+        assertInvariant(JSON.stringify(gotUUntouched.toJSON()) === JSON.stringify(refUUntouched.toJSON()), '9ay.1(c): untouched ContentFormat(k, undefined) + rendered CF(null) diverged from reference')
+        assertInvariant(!gotUUntouched.isEmpty() && JSON.stringify(gotUUntouched.toJSON()).includes('"bold":null'), '9ay.1(c): expected non-empty { bold: null } retain from untouched CF(undefined) -> rendered CF(null)')
+      } finally {
+        dUndef.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ay.1(d): Randomized 4-peer formatted + unformatted reconnect fuzz (gc:true and gc:false)
+  // asserting incremental observe/observeDeep delta cache parity vs fresh toDelta({ deep: true }).
+  {
+    const rng = prng.create((seed ^ 0x9a21) >>> 0)
+    for (const gc of [true, false]) {
+      const peers = [0, 1, 2, 3].map(i => {
+        const d = new Y.Doc({ gc })
+        d.clientID = 1000 + i
+        return d
+      })
+      try {
+        const baseRoot = peers[0].get('doc')
+        for (let p = 0; p < 18; p++) {
+          const para = new Y.Node('p')
+          para.insert(0, `chapter-${p}-initial-body `, p % 2 === 0 ? { bold: true } : undefined)
+          baseRoot.insert(baseRoot.length, [para])
+        }
+        const initV2 = Y.encodeStateAsUpdateV2(peers[0])
+        for (let i = 1; i < 4; i++) Y.applyUpdateV2(peers[i], initV2)
+        const baseSV = Y.encodeStateVector(peers[0])
+
+        // Attach incremental caches on peer 0 (both shallow chapter caches and deep root cache)
+        const p0Root = peers[0].get('doc')
+        const deepCache = delta.create(p0Root.name)
+        deepCache.isFinal = true
+        deepCache.apply(p0Root.toDelta({ deep: true }))
+        p0Root.observeDeep((ev, tr) => {
+          if (ev.target === p0Root) {
+            deepCache.apply(ev.deltaDeep)
+          }
+          assertInvariant(tr._inObservers === true, `9ay.1(d,gc=${gc}): expected _inObservers true in observeDeep`)
+        })
+        /** @type {Array<{ node: Y.Node<any>, cache: delta.DeltaBuilderAny }>} */
+        const shallowCaches = []
+        for (let it = p0Root._start; it !== null; it = it.right) {
+          if (!it.deleted && typeof it._content !== 'string' && it._content.constructor === Y.ContentType) {
+            const node = /** @type {Y.ContentType} */ (it._content).type
+            const c = delta.create(node.name)
+            c.isFinal = true
+            c.apply(node.toDelta())
+            node.observe(/** @param {Y.YEvent<any>} ev */ ev => { c.apply(ev.delta) })
+            shallowCaches.push({ node, cache: c })
+          }
+        }
+
+        // Diverged edits across all 4 peers
+        for (let i = 0; i < 4; i++) {
+          const r = peers[i].get('doc')
+          /** @type {Array<Y.Node<any>>} */
+          const nodes = []
+          for (let it = r._start; it !== null; it = it.right) {
+            if (!it.deleted && typeof it._content !== 'string' && it._content.constructor === Y.ContentType) {
+              nodes.push(/** @type {Y.ContentType} */ (it._content).type)
+            }
+          }
+          for (let op = 0; op < 55; op++) {
+            const n = nodes[prng.uint32(rng, 0, nodes.length - 1)]
+            const roll = prng.uint32(rng, 0, 99)
+            if (n.length < 4 || roll < 50) {
+              const fmt = roll < 20 ? { bold: op % 2 === 0 ? true : null, color: roll < 10 ? '#06c' : null } : undefined
+              n.insert(prng.uint32(rng, 0, n.length), `p${i}_${op} `, fmt)
+            } else if (roll < 80) {
+              const pos = prng.uint32(rng, 0, n.length - 2)
+              n.delete(pos, Math.min(4, n.length - pos))
+            } else {
+              const pos = prng.uint32(rng, 0, n.length - 2)
+              n.format(pos, Math.min(8, n.length - pos), { italic: op % 3 === 0 ? true : null })
+            }
+          }
+        }
+        const deltasV2 = peers.map(p => Y.encodeStateAsUpdateV2(p, baseSV))
+        const deltasV1 = peers.map(p => Y.encodeStateAsUpdate(p, baseSV))
+        for (let j = 1; j < 4; j++) {
+          if (j % 2 === 0) Y.applyUpdateV2(peers[0], deltasV2[j], 'sync')
+          else Y.applyUpdate(peers[0], deltasV1[j], 'sync')
+        }
+        assertInvariant(
+          deepEqualValues(deepCache.toJSON(), p0Root.toDelta({ deep: true }).toJSON()).equal,
+          `9ay.1(d,gc=${gc}): deepCache diverged after 4-peer reconnect`
+        )
+        for (let i = 0; i < shallowCaches.length; i++) {
+          assertInvariant(
+            deepEqualValues(shallowCaches[i].cache.toJSON(), shallowCaches[i].node.toDelta().toJSON()).equal,
+            `9ay.1(d,gc=${gc}): shallowCache[${i}] diverged after 4-peer reconnect`
+          )
+        }
+      } finally {
+        for (const p of peers) p.destroy()
+      }
+    }
+  }
+
+  // 9ay.2(a): `readIdSetInto` galloping subsumption + `IdRanges#_flushPending` sorted-`_ids`
+  // 2-way merge exact parity across V1 & V2 updates (100% subsumed, left/mid/bridge/tail
+  // extensions, sparse < 16 bypass, < 25% spill into `_pending` + 2-way flush, and zero-len drops).
+  {
+    /**
+     * Encode a pure DeleteSet-only update (0 structs) in V1 or V2 format.
+     *
+     * @param {Y.IdSet} ds
+     * @param {'v1' | 'v2'} fmt
+     * @return {Uint8Array<ArrayBuffer>}
+     */
+    const encodeDsOnlyUpdate = (ds, fmt) => {
+      const enc = fmt === 'v2' ? new UpdateEncoderV2() : new UpdateEncoderV1()
+      encoding.writeVarUint(enc.restEncoder, 0) // 0 struct clients
+      writeIdSet(enc, ds)
+      return enc.toUint8Array()
+    }
+    /**
+     * Decode the DeleteSet portion of a 0-struct V1 or V2 update.
+     *
+     * @param {Uint8Array} u
+     * @param {'v1' | 'v2'} fmt
+     * @return {Y.IdSet}
+     */
+    const decodeDsOnlyUpdate = (u, fmt) => {
+      const dec = fmt === 'v2' ? new UpdateDecoderV2(decoding.createDecoder(u)) : new UpdateDecoderV1(decoding.createDecoder(u))
+      const numStructClients = decoding.readVarUint(dec.restDecoder)
+      assertInvariant(numStructClients === 0, '9ay.2(a): expected 0-struct update')
+      return readIdSet(dec)
+    }
+
+    // Build 600-range sorted base DS for client 77: [0..2), [4..6), [8..10), ...
+    const baseDs = Y.createIdSet()
+    for (let i = 0; i < 600; i++) {
+      baseDs.add(77, i * 4, 2)
+    }
+    // 100%-subsumed subset/identical DS (400 ranges inside baseDs)
+    const subsumedDs = Y.createIdSet()
+    for (let i = 0; i < 400; i++) {
+      subsumedDs.add(77, i * 4, i % 2 === 0 ? 2 : 1)
+    }
+    // Extending DS (>= 25% count, triggers _mergePureSorted): bridges gaps, extends left/right, adds tail
+    const extendDs = Y.createIdSet()
+    for (let i = 0; i < 200; i++) {
+      if (i % 5 === 0) extendDs.add(77, i * 4 + 1, 10) // bridges 3 ranges!
+      else extendDs.add(77, i * 4, 2) // subsumed
+    }
+    for (let i = 600; i < 625; i++) {
+      extendDs.add(77, i * 4, 2) // tail
+    }
+    // Pure tail DS (all after lastEx.end -> appendIds path)
+    const tailOnlyDs = Y.createIdSet()
+    for (let i = 625; i < 650; i++) {
+      tailOnlyDs.add(77, i * 4, 2)
+    }
+    // Medium mid-range DS (< 25% of 650 = < 162, >= 16 -> spills newRanges into _pending -> flushed via 2-way merge!)
+    const spillDs = Y.createIdSet()
+    for (let i = 0; i < 24; i++) {
+      spillDs.add(77, i * 20 + 2, 2) // fills gaps in middle
+    }
+    // Sparse < 16 DS (bypasses galloping scan -> zero-alloc ranges.add)
+    const sparseDs = Y.createIdSet()
+    sparseDs.add(77, 1002, 2)
+    sparseDs.add(77, 2600, 3)
+
+    const allSets = [baseDs, subsumedDs, extendDs, tailOnlyDs, spillDs, sparseDs]
+    const expectedDs = Y.mergeIdSets(allSets)
+
+    for (const fmt of /** @type {Array<'v1' | 'v2'>} */ (['v1', 'v2'])) {
+      const updates = allSets.map(s => encodeDsOnlyUpdate(s, fmt))
+      const merged = fmt === 'v2' ? Y.mergeUpdatesV2(updates) : Y.mergeUpdates(updates)
+      const gotDs = decodeDsOnlyUpdate(merged, fmt)
+      assertInvariant(Y.equalIdSets(gotDs, expectedDs), `9ay.2(a,${fmt}): merged DeleteSet diverged from mergeIdSets reference`)
+    }
+
+    // Directly test IdRanges#_flushPending sorted-_ids 2-way merge with len===0 entries & unsorted pending
+    const rTest = new IdRanges(Array.from({ length: 40 }, (_, i) => new IdRange(i * 10, 4)))
+    rTest.sorted = true
+    rTest.add(50, 0) // spills to _pending with zero-len entry
+    rTest.add(15, 2)
+    rTest.add(3, 8) // bridges [0..4) and [10..14)
+    rTest.add(200, 0)
+    rTest.add(5, 0)
+    const gotIds = rTest.getIds()
+    const refSet = Y.createIdSet()
+    for (let i = 0; i < 40; i++) refSet.add(1, i * 10, 4)
+    refSet.add(1, 15, 2)
+    refSet.add(1, 3, 8)
+    const refIds = /** @type {IdRanges} */ (refSet.clients.get(1)).getIds()
+    assertInvariant(gotIds.length === refIds.length, `9ay.2(a): _flushPending length mismatch (${gotIds.length} vs ${refIds.length})`)
+    for (let i = 0; i < gotIds.length; i++) {
+      assertInvariant(
+        gotIds[i].clock === refIds[i].clock && gotIds[i].len === refIds[i].len,
+        `9ay.2(a): _flushPending range[${i}] mismatch`
+      )
+    }
+  }
+
+  // 9ay.2(b): Out-of-order wire DeleteSet bailout (mid-stream AND very last entry) + invalid
+  // bounds/duplicate-client error preservation on the galloping path (`>= 16` ranges).
+  {
+    /**
+     * Hand-encode a raw V1 0-struct update with explicit client DeleteSet `(clock, len)` pairs.
+     *
+     * @param {Array<{ client: number, pairs: Array<[number, number]> }>} entries
+     * @return {Uint8Array<ArrayBuffer>}
+     */
+    const buildRawV1DsUpdate = entries => {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 0) // 0 struct clients
+      encoding.writeVarUint(enc, entries.length)
+      for (const e of entries) {
+        encoding.writeVarUint(enc, e.client)
+        encoding.writeVarUint(enc, e.pairs.length)
+        for (const [c, l] of e.pairs) {
+          encoding.writeVarUint(enc, c)
+          encoding.writeVarUint(enc, l)
+        }
+      }
+      return encoding.toUint8Array(enc)
+    }
+
+    const basePairs = Array.from({ length: 30 }, (_, i) => /** @type {[number, number]} */ ([i * 5, 2]))
+    const baseU = buildRawV1DsUpdate([{ client: 9, pairs: basePairs }])
+
+    // Out-of-order mid-stream (at j = 10 of 20) WITH non-subsumed entries before j = 10 so
+    // `newRanges !== null` is genuinely populated and flushed on bailout!
+    const oooMidPairs = Array.from({ length: 20 }, (_, i) => /** @type {[number, number]} */ ([i * 5, 2]))
+    oooMidPairs[2] = [11, 3] // non-subsumed gap extension before bailout
+    oooMidPairs[5] = [26, 3] // second non-subsumed entry before bailout
+    oooMidPairs[10] = [7, 2] // < prevClock (45)!
+    const oooMidU = buildRawV1DsUpdate([{ client: 9, pairs: oooMidPairs }])
+    const mergedMid = Y.mergeUpdates([baseU, oooMidU])
+    const decMid = new UpdateDecoderV1(decoding.createDecoder(mergedMid))
+    assertInvariant(decoding.readVarUint(decMid.restDecoder) === 0, '9ay.2(b): expected 0 structs')
+    const gotMid = readIdSet(decMid)
+    const refMid = Y.createIdSet()
+    for (const [c, l] of basePairs) refMid.add(9, c, l)
+    for (const [c, l] of oooMidPairs) refMid.add(9, c, l)
+    assertInvariant(Y.equalIdSets(gotMid, refMid), '9ay.2(b): mid-stream out-of-order wire DS diverged')
+
+    // Out-of-order at VERY LAST entry (j = 19 of 20) WITH non-subsumed entries before j = 19!
+    const oooLastPairs = Array.from({ length: 20 }, (_, i) => /** @type {[number, number]} */ ([i * 5, 2]))
+    oooLastPairs[3] = [16, 3] // non-subsumed extension before last-entry bailout
+    oooLastPairs[12] = [61, 3]
+    oooLastPairs[19] = [3, 1] // < prevClock (90) at j === numberOfDeletes - 1!
+    const oooLastU = buildRawV1DsUpdate([{ client: 9, pairs: oooLastPairs }])
+    const mergedLast = Y.mergeUpdates([baseU, oooLastU])
+    const decLast = new UpdateDecoderV1(decoding.createDecoder(mergedLast))
+    assertInvariant(decoding.readVarUint(decLast.restDecoder) === 0, '9ay.2(b): expected 0 structs')
+    const gotLast = readIdSet(decLast)
+    const refLast = Y.createIdSet()
+    for (const [c, l] of basePairs) refLast.add(9, c, l)
+    for (const [c, l] of oooLastPairs) refLast.add(9, c, l)
+    assertInvariant(Y.equalIdSets(gotLast, refLast), '9ay.2(b): last-entry out-of-order wire DS diverged')
+
+    // Validation errors on galloping path: len === 0, overflow > MAX_SAFE_INTEGER, and duplicate clients (n=2 & n>2)
+    const badLenPairs = Array.from({ length: 20 }, (_, i) => /** @type {[number, number]} */ ([i * 5, i === 12 ? 0 : 2]))
+    const badLenU = buildRawV1DsUpdate([{ client: 9, pairs: badLenPairs }])
+    let threwLen = false
+    try {
+      Y.mergeUpdates([baseU, badLenU])
+    } catch {
+      threwLen = true
+    }
+    assertInvariant(threwLen, '9ay.2(b): expected len===0 on galloping path to throw')
+
+    const badOvPairs = Array.from({ length: 20 }, (_, i) => /** @type {[number, number]} */ ([i === 15 ? Number.MAX_SAFE_INTEGER : i * 5, 2]))
+    const badOvU = buildRawV1DsUpdate([{ client: 9, pairs: badOvPairs }])
+    let threwOv = false
+    try {
+      Y.mergeUpdates([baseU, badOvU])
+    } catch {
+      threwOv = true
+    }
+    assertInvariant(threwOv, '9ay.2(b): expected clock+len > MAX_SAFE_INTEGER on galloping path to throw')
+
+    const validGallopPairs = Array.from({ length: 20 }, (_, i) => /** @type {[number, number]} */ ([i * 5, 2]))
+    const dupClient2U = buildRawV1DsUpdate([
+      { client: 9, pairs: validGallopPairs },
+      { client: 9, pairs: validGallopPairs }
+    ])
+    let threwDup2 = false
+    try {
+      Y.mergeUpdates([baseU, dupClient2U])
+    } catch {
+      threwDup2 = true
+    }
+    assertInvariant(threwDup2, '9ay.2(b): expected duplicate client (numClients===2) on galloping path to throw')
+
+    const dupClient3U = buildRawV1DsUpdate([
+      { client: 9, pairs: validGallopPairs },
+      { client: 10, pairs: validGallopPairs },
+      { client: 9, pairs: validGallopPairs }
+    ])
+    let threwDup3 = false
+    try {
+      Y.mergeUpdates([baseU, dupClient3U])
+    } catch {
+      threwDup3 = true
+    }
+    assertInvariant(threwDup3, '9ay.2(b): expected duplicate client (numClients>2, seenClients) on galloping path to throw')
+  }
+
+  // 9ay.2(c): `mergeUpdatesV2` 2-way & 3-way large-buffer (`totalInputBytes >= 4096`) bit-exact parity
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    const d3 = new Y.Doc({ gc: true })
+    d1.clientID = 801
+    d2.clientID = 802
+    d3.clientID = 803
+    try {
+      for (let i = 0; i < 400; i++) {
+        d1.get('t').insert(d1.get('t').length, `chunk-${i}-你好🚀-`, i % 3 === 0 ? { bold: true } : undefined)
+      }
+      d1.get('t').delete(50, 200)
+      const u1 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdateV2(d2, u1)
+      Y.applyUpdateV2(d3, u1)
+      const svBase = Y.encodeStateVector(d1)
+      for (let i = 0; i < 120; i++) {
+        d2.get('t').insert(i * 3, `peer2_${i}_`)
+        d3.get('t').insert(i * 2, `peer3_${i}_`)
+      }
+      d2.get('t').delete(10, 40)
+      d3.get('t').delete(200, 40)
+      const u2 = Y.encodeStateAsUpdateV2(d2, svBase)
+      const u3 = Y.encodeStateAsUpdateV2(d3, svBase)
+      assertInvariant(u1.byteLength + u2.byteLength >= 4096, '9ay.2(c): expected totalInputBytes >= 4096')
+
+      class StockEncoderV2 extends UpdateEncoderV2 {}
+      for (const batch of [[u1, u2], [u1, u2, u3]]) {
+        const fastMerged = Y.mergeUpdatesV2(batch)
+        const refMerged = Y.mergeUpdatesV2(batch, UpdateDecoderV2, StockEncoderV2)
+        assertInvariant(
+          equalBytes(fastMerged, refMerged),
+          `9ay.2(c,n=${batch.length}): large-buffer fast mergeUpdatesV2 diverged bit-for-bit from stock UpdateEncoderV2`
+        )
+      }
+    } finally {
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -18587,7 +19282,8 @@ if (isMain) {
     { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) },
     { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) },
     { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() },
-    { name: 'reconnect-1-deferred-apply-ds-targeted-merge-and-cleanup-oracle', fn: () => runReconnect1Oracle(args.seed) }
+    { name: 'reconnect-1-deferred-apply-ds-targeted-merge-and-cleanup-oracle', fn: () => runReconnect1Oracle(args.seed) },
+    { name: 'reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle', fn: () => runReconnect2Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

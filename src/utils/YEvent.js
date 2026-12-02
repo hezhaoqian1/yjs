@@ -143,7 +143,39 @@ export class YEvent {
     // `(I ∪ D) − ((I ∩ D) − renderer.attributed)`: the symmetric difference plus the attributed
     // part of the intersection.
     let itemsToRender
-    if (deleteSet === null || deleteSet.isEmpty()) {
+    let splitRender = false
+    /** @type {import('./ids.js').IdSet | null} */
+    let liveSet = null
+    /** @type {import('./ids.js').IdSet | null} */
+    let delSet = null
+    if (renderer === null && tr._inObservers) {
+      let cache = tr._plainRenderCache
+      if (cache === null) {
+        if (deleteSet === null || deleteSet.isEmpty()) {
+          cache = { itemsToRender: insertSet, liveSet: insertSet, delSet: null }
+        } else if (insertSet.isEmpty()) {
+          cache = { itemsToRender: deleteSet, liveSet: null, delSet: deleteSet }
+        } else {
+          const both = intersectSets(insertSet, deleteSet)
+          if (both.isEmpty()) {
+            cache = { itemsToRender: mergeIdSets([insertSet, deleteSet]), liveSet: insertSet, delSet: deleteSet }
+          } else {
+            const ls = diffIdSet(insertSet, deleteSet)
+            const ds = diffIdSet(deleteSet, insertSet)
+            cache = { itemsToRender: mergeIdSets([ls, ds]), liveSet: ls, delSet: ds }
+          }
+        }
+        tr._plainRenderCache = cache
+      }
+      itemsToRender = cache.itemsToRender
+      // Split live/deleted coverage is unconditionally exact iff no nested transaction has
+      // mutated `doc` since `tr` finished (`doc._txSeq === tr._seq && doc._transaction === null`).
+      if (tr.doc._transaction === null && tr.doc._txSeq === tr._seq) {
+        splitRender = true
+        liveSet = cache.liveSet
+        delSet = cache.delSet
+      }
+    } else if (deleteSet === null || deleteSet.isEmpty()) {
       itemsToRender = insertSet
     } else if (insertSet.isEmpty()) {
       itemsToRender = deleteSet
@@ -163,6 +195,8 @@ export class YEvent {
      * @type {Map<YNode,Set<string|null>>|null}
      */
     let modified = this.transaction.changed
+    /** @type {Set<YNode<any>> | null} */
+    let modifiedParents = null
     if (deep) {
       // need to add deep changes to copy of modified
       const dchanged = new Map()
@@ -182,8 +216,31 @@ export class YEvent {
         }
       }
       modified = dchanged
+    } else if (splitRender && modified.size > 16) {
+      modifiedParents = tr._modifiedParents
+      if (modifiedParents === null) {
+        modifiedParents = new Set()
+        modified.forEach((_subs, mnode) => {
+          const it = mnode._item
+          if (it !== null && it.parentSub === null && !it.deleted && it.parent !== null) {
+            /** @type {Set<YNode<any>>} */ (modifiedParents).add(/** @type {YNode<any>} */ (it.parent))
+          }
+        })
+        tr._modifiedParents = modifiedParents
+      }
     }
-    return /** @type {any} */ (this.target.toDelta({ renderer, itemsToRender, retainDeletes: true, insertedItems: insertSet, deep: !!deep, modified }))
+    return /** @type {any} */ (this.target.toDelta({
+      renderer,
+      itemsToRender,
+      retainDeletes: true,
+      insertedItems: insertSet,
+      deep: !!deep,
+      modified,
+      _splitRender: splitRender,
+      _liveSet: liveSet,
+      _delSet: delSet,
+      _modifiedParents: modifiedParents
+    }))
   }
 
   /**

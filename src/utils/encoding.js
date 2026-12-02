@@ -1136,23 +1136,26 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
   let reusedDec = null
   // Stream each update directly into `runsByClient` and `mergedDs`, reusing the decoder wrapper
   // and pooled small V2 sub-stream views across updates with zero throwaway BlockSet/IdSet/Map churn.
+  let totalInputBytes = 0
   for (let i = 0; i < n; i++) {
+    const u = updates[i]
+    totalInputBytes += u.byteLength
     let dec
     if (reuseV2) {
       if (reusedDec === null) {
         reusedDec = new UpdateDecoderV2(decoding.createDecoder(_v2EmptyShell))
       }
-      resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), updates[i], subPool, true)
+      resetUpdateDecoderV2(/** @type {UpdateDecoderV2} */ (reusedDec), u, subPool, true)
       dec = reusedDec
     } else if (reuseV1) {
       if (reusedDec === null) {
-        reusedDec = new UpdateDecoderV1(decoding.createDecoder(updates[i]))
+        reusedDec = new UpdateDecoderV1(decoding.createDecoder(u))
       } else {
-        resetUpdateDecoderV1(/** @type {UpdateDecoderV1} */ (reusedDec), updates[i])
+        resetUpdateDecoderV1(/** @type {UpdateDecoderV1} */ (reusedDec), u)
       }
       dec = reusedDec
     } else {
-      dec = new YDecoder(decoding.createDecoder(updates[i]))
+      dec = new YDecoder(decoding.createDecoder(u))
     }
     clientCache = readBlockSetIntoRuns(dec, runsByClient, seenClients, clientCache)
     mergedDs = readIdSetInto(dec, mergedDs, seenClients)
@@ -1160,7 +1163,7 @@ export const mergeUpdatesV2 = (updates, YDecoder = UpdateDecoderV2, YEncoder = U
       validateRemainingRawUtf8(/** @type {UpdateDecoderV2} */ (dec))
     }
   }
-  const updateEncoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(n >= 4) : new YEncoder()
+  const updateEncoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(n >= 4 || totalInputBytes >= 4096) : new YEncoder()
   writeMergedRuns(updateEncoder, runsByClient)
   if (mergedDs === null || mergedDs.clients.size === 0) {
     encoding.writeVarUint(updateEncoder.restEncoder, 0)
