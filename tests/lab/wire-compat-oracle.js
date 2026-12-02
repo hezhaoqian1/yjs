@@ -45,7 +45,7 @@ import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
 import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffInsertSetsFromStores, diffIdSetWithStructStoreInserts, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet, createMaybeAttrRange, coveredLengthInRanges } from '../../src/utils/ids.js'
 import { AttributedContent, rendererContentLength, rendererMode } from '../../src/utils/renderer-helpers.js'
-import { preparePlainRendererCursorContext } from '../../src/utils/RelativePosition.js'
+import { preparePlainRendererCursorContext, createRelativePosition } from '../../src/utils/RelativePosition.js'
 import * as dpos from 'lib0/delta/position'
 import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
@@ -24958,6 +24958,433 @@ const runInteractive11Oracle = () => {
 }
 
 /**
+ * Suite 9bk (`INTERACTIVE-12`):
+ * Differential parity oracle for:
+ * - `YNode#_toDeltaSingleDelete` & `_toDeltaSingleDeleteNested` (list & map hops, formatted &
+ *   unformatted, empty/non-empty `ContentType` delete, multi-item delete, format-delete fallback,
+ *   post-GC & post-merge saved `YEvent` fallback, live `.delta` cache);
+ * - Transaction-cached `_deepModified` / `_deepModifiedParents` (multi-listener reuse, mid-observer
+ *   mutation invalidation, post-tx release) & `renderUnformattedChildren` direct sorted
+ *   modified-children fast path;
+ * - Zero-allocation `getPathTo` across plain, `DiffRenderer`, `AttributionsRenderer` (default &
+ *   custom `renderedContent`), mixed list/map hops, invisible deleted ancestor (`0`), and
+ *   deleted-but-rendered ancestor;
+ * - `findMarker` bucket-alignment & breadcrumb seeding invariants (1-to-1 bijection, exact
+ *   `index`/`formats`, `<= 80` cap, `undefined` format guard) + R46 P2 hardening (`deltaIsEmpty`,
+ *   `for..in` `hasProperty` guard).
+ */
+const runInteractive12Oracle = () => {
+  // 9bk.1: Single-delete & nested single-delete differential parity vs general toDelta fallback
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 801
+    dRef.clientID = 801
+    try {
+      /** @type {(doc: Y.Doc) => { root: Y.Node<any>, sec: Y.Node<any>, header: Y.Node<any>, leaf: Y.Node<any>, emptyChild: Y.Node<any> }} */
+      const buildTree = doc => {
+        const root = doc.get('root')
+        const sec = new Y.Node('sec')
+        const header = new Y.Node('hdr')
+        const leaf = new Y.Node('p')
+        const emptyChild = new Y.Node('empty')
+        doc.transact(() => {
+          for (let i = 0; i < 120; i++) {
+            const pad = new Y.Node('pad')
+            root.push([pad])
+            pad.insert(0, `pad_${i}`)
+          }
+          root.push([sec, emptyChild])
+          sec.setAttr('header', header)
+          header.push([new Y.Node('a'), leaf, new Y.Node('b')])
+          leaf.insert(0, 'alpha ', { bold: true })
+          leaf.insert(leaf.length, 'beta_gamma_delta ')
+          leaf.insert(leaf.length, 'omega', { italic: true })
+        })
+        return { root, sec, header, leaf, emptyChild }
+      }
+      const f = buildTree(dFast)
+      const r = buildTree(dRef)
+      // Override toDelta on dRef nodes so _toDeltaSingleDelete / _toDeltaSingleDeleteNested always return null!
+      const origToDelta = Y.Node.prototype.toDelta
+      /** @type {any} */
+      const wrapToDelta = /** @this {any} */ function (/** @type {any} */ opts) { return origToDelta.call(this, opts) }
+      r.root.toDelta = wrapToDelta
+      r.sec.toDelta = wrapToDelta
+      r.header.toDelta = wrapToDelta
+      r.leaf.toDelta = wrapToDelta
+
+      const fCache = f.root.delta
+      const rCache = r.root.delta
+      /** @type {Array<any>} */
+      const fDeltas = []
+      /** @type {Array<any>} */
+      const rDeltas = []
+      f.root.on('delta', d => { fDeltas.push(d) })
+      r.root.on('delta', d => { rDeltas.push(d) })
+
+      const checkDelParity = (/** @type {string} */ tag) => {
+        assertInvariant(fDeltas.length === rDeltas.length, `9bk.1(${tag}): delta count mismatch`)
+        for (let i = 0; i < fDeltas.length; i++) {
+          assertInvariant(
+            fDeltas[i].equals(rDeltas[i]),
+            `9bk.1(${tag}): delta[${i}] diverged!\nfast=${JSON.stringify(fDeltas[i].toJSON())}\nref =${JSON.stringify(rDeltas[i].toJSON())}`
+          )
+        }
+        fDeltas.length = 0
+        rDeltas.length = 0
+        assertInvariant(fCache.equals(f.root.toDeltaDeep()), `9bk.1(${tag}): fCache diverged from fresh toDeltaDeep`)
+        assertInvariant(fCache.equals(rCache), `9bk.1(${tag}): fCache diverged from rCache`)
+      }
+
+      // (a) Single-char & multi-char backspaces in 4-level mixed list+map leaf (plain & formatted runs)
+      for (let i = 0; i < 6; i++) {
+        f.leaf.delete(10, 1)
+        r.leaf.delete(10, 1)
+        checkDelParity(`nested-plain-del-${i}`)
+      }
+      f.leaf.delete(1, 2) // inside bold run (no ContentFormat deleted -> _toDeltaSingleDeleteNested)
+      r.leaf.delete(1, 2)
+      checkDelParity('nested-bold-mid-del')
+      f.leaf.delete(0, 4) // deletes entire remaining bold run + ContentFormat -> _hasFormatChange fallback!
+      r.leaf.delete(0, 4)
+      checkDelParity('nested-bold-clear-fallback')
+      // (b) Empty ContentType delete directly in root
+      f.root.delete(f.root.length - 1, 1)
+      r.root.delete(r.root.length - 1, 1)
+      checkDelParity('empty-node-delete')
+      // (c) Non-empty ContentType delete in root (tr._changed has >= 2 types -> fallback!)
+      f.root.delete(50, 1)
+      r.root.delete(50, 1)
+      checkDelParity('nonempty-node-delete')
+
+      // (d) Post-merge saved YEvent (gc:false, merged tombstone longer than single-tx delete len!)
+      /** @type {any} */
+      let savedEv = null
+      const tSave = dFast.get('saved')
+      tSave.insert(0, '0123456789')
+      tSave.delete(2, 2) // older tombstone [2, 4)
+      tSave.observe(ev => { savedEv = ev })
+      tSave.delete(2, 3) // deletes [4, 7) adjacent to [2, 4) -> merges into single 5-char tombstone [2, 7) after cleanup!
+      assertInvariant(savedEv !== null, '9bk.1(d): expected saved event')
+      const postMergeDelta = savedEv.getDelta()
+      assertInvariant(
+        postMergeDelta.equals(delta.create().retain(2).delete(3).done()),
+        `9bk.1(d): post-merge saved YEvent emitted wrong len: ${JSON.stringify(postMergeDelta.toJSON())}`
+      )
+
+      // (e) Post-GC saved YEvent (gc:true -> item._content is ContentDeleted, (info & 6) !== 6 -> fallback!)
+      const dGc = new Y.Doc({ gc: true })
+      try {
+        const tg = dGc.get('t')
+        tg.insert(0, 'abcdef')
+        /** @type {any} */
+        let gcEv = null
+        tg.observe(ev => { gcEv = ev })
+        tg.delete(1, 2)
+        assertInvariant(gcEv !== null, '9bk.1(e): expected gc event')
+        const postGcDelta = gcEv.getDelta()
+        assertInvariant(
+          postGcDelta.equals(delta.create().retain(1).delete(2).done()),
+          `9bk.1(e): post-GC saved YEvent diverged: ${JSON.stringify(postGcDelta.toJSON())}`
+        )
+      } finally {
+        dGc.destroy()
+      }
+
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9bk.1:dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9bk.2: Transaction-cached _deepModified / _deepModifiedParents + renderUnformattedChildren
+  // direct sorted modified-children fast path (>32 edited children) + mid-observer mutation guard
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 810
+    dRef.clientID = 810
+    try {
+      const rFast = dFast.get('root')
+      const rRef = dRef.get('root')
+      rRef._searchMarker = null
+      dFast.transact(() => {
+        for (let i = 0; i < 1600; i++) {
+          const p = new Y.Node('p')
+          rFast.push([p])
+          p.insert(0, `item_${i}`)
+        }
+      })
+      Y.applyUpdate(dRef, Y.encodeStateAsUpdate(dFast))
+
+      // Warm markers on rFast across the 1600 paragraphs
+      for (let i = 0; i < 1600; i += 20) {
+        rFast.get(i)
+      }
+      assertInvariant(rFast._searchMarker !== null && rFast._searchMarker.length > 10, '9bk.2: expected populated markers')
+
+      /** @type {Array<any>} */
+      const deep1 = []
+      /** @type {Array<any>} */
+      const deep2 = []
+      /** @type {Array<any>} */
+      const deltaChan = []
+      /** @type {Array<any>} */
+      const refDeep = []
+      /** @type {Y.Transaction | null} */
+      let observedTr = null
+      rFast.observeDeep((ev, tr) => {
+        observedTr = tr
+        deep1.push(ev.getDelta({ deep: true }))
+      })
+      rFast.observeDeep(ev => {
+        deep2.push(ev.getDelta({ deep: true }))
+      })
+      rFast.on('delta', d => { deltaChan.push(d) })
+      rRef.observeDeep(ev => { refDeep.push(ev.getDelta({ deep: true })) })
+
+      // Edit 50 non-contiguous paragraphs in reverse order (>32 exercises raised 256 cap + sorting!)
+      /** @type {Array<number>} */
+      const editIndices = []
+      for (let i = 49; i >= 0; i--) editIndices.push(i * 31 + 3)
+      dFast.transact(() => {
+        for (let i = 0; i < editIndices.length; i++) {
+          /** @type {Y.Node<any>} */ (rFast.get(editIndices[i])).insert(0, `E${i}_`)
+        }
+      })
+      dRef.transact(() => {
+        for (let i = 0; i < editIndices.length; i++) {
+          /** @type {Y.Node<any>} */ (rRef.get(editIndices[i])).insert(0, `E${i}_`)
+        }
+      })
+
+      assertInvariant(deep1.length === 1 && deep2.length === 1 && deltaChan.length === 1 && refDeep.length === 1, '9bk.2: expected 1 deep event')
+      assertInvariant(deep1[0].equals(refDeep[0]), '9bk.2: deep1 diverged from _searchMarker=null ref')
+      assertInvariant(deep2[0].equals(refDeep[0]), '9bk.2: deep2 (cached _deepModified) diverged')
+      assertInvariant(deltaChan[0].equals(refDeep[0]), '9bk.2: delta channel diverged')
+      assertInvariant(deep1[0] !== deep2[0], '9bk.2: getDelta() must NOT alias mutable DeltaBuilder instances!')
+      assertInvariant(
+        observedTr !== null &&
+        /** @type {any} */ (observedTr)._deepModified === null &&
+        /** @type {any} */ (observedTr)._deepModifiedParents === null,
+        '9bk.2: _deepModified/_deepModifiedParents were not cleared after observer cleanup!'
+      )
+
+      // Mid-observer mutation invalidates _deepModified cache via doc._txSeq bump
+      const rMut = dFast.get('mut')
+      const mChild = new Y.Node('c')
+      rMut.push([mChild])
+      mChild.insert(0, 'init')
+      /** @type {Array<any>} */
+      const mutSeen = []
+      let mutated = false
+      rMut.observeDeep(ev => {
+        mutSeen.push(ev.getDelta({ deep: true }))
+        if (!mutated) {
+          mutated = true
+          mChild.insert(mChild.length, '_nested')
+        }
+      })
+      rMut.observeDeep(ev => {
+        mutSeen.push(ev.getDelta({ deep: true }))
+      })
+      mChild.insert(0, 'A')
+      assertInvariant(mutSeen.length >= 2, '9bk.2: expected mid-observer deltas')
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9bk.2:dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9bk.3: getPathTo parity vs createAbsolutePositionFromRelativePosition across plain,
+  // DiffRenderer, AttributionsRenderer (default & custom), mixed list/map hops, invisible deleted
+  // ancestor (must emit 0), and deleted-but-rendered ancestor!
+  {
+    const prevDoc = new Y.Doc({ gc: false })
+    const nextDoc = new Y.Doc({ gc: false })
+    prevDoc.clientID = 820
+    nextDoc.clientID = 821
+    try {
+      const pr = prevDoc.get('root')
+      const pSec = new Y.Node('sec')
+      const pDelAnc = new Y.Node('delAnc')
+      const pMeta = new Y.Node('meta')
+      const pDeepLeaf = new Y.Node('leaf')
+      const pDelLeaf = new Y.Node('delLeaf')
+      prevDoc.transact(() => {
+        pr.push([new Y.Node('a'), new Y.Node('b'), pSec, pDelAnc])
+        pSec.setAttr('meta', pMeta)
+        pMeta.push([new Y.Node('m0'), new Y.Node('m1'), pDeepLeaf])
+        pDelAnc.push([new Y.Node('d0'), pDelLeaf])
+      })
+      Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+      const nr = nextDoc.get('root')
+      const nSec = /** @type {Y.Node<any>} */ (nr.get(2))
+      const nDelAnc = /** @type {Y.Node<any>} */ (nr.get(3))
+      const nMeta = /** @type {Y.Node<any>} */ (nSec.getAttr('meta'))
+      const nDeepLeaf = /** @type {Y.Node<any>} */ (nMeta.get(2))
+      const nDelLeaf = /** @type {Y.Node<any>} */ (nDelAnc.get(1))
+
+      // Mutate nextDoc: delete index 0, insert before pSec, delete pDelAnc!
+      nr.delete(0, 1)
+      nr.insert(0, [new Y.Node('ins0')])
+      nr.delete(3, 1) // deletes nDelAnc (invisible under plain, deleted-but-rendered under DiffRenderer!)
+
+      /**
+       * Reference pre-INTERACTIVE-12 `getPathTo`.
+       * @param {Y.Node<any>} parent
+       * @param {Y.Node<any>} child
+       * @param {Y.AbstractRenderer | null} renderer
+       */
+      const refGetPathTo = (parent, child, renderer) => {
+        /** @type {Array<string | number>} */
+        const path = []
+        const doc = /** @type {Y.Doc} */ (parent.doc)
+        let cur = child
+        while (cur._item !== null && cur !== parent) {
+          if (cur._item.parentSub !== null) {
+            path.unshift(cur._item.parentSub)
+          } else {
+            const hp = /** @type {Y.Node<any>} */ (cur._item.parent)
+            const apos = /** @type {Y.AbsolutePosition} */ (Y.createAbsolutePositionFromRelativePosition(createRelativePosition(hp, cur._item.id), doc, false, renderer))
+            path.unshift(apos.index)
+          }
+          cur = /** @type {Y.Node<any>} */ (cur._item.parent)
+        }
+        return path
+      }
+
+      const diffR = new Y.DiffRenderer(prevDoc, nextDoc)
+      const attrR = new Y.AttributionsRenderer({ inserts: diffR.inserts, deletes: diffR.deletes })
+      const rc = Y.createContentIdsFromDoc(prevDoc, false).inserts
+      const attrCustomR = new Y.AttributionsRenderer({ inserts: Y.createIdMap(), deletes: Y.createIdMap() }, { renderedContent: rc })
+      try {
+        /** @type {Array<[string, Y.AbstractRenderer | null]>} */
+        const renderers = [
+          ['plain', null],
+          ['DiffRenderer', diffR],
+          ['AttributionsRenderer', attrR],
+          ['AttributionsRenderer-custom', attrCustomR]
+        ]
+        for (const [rName, r] of renderers) {
+          for (const [tName, target] of /** @type {Array<[string, Y.Node<any>]>} */ ([['deepLeaf', nDeepLeaf], ['delLeaf', nDelLeaf], ['delAnc', nDelAnc]])) {
+            const actual = Y.getPathTo(nr, target, r)
+            const expected = refGetPathTo(nr, target, r)
+            assertInvariant(
+              JSON.stringify(actual) === JSON.stringify(expected),
+              `9bk.3(${rName}, ${tName}): getPathTo diverged! actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`
+            )
+          }
+        }
+        // Explicitly assert invisible deleted ancestor emits 0 for its child hop under plain renderer
+        const plainDelPath = Y.getPathTo(nr, nDelLeaf, null)
+        assertInvariant(plainDelPath[plainDelPath.length - 1] === 0, `9bk.3: expected 0 for child of invisible deleted ancestor, got ${JSON.stringify(plainDelPath)}`)
+        // And real index 1 under DiffRenderer (where nDelAnc is deleted-but-rendered)
+        const diffDelPath = Y.getPathTo(nr, nDelLeaf, diffR)
+        assertInvariant(diffDelPath[diffDelPath.length - 1] === 1, `9bk.3: expected 1 for child of deleted-but-rendered ancestor, got ${JSON.stringify(diffDelPath)}`)
+      } finally {
+        diffR.destroy()
+        attrR.destroy()
+        attrCustomR.destroy()
+      }
+    } finally {
+      prevDoc.destroy()
+      nextDoc.destroy()
+    }
+  }
+
+  // 9bk.4: findMarker bucket-alignment & breadcrumb seeding invariants + R46 P2 hardening
+  {
+    // (a) Unformatted sequential walk: must NOT collapse into 1 dragged marker!
+    const d1 = new Y.Doc({ gc: false })
+    try {
+      const list = d1.get('list')
+      d1.transact(() => {
+        const nodes = []
+        for (let i = 0; i < 3000; i++) nodes.push(new Y.Node('x'))
+        list.push(nodes)
+      })
+      for (let i = 0; i < 3000; i += 25) {
+        list.get(i)
+      }
+      const sm = list._searchMarker
+      assertInvariant(sm !== null && sm.length >= 30 && sm.length <= 80, `9bk.4(a): expected 30..80 bucket markers, got ${sm === null ? 0 : sm.length}`)
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bk.4(a):d1' })
+    } finally {
+      d1.destroy()
+    }
+
+    // (b) Formatted rich-text long jump + sequential Backspace: breadcrumbs seeded, exact formats & 1-to-1 bijection!
+    const d2 = new Y.Doc({ gc: false })
+    try {
+      const t = d2.get('t')
+      d2.transact(() => {
+        for (let i = 0; i < 600; i++) {
+          t.insert(t.length, `word_${i}_abcdef `, i % 3 === 0 ? { bold: true } : (i % 3 === 1 ? { italic: true } : undefined))
+        }
+      })
+      const startPos = Math.floor(t.length / 2)
+      for (let i = 0; i < 120; i++) {
+        t.delete(startPos - i, 1)
+      }
+      const sm = t._searchMarker
+      if (sm === null || sm.length < 10 || sm.length > 80) {
+        throw new Error(`9bk.4(b): expected 10..80 formatted breadcrumb markers, got ${sm === null ? 0 : sm.length}`)
+      }
+      // Verify every marker's index & active formats against full ground-truth walk from _start
+      /** @type {Map<Y.Item, { idx: number, fmts: Map<string, any> }>} */
+      const truth = new Map()
+      const curFmts = new Map()
+      let curIdx = 0
+      for (let it = t._start; it !== null; it = it.right) {
+        if (!it.deleted) {
+          if (it.countable) {
+            if (it.marker) {
+              truth.set(it, { idx: curIdx, fmts: new Map(curFmts) })
+            }
+            curIdx += it.length
+          } else if (typeof it._content !== 'string' && it._content.constructor === Y.ContentFormat) {
+            const cf = /** @type {Y.ContentFormat} */ (it._content)
+            if (cf.value === null) curFmts.delete(cf.key)
+            else curFmts.set(cf.key, cf.value)
+          }
+        } else {
+          assertInvariant(!it.marker, '9bk.4(b): deleted item had marker=true!')
+        }
+      }
+      assertInvariant(truth.size === sm.length, `9bk.4(b): marker bijection mismatch (${truth.size} vs ${sm.length})`)
+      for (let i = 0; i < sm.length; i++) {
+        const m = sm[i]
+        const rec = truth.get(m.p)
+        if (rec === undefined || rec.idx !== m.index) {
+          throw new Error(`9bk.4(b): marker[${i}] index mismatch`)
+        }
+        const mFmts = m.formats ?? new Map()
+        assertInvariant(mFmts.size === rec.fmts.size, `9bk.4(b): marker[${i}] formats size mismatch`)
+        for (const [k, v] of rec.fmts) {
+          assertInvariant(mFmts.get(k) === v, `9bk.4(b): marker[${i}] format ${k} mismatch`)
+        }
+      }
+      verifyDocInvariants(d2, { expectNoPending: true, label: '9bk.4(b):d2' })
+    } finally {
+      d2.destroy()
+    }
+
+    // (c) R46 P2 hardening: duck-typed delta with start && end===undefined in deltaIsEmpty
+    const d3 = new Y.Doc({ gc: false })
+    try {
+      const duckEmpty = /** @type {any} */ ({ children: { start: null }, attrs: {}, isEmpty: () => true })
+      assertInvariant(d3.get('t').applyDelta(duckEmpty) === null, '9bk.4(c): duck-typed delta with undefined end failed')
+    } finally {
+      d3.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -25058,7 +25485,8 @@ if (isMain) {
     { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() },
     { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) },
     { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() },
-    { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() }
+    { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() },
+    { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

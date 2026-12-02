@@ -176,6 +176,14 @@ const emptyFormats = Object.freeze({})
  * @type {Map<string, any>}
  */
 const EMPTY_FORMAT_MAP = new Map()
+if (env.getVariable('node_env') === 'development') {
+  const forbidEmptyFormatMapMutation = () => {
+    throw error.create('Cannot mutate shared EMPTY_FORMAT_MAP sentinel')
+  }
+  EMPTY_FORMAT_MAP.set = forbidEmptyFormatMapMutation
+  EMPTY_FORMAT_MAP.delete = forbidEmptyFormatMapMutation
+  EMPTY_FORMAT_MAP.clear = forbidEmptyFormatMapMutation
+}
 
 /**
  * Allocation-free check for whether a format map is nullish or empty.
@@ -897,7 +905,7 @@ const deltaIsEmpty = d => {
   const ch = /** @type {any} */ (d.children)
   if (ch != null && ch.start !== undefined) {
     const end = ch.end
-    if (end !== null && end.$type !== delta.$retainOp) return false
+    if (end != null && end.$type !== delta.$retainOp) return false
   }
   return d.isEmpty()
 }
@@ -1140,6 +1148,7 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
   if (dAttrs != null) {
     if (dAttrs.constructor === Object) {
       for (const k in dAttrs) {
+        if (!object.hasProperty(dAttrs, k)) continue
         const op = dAttrs[k]
         const attrType = op.$type
         if (attrType === delta.$setAttrOp) {
@@ -1438,7 +1447,7 @@ const markPosition = (searchMarker, p, index, formats = null) => {
  * @param {number} index
  */
 export const findMarker = (yarray, index) => {
-  const searchMarker = yarray._searchMarker
+  let searchMarker = yarray._searchMarker
   if (yarray._start === null || index <= 0 || searchMarker === null) {
     return null
   }
@@ -1483,12 +1492,30 @@ export const findMarker = (yarray, index) => {
     formats = marker.formats
     refreshMarkerTimestamp(marker) // we used it, we might need to use it again
   }
+  const stride = yarray._length / maxSearchMarker
+  const canSeedBreadcrumbs = searchMarker.length > 0 && stride >= 64 && (index - pindex) >= stride * 2 && (!hasFormatting || (yarray._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) === 0)
+  const halfStride = stride * 0.5
+  let lastBreadcrumbBucket = canSeedBreadcrumbs ? Math.floor(pindex / stride) : -1
   // iterate to right if possible
   if (!hasFormatting) {
     while (p.right !== null && pindex < index) {
       if ((p.info & 6) === 2) {
         if (index < pindex + p.length) {
           break
+        }
+        if (canSeedBreadcrumbs && !p.marker && index - pindex >= halfStride) {
+          const b = Math.floor(pindex / stride)
+          if (b > lastBreadcrumbBucket) {
+            lastBreadcrumbBucket = b
+            if (searchMarker === EMPTY_SEARCH_MARKERS) {
+              const bm = new ArraySearchMarker(p, pindex, null)
+              searchMarker = [bm]
+              yarray._searchMarker = searchMarker
+              marker = bm
+            } else {
+              marker = markPosition(searchMarker, p, pindex, null)
+            }
+          }
         }
         pindex += p.length
       }
@@ -1507,6 +1534,21 @@ export const findMarker = (yarray, index) => {
         if ((p.info & 2) !== 0) {
           if (index < pindex + p.length) {
             break
+          }
+          if (canSeedBreadcrumbs && !p.marker && index - pindex >= halfStride) {
+            const b = Math.floor(pindex / stride)
+            if (b > lastBreadcrumbBucket) {
+              lastBreadcrumbBucket = b
+              const bFormats = (formats !== null && formats.size > 0) ? map.copy(formats) : null
+              if (searchMarker === EMPTY_SEARCH_MARKERS) {
+                const bm = new ArraySearchMarker(p, pindex, bFormats)
+                searchMarker = [bm]
+                yarray._searchMarker = searchMarker
+                marker = bm
+              } else {
+                marker = markPosition(searchMarker, p, pindex, bFormats)
+              }
+            }
           }
           pindex += p.length
         } else if (typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
@@ -1557,8 +1599,12 @@ export const findMarker = (yarray, index) => {
   const storeFormats = (hasFormatting && formats !== null && formats.size > 0)
     ? (formatsCopied ? formats : map.copy(formats))
     : null
-  if (marker !== null && math.abs(marker.index - pindex) < yarray._length / maxSearchMarker) {
-    // adjust existing marker
+  if (
+    marker !== null &&
+    math.abs(marker.index - pindex) < stride &&
+    (stride < 1 || Math.floor(marker.index / stride) === Math.floor(pindex / stride))
+  ) {
+    // adjust existing marker within the same stride bucket (never drag across bucket boundaries)
     overwriteMarker(marker, p, pindex, storeFormats)
     return marker
   } else {
@@ -1775,7 +1821,7 @@ const _collectModifiedChild = (_subs, mnode) => {
       itemCoverageFast(_cmcRenderSet, _cmcSingleClient, _cmcSingleRanges, _cmcSingleMin, _cmcSingleMax, _cmcSingleStart, _cmcSingleEnd, it._client, it._clock, 1) === 0
     ) {
       _cmcCount++
-      if (_cmcItems.length < 32) {
+      if (_cmcItems.length < 256) {
         _cmcItems.push(it)
       }
     }
@@ -1925,7 +1971,7 @@ const findListItemIndex = (node, targetItem) => {
   const searchMarker = node._searchMarker
   const canUseMarkers = searchMarker !== null && !node._updatingMarkers
   if (canUseMarkers && searchMarker.length > 0) {
-    if (targetItem.marker) {
+    if (!targetItem.deleted && targetItem.marker) {
       for (let i = 0; i < searchMarker.length; i++) {
         const m = searchMarker[i]
         if (m.p === targetItem) {
@@ -1934,20 +1980,28 @@ const findListItemIndex = (node, targetItem) => {
         }
       }
     }
-    let p = targetItem.left
-    let deltaIdx = 0
+    let lp = targetItem.left
+    let rp = targetItem.right
+    let leftAcc = 0
+    let rightAcc = (targetItem.info & 6) === 2 ? targetItem.length : 0
     let steps = 0
-    while (p !== null && steps < 2048) {
-      if (!p.deleted && p.countable) {
-        deltaIdx += p.length
+    while (steps < 2048) {
+      if (lp === null) {
+        if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+          seedSearchMarkerInternal(node, targetItem, leftAcc, null)
+        }
+        return leftAcc
       }
-      if (p.marker) {
+      if ((lp.info & 6) === 2) {
+        leftAcc += lp.length
+      }
+      if (lp.marker) {
         for (let i = 0; i < searchMarker.length; i++) {
           const m = searchMarker[i]
-          if (m.p === p) {
-            if (!m.p.deleted && m.p.countable) {
+          if (m.p === lp) {
+            if ((m.p.info & 6) === 2) {
               refreshMarkerTimestamp(m)
-              const idx = m.index + deltaIdx
+              const idx = m.index + leftAcc
               if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
                 seedSearchMarkerInternal(node, targetItem, idx, null)
               }
@@ -1958,14 +2012,36 @@ const findListItemIndex = (node, targetItem) => {
         }
         break
       }
-      p = p.left
-      steps++
-    }
-    if (p === null) {
-      if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
-        seedSearchMarkerInternal(node, targetItem, deltaIdx, null)
+      lp = lp.left
+      if (rp === null) {
+        const idx = node._length - rightAcc
+        if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+          seedSearchMarkerInternal(node, targetItem, idx, null)
+        }
+        return idx
       }
-      return deltaIdx
+      if (rp.marker) {
+        for (let i = 0; i < searchMarker.length; i++) {
+          const m = searchMarker[i]
+          if (m.p === rp) {
+            if ((m.p.info & 6) === 2) {
+              refreshMarkerTimestamp(m)
+              const idx = m.index - rightAcc
+              if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+                seedSearchMarkerInternal(node, targetItem, idx, null)
+              }
+              return idx
+            }
+            break
+          }
+        }
+        break
+      }
+      if ((rp.info & 6) === 2) {
+        rightAcc += rp.length
+      }
+      rp = rp.right
+      steps++
     }
   }
   const hasFormatting = (node._flags & YNODE_FLAG_HAS_FORMATTING) !== 0
@@ -1993,6 +2069,81 @@ const findListItemIndex = (node, targetItem) => {
         }
       }
     }
+    steps++
+  }
+  return -1
+}
+
+/**
+ * Bounded bidirectional marker-only index lookup for live list item `targetItem` inside `node`.
+ * Returns exact 0-based live countable index if resolved within `maxSteps` bidirectional hops
+ * (via a live `ArraySearchMarker` or list boundary), or `-1` otherwise (zero full-list scan).
+ *
+ * @param {YNode<any>} node
+ * @param {Item} targetItem
+ * @param {number} maxSteps
+ * @return {number}
+ */
+const findListItemIndexBounded = (node, targetItem, maxSteps) => {
+  const searchMarker = node._searchMarker
+  if (searchMarker === null || searchMarker.length === 0 || node._updatingMarkers) {
+    return -1
+  }
+  if (!targetItem.deleted && targetItem.marker) {
+    for (let i = 0; i < searchMarker.length; i++) {
+      const m = searchMarker[i]
+      if (m.p === targetItem) {
+        refreshMarkerTimestamp(m)
+        return m.index
+      }
+    }
+  }
+  let lp = targetItem.left
+  let rp = targetItem.right
+  let leftAcc = 0
+  let rightAcc = (targetItem.info & 6) === 2 ? targetItem.length : 0
+  let steps = 0
+  while (steps < maxSteps) {
+    if (lp === null) {
+      return leftAcc
+    }
+    if ((lp.info & 6) === 2) {
+      leftAcc += lp.length
+    }
+    if (lp.marker) {
+      for (let i = 0; i < searchMarker.length; i++) {
+        const m = searchMarker[i]
+        if (m.p === lp) {
+          if ((m.p.info & 6) === 2) {
+            refreshMarkerTimestamp(m)
+            return m.index + leftAcc
+          }
+          break
+        }
+      }
+      return -1
+    }
+    lp = lp.left
+    if (rp === null) {
+      return node._length - rightAcc
+    }
+    if (rp.marker) {
+      for (let i = 0; i < searchMarker.length; i++) {
+        const m = searchMarker[i]
+        if (m.p === rp) {
+          if ((m.p.info & 6) === 2) {
+            refreshMarkerTimestamp(m)
+            return m.index - rightAcc
+          }
+          break
+        }
+      }
+      return -1
+    }
+    if ((rp.info & 6) === 2) {
+      rightAcc += rp.length
+    }
+    rp = rp.right
     steps++
   }
   return -1
@@ -2074,7 +2225,7 @@ const findChangeRenderStart = (node, itemsToRender, singleClient, singleRanges, 
         while (sIdx < structs.length) {
           const st = structs[sIdx++]
           if (st._clock >= rEnd) break
-          if (++visited > 32) return false
+          if (++visited > 256) return false
           if (!st.isItem) continue
           const it = /** @type {Item} */ (st)
           if (it.parent !== node || it.parentSub !== null) continue
@@ -3270,6 +3421,8 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
   }
   let pendingRetain = 0
   let earlyReturn = false
+  /** @type {Array<{ idx: number, type: YNode<any> }> | null} */
+  let directModEntries = null
   try {
     if (findChangeRenderStart(node, itemsToRender, fastSingleClient, singleRanges, _cmcItems, remainingModifiedChildren)) {
       const localIds = _crsLocalIds
@@ -3282,8 +3435,37 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
         if (localIds === 0) {
           hasLive = false
           hasDel = false
+          if (
+            remainingModifiedChildren > 0 &&
+            remainingModifiedChildren === _cmcItems.length &&
+            node._searchMarker !== null &&
+            node._searchMarker.length > 0 &&
+            !node._updatingMarkers &&
+            node._length > remainingModifiedChildren * 16
+          ) {
+            /** @type {Array<{ idx: number, type: YNode<any> }>} */
+            const resolved = new Array(remainingModifiedChildren)
+            let allResolved = true
+            for (let i = 0; i < remainingModifiedChildren; i++) {
+              const modIt = _cmcItems[i]
+              const rc = modIt._content
+              if (typeof rc === 'string' || rc.constructor !== ContentType) {
+                allResolved = false
+                break
+              }
+              const idx = findListItemIndexBounded(node, modIt, 256)
+              if (idx < 0) {
+                allResolved = false
+                break
+              }
+              resolved[i] = { idx, type: /** @type {ContentType} */ (rc).type }
+            }
+            if (allResolved) {
+              directModEntries = resolved
+            }
+          }
         }
-        if (sm !== null) {
+        if (directModEntries === null && sm !== null) {
           refreshMarkerTimestamp(sm)
           startItem = sm.p
           pendingRetain = sm.index
@@ -3295,6 +3477,22 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
     _crsMarker = null
   }
   if (earlyReturn) {
+    return
+  }
+  if (directModEntries !== null) {
+    if (directModEntries.length > 1) {
+      directModEntries.sort((a, b) => a.idx - b.idx)
+    }
+    const oa = optsAll ?? (optsAll = object.assign({}, opts, { renderer: null, modified }))
+    let cursor = 0
+    for (let i = 0; i < directModEntries.length; i++) {
+      const entry = directModEntries[i]
+      if (entry.idx > cursor) {
+        d.retain(entry.idx - cursor)
+      }
+      d.modify(entry.type.toDelta(oa))
+      cursor = entry.idx + 1
+    }
     return
   }
   let walkedSteps = 0
@@ -8642,6 +8840,137 @@ export class YNode extends ObservableV2 {
       const idx = indices[i]
       if (idx > 0) d.retain(idx)
       d.modify(childDelta)
+      childDelta = /** @type {any} */ (d.done(false))
+    }
+    return childDelta
+  }
+
+  /**
+   * Zero-`IdSet`, zero-`Map` change-delta fast path invoked by `YEvent#getDelta` when a pure
+   * delete transaction (`renderer === null`, zero inserts, zero `ContentFormat` changes) deleted a
+   * single contiguous countable range `[clock, clock + len)` inside a single `Item` belonging to
+   * this `YNode`'s child list. Returns `null` if fallback to full `toDelta` is required (e.g.
+   * multi-item delete, GC'd `ContentDeleted`, or custom `toDelta` override).
+   *
+   * @param {number} client
+   * @param {number} clock
+   * @param {number} len
+   * @return {delta.Delta<any> | null}
+   */
+  _toDeltaSingleDelete (client, clock, len) {
+    if (this.toDelta !== YNode.prototype.toDelta || this.doc === null || len <= 0) {
+      return null
+    }
+    const structs = this.doc.store.clients.get(client)
+    if (structs === undefined || structs.length === 0) {
+      return null
+    }
+    const last = structs[structs.length - 1]
+    if (clock < structs[0]._clock || clock + len > last._clock + last.length) {
+      return null
+    }
+    const s = structs[findIndexSS(structs, clock)]
+    if (!s.isItem || s._clock > clock || clock + len > s._clock + s.length) {
+      return null
+    }
+    const item = /** @type {Item} */ (s)
+    if (item.parent !== this || item.parentSub !== null || (item.info & 6) !== 6) {
+      return null
+    }
+    const offset = findListItemIndex(this, item)
+    if (offset < 0) {
+      return null
+    }
+    /** @type {delta.DeltaBuilderAny} */
+    const d = /** @type {any} */ (delta.create(this.name))
+    if (offset > 0) d.retain(offset)
+    d.delete(len)
+    return /** @type {any} */ (d.done(false))
+  }
+
+  /**
+   * Zero-`IdSet`, zero-`Map` nested deep change-delta fast path for `YEvent#getDelta({ deep: true })`
+   * when a pure delete transaction deleted a single contiguous countable range inside a descendant
+   * `YNode` `leaf` with no inserts and no `ContentFormat` changes. Supports both list hops
+   * (`d.retain(idx).modify(childDelta)`) and map-attr hops (`d.modifyAttr(parentSub, childDelta)`).
+   *
+   * @param {YNode<any>} leaf
+   * @param {number} client
+   * @param {number} clock
+   * @param {number} len
+   * @return {delta.Delta<any> | null}
+   */
+  _toDeltaSingleDeleteNested (leaf, client, clock, len) {
+    if (this.toDelta !== YNode.prototype.toDelta) {
+      return null
+    }
+    const leafItem = leaf._item
+    if (leafItem === null || (leafItem.info & 4) !== 0) {
+      return null
+    }
+    if (leafItem.parent === this) {
+      const leafSub = leafItem.parentSub
+      if (leafSub !== null) {
+        if (this._map.get(leafSub) !== leafItem) return null
+        const childDelta = leaf._toDeltaSingleDelete(client, clock, len)
+        if (childDelta === null) return null
+        /** @type {delta.DeltaBuilderAny} */
+        const d = /** @type {any} */ (delta.create(this.name))
+        d.modifyAttr(leafSub, childDelta)
+        return /** @type {any} */ (d.done(false))
+      }
+      const idx = findListItemIndex(this, leafItem)
+      if (idx < 0) return null
+      const childDelta = leaf._toDeltaSingleDelete(client, clock, len)
+      if (childDelta === null) return null
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(this.name))
+      if (idx > 0) d.retain(idx)
+      d.modify(childDelta)
+      return /** @type {any} */ (d.done(false))
+    }
+    /** @type {Array<Item>} */
+    const chain = [leafItem]
+    let curParent = leafItem.parent
+    while (curParent !== this) {
+      if (!(curParent instanceof YNode) || curParent.toDelta !== YNode.prototype.toDelta || chain.length >= 16) {
+        return null
+      }
+      const it = curParent._item
+      if (it === null || (it.info & 4) !== 0) {
+        return null
+      }
+      chain.push(it)
+      curParent = it.parent
+    }
+    /** @type {Array<number>} */
+    const indices = new Array(chain.length)
+    for (let i = 0; i < chain.length; i++) {
+      const hopItem = chain[i]
+      const anc = /** @type {YNode<any>} */ (hopItem.parent)
+      if (hopItem.parentSub !== null) {
+        if (anc._map.get(hopItem.parentSub) !== hopItem) return null
+        indices[i] = -1
+      } else {
+        const idx = findListItemIndex(anc, hopItem)
+        if (idx < 0) return null
+        indices[i] = idx
+      }
+    }
+    let childDelta = leaf._toDeltaSingleDelete(client, clock, len)
+    if (childDelta === null) return null
+    for (let i = 0; i < chain.length; i++) {
+      const hopItem = chain[i]
+      const anc = /** @type {YNode<any>} */ (hopItem.parent)
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(anc.name))
+      if (hopItem.parentSub !== null) {
+        d.modifyAttr(hopItem.parentSub, childDelta)
+      } else {
+        const idx = indices[i]
+        if (idx > 0) d.retain(idx)
+        d.modify(childDelta)
+      }
       childDelta = /** @type {any} */ (d.done(false))
     }
     return childDelta

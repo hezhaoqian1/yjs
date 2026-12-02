@@ -266,6 +266,20 @@ export class Transaction {
      */
     this._modifiedParents = null
     /**
+     * Lazy ancestor-closed `modified` map shared across `YEvent#getDelta({ deep: true })` calls
+     * during `_inObservers` (read-only once built, cleared immediately afterward).
+     *
+     * @type {Map<YNode<any>, Set<string | null>> | null}
+     */
+    this._deepModified = null
+    /**
+     * Lazy set of direct parent `YNode`s holding at least one live list child in `_deepModified`
+     * (populated only when `_deepModified.size > 16` during `_inObservers`, cleared afterward).
+     *
+     * @type {Set<YNode<any>> | null}
+     */
+    this._deepModifiedParents = null
+    /**
      * Count of incremental non-`_updatingMarkers` SearchMarker updates performed during this
      * transaction; capped at 32 so bulk offline reconnects fall back to `clearParentSearchMarkers`
      * without paying O(ops * walk) overhead.
@@ -1084,6 +1098,8 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           transaction._inObservers = false
           transaction._plainRenderCache = null
           transaction._modifiedParents = null
+          transaction._deepModified = null
+          transaction._deepModifiedParents = null
         }
         if (hasObsErr) {
           if (!hasErr) {

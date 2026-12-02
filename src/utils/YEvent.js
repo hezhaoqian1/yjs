@@ -2,7 +2,8 @@ import * as map from 'lib0/map'
 import * as set from 'lib0/set'
 
 import { diffIdSet, intersectSets, mergeIdSets } from './ids.js'
-import { createAbsolutePositionFromRelativePosition, createRelativePosition } from './RelativePosition.js'
+import { resolveItemLeftRenderedLen } from './RelativePosition.js'
+import { rendererContentLength } from './renderer-helpers.js'
 import { NULL_SUB_SET } from './transaction-helpers.js'
 
 /**
@@ -138,6 +139,43 @@ export class YEvent {
     }
     if (
       renderer === null &&
+      tr._insertSet === null &&
+      tr._insClient === -1 &&
+      deleteSet !== null &&
+      deleteSet.clients.size === 1 &&
+      tr._changed === null &&
+      tr._changedType !== null &&
+      tr._changedSub === null &&
+      !tr._hasFormatChange &&
+      tr.doc._transaction === null &&
+      tr.doc._txSeq === tr._seq
+    ) {
+      let delClient = -1
+      /** @type {import('./ids.js').IdRange | null} */
+      let delRange = null
+      for (const [c, dr] of deleteSet.clients) {
+        const ids = dr.getIds()
+        if (ids.length === 1) {
+          delClient = c
+          delRange = ids[0]
+        }
+      }
+      if (delRange !== null && delRange.len > 0) {
+        if (tr._changedType === this.target) {
+          const singleDel = this.target._toDeltaSingleDelete(delClient, delRange.clock, delRange.len)
+          if (singleDel !== null) {
+            return /** @type {any} */ (singleDel)
+          }
+        } else if (deep) {
+          const nestedDel = this.target._toDeltaSingleDeleteNested(tr._changedType, delClient, delRange.clock, delRange.len)
+          if (nestedDel !== null) {
+            return /** @type {any} */ (nestedDel)
+          }
+        }
+      }
+    }
+    if (
+      renderer === null &&
       tr._changed === null &&
       tr._changedType !== null &&
       tr._changedSub !== null &&
@@ -218,24 +256,47 @@ export class YEvent {
     /** @type {Set<YNode<any>> | null} */
     let modifiedParents = null
     if (deep) {
-      // need to add deep changes to copy of modified
-      const dchanged = new Map()
-      modified.forEach((attrs, type) => {
-        dchanged.set(type, new Set(attrs))
-      })
-      for (let m of modified.keys()) {
-        while (m._item != null) {
-          const item = m._item
-          const ms = map.setIfUndefined(dchanged, item?.parent, set.create)
-          if (item && !ms.has(item.parentSub)) {
-            ms.add(item.parentSub)
-            m = /** @type {any} */ (item.parent)
-          } else {
-            break
+      const canShareDeep = tr._inObservers && tr.doc._transaction === null && tr.doc._txSeq === tr._seq
+      let dchanged = canShareDeep ? tr._deepModified : null
+      if (dchanged === null) {
+        // need to add deep changes to copy of modified
+        const dc = new Map()
+        modified.forEach((attrs, type) => {
+          dc.set(type, new Set(attrs))
+        })
+        for (let m of modified.keys()) {
+          while (m._item != null) {
+            const item = m._item
+            const ms = map.setIfUndefined(dc, /** @type {YNode<any>} */ (item.parent), set.create)
+            if (!ms.has(item.parentSub)) {
+              ms.add(item.parentSub)
+              m = /** @type {any} */ (item.parent)
+            } else {
+              break
+            }
           }
+        }
+        dchanged = dc
+        if (canShareDeep) {
+          tr._deepModified = dchanged
         }
       }
       modified = dchanged
+      if (dchanged.size > 16) {
+        modifiedParents = canShareDeep ? tr._deepModifiedParents : null
+        if (modifiedParents === null) {
+          modifiedParents = new Set()
+          dchanged.forEach((_subs, mnode) => {
+            const it = mnode._item
+            if (it !== null && it.parentSub === null && !it.deleted && it.parent !== null) {
+              /** @type {Set<YNode<any>>} */ (modifiedParents).add(/** @type {YNode<any>} */ (it.parent))
+            }
+          })
+          if (canShareDeep) {
+            tr._deepModifiedParents = modifiedParents
+          }
+        }
+      }
     } else if (splitRender && modified.size > 16) {
       modifiedParents = tr._modifiedParents
       if (modifiedParents === null) {
@@ -306,18 +367,23 @@ export class YEvent {
  */
 export const getPathTo = (parent, child, renderer = null) => {
   const path = []
-  const doc = /** @type {Doc} */ (parent.doc)
   while (child._item !== null && child !== parent) {
-    if (child._item.parentSub !== null) {
+    const item = child._item
+    const hopParent = /** @type {import('../ynode.js').YNode} */ (item.parent)
+    if (item.parentSub !== null) {
       // parent is map-ish
-      path.unshift(child._item.parentSub)
+      path.push(item.parentSub)
     } else {
-      const parent = /** @type {import('../ynode.js').YNode} */ (child._item.parent)
-      // parent is array-ish
-      const apos = /** @type {import('../utils/RelativePosition.js').AbsolutePosition} */ (createAbsolutePositionFromRelativePosition(createRelativePosition(parent, child._item.id), doc, false, renderer))
-      path.unshift(apos.index)
+      // parent is array-ish: mirror createAbsolutePositionFromRelativePosition(item.id, doc, false, renderer)
+      const hopItem = hopParent._item
+      if (hopItem === null || !hopItem.deleted || rendererContentLength(renderer, hopItem) > 0) {
+        path.push(resolveItemLeftRenderedLen(hopParent, item, renderer))
+      } else {
+        path.push(0)
+      }
     }
-    child = /** @type {YNode} */ (child._item.parent)
+    child = hopParent
   }
+  path.reverse()
   return path
 }
