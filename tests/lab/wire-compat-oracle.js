@@ -22,7 +22,7 @@ import {
 } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
-import { UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
+import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import {
   IdSetEncoderV1,
   IdSetEncoderV2,
@@ -42,7 +42,7 @@ import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { StackItem } from '../../src/utils/UndoManager.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
 import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -22560,6 +22560,549 @@ const runInteractive6Oracle = seed => {
 }
 
 /**
+ * Suite 9bf: INTERACTIVE-7 — Zero-Item Streaming `intersectUpdateWithContentIds` (V1/V2) &
+ * `IdMap`/`ContentMap` Encode/Decode/Merge/Conversion Oracle.
+ *
+ * @param {number} seed
+ */
+const runInteractive7Oracle = seed => {
+  // Reference subclasses forcing the original LazyStructReader(decoder, true) fallback path
+  class RefDecoderV1 extends UpdateDecoderV1 {
+    readInfo () { return super.readInfo() }
+  }
+  class RefDecoderV2 extends UpdateDecoderV2 {
+    readInfo () { return super.readInfo() }
+  }
+  class CustomEncoderV1 extends UpdateEncoderV1 {
+    /** @param {number} info */
+    writeInfo (info) { super.writeInfo(info) }
+  }
+  class CustomEncoderV2 extends UpdateEncoderV2 {
+    /** @param {number} info */
+    writeInfo (info) { super.writeInfo(info) }
+  }
+
+  // --- 9bf.1: Exhaustive V1 & V2 streaming intersectUpdateWithContentIds parity ---
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    const d3 = new Y.Doc({ gc: true })
+    const d4 = new Y.Doc({ gc: false })
+    d1.clientID = 7001
+    d2.clientID = 7002
+    d3.clientID = 7003
+    d4.clientID = 7004
+    const subDoc = new Y.Doc({ guid: 'sub-9bf', gc: false })
+    try {
+      // Client 7001 defines keys 'bold', 'italic', 'para', 'hookA', 'link' first in V2 key table!
+      const t1 = d1.get('text')
+      t1.insert(0, 'Hello😀World中文🚀Tail', { bold: true, italic: 1 })
+      t1.format(0, 7, { link: { href: 'https://example.test/9bf' } })
+      t1.insert(2, [new Uint8Array([1, 2, 3, 255]), subDoc])
+      const el1 = new Y.Node('para')
+      el1.setAttr('k1', 'v1')
+      el1.setAttr('k2', [10, null, true, { nested: 'ok' }])
+      el1.insert(0, 'rootChild')
+      d1.get('nodes').insert(0, [el1])
+      // Direct ContentEmbed & ContentJSON items via transaction on d1
+      d1.transact(tr => {
+        const arr = d1.get('raw')
+        const embItem = new Y.Item(Y.createID(d1.clientID, d1.store.getClock(d1.clientID)), null, null, null, null, arr, null, new ContentEmbed({ img: 'hero.png', w: 42 }))
+        embItem.integrate(tr, 0)
+        const jsonItem = new Y.Item(Y.createID(d1.clientID, d1.store.getClock(d1.clientID)), embItem, embItem.lastId, null, null, arr, null, new ContentJSON([undefined, { a: 1 }, 'str', 99, null]))
+        jsonItem.integrate(tr, 0)
+        // Multi-element ContentAny + ContentDeleted
+        arr.insert(arr.length, [1, 'two', false, [3, 4], { z: 5 }])
+        arr.delete(arr.length - 4, 3)
+      })
+      // Create ContentDeleted in d1 (gc: false)
+      t1.delete(3, 5)
+
+      // Client 7002 back-references keys ('bold', 'para', 'link') defined by 7001!
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const t2 = d2.get('text')
+      t2.insert(0, 'Prefix2😀End', { bold: true })
+      const el2 = new Y.Node('para')
+      el2.insert(0, 'secondParaText')
+      el2.setAttr('a', 'b')
+      d2.get('nodes').insert(1, [el2])
+      d2.get('arr2').insert(0, [100, 200, 300, 400, 500, 600])
+
+      // Client 7003 creates GC structs (gc: true)
+      const t3 = d3.get('gcText')
+      t3.insert(0, '0123456789ABCDEF')
+      t3.delete(2, 10) // GC'd range len=10
+      t3.insert(2, 'LIVE_AFTER_GC')
+
+      // Client 7004 creates an update containing leading & internal Skip structs
+      d4.get('skipSeed').insert(0, 'SKIPPED_HEAD_012345')
+      const sv4a = Y.encodeStateVector(d4)
+      d4.get('skipBody').insert(0, 'MID_LIVE_123456')
+      const u4mid = Y.encodeStateAsUpdate(d4, sv4a)
+      d4.get('skipGap').insert(0, 'GAP_7890')
+      const sv4b = Y.encodeStateVector(d4)
+      d4.get('skipTail').insert(0, 'TAIL_LIVE_XYZ')
+      const u4tail = Y.encodeStateAsUpdate(d4, sv4b)
+
+      const mergedV1 = Y.mergeUpdates([
+        Y.encodeStateAsUpdate(d2),
+        Y.encodeStateAsUpdate(d3),
+        u4mid,
+        u4tail
+      ])
+      const mergedV2 = Y.convertUpdateFormatV1ToV2(mergedV1)
+      const fullCids = Y.createContentIdsFromUpdateV2(mergedV2)
+
+      // Construct 7 adversarial ContentIds patterns:
+      /** @type {Array<[string, Y.ContentIds]>} */
+      const patterns = []
+      // (a) Empty inserts, full deletes
+      patterns.push(['empty-inserts', Y.createContentIds(Y.createIdSet(), fullCids.deletes)])
+      // (b) Full inserts & deletes
+      patterns.push(['full', fullCids])
+      // (c) Skip client 7001 completely (defines V2 keys!), keep 7002 (back-refs keys!) & 7004
+      {
+        const ins = Y.createIdSet()
+        const c2 = fullCids.inserts.clients.get(7002)
+        if (c2 !== undefined) c2.getIds().forEach(r => ins.add(7002, r.clock, r.len))
+        const c4 = fullCids.inserts.clients.get(7004)
+        if (c4 !== undefined) c4.getIds().forEach(r => ins.add(7004, r.clock, r.len))
+        patterns.push(['skip-key-definer-7001', Y.createContentIds(ins, fullCids.deletes)])
+      }
+      // (d) Fine-grained multi-range straddling every 2 clocks across ALL clients (splits ContentString incl. emoji, ContentAny, ContentJSON, ContentDeleted, GC!)
+      {
+        const ins = Y.createIdSet()
+        fullCids.inserts.clients.forEach((ranges, client) => {
+          for (const r of ranges.getIds()) {
+            for (let c = r.clock + 1; c < r.clock + r.len; c += 3) {
+              const take = Math.min(2, r.clock + r.len - c)
+              if (take > 0) ins.add(client, c, take)
+            }
+          }
+        })
+        patterns.push(['multi-straddle-every-3', Y.createContentIds(ins, fullCids.deletes)])
+      }
+      // (e) Early tail exhaustion (ri >= rLen after first 3 clocks of each client)
+      {
+        const ins = Y.createIdSet()
+        fullCids.inserts.clients.forEach((ranges, client) => {
+          const first = ranges.getIds()[0]
+          if (first) ins.add(client, first.clock, Math.min(3, first.len))
+        })
+        patterns.push(['early-tail-exhaust', Y.createContentIds(ins, fullCids.deletes)])
+      }
+      // (f) Client present in inserts with range completely past client's max clock (0 written!)
+      {
+        const ins = Y.createIdSet()
+        ins.add(7001, 999999, 10)
+        ins.add(7003, 4, 4) // straddles inside GC[2..12)
+        ins.add(7003, 10, 5) // straddles GC end into LIVE_AFTER_GC
+        patterns.push(['past-end-and-gc-straddle', Y.createContentIds(ins, fullCids.deletes)])
+      }
+      // (g) Random seeded pattern
+      {
+        const gen = prng.create(seed ^ 0x9bf)
+        const ins = Y.createIdSet()
+        const dels = Y.createIdSet()
+        fullCids.inserts.clients.forEach((ranges, client) => {
+          for (const r of ranges.getIds()) {
+            let c = r.clock
+            const end = r.clock + r.len
+            while (c < end) {
+              const step = 1 + prng.uint32(gen, 0, 5)
+              if (prng.bool(gen)) {
+                ins.add(client, c, Math.min(step, end - c))
+              }
+              c += step
+            }
+          }
+        })
+        fullCids.deletes.clients.forEach((ranges, client) => {
+          for (const r of ranges.getIds()) {
+            if (prng.bool(gen)) dels.add(client, r.clock, Math.max(1, r.len >> 1))
+          }
+        })
+        patterns.push(['random-seeded', Y.createContentIds(ins, dels)])
+      }
+
+      for (const [label, pat] of patterns) {
+        // V1 -> V1
+        const fastV1 = Y.intersectUpdateWithContentIds(mergedV1, pat)
+        const refV1 = Y.intersectUpdateWithContentIdsV2(mergedV1, pat, RefDecoderV1, UpdateEncoderV1)
+        assertInvariant(equalBytes(fastV1, refV1), `9bf.1(${label}): V1->V1 byte mismatch`)
+
+        // V2 -> V2
+        const fastV2 = Y.intersectUpdateWithContentIdsV2(mergedV2, pat)
+        const refV2 = Y.intersectUpdateWithContentIdsV2(mergedV2, pat, RefDecoderV2, UpdateEncoderV2)
+        assertInvariant(equalBytes(fastV2, refV2), `9bf.1(${label}): V2->V2 byte mismatch`)
+
+        // Cross-format V1 -> V2 & V2 -> V1
+        const fastV1toV2 = Y.intersectUpdateWithContentIdsV2(mergedV1, pat, UpdateDecoderV1, UpdateEncoderV2)
+        const refV1toV2 = Y.intersectUpdateWithContentIdsV2(mergedV1, pat, RefDecoderV1, UpdateEncoderV2)
+        assertInvariant(equalBytes(fastV1toV2, refV1toV2), `9bf.1(${label}): V1->V2 byte mismatch`)
+
+        const fastV2toV1 = Y.intersectUpdateWithContentIdsV2(mergedV2, pat, UpdateDecoderV2, UpdateEncoderV1)
+        const refV2toV1 = Y.intersectUpdateWithContentIdsV2(mergedV2, pat, RefDecoderV2, UpdateEncoderV1)
+        assertInvariant(equalBytes(fastV2toV1, refV2toV1), `9bf.1(${label}): V2->V1 byte mismatch`)
+
+        // Custom encoder fallback (non-standard encoder with standard decoder)
+        const fastCustV1 = Y.intersectUpdateWithContentIdsV2(mergedV1, pat, UpdateDecoderV1, CustomEncoderV1)
+        assertInvariant(equalBytes(fastCustV1, refV1), `9bf.1(${label}): V1->CustomV1 byte mismatch`)
+        const fastCustV2 = Y.intersectUpdateWithContentIdsV2(mergedV2, pat, UpdateDecoderV2, CustomEncoderV2)
+        assertInvariant(equalBytes(fastCustV2, refV2), `9bf.1(${label}): V2->CustomV2 byte mismatch`)
+      }
+
+      // 9bf.1(h): V2 _rawStrMode = true (>= 256 UTF-8 bytes) cross-slice split surrogate (1A-P1-3),
+      // trailing invalid UTF-8 rejection via validateRemainingRawUtf8 on 0% intersect, pure-ASCII
+      // _rawStrAscii = true, AND largeHint = true (>= 4096 bytes)!
+      {
+        const padBytes = new Uint8Array(260)
+        padBytes.fill(0x61) // 'a' * 260 guarantees strByteLen >= 256 -> _rawStrMode = true!
+        const emojiBytes = new Uint8Array([0xF0, 0x9F, 0x98, 0x80])
+
+        // (h1) Trailing invalid UTF-8 byte 0xFF at end of >= 256-byte string table (unread on 0% intersect!)
+        const badStrBuf = new Uint8Array(1 + padBytes.length + emojiBytes.length + 1)
+        badStrBuf[0] = 0x74 // 't'
+        badStrBuf.set(padBytes, 1)
+        badStrBuf.set(emojiBytes, 1 + padBytes.length)
+        badStrBuf[badStrBuf.length - 1] = 0xFF
+        const enc = encoding.createEncoder()
+        encoding.writeUint8(enc, 0)
+        encoding.writeVarUint8Array(enc, new Uint8Array(0))
+        const clB = new encoding.UintOptRleEncoder()
+        clB.write(1)
+        clB.write(1)
+        encoding.writeVarUint8Array(enc, clB.toUint8Array())
+        const lcB = new encoding.IntDiffOptRleEncoder()
+        lcB.write(260)
+        encoding.writeVarUint8Array(enc, lcB.toUint8Array())
+        encoding.writeVarUint8Array(enc, new Uint8Array(0))
+        const infoB = new encoding.RleEncoder(encoding.writeUint8)
+        infoB.write(4) // root ContentString len 261 (260 'a' + high surr)
+        infoB.write(132) // origin ContentString len 1 (low surr)
+        encoding.writeVarUint8Array(enc, encoding.toUint8Array(infoB))
+        const strSub = encoding.createEncoder()
+        encoding.writeVarUint8Array(strSub, badStrBuf)
+        const lensEnc = new encoding.UintOptRleEncoder()
+        lensEnc.write(1) // parent 't'
+        lensEnc.write(261) // 260 ASCII + high surrogate
+        lensEnc.write(1) // low surrogate (leaves trailing 0xFF unread!)
+        encoding.writeUint8Array(strSub, lensEnc.toUint8Array())
+        encoding.writeVarUint8Array(enc, encoding.toUint8Array(strSub))
+        const piB = new encoding.RleEncoder(encoding.writeUint8)
+        piB.write(1)
+        encoding.writeVarUint8Array(enc, encoding.toUint8Array(piB))
+        encoding.writeVarUint8Array(enc, new Uint8Array(0))
+        encoding.writeVarUint8Array(enc, new Uint8Array(0))
+        encoding.writeVarUint(enc, 1)
+        encoding.writeVarUint(enc, 2)
+        encoding.writeVarUint(enc, 0)
+        encoding.writeVarUint(enc, 0)
+        const badUtf8V2 = encoding.toUint8Array(enc)
+        let threw = false
+        try {
+          Y.intersectUpdateWithContentIdsV2(badUtf8V2, Y.createContentIds())
+        } catch (err) {
+          threw = err instanceof TypeError
+        }
+        assertInvariant(threw, '9bf.1(h1): trailing invalid UTF-8 in >=256B V2 string table must throw TypeError via validateRemainingRawUtf8 even on empty intersect')
+
+        // (h2) Valid >= 256-byte V2 string table with cross-slice split surrogate (_rawStrMode = true, _rawStrAscii = false)
+        const validStrBuf = badStrBuf.subarray(0, badStrBuf.length - 1)
+        const enc2 = encoding.createEncoder()
+        encoding.writeUint8(enc2, 0)
+        encoding.writeVarUint8Array(enc2, new Uint8Array(0))
+        const clEnc = new encoding.UintOptRleEncoder()
+        clEnc.write(1)
+        clEnc.write(1)
+        encoding.writeVarUint8Array(enc2, clEnc.toUint8Array())
+        const lcEnc = new encoding.IntDiffOptRleEncoder()
+        lcEnc.write(260)
+        encoding.writeVarUint8Array(enc2, lcEnc.toUint8Array())
+        encoding.writeVarUint8Array(enc2, new Uint8Array(0))
+        const infoEnc = new encoding.RleEncoder(encoding.writeUint8)
+        infoEnc.write(4)
+        infoEnc.write(132)
+        encoding.writeVarUint8Array(enc2, encoding.toUint8Array(infoEnc))
+        const strSub2 = encoding.createEncoder()
+        encoding.writeVarUint8Array(strSub2, validStrBuf)
+        const lensEnc2 = new encoding.UintOptRleEncoder()
+        lensEnc2.write(1)
+        lensEnc2.write(261)
+        lensEnc2.write(1)
+        encoding.writeUint8Array(strSub2, lensEnc2.toUint8Array())
+        encoding.writeVarUint8Array(enc2, encoding.toUint8Array(strSub2))
+        const piEnc = new encoding.RleEncoder(encoding.writeUint8)
+        piEnc.write(1)
+        encoding.writeVarUint8Array(enc2, encoding.toUint8Array(piEnc))
+        encoding.writeVarUint8Array(enc2, new Uint8Array(0))
+        encoding.writeVarUint8Array(enc2, new Uint8Array(0))
+        encoding.writeVarUint(enc2, 1)
+        encoding.writeVarUint(enc2, 2)
+        encoding.writeVarUint(enc2, 0)
+        encoding.writeVarUint(enc2, 0)
+        const splitSurrV2 = encoding.toUint8Array(enc2)
+        const keepAll = Y.createContentIds()
+        keepAll.inserts.add(1, 0, 262)
+        const fastSplit = Y.intersectUpdateWithContentIdsV2(splitSurrV2, keepAll)
+        const refSplit = Y.intersectUpdateWithContentIdsV2(splitSurrV2, keepAll, RefDecoderV2, UpdateEncoderV2)
+        assertInvariant(equalBytes(fastSplit, refSplit), '9bf.1(h2): >=256B raw-mode cross-slice split surrogate V2 full mismatch')
+        // Partial slice across the split-surrogate boundary (exercises readV2StringLen + straddle in _rawStrMode = true)
+        const partialSplit = Y.createContentIds()
+        partialSplit.inserts.add(1, 255, 7)
+        assertInvariant(
+          equalBytes(
+            Y.intersectUpdateWithContentIdsV2(splitSurrV2, partialSplit),
+            Y.intersectUpdateWithContentIdsV2(splitSurrV2, partialSplit, RefDecoderV2, UpdateEncoderV2)
+          ),
+          '9bf.1(h2): >=256B raw-mode partial split surrogate V2 mismatch'
+        )
+
+        // (h3) Pure-ASCII >= 4096-byte V2 update (exercises BOTH _rawStrMode=true&_rawStrAscii=true AND largeHint=true!)
+        const bigA = new Y.Doc({ gc: false })
+        const bigB = new Y.Doc({ gc: false })
+        bigA.clientID = 7101
+        bigB.clientID = 7102
+        try {
+          const ta = bigA.get('big')
+          const tb = bigB.get('big')
+          for (let i = 0; i < 600; i++) {
+            ta.insert(ta.length, `chunk-${i}-ascii-payload-0123456789;`, (i & 7) === 0 ? { bold: true } : undefined)
+          }
+          Y.applyUpdate(bigB, Y.encodeStateAsUpdate(bigA))
+          for (let i = 0; i < 200; i++) {
+            tb.insert(0, `peerB-${i}-ascii-`, (i & 3) === 0 ? { bold: true } : undefined)
+          }
+          const bigV2 = Y.encodeStateAsUpdateV2(bigB)
+          assertInvariant(bigV2.length >= 4096, `9bf.1(h3): expected bigV2 >= 4096 bytes, got ${bigV2.length}`)
+          const bigFull = Y.createContentIdsFromUpdateV2(bigV2)
+          const bigHalf = Y.createContentIds()
+          bigFull.inserts.clients.forEach((ranges, client) => {
+            for (const r of ranges.getIds()) {
+              bigHalf.inserts.add(client, r.clock + 100, Math.max(1, r.len - 250))
+            }
+          })
+          const fastBig = Y.intersectUpdateWithContentIdsV2(bigV2, bigHalf)
+          const refBig = Y.intersectUpdateWithContentIdsV2(bigV2, bigHalf, RefDecoderV2, UpdateEncoderV2)
+          assertInvariant(equalBytes(fastBig, refBig), '9bf.1(h3): >=4096B pure-ASCII rawAscii + largeHint V2 byte mismatch')
+          // Also skip bigA (7101) completely, keep only bigB (7102)
+          const onlyB = Y.createContentIds()
+          const rB = bigFull.inserts.clients.get(7102)
+          if (rB !== undefined) rB.getIds().forEach(r => onlyB.inserts.add(7102, r.clock, r.len))
+          assertInvariant(
+            equalBytes(
+              Y.intersectUpdateWithContentIdsV2(bigV2, onlyB),
+              Y.intersectUpdateWithContentIdsV2(bigV2, onlyB, RefDecoderV2, UpdateEncoderV2)
+            ),
+            '9bf.1(h3): >=4096B skip-first-client rawAscii V2 mismatch'
+          )
+        } finally {
+          bigA.destroy()
+          bigB.destroy()
+        }
+      }
+
+      // 9bf.1(i): Malformed input parity (unknown ref, bad parentInfo, zero-length GC)
+      {
+        const badV1 = new Uint8Array([1, 1, 1, 0, 15, 0]) // ref = 15 unknown
+        for (const pat of [Y.createContentIds(), fullCids]) {
+          let fastErr = false
+          let refErr = false
+          try { Y.intersectUpdateWithContentIds(badV1, pat) } catch (_) { fastErr = true }
+          try { Y.intersectUpdateWithContentIdsV2(badV1, pat, RefDecoderV1, UpdateEncoderV1) } catch (_) { refErr = true }
+          assertInvariant(fastErr && refErr, '9bf.1(i): unknown ref must throw identically')
+        }
+      }
+    } finally {
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+      d4.destroy()
+      subDoc.destroy()
+    }
+  }
+
+  // --- 9bf.2: IdMap / ContentMap wire parity, sortedness, mergeIdMaps, filterIdMap, diffIdMap ---
+  {
+    const a1 = Y.createContentAttribute('author', 'alice')
+    const a2 = Y.createContentAttribute('author', 'bob')
+    const a1Dup = Y.createContentAttribute('author', 'alice') // same hash, distinct instance!
+    const ts1 = Y.createContentAttribute('ts', 1001)
+    const ts2 = Y.createContentAttribute('ts', 1002)
+    const manyAttrs = Array.from({ length: 20 }, (_, i) => Y.createContentAttribute('tag', `t${i}`))
+
+    // (a) Empty IdMap & single-client IdMap & unsorted multi-client IdMap (0, 1, 2, 3, 20 attrs)
+    const emptyMap = Y.createIdMap()
+    const encEmpty = Y.encodeIdMap(emptyMap)
+    const decEmpty = Y.decodeIdMap(encEmpty)
+    assertInvariant(decEmpty.clients.size === 0 && equalBytes(Y.encodeIdMap(decEmpty), encEmpty), '9bf.2(a): empty IdMap roundtrip')
+
+    const singleMap = Y.createIdMap()
+    singleMap.add(42, 0, 5, [a1])
+    singleMap.add(42, 10, 3, [a1, ts1])
+    singleMap.add(42, 15, 2, [a1, ts1])
+    singleMap.add(42, 20, 4, [])
+    singleMap.add(42, 30, 2, manyAttrs)
+    const encSingleV2 = Y.encodeIdMap(singleMap)
+    const decSingleV2 = Y.decodeIdMap(encSingleV2)
+    const dec42V2 = /** @type {AttrRanges<any>} */ (decSingleV2.clients.get(42))
+    assertInvariant(dec42V2.sorted === true, '9bf.2(a): well-formed decoded IdMap must set sorted=true')
+    // Frozen EMPTY_ATTRS protection (cannot poison global empty attr singleton)
+    const emptyAttrRange = dec42V2.getIds().find(r => r.clock === 20)
+    assertInvariant(emptyAttrRange !== undefined && emptyAttrRange.attrs.length === 0 && Object.isFrozen(emptyAttrRange.attrs), '9bf.2(a): EMPTY_ATTRS must be frozen')
+    assertInvariant(equalBytes(Y.encodeIdMap(decSingleV2), encSingleV2), '9bf.2(a): single-client V2 roundtrip')
+
+    // Large (>16) attribute sets on adjacent decodeIdMap ranges & overlapping mergeIdMaps (exercises Set paths!)
+    {
+      const manyAttrsB = manyAttrs.slice(0, 19).concat([Y.createContentAttribute('tag', 't_alt')])
+      const bigAttrMapA = Y.createIdMap()
+      bigAttrMapA.add(11, 0, 5, manyAttrs)
+      bigAttrMapA.add(11, 5, 5, manyAttrsB) // adjacent range with >16 attrs differing at last element
+      const encBigA = Y.encodeIdMap(bigAttrMapA)
+      const decBigA = Y.decodeIdMap(encBigA)
+      const dec11 = /** @type {AttrRanges<any>} */ (decBigA.clients.get(11))
+      assertInvariant(dec11.sorted === true && dec11.getIds().length === 2, '9bf.2(a): >16 attrs adjacent decode sorted & preserved')
+      assertInvariant(equalBytes(Y.encodeIdMap(decBigA), encBigA), '9bf.2(a): >16 attrs decode/encode roundtrip')
+      const bigAttrMapB = Y.createIdMap()
+      bigAttrMapB.add(11, 2, 6, Array.from({ length: 18 }, (_, i) => Y.createContentAttribute('tag2', `u${i}`)))
+      const mergedBig = Y.mergeIdMaps([bigAttrMapA, bigAttrMapB])
+      const ovAttrs = mergedBig.slice(11, 3, 1)[0].attrs
+      assertInvariant(ovAttrs !== null && ovAttrs.length === 38, `9bf.2(a): >16 attrs overlap join expected 38, got ${ovAttrs ? ovAttrs.length : -1}`)
+    }
+
+    // V1 IdSetEncoderV1 / IdSetDecoderV1 fallback parity
+    const encV1 = new IdSetEncoderV1()
+    writeIdMap(encV1, singleMap)
+    const bytesV1 = encV1.toUint8Array()
+    const decV1 = readIdMap(new IdSetDecoderV1(decoding.createDecoder(bytesV1)))
+    const dec42V1 = /** @type {AttrRanges<any>} */ (decV1.clients.get(42))
+    assertInvariant(dec42V1.sorted === true, '9bf.2(a): V1 decoded IdMap sorted=true')
+    assertInvariant(equalBytes(Y.encodeIdMap(decV1), encSingleV2), '9bf.2(a): V1 vs V2 decode equivalence')
+
+    // V2 encoder/decoder dsCurrVal post-call sync check
+    const encSync = new IdSetEncoderV2()
+    writeIdMap(encSync, singleMap)
+    assertInvariant(encSync.dsCurrVal === 32, `9bf.2(a): writeIdMap dsCurrVal expected 32, got ${encSync.dsCurrVal}`)
+    const decSyncInst = new IdSetDecoderV2(decoding.createDecoder(encSingleV2))
+    readIdMap(decSyncInst)
+    const decSyncCur = /** @type {{ dsCurrVal: number }} */ (/** @type {unknown} */ (decSyncInst)).dsCurrVal
+    assertInvariant(decSyncCur === 32, `9bf.2(a): readIdMap dsCurrVal expected 32, got ${decSyncCur}`)
+
+    // (b) Hand-crafted non-monotonic & adjacent-equal-attrs wire input must leave sorted === false and normalize on getIds()
+    {
+      const rawEnc = new IdSetEncoderV1()
+      const re = rawEnc.restEncoder
+      encoding.writeVarUint(re, 1) // 1 client
+      encoding.writeVarUint(re, 7) // clientDiff=7
+      encoding.writeVarUint(re, 2) // 2 ranges: [0,3,[a1]] and [3,4,[a1]] (adjacent equal!)
+      encoding.writeVarUint(re, 0); encoding.writeVarUint(re, 3); encoding.writeVarUint(re, 1); encoding.writeVarUint(re, 0); encoding.writeVarUint(re, 0); encoding.writeVarString(re, 'author'); encoding.writeAny(re, 'alice')
+      encoding.writeVarUint(re, 3); encoding.writeVarUint(re, 4); encoding.writeVarUint(re, 1); encoding.writeVarUint(re, 0)
+      const adjDec = readIdMap(new IdSetDecoderV1(decoding.createDecoder(rawEnc.toUint8Array())))
+      const adj7 = /** @type {AttrRanges<any>} */ (adjDec.clients.get(7))
+      assertInvariant(adj7.sorted === false, '9bf.2(b): adjacent-equal wire ranges must leave sorted=false')
+      const norm = adj7.getIds()
+      assertInvariant(norm.length === 1 && norm[0].clock === 0 && norm[0].len === 7, '9bf.2(b): getIds() must merge adjacent-equal ranges')
+    }
+
+    // (c) mergeIdMaps (K = 0, 1, 2, 3) exact overlap & ordering parity vs naive sortAndMergeAttrRanges
+    {
+      const m0 = Y.createIdMap()
+      const m1 = Y.createIdMap()
+      const m2 = Y.createIdMap()
+      // Unsorted client insertion order + overlapping ranges covering aClock < bClock, bClock < aClock, aClock === bClock
+      m0.add(50, 0, 10, [a1])
+      m0.add(50, 15, 10, [a1, ts1])
+      m0.add(10, 5, 8, [a1])
+      m1.add(50, 5, 12, [a2])
+      m1.add(50, 20, 10, [a2, ts2])
+      m1.add(10, 0, 10, [a2])
+      m1.add(99, 0, 4, [a1Dup])
+      m2.add(50, 8, 5, [ts2])
+      m2.add(10, 3, 4, [ts1])
+
+      assertInvariant(Y.mergeIdMaps([]).clients.size === 0, '9bf.2(c): mergeIdMaps([]) empty')
+      // K=2 byte-exact parity against reference AttrRanges concatenation + sortAndMergeAttrRanges
+      const merged2 = Y.mergeIdMaps([m0, m1])
+      const ref2 = Y.createIdMap()
+      for (const src of [m0, m1]) {
+        src.clients.forEach((ranges, client) => {
+          for (const r of ranges.getIds()) {
+            ref2.add(client, r.clock, r.len, r.attrs)
+          }
+        })
+      }
+      assertInvariant(equalBytes(Y.encodeIdMap(merged2), Y.encodeIdMap(ref2)), '9bf.2(c): mergeIdMaps K=2 wire mismatch vs reference')
+      merged2.clients.forEach(ar => assertInvariant(ar.sorted === true, '9bf.2(c): merged2 must be pre-sorted'))
+
+      // K=3 semantic equivalence across every clock
+      const merged3 = Y.mergeIdMaps([m0, m1, m2])
+      const ref3 = Y.createIdMap()
+      for (const src of [m0, m1, m2]) {
+        src.clients.forEach((ranges, client) => {
+          for (const r of ranges.getIds()) {
+            ref3.add(client, r.clock, r.len, r.attrs)
+          }
+        })
+      }
+      for (const client of [10, 50, 99]) {
+        for (let clk = 0; clk < 35; clk++) {
+          const sGot = merged3.slice(client, clk, 1)[0].attrs
+          const sRef = ref3.slice(client, clk, 1)[0].attrs
+          if (sGot === null || sRef === null) {
+            assertInvariant(sGot === sRef, `9bf.2(c): K=3 null mismatch at (${client},${clk})`)
+          } else {
+            const gKeys = sGot.map(x => `${x.name}:${x.val}`).sort()
+            const rKeys = sRef.map(x => `${x.name}:${x.val}`).sort()
+            assertInvariant(deepEqualValues(gKeys, rKeys).equal, `9bf.2(c): K=3 attrs mismatch at (${client},${clk})`)
+          }
+        }
+      }
+
+      // Un-interned adjacent duplicate-hash attrs in mergeIdMaps & filterIdMap must coalesce
+      const rawUninterned = Y.createIdMap()
+      const arRaw = new AttrRanges([new AttrRange(0, 3, [a1]), new AttrRange(3, 4, [a1Dup])])
+      arRaw.sorted = true
+      rawUninterned.clients.set(88, arRaw)
+      const mCoalesced = Y.mergeIdMaps([rawUninterned])
+      const m88 = /** @type {AttrRanges<any>} */ (mCoalesced.clients.get(88))
+      assertInvariant(m88.getIds().length === 1 && m88.getIds()[0].len === 7, '9bf.2(c): mergeIdMaps un-interned adjacent coalesce')
+      const fCoalesced = filterIdMap(rawUninterned, () => true)
+      const f88 = /** @type {AttrRanges<any>} */ (fCoalesced.clients.get(88))
+      assertInvariant(f88.getIds().length === 1 && f88.getIds()[0].len === 7, '9bf.2(c): filterIdMap un-interned adjacent coalesce')
+    }
+
+    // (d) createIdSetFromIdMap, createIdMapFromIdSet, diffIdMap, ContentMap roundtrip
+    {
+      const cm = Y.createContentMap()
+      cm.inserts.add(5, 0, 4, [a1])
+      cm.inserts.add(5, 4, 6, [a2]) // contiguous with [0,4) -> collapses to [0,10) in IdSet!
+      cm.inserts.add(5, 12, 3, [a1, ts1])
+      cm.deletes.add(5, 2, 3, [a2])
+      const cids = Y.createContentIdsFromContentMap(cm)
+      const ins5 = /** @type {IdRanges} */ (cids.inserts.clients.get(5))
+      const insIds = ins5.getIds()
+      assertInvariant(ins5.sorted === true, '9bf.2(d): createIdSetFromIdMap sorted=true')
+      assertInvariant(insIds.length === 2 && insIds[0].clock === 0 && insIds[0].len === 10 && insIds[1].clock === 12 && insIds[1].len === 3, '9bf.2(d): createIdSetFromIdMap contiguous collapse')
+
+      const rebuilt = createIdMapFromIdSet(cids.inserts, [a1, a1Dup, ts1])
+      const reb5 = /** @type {AttrRanges<any>} */ (rebuilt.clients.get(5))
+      assertInvariant(reb5.sorted === true && reb5.getIds()[0].attrs.length === 2, '9bf.2(d): createIdMapFromIdSet dedup & sorted')
+
+      const excl = Y.createIdSet()
+      excl.add(5, 3, 4)
+      const diffed = diffIdMap(cm.inserts, excl)
+      const dif5 = /** @type {AttrRanges<any>} */ (diffed.clients.get(5))
+      assertInvariant(dif5.getIds().length === 3 && !diffed.has(5, 5) && diffed.has(5, 2) && diffed.has(5, 7), '9bf.2(d): diffIdMap correctness')
+
+      const encCm = Y.encodeContentMap(cm)
+      const decCm = Y.decodeContentMap(encCm)
+      assertInvariant(equalBytes(Y.encodeContentMap(decCm), encCm), '9bf.2(d): encodeContentMap/decodeContentMap roundtrip')
+      assertInvariant(equalBytes(Y.encodeIdSet(createIdSetFromIdMap(decCm.inserts)), Y.encodeIdSet(cids.inserts)), '9bf.2(d): decoded ContentMap -> IdSet parity')
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -22655,7 +23198,8 @@ if (isMain) {
     { name: 'interactive-3-plain-renderer-applydelta-and-full-todelta-oracle', fn: () => runInteractive3Oracle(args.seed) },
     { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) },
     { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) },
-    { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) }
+    { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) },
+    { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

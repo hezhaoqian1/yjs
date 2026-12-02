@@ -11,7 +11,7 @@ import * as map from 'lib0/map'
 import * as s from 'lib0/schema'
 
 import { iterateStructs, findIndexSSFrom, iterateStructsWithoutSplits, tryGc } from './transaction-helpers.js'
-import { UpdateEncoderV2, IdSetEncoderV2, writeVarUintFast } from './UpdateEncoder.js'
+import { UpdateEncoderV2, IdSetEncoderV2, writeVarUintFast, writeFastVarString, writeFastAny } from './UpdateEncoder.js'
 import { IdSetDecoderV2, readSafeAny, readSafeVarUint, readFastVarString } from './UpdateDecoder.js'
 
 /**
@@ -2885,11 +2885,43 @@ export const createContentAttribute = (name, val) => new ContentAttribute(name, 
 export const createMaybeAttrRange = (clock, len, attrs) => new AttrRange(clock, len, /** @type {any} */ (attrs))
 
 /**
+ * Shared frozen empty attribute list for `AttrRange` instances with zero attributes.
+ * @type {Array<ContentAttribute<any>>}
+ */
+const EMPTY_ATTRS = /** @type {Array<ContentAttribute<any>>} */ (/** @type {unknown} */ (Object.freeze([])))
+
+/**
  * @template T
  * @param {Array<T>} a
  * @param {Array<T>} b
+ * @return {Array<T>}
  */
-const idmapAttrRangeJoin = (a, b) => a.concat(b.filter(attr => !idmapAttrsHas(a, attr)))
+const idmapAttrRangeJoin = (a, b) => {
+  if (a === b) return a
+  const alen = a.length
+  const blen = b.length
+  if (alen === 0) return b
+  if (blen === 0) return a
+  if (alen === 1 && blen === 1) {
+    return a[0] === b[0] ? a : [a[0], b[0]]
+  }
+  /** @type {Set<T> | null} */
+  const setA = alen > 16 && blen > 16 ? new Set(a) : null
+  /** @type {Array<T>} */
+  let res = a
+  let copied = false
+  for (let i = 0; i < blen; i++) {
+    const attr = b[i]
+    if (setA !== null ? !setA.has(attr) : !idmapAttrsHas(a, attr)) {
+      if (!copied) {
+        res = a.slice()
+        copied = true
+      }
+      res.push(attr)
+    }
+  }
+  return res
+}
 
 /**
  * Sort, split overlaps (joining attributes), and merge adjacent equal-attribute ranges in place.
@@ -3233,16 +3265,302 @@ export class IdMap {
  * @template T
  * @param {Array<T>} attrs
  * @param {T} attr
- *
+ * @return {boolean}
  */
-const idmapAttrsHas = (attrs, attr) => attrs.find(a => a === attr)
+const idmapAttrsHas = (attrs, attr) => {
+  for (let i = 0; i < attrs.length; i++) {
+    if (attrs[i] === attr) return true
+  }
+  return false
+}
 
 /**
  * @template T
  * @param {Array<T>} a
  * @param {Array<T>} b
+ * @return {boolean}
  */
-export const idmapAttrsEqual = (a, b) => a.length === b.length && a.every(v => idmapAttrsHas(b, v))
+export const idmapAttrsEqual = (a, b) => {
+  if (a === b) return true
+  const len = a.length
+  if (len !== b.length) return false
+  if (len === 0) return true
+  if (len === 1) return a[0] === b[0]
+  if (len === 2) return (a[0] === b[0] && a[1] === b[1]) || (a[0] === b[1] && a[1] === b[0])
+  if (len > 16) {
+    const setB = new Set(b)
+    for (let i = 0; i < len; i++) {
+      if (!setB.has(a[i])) return false
+    }
+    return true
+  }
+  for (let i = 0; i < len; i++) {
+    if (!idmapAttrsHas(b, a[i])) return false
+  }
+  return true
+}
+
+/**
+ * Intern a single `ContentAttribute` into `idmap` without wrapper array allocations.
+ *
+ * @template Attrs
+ * @param {IdMap<Attrs>} idmap
+ * @param {ContentAttribute<Attrs>} attr
+ * @return {ContentAttribute<Attrs>}
+ */
+const internSingleAttr = (idmap, attr) => idmap.attrs.has(attr)
+  ? attr
+  : map.setIfUndefined(idmap.attrsH, attr.hash(), () => {
+    idmap.attrs.add(attr)
+    return attr
+  })
+
+/**
+ * Append `[clock, len, attrs]` to sorted output array `res`, coalescing with the trailing entry
+ * when contiguous with equal attributes.
+ *
+ * @template Attrs
+ * @param {Array<AttrRange<Attrs>>} res
+ * @param {number} clock
+ * @param {number} len
+ * @param {Array<ContentAttribute<Attrs>>} attrs
+ */
+const pushAttrSeg = (res, clock, len, attrs) => {
+  const rLen = res.length
+  if (rLen > 0) {
+    const last = res[rLen - 1]
+    if (last.clock + last.len === clock && idmapAttrsEqual(last.attrs, attrs)) {
+      res[rLen - 1] = new AttrRange(last.clock, last.len + len, last.attrs)
+      return
+    }
+  }
+  res.push(new AttrRange(clock, len, attrs))
+}
+
+/**
+ * Resolve source `attrs` array into `merged` using `attrMapper` (keyed by `ContentAttribute`
+ * object) and `singleAttrArrCache` (keyed by interned `ContentAttribute` -> `[interned]`),
+ * avoiding unbounded per-array cache growth while eliminating `[interned]` allocations even when
+ * callers passed fresh 1-element array literals to `IdMap#add`.
+ *
+ * @template Attrs
+ * @param {IdMap<Attrs>} merged
+ * @param {Map<ContentAttribute<any>, ContentAttribute<Attrs>>} attrMapper
+ * @param {Map<ContentAttribute<Attrs>, Array<ContentAttribute<Attrs>>>} singleAttrArrCache
+ * @param {Array<ContentAttribute<any>>} attrs
+ * @return {Array<ContentAttribute<Attrs>>}
+ */
+const resolveMappedAttrs = (merged, attrMapper, singleAttrArrCache, attrs) => {
+  const len = attrs.length
+  if (len === 0) return EMPTY_ATTRS
+  if (len === 1) {
+    const attr = attrs[0]
+    let interned = attrMapper.get(attr)
+    if (interned === undefined) {
+      interned = internSingleAttr(merged, attr)
+      attrMapper.set(attr, interned)
+    }
+    let arr = singleAttrArrCache.get(interned)
+    if (arr === undefined) {
+      arr = [interned]
+      singleAttrArrCache.set(interned, arr)
+    }
+    return arr
+  }
+  if (len === 2) {
+    const raw0 = attrs[0]
+    let a0 = attrMapper.get(raw0)
+    if (a0 === undefined) {
+      a0 = internSingleAttr(merged, raw0)
+      attrMapper.set(raw0, a0)
+    }
+    const raw1 = attrs[1]
+    let a1 = attrMapper.get(raw1)
+    if (a1 === undefined) {
+      a1 = internSingleAttr(merged, raw1)
+      attrMapper.set(raw1, a1)
+    }
+    if (a0 === a1) {
+      let arr = singleAttrArrCache.get(a0)
+      if (arr === undefined) {
+        arr = [a0]
+        singleAttrArrCache.set(a0, arr)
+      }
+      return arr
+    }
+    return [a0, a1]
+  }
+  return mapAttrsWithCache(merged, attrMapper, attrs)
+}
+
+/**
+ * Top-level O(|a| + |b|) linear two-pointer merge of two sorted `AttrRange` arrays, mapping
+ * source `attrs` on the fly into `merged` via `attrMapper` & `singleAttrArrCache` with zero
+ * intermediate mapped arrays. Uses `aOrigStart <= bOrigStart` tie-breaking to match
+ * `sortAndMergeAttrRanges` ordering.
+ *
+ * @template Attrs
+ * @param {Array<AttrRange<any>>} a
+ * @param {Array<AttrRange<any>>} b
+ * @param {boolean} mapA
+ * @param {IdMap<Attrs>} merged
+ * @param {Map<ContentAttribute<any>, ContentAttribute<Attrs>>} attrMapper
+ * @param {Map<ContentAttribute<Attrs>, Array<ContentAttribute<Attrs>>>} singleAttrArrCache
+ * @return {Array<AttrRange<Attrs>>}
+ */
+const mergeSortedAttrRangesMapped = (a, b, mapA, merged, attrMapper, singleAttrArrCache) => {
+  const aLen = a.length
+  const bLen = b.length
+  /** @type {Array<AttrRange<Attrs>>} */
+  const res = []
+  let ia = 0
+  let ib = 0
+  while (ia < aLen && a[ia].len === 0) ia++
+  while (ib < bLen && b[ib].len === 0) ib++
+  if (ia >= aLen) {
+    for (; ib < bLen; ib++) {
+      const r = b[ib]
+      if (r.len > 0) pushAttrSeg(res, r.clock, r.len, resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, r.attrs))
+    }
+    return res
+  }
+  if (ib >= bLen) {
+    for (; ia < aLen; ia++) {
+      const r = a[ia]
+      if (r.len > 0) pushAttrSeg(res, r.clock, r.len, mapA ? resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, r.attrs) : r.attrs)
+    }
+    return res
+  }
+  let aClock = a[ia].clock
+  let aEnd = aClock + a[ia].len
+  let aOrigStart = aClock
+  let aAttrs = mapA ? resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, a[ia].attrs) : a[ia].attrs
+  let bClock = b[ib].clock
+  let bEnd = bClock + b[ib].len
+  let bOrigStart = bClock
+  let bAttrs = resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, b[ib].attrs)
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastJoinA = null
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastJoinB = null
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastJoinRes = null
+  while (true) {
+    if (aClock < bClock) {
+      const segEnd = aEnd < bClock ? aEnd : bClock
+      pushAttrSeg(res, aClock, segEnd - aClock, aAttrs)
+      if (segEnd === aEnd) {
+        ia++
+        while (ia < aLen && a[ia].len === 0) ia++
+        if (ia >= aLen) break
+        aClock = a[ia].clock
+        aEnd = aClock + a[ia].len
+        aOrigStart = aClock
+        aAttrs = mapA ? resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, a[ia].attrs) : a[ia].attrs
+      } else {
+        aClock = segEnd
+      }
+    } else if (bClock < aClock) {
+      const segEnd = bEnd < aClock ? bEnd : aClock
+      pushAttrSeg(res, bClock, segEnd - bClock, bAttrs)
+      if (segEnd === bEnd) {
+        ib++
+        while (ib < bLen && b[ib].len === 0) ib++
+        if (ib >= bLen) break
+        bClock = b[ib].clock
+        bEnd = bClock + b[ib].len
+        bOrigStart = bClock
+        bAttrs = resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, b[ib].attrs)
+      } else {
+        bClock = segEnd
+      }
+    } else {
+      const segEnd = aEnd < bEnd ? aEnd : bEnd
+      const firstAttrs = aOrigStart <= bOrigStart ? aAttrs : bAttrs
+      const secondAttrs = aOrigStart <= bOrigStart ? bAttrs : aAttrs
+      /** @type {Array<ContentAttribute<Attrs>>} */
+      let joined
+      if (firstAttrs === secondAttrs) {
+        joined = firstAttrs
+      } else if (firstAttrs === lastJoinA && secondAttrs === lastJoinB && lastJoinRes !== null) {
+        joined = lastJoinRes
+      } else {
+        joined = idmapAttrRangeJoin(firstAttrs, secondAttrs)
+        lastJoinA = firstAttrs
+        lastJoinB = secondAttrs
+        lastJoinRes = joined
+      }
+      pushAttrSeg(res, aClock, segEnd - aClock, joined)
+      let done = false
+      if (segEnd === aEnd) {
+        ia++
+        while (ia < aLen && a[ia].len === 0) ia++
+        if (ia >= aLen) {
+          done = true
+        } else {
+          aClock = a[ia].clock
+          aEnd = aClock + a[ia].len
+          aOrigStart = aClock
+          aAttrs = mapA ? resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, a[ia].attrs) : a[ia].attrs
+        }
+      } else {
+        aClock = segEnd
+      }
+      if (segEnd === bEnd) {
+        ib++
+        while (ib < bLen && b[ib].len === 0) ib++
+        if (ib >= bLen) {
+          done = true
+        } else {
+          bClock = b[ib].clock
+          bEnd = bClock + b[ib].len
+          bOrigStart = bClock
+          bAttrs = resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, b[ib].attrs)
+        }
+      } else {
+        bClock = segEnd
+      }
+      if (done) break
+    }
+  }
+  if (ia < aLen) {
+    pushAttrSeg(res, aClock, aEnd - aClock, aAttrs)
+    for (ia++; ia < aLen; ia++) {
+      const r = a[ia]
+      if (r.len > 0) pushAttrSeg(res, r.clock, r.len, mapA ? resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, r.attrs) : r.attrs)
+    }
+  } else if (ib < bLen) {
+    pushAttrSeg(res, bClock, bEnd - bClock, bAttrs)
+    for (ib++; ib < bLen; ib++) {
+      const r = b[ib]
+      if (r.len > 0) pushAttrSeg(res, r.clock, r.len, resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, r.attrs))
+    }
+  }
+  return res
+}
+
+/**
+ * Copy a single client's sorted `AttrRange` list into `merged`, mapping attrs via `attrMapper` &
+ * `singleAttrArrCache` and coalescing any newly-equal adjacent ranges.
+ *
+ * @template Attrs
+ * @param {Array<AttrRange<any>>} srcIds
+ * @param {IdMap<Attrs>} merged
+ * @param {Map<ContentAttribute<any>, ContentAttribute<Attrs>>} attrMapper
+ * @param {Map<ContentAttribute<Attrs>, Array<ContentAttribute<Attrs>>>} singleAttrArrCache
+ * @return {Array<AttrRange<Attrs>>}
+ */
+const mapSortedAttrRanges = (srcIds, merged, attrMapper, singleAttrArrCache) => {
+  const sLen = srcIds.length
+  /** @type {Array<AttrRange<Attrs>>} */
+  const out = []
+  for (let i = 0; i < sLen; i++) {
+    const id = srcIds[i]
+    if (id.len === 0) continue
+    pushAttrSeg(out, id.clock, id.len, resolveMappedAttrs(merged, attrMapper, singleAttrArrCache, id.attrs))
+  }
+  return out
+}
 
 /**
  * Merge multiple idmaps. Ensures that there are no redundant attribution definitions (two
@@ -3259,19 +3577,46 @@ export const mergeIdMaps = ams => {
    * @type {Map<ContentAttribute<any>,ContentAttribute<any>>}
    */
   const attrMapper = new Map()
+  /**
+   * Maps interned single `ContentAttribute` objects to a shared 1-element `[attr]` wrapper.
+   *
+   * @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>>}
+   */
+  const singleAttrArrCache = new Map()
   const merged = createIdMap()
+  if (ams.length === 2) {
+    const m0 = ams[0]
+    const m1 = ams[1]
+    m0.clients.forEach((ranges0, client) => {
+      const ids0 = ranges0.getIds()
+      const ranges1 = m1.clients.get(client)
+      const out = ranges1 !== undefined
+        ? mergeSortedAttrRangesMapped(ids0, ranges1.getIds(), true, merged, attrMapper, singleAttrArrCache)
+        : mapSortedAttrRanges(ids0, merged, attrMapper, singleAttrArrCache)
+      const ar = new AttrRanges(out)
+      ar.sorted = true
+      merged.clients.set(client, ar)
+    })
+    m1.clients.forEach((ranges1, client) => {
+      if (merged.clients.has(client)) return
+      const ar = new AttrRanges(mapSortedAttrRanges(ranges1.getIds(), merged, attrMapper, singleAttrArrCache))
+      ar.sorted = true
+      merged.clients.set(client, ar)
+    })
+    return merged
+  }
   for (let amsI = 0; amsI < ams.length; amsI++) {
     ams[amsI].clients.forEach((rangesLeft, client) => {
       const srcIds = rangesLeft.getIds()
       const existing = merged.clients.get(client)
       if (existing === undefined) {
-        const mapped = srcIds.map(id => new AttrRange(id.clock, id.len, mapAttrsWithCache(merged, attrMapper, id.attrs)))
-        merged.clients.set(client, new AttrRanges(mapped))
-      } else {
-        for (let i = 0; i < srcIds.length; i++) {
-          const id = srcIds[i]
-          existing.appendRange(new AttrRange(id.clock, id.len, mapAttrsWithCache(merged, attrMapper, id.attrs)))
-        }
+        const ar = new AttrRanges(mapSortedAttrRanges(srcIds, merged, attrMapper, singleAttrArrCache))
+        ar.sorted = true
+        merged.clients.set(client, ar)
+      } else if (srcIds.length > 0) {
+        const ar = new AttrRanges(mergeSortedAttrRangesMapped(existing.getIds(), srcIds, false, merged, attrMapper, singleAttrArrCache))
+        ar.sorted = true
+        merged.clients.set(client, ar)
       }
     })
   }
@@ -3285,19 +3630,17 @@ export const mergeIdMaps = ams => {
 export const createIdMapFromIdSet = (idset, attrs) => {
   const idmap = createIdMap()
   // map attrs to idmap
-  attrs = _ensureAttrs(idmap, attrs)
-  // filter out duplicates
-  /**
-   * @type {Array<ContentAttribute<any>>}
-   */
-  const checkedAttrs = []
-  attrs.forEach(attr => {
-    if (!idmapAttrsHas(checkedAttrs, attr)) {
-      checkedAttrs.push(attr)
-    }
-  })
+  const checkedAttrs = _ensureAttrs(idmap, attrs)
   idset.clients.forEach((ranges, client) => {
-    const attrRanges = new AttrRanges(ranges.getIds().map(range => new AttrRange(range.clock, range.len, checkedAttrs)))
+    const src = ranges.getIds()
+    const sLen = src.length
+    /** @type {Array<AttrRange<any>>} */
+    const out = []
+    for (let i = 0; i < sLen; i++) {
+      const range = src[i]
+      out.push(new AttrRange(range.clock, range.len, checkedAttrs))
+    }
+    const attrRanges = new AttrRanges(out)
     attrRanges.sorted = true // is sorted because idset is sorted
     idmap.clients.set(client, attrRanges)
   })
@@ -3313,8 +3656,27 @@ export const createIdMapFromIdSet = (idset, attrs) => {
 export const createIdSetFromIdMap = idmap => {
   const idset = createIdSet()
   idmap.clients.forEach((ranges, client) => {
-    const idRanges = new IdRanges([])
-    ranges.getIds().forEach(range => idRanges.add(range.clock, range.len))
+    const src = ranges.getIds()
+    const sLen = src.length
+    /** @type {Array<IdRange>} */
+    const out = []
+    if (sLen > 0) {
+      let curClock = src[0].clock
+      let curLen = src[0].len
+      for (let i = 1; i < sLen; i++) {
+        const r = src[i]
+        if (curClock + curLen === r.clock) {
+          curLen += r.len
+        } else {
+          out.push(new IdRange(curClock, curLen))
+          curClock = r.clock
+          curLen = r.len
+        }
+      }
+      out.push(new IdRange(curClock, curLen))
+    }
+    const idRanges = new IdRanges(out)
+    idRanges.sorted = true
     idset.clients.set(client, idRanges)
   })
   return idset
@@ -3332,7 +3694,14 @@ export const createIdSetFromIdMap = idmap => {
  * @function
  */
 export const writeIdMap = (encoder, idmap) => {
-  encoding.writeVarUint(encoder.restEncoder, idmap.clients.size)
+  const restEncoder = encoder.restEncoder
+  const numClients = idmap.clients.size
+  writeVarUintFast(restEncoder, numClients)
+  if (numClients === 0) return
+  const isStdV2 = encoder instanceof IdSetEncoderV2 &&
+    encoder.resetIdSetCurVal === IdSetEncoderV2.prototype.resetIdSetCurVal &&
+    encoder.writeIdSetClock === IdSetEncoderV2.prototype.writeIdSetClock &&
+    encoder.writeIdSetLen === IdSetEncoderV2.prototype.writeIdSetLen
   let lastWrittenClientId = 0
   /**
    * @type {Map<ContentAttribute<Attr>, number>}
@@ -3342,48 +3711,145 @@ export const writeIdMap = (encoder, idmap) => {
    * @type {Map<string, number>}
    */
   const visitedAttrNames = map.create()
-  // Ensure that the ids are written in a deterministic order (smaller clientids first)
-  array.from(idmap.clients.entries())
-    .sort((a, b) => a[0] - b[0])
-    .forEach(([client, _idRanges]) => {
-      const attrRanges = _idRanges.getIds()
+  /** @type {ContentAttribute<Attr> | null} */
+  let lastAttr0 = null
+  let lastAttrId0 = -1
+  /** @type {Array<ContentAttribute<Attr>> | null} */
+  let lastPairAttrs = null
+  let lastPairId0 = -1
+  let lastPairId1 = -1
+  /**
+   * @param {number} client
+   * @param {AttrRanges<Attr>} _idRanges
+   */
+  const writeClient = (client, _idRanges) => {
+    const attrRanges = _idRanges.getIds()
+    const diff = client - lastWrittenClientId
+    writeVarUintFast(restEncoder, diff)
+    lastWrittenClientId = client
+    const len = attrRanges.length
+    writeVarUintFast(restEncoder, len)
+    let dsCurrVal = 0
+    if (!isStdV2) {
       encoder.resetIdSetCurVal()
-      const diff = client - lastWrittenClientId
-      encoding.writeVarUint(encoder.restEncoder, diff)
-      lastWrittenClientId = client
-      const len = attrRanges.length
-      encoding.writeVarUint(encoder.restEncoder, len)
-      for (let i = 0; i < len; i++) {
-        const item = attrRanges[i]
-        const attrs = item.attrs
-        const attrLen = attrs.length
+    }
+    for (let i = 0; i < len; i++) {
+      const item = attrRanges[i]
+      const attrs = item.attrs
+      const attrLen = attrs.length
+      if (isStdV2) {
+        const clock = item.clock
+        const rLen = item.len
+        if (rLen === 0) {
+          error.unexpectedCase()
+        }
+        writeVarUintFast(restEncoder, clock - dsCurrVal)
+        writeVarUintFast(restEncoder, rLen - 1)
+        dsCurrVal = clock + rLen
+      } else {
         encoder.writeIdSetClock(item.clock)
         encoder.writeIdSetLen(item.len)
-        encoding.writeVarUint(encoder.restEncoder, attrLen)
-        for (let j = 0; j < attrLen; j++) {
-          const attr = attrs[j]
+      }
+      if (attrLen === 1) {
+        writeVarUintFast(restEncoder, 1)
+        const attr = attrs[0]
+        if (attr === lastAttr0) {
+          writeVarUintFast(restEncoder, lastAttrId0)
+        } else {
           const attrId = visitedAttributions.get(attr)
-          if (attrId != null) {
-            encoding.writeVarUint(encoder.restEncoder, attrId)
+          if (attrId !== undefined) {
+            writeVarUintFast(restEncoder, attrId)
+            lastAttr0 = attr
+            lastAttrId0 = attrId
           } else {
             const newAttrId = visitedAttributions.size
             visitedAttributions.set(attr, newAttrId)
-            encoding.writeVarUint(encoder.restEncoder, newAttrId)
+            writeVarUintFast(restEncoder, newAttrId)
             const attrNameId = visitedAttrNames.get(attr.name)
-            // write attr.name
-            if (attrNameId != null) {
-              encoding.writeVarUint(encoder.restEncoder, attrNameId)
+            if (attrNameId !== undefined) {
+              writeVarUintFast(restEncoder, attrNameId)
             } else {
               const newAttrNameId = visitedAttrNames.size
-              encoding.writeVarUint(encoder.restEncoder, newAttrNameId)
-              encoding.writeVarString(encoder.restEncoder, attr.name)
+              writeVarUintFast(restEncoder, newAttrNameId)
+              writeFastVarString(restEncoder, attr.name)
               visitedAttrNames.set(attr.name, newAttrNameId)
             }
-            encoding.writeAny(encoder.restEncoder, /** @type {any} */ (attr.val))
+            writeFastAny(restEncoder, /** @type {any} */ (attr.val))
+            lastAttr0 = attr
+            lastAttrId0 = newAttrId
           }
         }
+        continue
       }
+      if (attrLen === 2 && attrs === lastPairAttrs) {
+        writeVarUintFast(restEncoder, 2)
+        writeVarUintFast(restEncoder, lastPairId0)
+        writeVarUintFast(restEncoder, lastPairId1)
+        continue
+      }
+      writeVarUintFast(restEncoder, attrLen)
+      let p0 = -1
+      let p1 = -1
+      for (let j = 0; j < attrLen; j++) {
+        const attr = attrs[j]
+        let writtenId
+        if (attr === lastAttr0) {
+          writtenId = lastAttrId0
+          writeVarUintFast(restEncoder, writtenId)
+        } else {
+          const attrId = visitedAttributions.get(attr)
+          if (attrId !== undefined) {
+            writtenId = attrId
+            writeVarUintFast(restEncoder, attrId)
+          } else {
+            writtenId = visitedAttributions.size
+            visitedAttributions.set(attr, writtenId)
+            writeVarUintFast(restEncoder, writtenId)
+            const attrNameId = visitedAttrNames.get(attr.name)
+            if (attrNameId !== undefined) {
+              writeVarUintFast(restEncoder, attrNameId)
+            } else {
+              const newAttrNameId = visitedAttrNames.size
+              writeVarUintFast(restEncoder, newAttrNameId)
+              writeFastVarString(restEncoder, attr.name)
+              visitedAttrNames.set(attr.name, newAttrNameId)
+            }
+            writeFastAny(restEncoder, /** @type {any} */ (attr.val))
+          }
+          lastAttr0 = attr
+          lastAttrId0 = writtenId
+        }
+        if (attrLen === 2) {
+          if (j === 0) p0 = writtenId
+          else p1 = writtenId
+        }
+      }
+      if (attrLen === 2) {
+        lastPairAttrs = attrs
+        lastPairId0 = p0
+        lastPairId1 = p1
+      }
+    }
+    if (isStdV2) {
+      encoder.dsCurrVal = dsCurrVal
+    }
+  }
+  if (numClients === 1) {
+    idmap.clients.forEach((ranges, client) => {
+      writeClient(client, ranges)
     })
+  } else {
+    /** @type {Array<number>} */
+    const clients = []
+    idmap.clients.forEach((_, client) => {
+      clients.push(client)
+    })
+    clients.sort((a, b) => a - b)
+    for (let ci = 0; ci < numClients; ci++) {
+      const client = clients[ci]
+      writeClient(client, /** @type {AttrRanges<Attr>} */ (idmap.clients.get(client)))
+    }
+  }
 }
 
 /**
@@ -3405,21 +3871,66 @@ export const encodeIdMap = idmap => {
 export const readIdMap = decoder => {
   const idmap = new IdMap()
   const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
   const numClients = readSafeVarUint(restDecoder)
-  if (numClients * 2 > restDecoder.arr.length - restDecoder.pos) {
+  if (numClients * 2 > arrLen - restDecoder.pos) {
     throw error.create('Unexpected end of array')
   }
+  const isStdV2 = decoder instanceof IdSetDecoderV2 &&
+    decoder.resetDsCurVal === IdSetDecoderV2.prototype.resetDsCurVal &&
+    decoder.readDsClock === IdSetDecoderV2.prototype.readDsClock &&
+    decoder.readDsLen === IdSetDecoderV2.prototype.readDsLen
   /**
    * @type {Array<ContentAttribute<any>>}
    */
   const visitedAttributions = []
   /**
+   * Cached 1-element `[canonicalAttr]` wrappers parallel to `visitedAttributions`.
+   * @type {Array<Array<ContentAttribute<any>>>}
+   */
+  const visitedSingleAttrs = []
+  /**
    * @type {Array<string>}
    */
   const visitedAttrNames = []
+  let lastPairId0 = -1
+  let lastPairId1 = -1
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastPairArr = null
+  /**
+   * Decode a single attribute id (reading its definition on first sight) and return its index.
+   * @return {number}
+   */
+  const readAttrId = () => {
+    const attrId = readSafeVarUint(restDecoder)
+    const vLen = visitedAttributions.length
+    if (attrId > vLen) {
+      throw error.unexpectedCase()
+    }
+    if (attrId === vLen) {
+      const attrNameId = readSafeVarUint(restDecoder)
+      if (attrNameId > visitedAttrNames.length) {
+        throw error.unexpectedCase()
+      }
+      if (attrNameId === visitedAttrNames.length) {
+        visitedAttrNames.push(readFastVarString(restDecoder))
+      }
+      const rawAttr = new ContentAttribute(visitedAttrNames[attrNameId], readSafeAny(restDecoder))
+      const canonicalAttr = internSingleAttr(idmap, rawAttr)
+      visitedAttributions.push(canonicalAttr)
+      visitedSingleAttrs.push([canonicalAttr])
+    }
+    return attrId
+  }
+  const decV2 = isStdV2 ? /** @type {{ dsCurrVal: number }} */ (/** @type {unknown} */ (decoder)) : null
   let lastClientId = 0
   for (let i = 0; i < numClients; i++) {
-    decoder.resetDsCurVal()
+    let dsCurrVal = 0
+    if (decV2 !== null) {
+      decV2.dsCurrVal = 0
+    } else {
+      decoder.resetDsCurVal()
+    }
     const clientDiff = readSafeVarUint(restDecoder)
     if (clientDiff > number.MAX_SAFE_INTEGER - lastClientId || (i > 0 && clientDiff === 0)) {
       throw error.unexpectedCase()
@@ -3427,7 +3938,7 @@ export const readIdMap = decoder => {
     const client = lastClientId + clientDiff
     lastClientId = client
     const numberOfDeletes = readSafeVarUint(restDecoder)
-    if (numberOfDeletes * 3 > restDecoder.arr.length - restDecoder.pos) {
+    if (numberOfDeletes * 3 > arrLen - restDecoder.pos) {
       throw error.create('Unexpected end of array')
     }
     if (numberOfDeletes > 0) {
@@ -3435,55 +3946,98 @@ export const readIdMap = decoder => {
        * @type {Array<AttrRange<any>>}
        */
       const attrRanges = []
+      let isSorted = true
+      let prevEnd = -1
+      /** @type {Array<ContentAttribute<any>> | null} */
+      let prevAttrs = null
       for (let k = 0; k < numberOfDeletes; k++) {
-        const rangeClock = decoder.readDsClock()
-        const rangeLen = decoder.readDsLen()
-        if (!(rangeClock >= 0 && rangeClock <= number.MAX_SAFE_INTEGER && rangeLen > 0 && rangeLen <= number.MAX_SAFE_INTEGER - rangeClock)) {
-          throw error.unexpectedCase()
+        let rangeClock
+        let rangeLen
+        if (decV2 !== null) {
+          const clockDiff = readSafeVarUint(restDecoder)
+          if (clockDiff > number.MAX_SAFE_INTEGER - dsCurrVal) {
+            decV2.dsCurrVal = dsCurrVal
+            throw error.unexpectedCase()
+          }
+          dsCurrVal += clockDiff
+          rangeClock = dsCurrVal
+          const rawLen = readSafeVarUint(restDecoder)
+          if (rawLen >= number.MAX_SAFE_INTEGER - dsCurrVal) {
+            decV2.dsCurrVal = dsCurrVal
+            throw error.unexpectedCase()
+          }
+          rangeLen = rawLen + 1
+          dsCurrVal += rangeLen
+        } else {
+          rangeClock = decoder.readDsClock()
+          rangeLen = decoder.readDsLen()
+          if (!(rangeClock >= 0 && rangeClock <= number.MAX_SAFE_INTEGER && rangeLen > 0 && rangeLen <= number.MAX_SAFE_INTEGER - rangeClock)) {
+            throw error.unexpectedCase()
+          }
+        }
+        const attrsLen = readSafeVarUint(restDecoder)
+        if (attrsLen > arrLen - restDecoder.pos) {
+          if (decV2 !== null) decV2.dsCurrVal = dsCurrVal
+          throw error.create('Unexpected end of array')
         }
         /**
          * @type {Array<ContentAttribute<any>>}
          */
-        const attrs = []
-        const attrsLen = readSafeVarUint(restDecoder)
-        if (attrsLen > restDecoder.arr.length - restDecoder.pos) {
-          throw error.create('Unexpected end of array')
-        }
-        /**
-         * @type {Set<ContentAttribute<any>> | null}
-         */
-        const seenAttrs = attrsLen > 16 ? new Set() : null
-        for (let j = 0; j < attrsLen; j++) {
-          const attrId = readSafeVarUint(restDecoder)
-          if (attrId > visitedAttributions.length) {
-            throw error.unexpectedCase()
+        let attrs
+        if (attrsLen === 1) {
+          attrs = visitedSingleAttrs[readAttrId()]
+        } else if (attrsLen === 2) {
+          const id0 = readAttrId()
+          const id1 = readAttrId()
+          const a0 = visitedAttributions[id0]
+          const a1 = visitedAttributions[id1]
+          if (a0 === a1) {
+            attrs = visitedSingleAttrs[id0]
+          } else if (id0 === lastPairId0 && id1 === lastPairId1 && lastPairArr !== null) {
+            attrs = lastPairArr
+          } else {
+            attrs = [a0, a1]
+            lastPairId0 = id0
+            lastPairId1 = id1
+            lastPairArr = attrs
           }
-          if (attrId === visitedAttributions.length) {
-            // attrId not known yet
-            const attrNameId = readSafeVarUint(restDecoder)
-            if (attrNameId > visitedAttrNames.length) {
-              throw error.unexpectedCase()
-            }
-            if (attrNameId === visitedAttrNames.length) {
-              visitedAttrNames.push(readFastVarString(restDecoder))
-            }
-            const rawAttr = new ContentAttribute(visitedAttrNames[attrNameId], readSafeAny(restDecoder))
-            const canonicalAttr = _ensureAttrs(idmap, [rawAttr])[0]
-            visitedAttributions.push(canonicalAttr)
-          }
-          const attr = visitedAttributions[attrId]
-          if (seenAttrs !== null) {
-            if (!seenAttrs.has(attr)) {
-              seenAttrs.add(attr)
+        } else if (attrsLen === 0) {
+          attrs = EMPTY_ATTRS
+        } else {
+          attrs = []
+          /**
+           * @type {Set<ContentAttribute<any>> | null}
+           */
+          const seenAttrs = attrsLen > 16 ? new Set() : null
+          for (let j = 0; j < attrsLen; j++) {
+            const attr = visitedAttributions[readAttrId()]
+            if (seenAttrs !== null) {
+              if (!seenAttrs.has(attr)) {
+                seenAttrs.add(attr)
+                attrs.push(attr)
+              }
+            } else if (!idmapAttrsHas(attrs, attr)) {
               attrs.push(attr)
             }
-          } else if (!idmapAttrsHas(attrs, attr)) {
-            attrs.push(attr)
           }
+        }
+        if (isSorted) {
+          if (k > 0 && (rangeClock < prevEnd || (rangeClock === prevEnd && prevAttrs !== null && idmapAttrsEqual(attrs, prevAttrs)))) {
+            isSorted = false
+          }
+          prevEnd = rangeClock + rangeLen
+          prevAttrs = attrs
         }
         attrRanges.push(new AttrRange(rangeClock, rangeLen, attrs))
       }
-      idmap.clients.set(client, new AttrRanges(attrRanges))
+      if (decV2 !== null) {
+        decV2.dsCurrVal = dsCurrVal
+      }
+      const ar = new AttrRanges(attrRanges)
+      if (isSorted) {
+        ar.sorted = true
+      }
+      idmap.clients.set(client, ar)
     }
   }
   return idmap
@@ -3547,7 +4101,12 @@ const _ensureAttrs = (idmap, attrs) => {
  */
 const mapAttrsWithCache = (dest, attrMapper, attrs) => {
   const len = attrs.length
-  if (len === 0) return []
+  if (len === 0) return EMPTY_ATTRS
+  if (len === 1) {
+    const attr = attrs[0]
+    const interned = map.setIfUndefined(attrMapper, attr, () => internSingleAttr(dest, attr))
+    return [interned]
+  }
   /**
    * @type {Array<ContentAttribute<Attrs>>}
    */
@@ -3558,7 +4117,7 @@ const mapAttrsWithCache = (dest, attrMapper, attrs) => {
   const seen = len > 16 ? new Set() : null
   for (let i = 0; i < len; i++) {
     const attr = attrs[i]
-    const interned = map.setIfUndefined(attrMapper, attr, () => _ensureAttrs(dest, [attr])[0])
+    const interned = map.setIfUndefined(attrMapper, attr, () => internSingleAttr(dest, attr))
     if (seen !== null) {
       if (!seen.has(interned)) {
         seen.add(interned)
@@ -3590,12 +4149,25 @@ export const diffIdMap = (set, exclude) => {
    * @type {Map<ContentAttribute<any>, ContentAttribute<any>>}
    */
   const attrMapper = new Map()
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSrc = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastMapped = null
   diffed.clients.forEach(ranges => {
     const ids = ranges.getIds()
     for (let i = 0; i < ids.length; i++) {
       const r = ids[i]
-      if (r.attrs.length > 0) {
-        ids[i] = new AttrRange(r.clock, r.len, mapAttrsWithCache(diffed, attrMapper, r.attrs))
+      const rAttrs = r.attrs
+      if (rAttrs.length > 0) {
+        let mapped
+        if (rAttrs === lastSrc && lastMapped !== null) {
+          mapped = lastMapped
+        } else {
+          mapped = mapAttrsWithCache(diffed, attrMapper, rAttrs)
+          lastSrc = rAttrs
+          lastMapped = mapped
+        }
+        ids[i] = new AttrRange(r.clock, r.len, mapped)
       }
     }
   })
@@ -3615,19 +4187,48 @@ export const intersectMaps = _intersectSets
  */
 export const filterIdMap = (idmap, predicate) => {
   const filtered = createIdMap()
+  /** @type {Map<ContentAttribute<any>, ContentAttribute<Attrs>>} */
+  const attrMapper = new Map()
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastSrc = null
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastMapped = null
   idmap.clients.forEach((ranges, client) => {
     /**
      * @type {Array<AttrRange<Attrs>>}
      */
     const attrRanges = []
-    ranges.getIds().forEach((range) => {
-      if (predicate(range.attrs)) {
-        const mappedAttrs = range.attrs.length > 0 ? _ensureAttrs(filtered, range.attrs) : []
+    const src = ranges.getIds()
+    for (let i = 0; i < src.length; i++) {
+      const range = src[i]
+      const rAttrs = range.attrs
+      if (predicate(rAttrs)) {
+        /** @type {Array<ContentAttribute<Attrs>>} */
+        let mappedAttrs
+        if (rAttrs.length === 0) {
+          mappedAttrs = EMPTY_ATTRS
+        } else if (rAttrs === lastSrc && lastMapped !== null) {
+          mappedAttrs = lastMapped
+        } else {
+          mappedAttrs = mapAttrsWithCache(filtered, attrMapper, rAttrs)
+          lastSrc = rAttrs
+          lastMapped = mappedAttrs
+        }
+        const len = attrRanges.length
+        if (len > 0) {
+          const prev = attrRanges[len - 1]
+          if (prev.clock + prev.len === range.clock && idmapAttrsEqual(prev.attrs, mappedAttrs)) {
+            attrRanges[len - 1] = new AttrRange(prev.clock, prev.len + range.len, prev.attrs)
+            continue
+          }
+        }
         attrRanges.push(new AttrRange(range.clock, range.len, mappedAttrs))
       }
-    })
+    }
     if (attrRanges.length > 0) {
-      filtered.clients.set(client, new AttrRanges(attrRanges))
+      const ar = new AttrRanges(attrRanges)
+      ar.sorted = true
+      filtered.clients.set(client, ar)
     }
   })
   return filtered

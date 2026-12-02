@@ -38,6 +38,8 @@ import {
   UpdateDecoderV1,
   UpdateDecoderV2,
   enableV2KeyDiscard,
+  resetUpdateDecoderV2,
+  validateRemainingRawUtf8,
   readSafeVarUint,
   readUintOptRle,
   readIntDiffOptRle,
@@ -3468,6 +3470,2159 @@ export const convertUpdateFormatV1ToV2 = update => convertUpdateFormat(update, f
  */
 export const convertUpdateFormatV2ToV1 = update => convertUpdateFormat(update, f.id, UpdateDecoderV2, UpdateEncoderV1)
 
+const _v2EmptyShell = new Uint8Array([0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+
+/**
+ * Write a pre-validated raw UTF-8 byte slice `src[start..start+byteLen)` with canonical varUint
+ * length prefix into V1 `outRest`.
+ *
+ * @param {encoding.Encoder} outRest
+ * @param {Uint8Array} src
+ * @param {number} start
+ * @param {number} byteLen
+ */
+const writeRawSliceV1 = (outRest, src, start, byteLen) => {
+  writeVarUintFast(outRest, byteLen)
+  if (byteLen === 0) return
+  if (byteLen <= 32 && outRest.cbuf.length - outRest.cpos >= byteLen) {
+    const dst = outRest.cbuf
+    const dstPos = outRest.cpos
+    for (let k = 0; k < byteLen; k++) {
+      dst[dstPos + k] = src[start + k]
+    }
+    outRest.cpos = dstPos + byteLen
+  } else {
+    encoding.writeUint8Array(outRest, src.subarray(start, start + byteLen))
+  }
+}
+
+/**
+ * Skip a single V1 `Item` (`ref !== 0 && ref !== 10`) without allocating struct/content wrappers,
+ * enforcing every wire bounds/UTF-8/JSON/Any/clock-overflow check and returning its clock length.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {decoding.Decoder} restDecoder
+ * @param {number} arrLen
+ * @param {number} info
+ * @param {number} ref
+ * @param {number} clock
+ * @return {number}
+ */
+const skipSingleItemV1 = (decoder, restDecoder, arrLen, info, ref, clock) => {
+  const cantCopyParentInfo = (info & 192) === 0
+  if ((info & 128) !== 0) {
+    readSafeVarUint(restDecoder)
+    readSafeVarUint(restDecoder)
+  }
+  if ((info & 64) !== 0) {
+    readSafeVarUint(restDecoder)
+    readSafeVarUint(restDecoder)
+  }
+  if (cantCopyParentInfo) {
+    const pi = readSafeVarUint(restDecoder)
+    if (pi !== 0 && pi !== 1) {
+      throw error.unexpectedCase()
+    }
+    if (pi === 1) {
+      skipVarStringV1(restDecoder)
+    } else {
+      readSafeVarUint(restDecoder)
+      readSafeVarUint(restDecoder)
+    }
+    if ((info & 32) !== 0) {
+      skipVarStringV1(restDecoder)
+    }
+  }
+  let len
+  switch (ref) {
+    case 4: { // ContentString
+      len = skipVarStringV1(restDecoder)
+      if (len === 0) {
+        throw error.unexpectedCase()
+      }
+      break
+    }
+    case 6: { // ContentFormat
+      skipVarStringV1(restDecoder)
+      skipJSONV1(restDecoder)
+      len = 1
+      break
+    }
+    case 1: { // ContentDeleted
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      break
+    }
+    case 8: { // ContentAny
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let k = 0; k < len; k++) {
+        skipSafeAny(restDecoder)
+      }
+      break
+    }
+    case 7: { // ContentType
+      const typeRef = readSafeVarUint(restDecoder)
+      if (typeRef < 0 || typeRef > 6) {
+        throw error.unexpectedCase()
+      }
+      if (typeRef === 3 || typeRef === 5) {
+        skipVarStringV1(restDecoder)
+      }
+      len = 1
+      break
+    }
+    case 3: { // ContentBinary
+      skipBuf(restDecoder)
+      len = 1
+      break
+    }
+    case 5: { // ContentEmbed
+      skipJSONV1(restDecoder)
+      len = 1
+      break
+    }
+    case 2: { // ContentJSON
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len * 2 > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let k = 0; k < len; k++) {
+        const s = decoder.readString()
+        if (s !== 'undefined') {
+          JSON.parse(s)
+        }
+      }
+      break
+    }
+    case 9: { // ContentDoc
+      skipVarStringV1(restDecoder)
+      const opts = readSafeAny(restDecoder)
+      if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+        throw error.unexpectedCase()
+      }
+      len = 1
+      break
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+  if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+    throw error.unexpectedCase()
+  }
+  return len
+}
+
+/**
+ * Skip `remaining` structs of a V1 client in a single hoisted zero-allocation loop.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {decoding.Decoder} restDecoder
+ * @param {Uint8Array} arr
+ * @param {number} arrLen
+ * @param {number} remaining
+ * @param {number} clock
+ */
+const skipClientStructsV1 = (decoder, restDecoder, arr, arrLen, remaining, clock) => {
+  for (let k = 0; k < remaining; k++) {
+    if (restDecoder.pos >= arrLen) {
+      throw error.create('Unexpected end of array')
+    }
+    const info = arr[restDecoder.pos++]
+    const ref = binary.BITS5 & info
+    if (ref === 0 || ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      clock += len
+      continue
+    }
+    const cantCopyParentInfo = (info & 192) === 0
+    if ((info & 128) !== 0) {
+      readSafeVarUint(restDecoder)
+      readSafeVarUint(restDecoder)
+    }
+    if ((info & 64) !== 0) {
+      readSafeVarUint(restDecoder)
+      readSafeVarUint(restDecoder)
+    }
+    if (cantCopyParentInfo) {
+      const pi = readSafeVarUint(restDecoder)
+      if (pi !== 0 && pi !== 1) {
+        throw error.unexpectedCase()
+      }
+      if (pi === 1) {
+        skipVarStringV1(restDecoder)
+      } else {
+        readSafeVarUint(restDecoder)
+        readSafeVarUint(restDecoder)
+      }
+      if ((info & 32) !== 0) {
+        skipVarStringV1(restDecoder)
+      }
+    }
+    let len
+    if (ref === 4) {
+      len = skipVarStringV1(restDecoder)
+      if (len === 0) {
+        throw error.unexpectedCase()
+      }
+    } else if (ref === 6) {
+      skipVarStringV1(restDecoder)
+      skipJSONV1(restDecoder)
+      len = 1
+    } else if (ref === 7) {
+      const typeRef = readSafeVarUint(restDecoder)
+      if (typeRef < 0 || typeRef > 6) {
+        throw error.unexpectedCase()
+      }
+      if (typeRef === 3 || typeRef === 5) {
+        skipVarStringV1(restDecoder)
+      }
+      len = 1
+    } else if (ref === 1) {
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+    } else if (ref === 8) {
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let m = 0; m < len; m++) {
+        skipSafeAny(restDecoder)
+      }
+    } else if (ref === 3) {
+      skipBuf(restDecoder)
+      len = 1
+    } else if (ref === 5) {
+      skipJSONV1(restDecoder)
+      len = 1
+    } else if (ref === 2) {
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len * 2 > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let m = 0; m < len; m++) {
+        const s = decoder.readString()
+        if (s !== 'undefined') {
+          JSON.parse(s)
+        }
+      }
+    } else if (ref === 9) {
+      skipVarStringV1(restDecoder)
+      const opts = readSafeAny(restDecoder)
+      if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+        throw error.unexpectedCase()
+      }
+      len = 1
+    } else {
+      throw error.unexpectedCase()
+    }
+    if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+      throw error.unexpectedCase()
+    }
+    clock += len
+  }
+}
+
+/**
+ * Emit all range intersections of a materialized struct (used only for rare boundary-straddling
+ * or non-matching-encoder structs) and update mutable cursor state `st`.
+ *
+ * @param {LazyStructWriter} lazyStructWriter
+ * @param {Item | GC} struct
+ * @param {number} client
+ * @param {number} cStart
+ * @param {number} cEnd
+ * @param {Array<import('./ids.js').IdRange>} rangeList
+ * @param {number} rLen
+ * @param {{ ri: number, nextClock: number, firstWrite: boolean }} st
+ */
+const emitStructIntersections = (lazyStructWriter, struct, client, cStart, cEnd, rangeList, rLen, st) => {
+  let ri = st.ri
+  let nextClock = st.nextClock
+  let firstWrite = st.firstWrite
+  while (ri < rLen) {
+    const r = rangeList[ri]
+    const rs = r.clock
+    if (rs >= cEnd) break
+    const re = rs + r.len
+    const ovStart = rs > cStart ? rs : cStart
+    const ovEnd = re < cEnd ? re : cEnd
+    if (firstWrite && ovStart > nextClock) {
+      writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(client, nextClock, ovStart - nextClock), 0, 0)
+    }
+    writeStructToLazyStructWriter(lazyStructWriter, struct, ovStart - cStart, cEnd - ovEnd)
+    nextClock = ovEnd
+    firstWrite = true
+    if (re > cEnd) break
+    ri++
+  }
+  st.ri = ri
+  st.nextClock = nextClock
+  st.firstWrite = firstWrite
+}
+
+/**
+ * Cold helper for general/rare V1 structs (`GC`, `cantCopyParentInfo` variable-length `Item`,
+ * `ContentDeleted`/`ContentAny`/`ContentJSON`, or unknown `ref`) during `intersectClientV1`.
+ * Kept out-of-line so `intersectClientV1` stays compact for TurboFan inlining and register allocation.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {decoding.Decoder} restDecoder
+ * @param {Uint8Array} arr
+ * @param {number} arrLen
+ * @param {LazyStructWriter} lazyStructWriter
+ * @param {boolean} streamV1
+ * @param {number} client
+ * @param {number} cStart
+ * @param {number} info
+ * @param {number} ref
+ * @param {Array<import('./ids.js').IdRange>} rangeList
+ * @param {number} rLen
+ * @param {{ ri: number, nextClock: number, firstWrite: boolean }} st
+ * @return {number} Clock end (`cStart + len`)
+ */
+const intersectGeneralStructV1 = (decoder, restDecoder, arr, arrLen, lazyStructWriter, streamV1, client, cStart, info, ref, rangeList, rLen, st) => {
+  const r0 = rangeList[st.ri]
+  const rStart = r0.clock
+  const rEnd = rStart + r0.len
+  if (ref === 0) { // GC
+    const len = readSafeVarUint(restDecoder)
+    if (len <= 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+      throw error.unexpectedCase()
+    }
+    const cEnd = cStart + len
+    if (cEnd <= rStart) return cEnd
+    if (cStart >= rStart && cEnd <= rEnd && streamV1) {
+      if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+        flushLazyStructWriter(lazyStructWriter)
+      }
+      const outRest = lazyStructWriter.encoder.restEncoder
+      if (lazyStructWriter.written === 0) {
+        lazyStructWriter.currClient = client
+        writeVarUintFast(outRest, client)
+        writeVarUintFast(outRest, cStart)
+      }
+      if (st.firstWrite && cStart > st.nextClock) {
+        writeByteFast(outRest, 10)
+        writeVarUintFast(outRest, cStart - st.nextClock)
+        lazyStructWriter.written++
+      }
+      writeByteFast(outRest, 0)
+      writeVarUintFast(outRest, len)
+      lazyStructWriter.written++
+      st.nextClock = cEnd
+      st.firstWrite = true
+      if (cEnd === rEnd) st.ri++
+      return cEnd
+    }
+    emitStructIntersections(lazyStructWriter, createGCRaw(client, cStart, len), client, cStart, cEnd, rangeList, rLen, st)
+    return cEnd
+  }
+  const cantCopyParentInfo = (info & 192) === 0
+  const hasOrigin = (info & 128) !== 0
+  let originClient = 0
+  let originClock = 0
+  if (hasOrigin) {
+    originClient = readSafeVarUint(restDecoder)
+    originClock = readSafeVarUint(restDecoder)
+  }
+  const hasRightOrigin = (info & 64) !== 0
+  let rightOriginClient = 0
+  let rightOriginClock = 0
+  if (hasRightOrigin) {
+    rightOriginClient = readSafeVarUint(restDecoder)
+    rightOriginClock = readSafeVarUint(restDecoder)
+  }
+  let parentInfo = 0
+  let parentStrPos = 0
+  let parentByteStart = 0
+  let parentByteLen = 0
+  let parentClient = 0
+  let parentClock = 0
+  let hasParentSub = false
+  let parentSubPos = 0
+  let parentSubByteStart = 0
+  let parentSubByteLen = 0
+  if (cantCopyParentInfo) {
+    parentInfo = readSafeVarUint(restDecoder)
+    if (parentInfo !== 0 && parentInfo !== 1) {
+      throw error.unexpectedCase()
+    }
+    if (parentInfo === 1) {
+      parentStrPos = restDecoder.pos
+      parentByteLen = readSafeVarUint(restDecoder)
+      parentByteStart = restDecoder.pos
+      validateUtf8SliceV1(restDecoder, parentByteLen)
+    } else {
+      parentClient = readSafeVarUint(restDecoder)
+      parentClock = readSafeVarUint(restDecoder)
+    }
+    hasParentSub = (info & 32) !== 0
+    if (hasParentSub) {
+      parentSubPos = restDecoder.pos
+      parentSubByteLen = readSafeVarUint(restDecoder)
+      parentSubByteStart = restDecoder.pos
+      validateUtf8SliceV1(restDecoder, parentSubByteLen)
+    }
+  }
+  /**
+   * @return {encoding.Encoder}
+   */
+  const writeHeaderV1 = () => {
+    if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+      flushLazyStructWriter(lazyStructWriter)
+    }
+    const outRest = lazyStructWriter.encoder.restEncoder
+    if (lazyStructWriter.written === 0) {
+      lazyStructWriter.currClient = client
+      writeVarUintFast(outRest, client)
+      writeVarUintFast(outRest, cStart)
+    }
+    if (st.firstWrite && cStart > st.nextClock) {
+      writeByteFast(outRest, 10)
+      writeVarUintFast(outRest, cStart - st.nextClock)
+      lazyStructWriter.written++
+    }
+    writeByteFast(outRest, cantCopyParentInfo ? info : (info & ~32))
+    if (hasOrigin) {
+      writeVarUintFast(outRest, originClient)
+      writeVarUintFast(outRest, originClock)
+    }
+    if (hasRightOrigin) {
+      writeVarUintFast(outRest, rightOriginClient)
+      writeVarUintFast(outRest, rightOriginClock)
+    }
+    if (cantCopyParentInfo) {
+      writeByteFast(outRest, parentInfo)
+      if (parentInfo === 1) {
+        writeRawSliceV1(outRest, arr, parentByteStart, parentByteLen)
+      } else {
+        writeVarUintFast(outRest, parentClient)
+        writeVarUintFast(outRest, parentClock)
+      }
+      if (hasParentSub) {
+        writeRawSliceV1(outRest, arr, parentSubByteStart, parentSubByteLen)
+      }
+    }
+    return outRest
+  }
+  /** @type {import('../structs/Item.js').AbstractContent | string} */
+  let straddleContent
+  let len
+  switch (ref) {
+    case 4: { // ContentString
+      const strStartPos = restDecoder.pos
+      const strByteLen = readSafeVarUint(restDecoder)
+      const strByteStart = restDecoder.pos
+      len = validateUtf8SliceV1(restDecoder, strByteLen)
+      if (len === 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) return cEnd
+      if (cStart >= rStart && cEnd <= rEnd && streamV1) {
+        const outRest = writeHeaderV1()
+        writeRawSliceV1(outRest, arr, strByteStart, strByteLen)
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      restDecoder.pos = strStartPos
+      straddleContent = decoder.readString()
+      break
+    }
+    case 1: { // ContentDeleted
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) return cEnd
+      if (cStart >= rStart && cEnd <= rEnd && streamV1) {
+        const outRest = writeHeaderV1()
+        writeVarUintFast(outRest, len)
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      straddleContent = createContentDeleted(len)
+      break
+    }
+    case 8: { // ContentAny
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      if (len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) {
+        for (let k = 0; k < len; k++) {
+          skipSafeAny(restDecoder)
+        }
+        return cEnd
+      }
+      if (cStart >= rStart && cEnd <= rEnd && streamV1) {
+        const outRest = writeHeaderV1()
+        writeVarUintFast(outRest, len)
+        for (let k = 0; k < len; k++) {
+          writeFastAny(outRest, decoder.readAny())
+        }
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      const cs = len <= 256 ? new Array(len) : []
+      for (let k = 0; k < len; k++) {
+        if (len <= 256) {
+          cs[k] = decoder.readAny()
+        } else {
+          cs.push(decoder.readAny())
+        }
+      }
+      straddleContent = new ContentAny(cs)
+      break
+    }
+    case 2: { // ContentJSON
+      len = readSafeVarUint(restDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len * 2 > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      if (len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) {
+        for (let k = 0; k < len; k++) {
+          const s = decoder.readString()
+          if (s !== 'undefined') {
+            JSON.parse(s)
+          }
+        }
+        return cEnd
+      }
+      if (cStart >= rStart && cEnd <= rEnd && streamV1) {
+        const outRest = writeHeaderV1()
+        writeVarUintFast(outRest, len)
+        for (let k = 0; k < len; k++) {
+          const s = decoder.readString()
+          const v = s === 'undefined' ? undefined : JSON.parse(s)
+          writeFastVarString(outRest, v === undefined ? 'undefined' : JSON.stringify(v))
+        }
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      const cs = len <= 256 ? new Array(len) : []
+      for (let k = 0; k < len; k++) {
+        const s = decoder.readString()
+        const v = s === 'undefined' ? undefined : JSON.parse(s)
+        if (len <= 256) {
+          cs[k] = v
+        } else {
+          cs.push(v)
+        }
+      }
+      straddleContent = new ContentJSON(cs)
+      break
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+  let parent = null
+  let parentSub = null
+  if (cantCopyParentInfo) {
+    const savedPos = restDecoder.pos
+    if (parentInfo === 1) {
+      restDecoder.pos = parentStrPos
+      parent = decoder.readString()
+    } else {
+      parent = createID(parentClient, parentClock)
+    }
+    if (hasParentSub) {
+      restDecoder.pos = parentSubPos
+      parentSub = decoder.readString()
+    }
+    restDecoder.pos = savedPos
+  }
+  const struct = createItemRaw(
+    client, cStart, null,
+    originClient, originClock, hasOrigin,
+    null, rightOriginClient, rightOriginClock, hasRightOrigin,
+    parent, parentSub, straddleContent
+  )
+  const cEnd = cStart + len
+  emitStructIntersections(lazyStructWriter, struct, client, cStart, cEnd, rangeList, rLen, st)
+  return cEnd
+}
+
+/**
+ * Compact TurboFan-friendly per-client V1 struct intersection loop with an ultra-hot inline path
+ * for `(info & 192) !== 0 && ref === 4` (`ContentString` with origin/rightOrigin) and `len === 1`
+ * structs.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {decoding.Decoder} restDecoder
+ * @param {Uint8Array} arr
+ * @param {number} arrLen
+ * @param {LazyStructWriter} lazyStructWriter
+ * @param {boolean} streamV1
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} numberOfStructs
+ * @param {Array<import('./ids.js').IdRange>} rangeList
+ */
+const intersectClientV1 = (decoder, restDecoder, arr, arrLen, lazyStructWriter, streamV1, client, clock, numberOfStructs, rangeList) => {
+  const rLen = rangeList.length
+  let ri = 0
+  let nextClock = clock
+  let firstWrite = false
+  let rStart = rangeList[0].clock
+  let rEnd = rStart + rangeList[0].len
+  /** @type {{ ri: number, nextClock: number, firstWrite: boolean } | null} */
+  let st = null
+  let outRest = streamV1 ? lazyStructWriter.encoder.restEncoder : null
+  for (let j = 0; j < numberOfStructs; j++) {
+    if (restDecoder.pos >= arrLen) {
+      throw error.create('Unexpected end of array')
+    }
+    const info = arr[restDecoder.pos++]
+    const ref = binary.BITS5 & info
+    if (ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      clock += len
+      continue
+    }
+    if (clock >= rEnd) {
+      do {
+        ri++
+      } while (ri < rLen && rangeList[ri].clock + rangeList[ri].len <= clock)
+      if (ri >= rLen) {
+        if (ref === 0) {
+          const len = readSafeVarUint(restDecoder)
+          if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+            throw error.unexpectedCase()
+          }
+          clock += len
+        } else {
+          clock += skipSingleItemV1(decoder, restDecoder, arrLen, info, ref, clock)
+        }
+        if (j + 1 < numberOfStructs) {
+          skipClientStructsV1(decoder, restDecoder, arr, arrLen, numberOfStructs - j - 1, clock)
+        }
+        return
+      }
+      rStart = rangeList[ri].clock
+      rEnd = rStart + rangeList[ri].len
+    }
+    // Ultra-hot path: ContentString with origin/rightOrigin (no parent/parentSub).
+    if (ref === 4 && (info & 192) !== 0) {
+      const hasOrigin = (info & 128) !== 0
+      const originClient = hasOrigin ? readSafeVarUint(restDecoder) : 0
+      const originClock = hasOrigin ? readSafeVarUint(restDecoder) : 0
+      const hasRightOrigin = (info & 64) !== 0
+      const rightOriginClient = hasRightOrigin ? readSafeVarUint(restDecoder) : 0
+      const rightOriginClock = hasRightOrigin ? readSafeVarUint(restDecoder) : 0
+      const strStartPos = restDecoder.pos
+      const strByteLen = readSafeVarUint(restDecoder)
+      const strByteStart = restDecoder.pos
+      const len = validateUtf8SliceV1(restDecoder, strByteLen)
+      if (len === 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      const cStart = clock
+      const cEnd = cStart + len
+      clock = cEnd
+      if (cEnd <= rStart) {
+        continue
+      }
+      if (cStart >= rStart && cEnd <= rEnd && outRest !== null) {
+        if (!firstWrite || cStart !== nextClock) {
+          if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+            flushLazyStructWriter(lazyStructWriter)
+            outRest = lazyStructWriter.encoder.restEncoder
+          }
+          if (lazyStructWriter.written === 0) {
+            lazyStructWriter.currClient = client
+            writeVarUintFast(outRest, client)
+            writeVarUintFast(outRest, cStart)
+          }
+          if (firstWrite && cStart > nextClock) {
+            writeByteFast(outRest, 10)
+            writeVarUintFast(outRest, cStart - nextClock)
+            lazyStructWriter.written++
+          }
+        }
+        writeByteFast(outRest, info & ~32)
+        if (hasOrigin) {
+          writeVarUintFast(outRest, originClient)
+          writeVarUintFast(outRest, originClock)
+        }
+        if (hasRightOrigin) {
+          writeVarUintFast(outRest, rightOriginClient)
+          writeVarUintFast(outRest, rightOriginClock)
+        }
+        writeRawSliceV1(outRest, arr, strByteStart, strByteLen)
+        lazyStructWriter.written++
+        nextClock = cEnd
+        firstWrite = true
+        if (cEnd === rEnd) {
+          ri++
+          if (ri < rLen) {
+            rStart = rangeList[ri].clock
+            rEnd = rStart + rangeList[ri].len
+          } else {
+            rEnd = -1
+          }
+        }
+        continue
+      }
+      // Rare boundary straddle or non-V1 encoder
+      restDecoder.pos = strStartPos
+      const struct = createItemRaw(
+        client, cStart, null,
+        originClient, originClock, hasOrigin,
+        null, rightOriginClient, rightOriginClock, hasRightOrigin,
+        null, null, decoder.readString()
+      )
+      if (st === null) {
+        st = { ri, nextClock, firstWrite }
+      } else {
+        st.ri = ri
+        st.nextClock = nextClock
+        st.firstWrite = firstWrite
+      }
+      emitStructIntersections(lazyStructWriter, struct, client, cStart, cEnd, rangeList, rLen, st)
+      ri = st.ri
+      nextClock = st.nextClock
+      firstWrite = st.firstWrite
+      if (streamV1) outRest = lazyStructWriter.encoder.restEncoder
+      if (ri < rLen) {
+        rStart = rangeList[ri].clock
+        rEnd = rStart + rangeList[ri].len
+      } else {
+        rEnd = -1
+      }
+      continue
+    }
+    // Fixed len === 1 refs can never partially straddle a range boundary.
+    if (ref === 3 || ref === 5 || ref === 6 || ref === 7 || ref === 9) {
+      if (clock < rStart) {
+        clock += skipSingleItemV1(decoder, restDecoder, arrLen, info, ref, clock)
+        continue
+      }
+      if (outRest !== null) {
+        if (!firstWrite || clock !== nextClock) {
+          if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+            flushLazyStructWriter(lazyStructWriter)
+            outRest = lazyStructWriter.encoder.restEncoder
+          }
+          if (lazyStructWriter.written === 0) {
+            lazyStructWriter.currClient = client
+            writeVarUintFast(outRest, client)
+            writeVarUintFast(outRest, clock)
+          }
+          if (firstWrite && clock > nextClock) {
+            writeByteFast(outRest, 10)
+            writeVarUintFast(outRest, clock - nextClock)
+            lazyStructWriter.written++
+          }
+        }
+        clock += streamStructV1ToV1(decoder, restDecoder, outRest, info, ref, clock)
+        lazyStructWriter.written++
+      } else {
+        const struct = decodeStructV1(decoder, restDecoder, info, ref, client, clock)
+        if (firstWrite && clock > nextClock) {
+          writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(client, nextClock, clock - nextClock), 0, 0)
+        }
+        writeStructToLazyStructWriter(lazyStructWriter, struct, 0, 0)
+        clock += 1
+      }
+      nextClock = clock
+      firstWrite = true
+      if (clock === rEnd) {
+        ri++
+        if (ri < rLen) {
+          rStart = rangeList[ri].clock
+          rEnd = rStart + rangeList[ri].len
+        } else {
+          rEnd = -1
+        }
+      }
+      continue
+    }
+    // Out-of-line general/cold struct handler
+    if (st === null) {
+      st = { ri, nextClock, firstWrite }
+    } else {
+      st.ri = ri
+      st.nextClock = nextClock
+      st.firstWrite = firstWrite
+    }
+    clock = intersectGeneralStructV1(decoder, restDecoder, arr, arrLen, lazyStructWriter, streamV1, client, clock, info, ref, rangeList, rLen, st)
+    ri = st.ri
+    nextClock = st.nextClock
+    firstWrite = st.firstWrite
+    if (streamV1) outRest = lazyStructWriter.encoder.restEncoder
+    if (ri < rLen) {
+      rStart = rangeList[ri].clock
+      rEnd = rStart + rangeList[ri].len
+    } else {
+      rEnd = -1
+    }
+  }
+}
+
+/**
+ * Zero-`Item` streaming V1 struct intersection driver for `intersectUpdateWithContentIds`.
+ *
+ * @param {UpdateDecoderV1} decoder
+ * @param {import('./ids.js').IdSet} inserts
+ * @param {LazyStructWriter} lazyStructWriter
+ */
+const intersectStructsToWriterV1 = (decoder, inserts, lazyStructWriter) => {
+  const restDecoder = decoder.restDecoder
+  const arr = restDecoder.arr
+  const arrLen = arr.length
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  const streamV1 = lazyStructWriter._isStdV1
+  /** @type {Set<number> | null} */
+  const seenClients = numOfStateUpdates > 1 ? new Set() : null
+  for (let i = 0; i < numOfStateUpdates; i++) {
+    const numberOfStructs = readSafeVarUint(restDecoder)
+    const client = readSafeVarUint(restDecoder)
+    const clock = readSafeVarUint(restDecoder)
+    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
+      throw error.unexpectedCase()
+    }
+    if (numberOfStructs * 2 > arrLen - restDecoder.pos) {
+      throw error.create('Unexpected end of array')
+    }
+    if (numberOfStructs === 0) {
+      continue
+    }
+    if (seenClients !== null) {
+      seenClients.add(client)
+    }
+    const clientRanges = inserts.clients.get(client)
+    const ranges = clientRanges !== undefined ? clientRanges.getIds() : null
+    if (ranges === null || ranges.length === 0) {
+      skipClientStructsV1(decoder, restDecoder, arr, arrLen, numberOfStructs, clock)
+      continue
+    }
+    intersectClientV1(decoder, restDecoder, arr, arrLen, lazyStructWriter, streamV1, client, clock, numberOfStructs, ranges)
+  }
+}
+
+/**
+ * Skip `len` UTF-16 code units (already read from `stringDecoder.decoder`) from a V2 decoder.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {number} len
+ */
+const skipV2StringLen = (decoder, len) => {
+  const strDec = decoder.stringDecoder
+  if (decoder._rawStrMode) {
+    if (decoder._rawStrAscii) {
+      if (len < 0 || len > decoder._rawStrEnd - decoder._rawStrPos) {
+        throw error.create('Unexpected end of array')
+      }
+      decoder._rawStrPos += len
+      strDec.spos += len
+      return
+    }
+    skipRawUtf8Slice(decoder, len)
+    return
+  }
+  const end = strDec.spos + len
+  if (len < 0 || len > strDec.str.length - strDec.spos) {
+    throw error.create('Unexpected end of array')
+  }
+  strDec.spos = end
+}
+
+/**
+ * Copy `len` UTF-16 code units (already read from `stringDecoder.decoder`) directly into a
+ * standard `UpdateEncoderV2`'s string substream with zero intermediate JS string allocation.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {number} len
+ * @param {UpdateEncoderV2['_strBytes']} outStrBytes
+ * @param {encoding.StringEncoder} outStrEnc
+ * @param {encoding.UintOptRleEncoder} outStrLensEnc
+ */
+const copyV2StringLenToV2 = (decoder, len, outStrBytes, outStrEnc, outStrLensEnc) => {
+  const strDec = decoder.stringDecoder
+  if (decoder._rawStrMode) {
+    if (len < 0) {
+      throw error.create('Unexpected end of array')
+    }
+    if (len === 0) {
+      writeUintOptRleFast(outStrLensEnc, 0)
+      return
+    }
+    const bStart = decoder._rawStrPos
+    if (decoder._rawStrAscii) {
+      if (len > decoder._rawStrEnd - bStart) {
+        throw error.create('Unexpected end of array')
+      }
+      if (outStrBytes !== null) {
+        decoder._rawStrPos = bStart + len
+        strDec.spos += len
+        writeRawUtf8Bytes(outStrBytes, decoder._rawStrArr, bStart, len)
+        writeUintOptRleFast(outStrLensEnc, len)
+        return
+      }
+    } else if (outStrBytes !== null && scanRawUtf8Units(decoder, len)) {
+      writeRawUtf8Bytes(outStrBytes, decoder._rawStrArr, bStart, decoder._rawStrPos - bStart)
+      writeUintOptRleFast(outStrLensEnc, len)
+      return
+    }
+    const s = readRawStringSlice(decoder, len)
+    strDec.spos += len
+    writeV2StringDirect(outStrBytes, outStrEnc, outStrLensEnc, s)
+    return
+  }
+  const spos = strDec.spos
+  const end = spos + len
+  if (len < 0 || len > strDec.str.length - spos) {
+    throw error.create('Unexpected end of array')
+  }
+  strDec.spos = end
+  writeV2StringSliceDirect(outStrBytes, outStrEnc, outStrLensEnc, strDec.str, spos, len)
+}
+
+/**
+ * Decode `len` UTF-16 code units (already read from `stringDecoder.decoder`) as a JS string.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {number} len
+ * @return {string}
+ */
+const readV2StringLen = (decoder, len) => {
+  const strDec = decoder.stringDecoder
+  if (decoder._rawStrMode) {
+    if (len < 0) {
+      throw error.create('Unexpected end of array')
+    }
+    const s = readRawStringSlice(decoder, len)
+    strDec.spos += len
+    return s
+  }
+  const spos = strDec.spos
+  const end = spos + len
+  if (len < 0 || len > strDec.str.length - spos) {
+    throw error.create('Unexpected end of array')
+  }
+  strDec.spos = end
+  return strDec.str.slice(spos, end)
+}
+
+/**
+ * Copy a previously-skipped V2 string slice into a standard `UpdateEncoderV2`'s string substream.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {UpdateEncoderV2['_strBytes']} outStrBytes
+ * @param {encoding.StringEncoder} outStrEnc
+ * @param {encoding.UintOptRleEncoder} outStrLensEnc
+ * @param {number} strStart
+ * @param {number} rawPend
+ * @param {number} rawEnd
+ * @param {number} endPend
+ * @param {number} strLen
+ */
+const copyV2SavedStringToV2 = (decoder, outStrBytes, outStrEnc, outStrLensEnc, strStart, rawPend, rawEnd, endPend, strLen) => {
+  if (decoder._rawStrMode) {
+    if (strLen === 0) {
+      writeUintOptRleFast(outStrLensEnc, 0)
+      return
+    }
+    if (outStrBytes !== null && rawPend === 0 && endPend === 0) {
+      writeRawUtf8Bytes(outStrBytes, decoder._rawStrArr, strStart, rawEnd - strStart)
+      writeUintOptRleFast(outStrLensEnc, strLen)
+      return
+    }
+    const savedPos = decoder._rawStrPos
+    const savedPend = decoder._rawPendingLowSurr
+    decoder._rawStrPos = strStart
+    decoder._rawPendingLowSurr = rawPend
+    const s = readRawStringSlice(decoder, strLen)
+    decoder._rawStrPos = savedPos
+    decoder._rawPendingLowSurr = savedPend
+    writeV2StringDirect(outStrBytes, outStrEnc, outStrLensEnc, s)
+    return
+  }
+  writeV2StringSliceDirect(outStrBytes, outStrEnc, outStrLensEnc, decoder.stringDecoder.str, strStart, strLen)
+}
+
+/**
+ * Skip a single V2 `Item` (`ref !== 0 && ref !== 10`) without allocating struct/content wrappers,
+ * keeping `decoder.keys` 100% synced for cross-client key back-references and returning its length.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {number} info
+ * @param {number} ref
+ * @param {number} clock
+ * @return {number}
+ */
+const skipSingleItemV2 = (decoder, info, ref, clock) => {
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const clientDecoder = decoder.clientDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const cantCopyParentInfo = (info & 192) === 0
+  if ((info & 128) !== 0) {
+    readUintOptRle(clientDecoder)
+    readIntDiffOptRle(leftClockDecoder)
+  }
+  if ((info & 64) !== 0) {
+    readUintOptRle(clientDecoder)
+    readIntDiffOptRle(decoder.rightClockDecoder)
+  }
+  if (cantCopyParentInfo) {
+    const pi = readRleUint8(decoder.parentInfoDecoder)
+    if (pi !== 0 && pi !== 1) {
+      throw error.unexpectedCase()
+    }
+    if (pi === 1) {
+      skipV2String(decoder)
+    } else {
+      readUintOptRle(clientDecoder)
+      readIntDiffOptRle(leftClockDecoder)
+    }
+    if ((info & 32) !== 0) {
+      skipV2String(decoder)
+    }
+  }
+  let len
+  switch (ref) {
+    case 4: { // ContentString
+      len = skipV2String(decoder)
+      if (len === 0) {
+        throw error.unexpectedCase()
+      }
+      break
+    }
+    case 6: { // ContentFormat
+      skipV2Key(decoder)
+      skipSafeAny(restDecoder)
+      len = 1
+      break
+    }
+    case 1: { // ContentDeleted
+      len = readUintOptRle(decoder.lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      break
+    }
+    case 8: { // ContentAny
+      len = readUintOptRle(decoder.lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let k = 0; k < len; k++) {
+        skipSafeAny(restDecoder)
+      }
+      break
+    }
+    case 7: { // ContentType
+      const typeRef = readUintOptRle(decoder.typeRefDecoder)
+      if (typeRef < 0 || typeRef > 6) {
+        throw error.unexpectedCase()
+      }
+      if (typeRef === 3 || typeRef === 5) {
+        skipV2Key(decoder)
+      }
+      len = 1
+      break
+    }
+    case 3: { // ContentBinary
+      skipBuf(restDecoder)
+      len = 1
+      break
+    }
+    case 5: { // ContentEmbed
+      skipSafeAny(restDecoder)
+      len = 1
+      break
+    }
+    case 2: { // ContentJSON
+      len = readUintOptRle(decoder.lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      const strRem = decoder._rawStrMode
+        ? ((decoder._rawStrEnd - decoder._rawStrPos) + (decoder._rawPendingLowSurr !== 0 ? 1 : 0))
+        : (decoder.stringDecoder.str.length - decoder.stringDecoder.spos)
+      if (len > strRem) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let k = 0; k < len; k++) {
+        const s = decoder.readString()
+        if (s !== 'undefined') {
+          JSON.parse(s)
+        }
+      }
+      break
+    }
+    case 9: { // ContentDoc
+      skipV2String(decoder)
+      const opts = readSafeAny(restDecoder)
+      if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+        throw error.unexpectedCase()
+      }
+      len = 1
+      break
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+  if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+    throw error.unexpectedCase()
+  }
+  return len
+}
+
+/**
+ * Skip `remaining` structs of a V2 client in a single hoisted zero-allocation loop, preserving
+ * `decoder.keys` sync and the V2 RLE DoS sliding-window budget.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {number} remaining
+ * @param {number} clock
+ * @param {{ decoded: number, lastPos: number, budget: number, extra: number } | null} v2State
+ */
+const skipClientStructsV2 = (decoder, remaining, clock, v2State) => {
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const clientDecoder = decoder.clientDecoder
+  const infoDecoder = decoder.infoDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const rightClockDecoder = decoder.rightClockDecoder
+  const parentInfoDecoder = decoder.parentInfoDecoder
+  const stringDecoder = decoder.stringDecoder
+  const strLenDec = stringDecoder.decoder
+  const typeRefDecoder = decoder.typeRefDecoder
+  const lenDecoder = decoder.lenDecoder
+  const rawMode = decoder._rawStrMode
+  const rawAscii = rawMode && decoder._rawStrAscii
+  const rawEnd = decoder._rawStrEnd
+  let decoded = v2State !== null ? v2State.decoded : 0
+  let lastPos = v2State !== null ? v2State.lastPos : 0
+  let budget = v2State !== null ? v2State.budget : 0
+  let extra = v2State !== null ? v2State.extra : 0
+  for (let k = 0; k < remaining; k++) {
+    const info = readRleUint8(infoDecoder)
+    const ref = binary.BITS5 & info
+    if (v2State !== null) {
+      decoded++
+      if (ref === 7) {
+        extra += v2ContentTypeExtraCost
+      }
+      if ((decoded & v2BlockBudgetCheckMask) === 0) {
+        const readPos = getDecoderReadPos(decoder)
+        const deltaConsumed = readPos - lastPos
+        lastPos = readPos
+        budget = math.min(maxV2BlocksBase, budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + extra))
+        extra = 0
+        if (!(budget >= 0)) {
+          throw error.create('Update exceeds maximum block limit')
+        }
+      }
+    }
+    if (ref === 0) {
+      const len = readUintOptRle(lenDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      clock += len
+      continue
+    }
+    if (ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      clock += len
+      continue
+    }
+    const cantCopyParentInfo = (info & 192) === 0
+    if ((info & 128) !== 0) {
+      readUintOptRle(clientDecoder)
+      readIntDiffOptRle(leftClockDecoder)
+    }
+    if ((info & 64) !== 0) {
+      readUintOptRle(clientDecoder)
+      readIntDiffOptRle(rightClockDecoder)
+    }
+    if (cantCopyParentInfo) {
+      const pi = readRleUint8(parentInfoDecoder)
+      if (pi !== 0 && pi !== 1) {
+        throw error.unexpectedCase()
+      }
+      if (pi === 1) {
+        skipV2String(decoder)
+      } else {
+        readUintOptRle(clientDecoder)
+        readIntDiffOptRle(leftClockDecoder)
+      }
+      if ((info & 32) !== 0) {
+        skipV2String(decoder)
+      }
+    }
+    let len
+    if (ref === 4) {
+      len = readUintOptRle(strLenDec)
+      if (rawAscii) {
+        if (len < 0 || len > rawEnd - decoder._rawStrPos) {
+          throw error.create('Unexpected end of array')
+        }
+        decoder._rawStrPos += len
+        stringDecoder.spos += len
+      } else {
+        skipV2StringLen(decoder, len)
+      }
+      if (len === 0) {
+        throw error.unexpectedCase()
+      }
+    } else if (ref === 6) {
+      skipV2Key(decoder)
+      skipSafeAny(restDecoder)
+      len = 1
+    } else if (ref === 7) {
+      const typeRef = readUintOptRle(typeRefDecoder)
+      if (typeRef < 0 || typeRef > 6) {
+        throw error.unexpectedCase()
+      }
+      if (typeRef === 3 || typeRef === 5) {
+        skipV2Key(decoder)
+      }
+      len = 1
+    } else if (ref === 1) {
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+    } else if (ref === 8) {
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let m = 0; m < len; m++) {
+        skipSafeAny(restDecoder)
+      }
+    } else if (ref === 3) {
+      skipBuf(restDecoder)
+      len = 1
+    } else if (ref === 5) {
+      skipSafeAny(restDecoder)
+      len = 1
+    } else if (ref === 2) {
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      const strRem = rawMode
+        ? ((rawEnd - decoder._rawStrPos) + (decoder._rawPendingLowSurr !== 0 ? 1 : 0))
+        : (stringDecoder.str.length - stringDecoder.spos)
+      if (len > strRem) {
+        throw error.create('Unexpected end of array')
+      }
+      for (let m = 0; m < len; m++) {
+        const s = decoder.readString()
+        if (s !== 'undefined') {
+          JSON.parse(s)
+        }
+      }
+    } else if (ref === 9) {
+      skipV2String(decoder)
+      const opts = readSafeAny(restDecoder)
+      if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+        throw error.unexpectedCase()
+      }
+      len = 1
+    } else {
+      throw error.unexpectedCase()
+    }
+    if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+      throw error.unexpectedCase()
+    }
+    clock += len
+  }
+  if (v2State !== null) {
+    v2State.decoded = decoded
+    v2State.lastPos = lastPos
+    v2State.budget = budget
+    v2State.extra = extra
+  }
+}
+
+/**
+ * Stream a single fixed-length-1 V2 `Item` (`ref ∈ {3, 5, 6, 7, 9}`) verbatim into `outEncV2`.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {UpdateEncoderV2} outEncV2
+ * @param {number} info
+ * @param {number} ref
+ * @param {number} clock
+ */
+const streamFixedItemV2ToV2 = (decoder, outEncV2, info, ref, clock) => {
+  if (clock > number.MAX_SAFE_INTEGER - 1) {
+    throw error.unexpectedCase()
+  }
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const clientDecoder = decoder.clientDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const outRest = outEncV2.restEncoder
+  const oClient = outEncV2.clientEncoder
+  const oLeftClock = outEncV2.leftClockEncoder
+  const outStrBytes = outEncV2._strBytes
+  const oStrEnc = outEncV2.stringEncoder
+  const oStrLens = oStrEnc.lensE
+  const cantCopyParentInfo = (info & 192) === 0
+  writeRleUint8Fast(outEncV2.infoEncoder, cantCopyParentInfo ? info : (info & ~32))
+  if ((info & 128) !== 0) {
+    writeUintOptRleFast(oClient, readUintOptRle(clientDecoder))
+    writeIntDiffOptRleFast(oLeftClock, readIntDiffOptRle(leftClockDecoder))
+  }
+  if ((info & 64) !== 0) {
+    writeUintOptRleFast(oClient, readUintOptRle(clientDecoder))
+    writeIntDiffOptRleFast(outEncV2.rightClockEncoder, readIntDiffOptRle(decoder.rightClockDecoder))
+  }
+  if (cantCopyParentInfo) {
+    const pi = readRleUint8(decoder.parentInfoDecoder)
+    if (pi !== 0 && pi !== 1) {
+      throw error.unexpectedCase()
+    }
+    writeRleUint8Fast(outEncV2.parentInfoEncoder, pi)
+    if (pi === 1) {
+      copyV2StringToV2(decoder, outStrBytes, oStrEnc, oStrLens)
+    } else {
+      writeUintOptRleFast(oClient, readUintOptRle(clientDecoder))
+      writeIntDiffOptRleFast(oLeftClock, readIntDiffOptRle(leftClockDecoder))
+    }
+    if ((info & 32) !== 0) {
+      copyV2StringToV2(decoder, outStrBytes, oStrEnc, oStrLens)
+    }
+  }
+  switch (ref) {
+    case 6: { // ContentFormat
+      streamV2KeyToV2(decoder, outEncV2, outEncV2.keyClockEncoder, outStrBytes, oStrEnc, oStrLens)
+      writeFastAny(outRest, decoder.readJSON())
+      break
+    }
+    case 7: { // ContentType
+      const typeRef = readUintOptRle(decoder.typeRefDecoder)
+      if (typeRef < 0 || typeRef > 6) {
+        throw error.unexpectedCase()
+      }
+      writeUintOptRleFast(outEncV2.typeRefEncoder, typeRef)
+      if (typeRef === 3 || typeRef === 5) {
+        streamV2KeyToV2(decoder, outEncV2, outEncV2.keyClockEncoder, outStrBytes, oStrEnc, oStrLens)
+      }
+      break
+    }
+    case 3: { // ContentBinary
+      const binLen = readSafeVarUint(restDecoder)
+      if (binLen > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      writeVarUintFast(outRest, binLen)
+      encoding.writeUint8Array(outRest, restDecoder.arr.subarray(restDecoder.pos, restDecoder.pos + binLen))
+      restDecoder.pos += binLen
+      break
+    }
+    case 5: { // ContentEmbed
+      writeFastAny(outRest, decoder.readJSON())
+      break
+    }
+    case 9: { // ContentDoc
+      copyV2StringToV2(decoder, outStrBytes, oStrEnc, oStrLens)
+      const opts = decoder.readAny()
+      if (opts === null || typeof opts !== 'object' || opts.constructor !== Object) {
+        throw error.unexpectedCase()
+      }
+      writeFastAny(outRest, opts)
+      break
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+}
+
+/**
+ * Cold helper for general/rare V2 structs (`GC`, `cantCopyParentInfo` variable-length `Item`,
+ * `ContentDeleted`/`ContentAny`/`ContentJSON`, or unknown `ref`) during `intersectClientV2`.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {LazyStructWriter} lazyStructWriter
+ * @param {UpdateEncoderV2 | null} outEncV2
+ * @param {number} client
+ * @param {number} cStart
+ * @param {number} info
+ * @param {number} ref
+ * @param {Array<import('./ids.js').IdRange>} rangeList
+ * @param {number} rLen
+ * @param {{ ri: number, nextClock: number, firstWrite: boolean }} st
+ * @return {number} Clock end (`cStart + len`)
+ */
+const intersectGeneralStructV2 = (decoder, lazyStructWriter, outEncV2, client, cStart, info, ref, rangeList, rLen, st) => {
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const clientDecoder = decoder.clientDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const stringDecoder = decoder.stringDecoder
+  const lenDecoder = decoder.lenDecoder
+  const rawMode = decoder._rawStrMode
+  const r0 = rangeList[st.ri]
+  const rStart = r0.clock
+  const rEnd = rStart + r0.len
+  if (ref === 0) { // GC
+    const len = readUintOptRle(lenDecoder)
+    if (len <= 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+      throw error.unexpectedCase()
+    }
+    const cEnd = cStart + len
+    if (cEnd <= rStart) return cEnd
+    if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+      if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+        flushLazyStructWriter(lazyStructWriter)
+      }
+      if (lazyStructWriter.written === 0) {
+        lazyStructWriter.currClient = client
+        writeUintOptRleFast(outEncV2.clientEncoder, client)
+        writeVarUintFast(outEncV2.restEncoder, cStart)
+      }
+      if (st.firstWrite && cStart > st.nextClock) {
+        writeRleUint8Fast(outEncV2.infoEncoder, 10)
+        writeVarUintFast(outEncV2.restEncoder, cStart - st.nextClock)
+        lazyStructWriter.written++
+      }
+      writeRleUint8Fast(outEncV2.infoEncoder, 0)
+      writeUintOptRleFast(outEncV2.lenEncoder, len)
+      lazyStructWriter.written++
+      st.nextClock = cEnd
+      st.firstWrite = true
+      if (cEnd === rEnd) st.ri++
+      return cEnd
+    }
+    emitStructIntersections(lazyStructWriter, createGCRaw(client, cStart, len), client, cStart, cEnd, rangeList, rLen, st)
+    return cEnd
+  }
+  const cantCopyParentInfo = (info & 192) === 0
+  const hasOrigin = (info & 128) !== 0
+  let originClient = 0
+  let originClock = 0
+  if (hasOrigin) {
+    originClient = readUintOptRle(clientDecoder)
+    originClock = readIntDiffOptRle(leftClockDecoder)
+  }
+  const hasRightOrigin = (info & 64) !== 0
+  let rightOriginClient = 0
+  let rightOriginClock = 0
+  if (hasRightOrigin) {
+    rightOriginClient = readUintOptRle(clientDecoder)
+    rightOriginClock = readIntDiffOptRle(decoder.rightClockDecoder)
+  }
+  let parentInfo = 0
+  let parentStrStart = 0
+  let parentRawPend = 0
+  let parentRawEnd = 0
+  let parentEndPend = 0
+  let parentStrLen = 0
+  let parentClient = 0
+  let parentClock = 0
+  let hasParentSub = false
+  let parentSubStart = 0
+  let parentSubRawPend = 0
+  let parentSubRawEnd = 0
+  let parentSubEndPend = 0
+  let parentSubLen = 0
+  if (cantCopyParentInfo) {
+    parentInfo = readRleUint8(decoder.parentInfoDecoder)
+    if (parentInfo !== 0 && parentInfo !== 1) {
+      throw error.unexpectedCase()
+    }
+    if (parentInfo === 1) {
+      parentStrStart = rawMode ? decoder._rawStrPos : stringDecoder.spos
+      parentRawPend = rawMode ? decoder._rawPendingLowSurr : 0
+      parentStrLen = skipV2String(decoder)
+      parentRawEnd = rawMode ? decoder._rawStrPos : 0
+      parentEndPend = rawMode ? decoder._rawPendingLowSurr : 0
+    } else {
+      parentClient = readUintOptRle(clientDecoder)
+      parentClock = readIntDiffOptRle(leftClockDecoder)
+    }
+    hasParentSub = (info & 32) !== 0
+    if (hasParentSub) {
+      parentSubStart = rawMode ? decoder._rawStrPos : stringDecoder.spos
+      parentSubRawPend = rawMode ? decoder._rawPendingLowSurr : 0
+      parentSubLen = skipV2String(decoder)
+      parentSubRawEnd = rawMode ? decoder._rawStrPos : 0
+      parentSubEndPend = rawMode ? decoder._rawPendingLowSurr : 0
+    }
+  }
+  /**
+   * @param {UpdateEncoderV2} enc
+   */
+  const writeHeaderV2 = enc => {
+    if (lazyStructWriter.written > 0 && lazyStructWriter.currClient !== client) {
+      flushLazyStructWriter(lazyStructWriter)
+    }
+    if (lazyStructWriter.written === 0) {
+      lazyStructWriter.currClient = client
+      writeUintOptRleFast(enc.clientEncoder, client)
+      writeVarUintFast(enc.restEncoder, cStart)
+    }
+    if (st.firstWrite && cStart > st.nextClock) {
+      writeRleUint8Fast(enc.infoEncoder, 10)
+      writeVarUintFast(enc.restEncoder, cStart - st.nextClock)
+      lazyStructWriter.written++
+    }
+    writeRleUint8Fast(enc.infoEncoder, cantCopyParentInfo ? info : (info & ~32))
+    if (hasOrigin) {
+      writeUintOptRleFast(enc.clientEncoder, originClient)
+      writeIntDiffOptRleFast(enc.leftClockEncoder, originClock)
+    }
+    if (hasRightOrigin) {
+      writeUintOptRleFast(enc.clientEncoder, rightOriginClient)
+      writeIntDiffOptRleFast(enc.rightClockEncoder, rightOriginClock)
+    }
+    if (cantCopyParentInfo) {
+      const outStrBytes = enc._strBytes
+      const oStrEnc = enc.stringEncoder
+      const oStrLens = oStrEnc.lensE
+      writeRleUint8Fast(enc.parentInfoEncoder, parentInfo)
+      if (parentInfo === 1) {
+        copyV2SavedStringToV2(decoder, outStrBytes, oStrEnc, oStrLens, parentStrStart, parentRawPend, parentRawEnd, parentEndPend, parentStrLen)
+      } else {
+        writeUintOptRleFast(enc.clientEncoder, parentClient)
+        writeIntDiffOptRleFast(enc.leftClockEncoder, parentClock)
+      }
+      if (hasParentSub) {
+        copyV2SavedStringToV2(decoder, outStrBytes, oStrEnc, oStrLens, parentSubStart, parentSubRawPend, parentSubRawEnd, parentSubEndPend, parentSubLen)
+      }
+    }
+  }
+  /** @type {import('../structs/Item.js').AbstractContent | string} */
+  let straddleContent
+  let len
+  switch (ref) {
+    case 4: { // ContentString
+      const strStart = rawMode ? decoder._rawStrPos : stringDecoder.spos
+      const strRawPend = rawMode ? decoder._rawPendingLowSurr : 0
+      len = skipV2String(decoder)
+      const strRawEnd = rawMode ? decoder._rawStrPos : 0
+      const strEndPend = rawMode ? decoder._rawPendingLowSurr : 0
+      if (len === 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) return cEnd
+      if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+        writeHeaderV2(outEncV2)
+        copyV2SavedStringToV2(decoder, outEncV2._strBytes, outEncV2.stringEncoder, outEncV2.stringEncoder.lensE, strStart, strRawPend, strRawEnd, strEndPend, len)
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      if (rawMode) {
+        const savedPos = decoder._rawStrPos
+        const savedPend = decoder._rawPendingLowSurr
+        decoder._rawStrPos = strStart
+        decoder._rawPendingLowSurr = strRawPend
+        straddleContent = readRawStringSlice(decoder, len)
+        decoder._rawStrPos = savedPos
+        decoder._rawPendingLowSurr = savedPend
+      } else {
+        straddleContent = stringDecoder.str.slice(strStart, strStart + len)
+      }
+      break
+    }
+    case 1: { // ContentDeleted
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) return cEnd
+      if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+        writeHeaderV2(outEncV2)
+        writeUintOptRleFast(outEncV2.lenEncoder, len)
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      straddleContent = createContentDeleted(len)
+      break
+    }
+    case 8: { // ContentAny
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      if (len > arrLen - restDecoder.pos) {
+        throw error.create('Unexpected end of array')
+      }
+      if (len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) {
+        for (let k = 0; k < len; k++) {
+          skipSafeAny(restDecoder)
+        }
+        return cEnd
+      }
+      if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+        writeHeaderV2(outEncV2)
+        writeUintOptRleFast(outEncV2.lenEncoder, len)
+        const outRest = outEncV2.restEncoder
+        for (let k = 0; k < len; k++) {
+          writeFastAny(outRest, decoder.readAny())
+        }
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      const cs = len <= 256 ? new Array(len) : []
+      for (let k = 0; k < len; k++) {
+        if (len <= 256) {
+          cs[k] = decoder.readAny()
+        } else {
+          cs.push(decoder.readAny())
+        }
+      }
+      straddleContent = new ContentAny(cs)
+      break
+    }
+    case 2: { // ContentJSON
+      len = readUintOptRle(lenDecoder)
+      if (len <= 0) {
+        throw error.unexpectedCase()
+      }
+      const strRem = rawMode
+        ? ((decoder._rawStrEnd - decoder._rawStrPos) + (decoder._rawPendingLowSurr !== 0 ? 1 : 0))
+        : (stringDecoder.str.length - stringDecoder.spos)
+      if (len > strRem) {
+        throw error.create('Unexpected end of array')
+      }
+      if (len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const cEnd = cStart + len
+      if (cEnd <= rStart) {
+        for (let k = 0; k < len; k++) {
+          const s = decoder.readString()
+          if (s !== 'undefined') {
+            JSON.parse(s)
+          }
+        }
+        return cEnd
+      }
+      if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+        writeHeaderV2(outEncV2)
+        writeUintOptRleFast(outEncV2.lenEncoder, len)
+        const outStrBytes = outEncV2._strBytes
+        const oStrEnc = outEncV2.stringEncoder
+        const oStrLens = oStrEnc.lensE
+        for (let k = 0; k < len; k++) {
+          const s = decoder.readString()
+          const v = s === 'undefined' ? undefined : JSON.parse(s)
+          writeV2StringDirect(outStrBytes, oStrEnc, oStrLens, v === undefined ? 'undefined' : JSON.stringify(v))
+        }
+        lazyStructWriter.written++
+        st.nextClock = cEnd
+        st.firstWrite = true
+        if (cEnd === rEnd) st.ri++
+        return cEnd
+      }
+      const cs = len <= 256 ? new Array(len) : []
+      for (let k = 0; k < len; k++) {
+        const s = decoder.readString()
+        const v = s === 'undefined' ? undefined : JSON.parse(s)
+        if (len <= 256) {
+          cs[k] = v
+        } else {
+          cs.push(v)
+        }
+      }
+      straddleContent = new ContentJSON(cs)
+      break
+    }
+    default:
+      throw error.unexpectedCase()
+  }
+  let parent = null
+  let parentSub = null
+  if (cantCopyParentInfo) {
+    if (rawMode) {
+      const endPos = decoder._rawStrPos
+      const endPend = decoder._rawPendingLowSurr
+      if (parentInfo === 1) {
+        if (parentStrLen === 0) {
+          parent = ''
+        } else {
+          decoder._rawStrPos = parentStrStart
+          decoder._rawPendingLowSurr = parentRawPend
+          parent = readRawStringSlice(decoder, parentStrLen)
+        }
+      } else {
+        parent = createID(parentClient, parentClock)
+      }
+      if (hasParentSub) {
+        if (parentSubLen === 0) {
+          parentSub = ''
+        } else {
+          decoder._rawStrPos = parentSubStart
+          decoder._rawPendingLowSurr = parentSubRawPend
+          parentSub = readRawStringSlice(decoder, parentSubLen)
+        }
+      }
+      decoder._rawStrPos = endPos
+      decoder._rawPendingLowSurr = endPend
+    } else {
+      const str = stringDecoder.str
+      if (parentInfo === 1) {
+        parent = str.slice(parentStrStart, parentStrStart + parentStrLen)
+      } else {
+        parent = createID(parentClient, parentClock)
+      }
+      if (hasParentSub) {
+        parentSub = str.slice(parentSubStart, parentSubStart + parentSubLen)
+      }
+    }
+  }
+  const struct = createItemRaw(
+    client, cStart, null,
+    originClient, originClock, hasOrigin,
+    null, rightOriginClient, rightOriginClock, hasRightOrigin,
+    parent, parentSub, straddleContent
+  )
+  const cEnd = cStart + len
+  emitStructIntersections(lazyStructWriter, struct, client, cStart, cEnd, rangeList, rLen, st)
+  return cEnd
+}
+
+/**
+ * Compact TurboFan-friendly per-client V2 struct intersection loop with all substream decoders &
+ * encoders hoisted, reading `ContentString` length from `stringDecoder.decoder` ahead of origins
+ * on the 85%+ `(info & 192) !== 0 && ref === 4` fast path.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {LazyStructWriter} lazyStructWriter
+ * @param {UpdateEncoderV2 | null} outEncV2
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} numberOfStructs
+ * @param {Array<import('./ids.js').IdRange>} rangeList
+ * @param {{ decoded: number, lastPos: number, budget: number, extra: number } | null} v2State
+ */
+const intersectClientV2 = (decoder, lazyStructWriter, outEncV2, client, clock, numberOfStructs, rangeList, v2State) => {
+  const restDecoder = decoder.restDecoder
+  const clientDecoder = decoder.clientDecoder
+  const infoDecoder = decoder.infoDecoder
+  const leftClockDecoder = decoder.leftClockDecoder
+  const rightClockDecoder = decoder.rightClockDecoder
+  const stringDecoder = decoder.stringDecoder
+  const strLenDec = stringDecoder.decoder
+  const lenDecoder = decoder.lenDecoder
+  const rawAscii = decoder._rawStrMode && decoder._rawStrAscii
+  const rawEnd = decoder._rawStrEnd
+  const rawArr = decoder._rawStrArr
+  const oClient = outEncV2 !== null ? outEncV2.clientEncoder : null
+  const oLeftClock = outEncV2 !== null ? outEncV2.leftClockEncoder : null
+  const oRightClock = outEncV2 !== null ? outEncV2.rightClockEncoder : null
+  const oInfo = outEncV2 !== null ? outEncV2.infoEncoder : null
+  const outStrBytes = outEncV2 !== null ? outEncV2._strBytes : null
+  const oStrEnc = outEncV2 !== null ? outEncV2.stringEncoder : null
+  const oStrLens = oStrEnc !== null ? oStrEnc.lensE : null
+  let decoded = v2State !== null ? v2State.decoded : 0
+  let lastPos = v2State !== null ? v2State.lastPos : 0
+  let budget = v2State !== null ? v2State.budget : 0
+  let extra = v2State !== null ? v2State.extra : 0
+  const rLen = rangeList.length
+  let ri = 0
+  let nextClock = clock
+  let firstWrite = false
+  let rStart = rangeList[0].clock
+  let rEnd = rStart + rangeList[0].len
+  /** @type {{ ri: number, nextClock: number, firstWrite: boolean } | null} */
+  let st = null
+  let written = lazyStructWriter.written
+  for (let j = 0; j < numberOfStructs; j++) {
+    const info = readRleUint8(infoDecoder)
+    const ref = binary.BITS5 & info
+    if (v2State !== null) {
+      decoded++
+      if (ref === 7) {
+        extra += v2ContentTypeExtraCost
+      }
+      if ((decoded & v2BlockBudgetCheckMask) === 0) {
+        const readPos = getDecoderReadPos(decoder)
+        const deltaConsumed = readPos - lastPos
+        lastPos = readPos
+        budget = math.min(maxV2BlocksBase, budget + deltaConsumed * maxV2BlocksPerByte - (v2BlockBudgetCheckStep + extra))
+        extra = 0
+        if (!(budget >= 0)) {
+          throw error.create('Update exceeds maximum block limit')
+        }
+      }
+    }
+    if (ref === 10) {
+      const len = readSafeVarUint(restDecoder)
+      if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+        throw error.unexpectedCase()
+      }
+      clock += len
+      continue
+    }
+    if (clock >= rEnd) {
+      do {
+        ri++
+      } while (ri < rLen && rangeList[ri].clock + rangeList[ri].len <= clock)
+      if (ri >= rLen) {
+        if (ref === 0) {
+          const len = readUintOptRle(lenDecoder)
+          if (len <= 0 || len > number.MAX_SAFE_INTEGER - clock) {
+            throw error.unexpectedCase()
+          }
+          clock += len
+        } else {
+          clock += skipSingleItemV2(decoder, info, ref, clock)
+        }
+        lazyStructWriter.written = written
+        if (v2State !== null) {
+          v2State.decoded = decoded
+          v2State.lastPos = lastPos
+          v2State.budget = budget
+          v2State.extra = extra
+        }
+        if (j + 1 < numberOfStructs) {
+          skipClientStructsV2(decoder, numberOfStructs - j - 1, clock, v2State)
+        }
+        return
+      }
+      rStart = rangeList[ri].clock
+      rEnd = rStart + rangeList[ri].len
+    }
+    // Ultra-hot path: ContentString with origin/rightOrigin (read length first from strLenDec).
+    if (ref === 4 && (info & 192) !== 0) {
+      const len = readUintOptRle(strLenDec)
+      if (len === 0) {
+        throw error.unexpectedCase()
+      }
+      const cStart = clock
+      const cEnd = cStart + len
+      if (cEnd <= rStart) {
+        if ((info & 128) !== 0) {
+          readUintOptRle(clientDecoder)
+          readIntDiffOptRle(leftClockDecoder)
+        }
+        if ((info & 64) !== 0) {
+          readUintOptRle(clientDecoder)
+          readIntDiffOptRle(rightClockDecoder)
+        }
+        if (rawAscii) {
+          if (len > rawEnd - decoder._rawStrPos) {
+            throw error.create('Unexpected end of array')
+          }
+          decoder._rawStrPos += len
+          stringDecoder.spos += len
+        } else {
+          skipV2StringLen(decoder, len)
+        }
+        if (len > number.MAX_SAFE_INTEGER - cStart) {
+          throw error.unexpectedCase()
+        }
+        clock = cEnd
+        continue
+      }
+      if (cStart >= rStart && cEnd <= rEnd && outEncV2 !== null) {
+        if (!firstWrite || cStart !== nextClock) {
+          if (written > 0 && lazyStructWriter.currClient !== client) {
+            lazyStructWriter.written = written
+            flushLazyStructWriter(lazyStructWriter)
+            written = 0
+          }
+          if (written === 0) {
+            lazyStructWriter.currClient = client
+            writeUintOptRleFast(/** @type {encoding.UintOptRleEncoder} */ (oClient), client)
+            writeVarUintFast(outEncV2.restEncoder, cStart)
+          }
+          if (firstWrite && cStart > nextClock) {
+            writeRleUint8Fast(/** @type {encoding.RleEncoder<number>} */ (oInfo), 10)
+            writeVarUintFast(outEncV2.restEncoder, cStart - nextClock)
+            written++
+          }
+        }
+        writeRleUint8Fast(/** @type {encoding.RleEncoder<number>} */ (oInfo), info & ~32)
+        if ((info & 128) !== 0) {
+          writeUintOptRleFast(/** @type {encoding.UintOptRleEncoder} */ (oClient), readUintOptRle(clientDecoder))
+          writeIntDiffOptRleFast(/** @type {encoding.IntDiffOptRleEncoder} */ (oLeftClock), readIntDiffOptRle(leftClockDecoder))
+        }
+        if ((info & 64) !== 0) {
+          writeUintOptRleFast(/** @type {encoding.UintOptRleEncoder} */ (oClient), readUintOptRle(clientDecoder))
+          writeIntDiffOptRleFast(/** @type {encoding.IntDiffOptRleEncoder} */ (oRightClock), readIntDiffOptRle(rightClockDecoder))
+        }
+        if (rawAscii && outStrBytes !== null) {
+          const bStart = decoder._rawStrPos
+          if (len > rawEnd - bStart) {
+            throw error.create('Unexpected end of array')
+          }
+          decoder._rawStrPos = bStart + len
+          stringDecoder.spos += len
+          writeRawUtf8Bytes(outStrBytes, rawArr, bStart, len)
+          writeUintOptRleFast(/** @type {encoding.UintOptRleEncoder} */ (oStrLens), len)
+        } else {
+          copyV2StringLenToV2(decoder, len, outStrBytes, /** @type {encoding.StringEncoder} */ (oStrEnc), /** @type {encoding.UintOptRleEncoder} */ (oStrLens))
+        }
+        if (len > number.MAX_SAFE_INTEGER - cStart) {
+          throw error.unexpectedCase()
+        }
+        written++
+        clock = cEnd
+        nextClock = cEnd
+        firstWrite = true
+        if (cEnd === rEnd) {
+          ri++
+          if (ri < rLen) {
+            rStart = rangeList[ri].clock
+            rEnd = rStart + rangeList[ri].len
+          } else {
+            rEnd = -1
+          }
+        }
+        continue
+      }
+      // Rare boundary straddle or non-V2 encoder
+      const hasOrigin = (info & 128) !== 0
+      const originClient = hasOrigin ? readUintOptRle(clientDecoder) : 0
+      const originClock = hasOrigin ? readIntDiffOptRle(leftClockDecoder) : 0
+      const hasRightOrigin = (info & 64) !== 0
+      const rightOriginClient = hasRightOrigin ? readUintOptRle(clientDecoder) : 0
+      const rightOriginClock = hasRightOrigin ? readIntDiffOptRle(rightClockDecoder) : 0
+      const str = readV2StringLen(decoder, len)
+      if (len > number.MAX_SAFE_INTEGER - cStart) {
+        throw error.unexpectedCase()
+      }
+      const struct = createItemRaw(
+        client, cStart, null,
+        originClient, originClock, hasOrigin,
+        null, rightOriginClient, rightOriginClock, hasRightOrigin,
+        null, null, str
+      )
+      lazyStructWriter.written = written
+      if (st === null) {
+        st = { ri, nextClock, firstWrite }
+      } else {
+        st.ri = ri
+        st.nextClock = nextClock
+        st.firstWrite = firstWrite
+      }
+      emitStructIntersections(lazyStructWriter, struct, client, cStart, cEnd, rangeList, rLen, st)
+      written = lazyStructWriter.written
+      ri = st.ri
+      nextClock = st.nextClock
+      firstWrite = st.firstWrite
+      clock = cEnd
+      if (ri < rLen) {
+        rStart = rangeList[ri].clock
+        rEnd = rStart + rangeList[ri].len
+      } else {
+        rEnd = -1
+      }
+      continue
+    }
+    if (ref === 3 || ref === 5 || ref === 6 || ref === 7 || ref === 9) {
+      if (clock < rStart) {
+        clock += skipSingleItemV2(decoder, info, ref, clock)
+        continue
+      }
+      if (outEncV2 !== null) {
+        if (!firstWrite || clock !== nextClock) {
+          if (written > 0 && lazyStructWriter.currClient !== client) {
+            lazyStructWriter.written = written
+            flushLazyStructWriter(lazyStructWriter)
+            written = 0
+          }
+          if (written === 0) {
+            lazyStructWriter.currClient = client
+            writeUintOptRleFast(/** @type {encoding.UintOptRleEncoder} */ (oClient), client)
+            writeVarUintFast(outEncV2.restEncoder, clock)
+          }
+          if (firstWrite && clock > nextClock) {
+            writeRleUint8Fast(/** @type {encoding.RleEncoder<number>} */ (oInfo), 10)
+            writeVarUintFast(outEncV2.restEncoder, clock - nextClock)
+            written++
+          }
+        }
+        streamFixedItemV2ToV2(decoder, outEncV2, info, ref, clock)
+        written++
+      } else {
+        lazyStructWriter.written = written
+        const struct = decodeStructV2(decoder, restDecoder, info, ref, client, clock)
+        if (firstWrite && clock > nextClock) {
+          writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(client, nextClock, clock - nextClock), 0, 0)
+        }
+        writeStructToLazyStructWriter(lazyStructWriter, struct, 0, 0)
+        written = lazyStructWriter.written
+      }
+      clock += 1
+      nextClock = clock
+      firstWrite = true
+      if (clock === rEnd) {
+        ri++
+        if (ri < rLen) {
+          rStart = rangeList[ri].clock
+          rEnd = rStart + rangeList[ri].len
+        } else {
+          rEnd = -1
+        }
+      }
+      continue
+    }
+    lazyStructWriter.written = written
+    if (st === null) {
+      st = { ri, nextClock, firstWrite }
+    } else {
+      st.ri = ri
+      st.nextClock = nextClock
+      st.firstWrite = firstWrite
+    }
+    clock = intersectGeneralStructV2(decoder, lazyStructWriter, outEncV2, client, clock, info, ref, rangeList, rLen, st)
+    written = lazyStructWriter.written
+    ri = st.ri
+    nextClock = st.nextClock
+    firstWrite = st.firstWrite
+    if (ri < rLen) {
+      rStart = rangeList[ri].clock
+      rEnd = rStart + rangeList[ri].len
+    } else {
+      rEnd = -1
+    }
+  }
+  lazyStructWriter.written = written
+  if (v2State !== null) {
+    v2State.decoded = decoded
+    v2State.lastPos = lastPos
+    v2State.budget = budget
+    v2State.extra = extra
+  }
+}
+
+/**
+ * Zero-`Item` streaming V2 struct intersection driver for `intersectUpdateWithContentIdsV2`.
+ *
+ * @param {UpdateDecoderV2} decoder
+ * @param {import('./ids.js').IdSet} inserts
+ * @param {LazyStructWriter} lazyStructWriter
+ */
+const intersectStructsToWriterV2 = (decoder, inserts, lazyStructWriter) => {
+  const restDecoder = decoder.restDecoder
+  const arrLen = restDecoder.arr.length
+  const numOfStateUpdates = readSafeVarUint(restDecoder)
+  if (numOfStateUpdates * 2 > arrLen - restDecoder.pos) {
+    throw error.create('Unexpected end of array')
+  }
+  const enforceV2Limit = !isTrustedV2Decoder(decoder)
+  const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
+  const maxStructs = enforceV2Limit
+    ? math.min(math.max(maxV2BlocksHard, remainingBytes * maxV2BlocksHardPerByte), maxV2BlocksBase + remainingBytes * maxV2BlocksPerByte)
+    : 0
+  const v2State = enforceV2Limit
+    ? { decoded: 0, lastPos: getDecoderReadPos(decoder), budget: maxV2BlocksBase, extra: 0 }
+    : null
+  let totalStructs = 0
+  const clientDecoder = decoder.clientDecoder
+  const outEncV2 = lazyStructWriter._isStdV2 ? /** @type {UpdateEncoderV2} */ (lazyStructWriter.encoder) : null
+  /** @type {Set<number> | null} */
+  const seenClients = numOfStateUpdates > 1 ? new Set() : null
+  for (let i = 0; i < numOfStateUpdates; i++) {
+    const numberOfStructs = readSafeVarUint(restDecoder)
+    const client = readUintOptRle(clientDecoder)
+    const clock = readSafeVarUint(restDecoder)
+    if (client > number.MAX_SAFE_INTEGER || clock > number.MAX_SAFE_INTEGER || (seenClients !== null && seenClients.has(client))) {
+      throw error.unexpectedCase()
+    }
+    if (enforceV2Limit) {
+      totalStructs += numberOfStructs
+      if (!(numberOfStructs >= 0) || !(totalStructs <= maxStructs)) {
+        throw error.create('Update exceeds maximum block limit')
+      }
+    }
+    if (numberOfStructs === 0) {
+      continue
+    }
+    if (seenClients !== null) {
+      seenClients.add(client)
+    }
+    const clientRanges = inserts.clients.get(client)
+    const ranges = clientRanges !== undefined ? clientRanges.getIds() : null
+    if (ranges === null || ranges.length === 0) {
+      skipClientStructsV2(decoder, numberOfStructs, clock, v2State)
+      continue
+    }
+    intersectClientV2(decoder, lazyStructWriter, outEncV2, client, clock, numberOfStructs, ranges, v2State)
+  }
+}
+
 /**
  * Filter an update to only include content specified by a ContentIds pattern.
  *
@@ -3488,60 +5643,75 @@ export const intersectUpdateWithContentIdsV2 = (update, contentIds, YDecoder = U
   const { inserts, deletes } = contentIds
   const encoder = YEncoder === UpdateEncoderV2 ? createFastUpdateEncoderV2(update.length >= 4096) : new YEncoder()
   const lazyStructWriter = new LazyStructWriter(encoder)
-  const decoder = new YDecoder(decoding.createDecoder(update))
-  const reader = new LazyStructReader(decoder, true)
-
-  while (reader.curr) {
-    const currClientId = reader.curr._client
-    const clientRanges = inserts.clients.get(currClientId)
-    if (clientRanges === undefined) {
+  /** @type {UpdateDecoderV1 | UpdateDecoderV2} */
+  let decoder
+  if (YDecoder === UpdateDecoderV2) {
+    const rawDec = new UpdateDecoderV2(decoding.createDecoder(_v2EmptyShell))
+    resetUpdateDecoderV2(rawDec, update, null, true, true)
+    enableV2KeyDiscard(rawDec)
+    decoder = rawDec
+  } else {
+    decoder = new YDecoder(decoding.createDecoder(update))
+  }
+  if (isStandardUpdateDecoderV1(decoder)) {
+    intersectStructsToWriterV1(/** @type {UpdateDecoderV1} */ (decoder), inserts, lazyStructWriter)
+  } else if (isStandardUpdateDecoderV2(decoder)) {
+    intersectStructsToWriterV2(/** @type {UpdateDecoderV2} */ (decoder), inserts, lazyStructWriter)
+    validateRemainingRawUtf8(/** @type {UpdateDecoderV2} */ (decoder))
+  } else {
+    const reader = new LazyStructReader(decoder, true)
+    while (reader.curr) {
+      const currClientId = reader.curr._client
+      const clientRanges = inserts.clients.get(currClientId)
+      if (clientRanges === undefined) {
+        while (reader.curr != null && reader.curr._client === currClientId) {
+          reader.next()
+        }
+        continue
+      }
+      const ranges = clientRanges.getIds()
+      const rLen = ranges.length
+      if (rLen === 0) {
+        while (reader.curr != null && reader.curr._client === currClientId) {
+          reader.next()
+        }
+        continue
+      }
+      let ri = 0
+      let nextClock = reader.curr._clock
+      let firstWrite = false
       while (reader.curr != null && reader.curr._client === currClientId) {
+        const curr = reader.curr
+        const cStart = curr._clock
+        const cEnd = cStart + curr.length
+        while (ri < rLen && ranges[ri].clock + ranges[ri].len <= cStart) {
+          ri++
+        }
+        while (ri < rLen) {
+          const r = ranges[ri]
+          const rStart = r.clock
+          if (rStart >= cEnd) {
+            break
+          }
+          const rEnd = rStart + r.len
+          const ovStart = rStart > cStart ? rStart : cStart
+          const ovEnd = rEnd < cEnd ? rEnd : cEnd
+          const skipLen = ovStart - nextClock
+          if (skipLen > 0 && firstWrite) {
+            // write missing skip
+            writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(currClientId, nextClock, skipLen), 0, 0)
+          }
+          // write sliced content
+          writeStructToLazyStructWriter(lazyStructWriter, curr, ovStart - cStart, cEnd - ovEnd)
+          nextClock = ovEnd
+          firstWrite = true
+          if (rEnd > cEnd) {
+            break
+          }
+          ri++
+        }
         reader.next()
       }
-      continue
-    }
-    const ranges = clientRanges.getIds()
-    const rLen = ranges.length
-    if (rLen === 0) {
-      while (reader.curr != null && reader.curr._client === currClientId) {
-        reader.next()
-      }
-      continue
-    }
-    let ri = 0
-    let nextClock = reader.curr._clock
-    let firstWrite = false
-    while (reader.curr != null && reader.curr._client === currClientId) {
-      const curr = reader.curr
-      const cStart = curr._clock
-      const cEnd = cStart + curr.length
-      while (ri < rLen && ranges[ri].clock + ranges[ri].len <= cStart) {
-        ri++
-      }
-      while (ri < rLen) {
-        const r = ranges[ri]
-        const rStart = r.clock
-        if (rStart >= cEnd) {
-          break
-        }
-        const rEnd = rStart + r.len
-        const ovStart = rStart > cStart ? rStart : cStart
-        const ovEnd = rEnd < cEnd ? rEnd : cEnd
-        const skipLen = ovStart - nextClock
-        if (skipLen > 0 && firstWrite) {
-          // write missing skip
-          writeStructToLazyStructWriter(lazyStructWriter, createSkipRaw(currClientId, nextClock, skipLen), 0, 0)
-        }
-        // write sliced content
-        writeStructToLazyStructWriter(lazyStructWriter, curr, ovStart - cStart, cEnd - ovEnd)
-        nextClock = ovEnd
-        firstWrite = true
-        if (rEnd > cEnd) {
-          break
-        }
-        ri++
-      }
-      reader.next()
     }
   }
   finishLazyStructWriting(lazyStructWriter)
