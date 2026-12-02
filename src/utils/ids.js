@@ -998,7 +998,7 @@ export const findIndexInIdRanges = (dis, clock) => {
 /**
  * Find the first range that contains clock or comes after clock.
  *
- * @param {Array<IdRange>} dis
+ * @param {Array<{ clock: number, len: number }>} dis
  * @param {number} clock
  * @return {number|null}
  *
@@ -4952,6 +4952,48 @@ export const getSingleIdMapAttrs = (idmap, client, clock, len, straddleSentinel)
   const dr = idmap.clients.get(client)
   if (dr === undefined) return null
   return lookupIdMapAttrsInRanges(dr.getIds(), clock, len, straddleSentinel)
+}
+
+/**
+ * Allocation-free covered length of `[clock, clock + len)` within an already-normalized sorted
+ * `IdRange` / `AttrRange` array.
+ *
+ * @param {Array<{ clock: number, len: number }>} ranges
+ * @param {number} clock
+ * @param {number} len
+ * @return {number}
+ * @private
+ */
+export const coveredLengthInRanges = (ranges, clock, len) => {
+  const rLen = ranges.length
+  if (len <= 0 || rLen === 0) return 0
+  const end = clock + len
+  const first = ranges[0]
+  if (end <= first.clock) return 0
+  const last = ranges[rLen - 1]
+  if (clock >= last.clock + last.len) return 0
+  if (rLen === 1) {
+    const from = first.clock < clock ? clock : first.clock
+    const fEnd = first.clock + first.len
+    const to = fEnd > end ? end : fEnd
+    return to > from ? to - from : 0
+  }
+  const idx = findRangeStartInIdRanges(ranges, clock)
+  if (idx === null) return 0
+  const r0 = ranges[idx]
+  if (r0.clock >= end) return 0
+  const r0End = r0.clock + r0.len
+  if (r0.clock <= clock && r0End >= end) return len
+  let covered = 0
+  for (let i = idx; i < rLen; i++) {
+    const r = ranges[i]
+    if (r.clock >= end) break
+    const from = r.clock < clock ? clock : r.clock
+    const rEnd = r.clock + r.len
+    const to = rEnd > end ? end : rEnd
+    if (to > from) covered += to - from
+  }
+  return covered
 }
 
 /**

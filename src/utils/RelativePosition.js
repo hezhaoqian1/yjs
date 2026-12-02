@@ -202,19 +202,26 @@ export const preparePlainRendererCursorContext = (type, renderer, needBuckets = 
   if (delSet.clients.size === 0) {
     return EMPTY_PLAIN_RENDERER_CURSOR_CTX
   }
+  let totalRanges = 0
+  for (const [, dr] of delSet.clients) {
+    totalRanges += dr.getIds().length
+    if (totalRanges > 128) {
+      return null
+    }
+  }
+  if (totalRanges === 0) {
+    return EMPTY_PLAIN_RENDERER_CURSOR_CTX
+  }
   /** @type {Array<Item>} */
   const delItems = []
   /** @type {Array<number>} */
   const delLens = []
-  let totalRanges = 0
   let totalDelLen = 0
+  let scannedStructs = 0
   const storeClients = doc.store.clients
   for (const [client, dr] of delSet.clients) {
     const ranges = dr.getIds()
-    totalRanges += ranges.length
-    if (totalRanges > 128) {
-      return null
-    }
+    if (ranges.length === 0) continue
     const structs = storeClients.get(client)
     if (structs === undefined || structs.length === 0) continue
     const firstClock = structs[0]._clock
@@ -229,6 +236,9 @@ export const preparePlainRendererCursorContext = (type, renderer, needBuckets = 
       if (rClock >= lastEnd || rEnd <= firstClock) continue
       let sIdx = rClock < firstClock ? 0 : findIndexSS(structs, rClock)
       while (sIdx < structs.length) {
+        if (++scannedStructs > 2048) {
+          return null
+        }
         const s = structs[sIdx++]
         if (s._clock >= rEnd) break
         if (s instanceof Item && s !== lastSeen && s.parent === type && s.parentSub === null && s.deleted) {
@@ -696,6 +706,266 @@ const getItemWithOffset = (store, id) => {
 }
 
 /**
+ * Compute the rendered intra-item offset of `(right, diff, assoc)` within `right` itself,
+ * matching `createAbsolutePositionFromRelativePosition`.
+ *
+ * @param {Item} right
+ * @param {number} diff
+ * @param {number} assoc
+ * @param {import('../utils/Renderer.js').AbstractRenderer?} renderer
+ * @return {number}
+ * @private
+ */
+export const resolveItemWithinOffset = (right, diff, assoc, renderer) => {
+  if (renderer === null) {
+    return (right.deleted || !right.countable) ? 0 : (diff + (assoc >= 0 ? 0 : 1))
+  }
+  if (rendererMode(renderer, right) === 1) {
+    /** @type {Array<import('./renderer-helpers.js').AttributedContent<any>>} */
+    const cs = []
+    renderer.readContent(cs, right._client, right._clock, right.deleted, right.content, 0)
+    const cutoff = right._clock + diff + (assoc >= 0 ? 0 : 1)
+    let offset = 0
+    for (let i = 0; i < cs.length; i++) {
+      const c = cs[i]
+      if (c.clock >= cutoff) break
+      if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+        const cEnd = c.clock + c.content.getLength()
+        offset += (cEnd < cutoff ? cEnd : cutoff) - c.clock
+      }
+    }
+    return offset
+  }
+  return rendererContentLength(renderer, right) === 0 ? 0 : (diff + (assoc >= 0 ? 0 : 1))
+}
+
+/**
+ * Compute the total rendered length of all items strictly left of `right` inside `type`, using
+ * bidirectional `ArraySearchMarker` jumps when `renderer === null` or `renderer._plainUnattributed`.
+ * When `precomputedPlainCtx` is supplied (`!== undefined`), reuses it instead of rebuilding
+ * `preparePlainRendererCursorContext(type, renderer)`.
+ *
+ * @param {YNode<any>} type
+ * @param {Item} right
+ * @param {import('../utils/Renderer.js').AbstractRenderer?} renderer
+ * @param {PlainRendererCursorContext | null | undefined} [precomputedPlainCtx]
+ * @return {number}
+ * @private
+ */
+export const resolveItemLeftRenderedLen = (type, right, renderer, precomputedPlainCtx) => {
+  if (renderer === null && right.parentSub === null && !type._updatingMarkers) {
+    const rightLen = (right.deleted || !right.countable) ? 0 : right.length
+    const searchMarker = type._searchMarker
+    const hasMarkers = searchMarker !== null && searchMarker.length > 0
+    if (hasMarkers && right.marker) {
+      const rm = findMarkerForItem(searchMarker, right)
+      if (rm !== null) {
+        type._refreshMarker(rm)
+        return rm.index
+      }
+    }
+    let leftPtr = right.left
+    let rightPtr = right.right
+    let leftAcc = 0
+    let rightAcc = rightLen
+    let steps = 0
+    let hitLeft = false
+    /** @type {import('../ynode.js').ArraySearchMarker | null} */
+    let hitLeftMarker = null
+    let leftLen = 0
+    while (true) {
+      if (leftPtr === null) {
+        leftLen = leftAcc
+        hitLeft = true
+        break
+      }
+      if (!leftPtr.deleted && leftPtr.countable) {
+        leftAcc += leftPtr.length
+      }
+      if (hasMarkers && leftPtr.marker) {
+        const lm = findMarkerForItem(searchMarker, leftPtr)
+        if (lm !== null) {
+          type._refreshMarker(lm)
+          leftLen = lm.index + leftAcc
+          hitLeft = true
+          hitLeftMarker = lm
+          break
+        }
+      }
+      leftPtr = leftPtr.left
+      if (rightPtr === null) {
+        leftLen = type._length - rightAcc
+        break
+      }
+      if (hasMarkers && rightPtr.marker) {
+        const rm = findMarkerForItem(searchMarker, rightPtr)
+        if (rm !== null) {
+          type._refreshMarker(rm)
+          leftLen = rm.index - rightAcc
+          break
+        }
+      }
+      if (!rightPtr.deleted && rightPtr.countable) {
+        rightAcc += rightPtr.length
+      }
+      rightPtr = rightPtr.right
+      steps++
+    }
+    if (searchMarker !== null) {
+      if (!type._hasFormatting) {
+        if (steps >= 128) {
+          type._seedSearchMarker(right, leftLen)
+        }
+      } else if (
+        hitLeft &&
+        steps >= 256 &&
+        leftLen > 0 &&
+        leftLen < type._length &&
+        (hitLeftMarker === null || (leftLen - hitLeftMarker.index) >= type._length / 80)
+      ) {
+        type._findMarker(leftLen)
+      }
+    }
+    return leftLen
+  }
+  if (renderer !== null && renderer._plainUnattributed && right.parentSub === null && !type._updatingMarkers) {
+    const ctx = precomputedPlainCtx !== undefined ? precomputedPlainCtx : preparePlainRendererCursorContext(type, renderer)
+    if (ctx !== null) {
+      const searchMarker = type._searchMarker
+      const hasMarkers = searchMarker !== null && searchMarker.length > 0
+      if (ctx.delCount === 0) {
+        const rightLen = (right.info & 6) === 2 ? right.length : 0
+        if (hasMarkers && right.marker) {
+          const rm = findMarkerForItem(searchMarker, right)
+          if (rm !== null) {
+            type._refreshMarker(rm)
+            return rm.index
+          }
+        }
+        let leftPtr = right.left
+        let rightPtr = right.right
+        let leftAcc = 0
+        let rightAcc = rightLen
+        let steps = 0
+        let hitLeft = false
+        /** @type {import('../ynode.js').ArraySearchMarker | null} */
+        let hitLeftMarker = null
+        let leftLen = 0
+        while (true) {
+          if (leftPtr === null) {
+            leftLen = leftAcc
+            hitLeft = true
+            break
+          }
+          if ((leftPtr.info & 6) === 2) {
+            leftAcc += leftPtr.length
+          }
+          if (hasMarkers && leftPtr.marker) {
+            const lm = findMarkerForItem(searchMarker, leftPtr)
+            if (lm !== null) {
+              type._refreshMarker(lm)
+              leftLen = lm.index + leftAcc
+              hitLeft = true
+              hitLeftMarker = lm
+              break
+            }
+          }
+          leftPtr = leftPtr.left
+          if (rightPtr === null) {
+            leftLen = type._length - rightAcc
+            break
+          }
+          if (hasMarkers && rightPtr.marker) {
+            const rm = findMarkerForItem(searchMarker, rightPtr)
+            if (rm !== null) {
+              type._refreshMarker(rm)
+              leftLen = rm.index - rightAcc
+              break
+            }
+          }
+          if ((rightPtr.info & 6) === 2) {
+            rightAcc += rightPtr.length
+          }
+          rightPtr = rightPtr.right
+          steps++
+        }
+        if (searchMarker !== null) {
+          if (!type._hasFormatting) {
+            if (steps >= 128) {
+              type._seedSearchMarker(right, leftLen)
+            }
+          } else if (
+            hitLeft &&
+            steps >= 256 &&
+            leftLen > 0 &&
+            leftLen < type._length &&
+            (hitLeftMarker === null || (leftLen - hitLeftMarker.index) >= type._length / 80)
+          ) {
+            type._findMarker(leftLen)
+          }
+        }
+        return leftLen
+      } else if (hasMarkers && ctx.delBuckets !== null && ctx.delLens !== null) {
+        /** @type {import('../ynode.js').ArraySearchMarker | null} */
+        let hitMarker = null
+        let walkedRendered = 0
+        if (right.marker && (right.info & 6) === 2) {
+          const rm = findMarkerForItem(searchMarker, right)
+          if (rm !== null) {
+            type._refreshMarker(rm)
+            hitMarker = rm
+          }
+        }
+        let n = right.left
+        if (hitMarker === null) {
+          let steps = 0
+          while (n !== null) {
+            walkedRendered += rendererContentLength(renderer, n)
+            if (n.marker && (n.info & 6) === 2) {
+              const lm = findMarkerForItem(searchMarker, n)
+              if (lm !== null) {
+                type._refreshMarker(lm)
+                hitMarker = lm
+                break
+              }
+            }
+            n = n.left
+            if (++steps > 4096) {
+              break
+            }
+          }
+        }
+        if (hitMarker !== null) {
+          let extraLeft = 0
+          const delBuckets = ctx.delBuckets
+          const delLens = ctx.delLens
+          const hitIdx = hitMarker.index
+          for (let i = 0; i < ctx.delCount; i++) {
+            if (delBuckets[i] < hitIdx) {
+              extraLeft += delLens[i]
+            }
+          }
+          return hitIdx + extraLeft + walkedRendered
+        }
+        // Either hit start (n === null) or exceeded 4096 steps — finish from n with zero wasted work
+        while (n !== null) {
+          walkedRendered += rendererContentLength(renderer, n)
+          n = n.left
+        }
+        return walkedRendered
+      }
+    }
+  }
+  let leftLen = 0
+  let n = right.left
+  while (n !== null) {
+    leftLen += rendererContentLength(renderer, n)
+    n = n.left
+  }
+  return leftLen
+}
+
+/**
  * Transform a relative position to an absolute position.
  *
  * If you want to share the relative position with other users, you should set
@@ -735,245 +1005,7 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
     // an index into a deleted type is meaningless - unless a renderer still renders the type
     // (e.g. a deleted-but-rendered suggestion-mode subtree)
     if (type._item === null || !type._item.deleted || rendererContentLength(renderer, type._item) > 0) {
-      if (renderer === null && right.parentSub === null && !type._updatingMarkers) {
-        const rightLen = (right.deleted || !right.countable) ? 0 : right.length
-        const baseOffset = rightLen === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1))
-        const searchMarker = type._searchMarker
-        const hasMarkers = searchMarker !== null && searchMarker.length > 0
-        let leftLen = -1
-        if (hasMarkers && right.marker) {
-          const rm = findMarkerForItem(searchMarker, right)
-          if (rm !== null) {
-            type._refreshMarker(rm)
-            leftLen = rm.index
-          }
-        }
-        if (leftLen === -1) {
-          let leftPtr = right.left
-          let rightPtr = right.right
-          let leftAcc = 0
-          let rightAcc = rightLen
-          let steps = 0
-          let hitLeft = false
-          /** @type {import('../ynode.js').ArraySearchMarker | null} */
-          let hitLeftMarker = null
-          while (true) {
-            if (leftPtr === null) {
-              leftLen = leftAcc
-              hitLeft = true
-              break
-            }
-            if (!leftPtr.deleted && leftPtr.countable) {
-              leftAcc += leftPtr.length
-            }
-            if (hasMarkers && leftPtr.marker) {
-              const lm = findMarkerForItem(searchMarker, leftPtr)
-              if (lm !== null) {
-                type._refreshMarker(lm)
-                leftLen = lm.index + leftAcc
-                hitLeft = true
-                hitLeftMarker = lm
-                break
-              }
-            }
-            leftPtr = leftPtr.left
-            if (rightPtr === null) {
-              leftLen = type._length - rightAcc
-              break
-            }
-            if (hasMarkers && rightPtr.marker) {
-              const rm = findMarkerForItem(searchMarker, rightPtr)
-              if (rm !== null) {
-                type._refreshMarker(rm)
-                leftLen = rm.index - rightAcc
-                break
-              }
-            }
-            if (!rightPtr.deleted && rightPtr.countable) {
-              rightAcc += rightPtr.length
-            }
-            rightPtr = rightPtr.right
-            steps++
-          }
-          if (searchMarker !== null) {
-            if (!type._hasFormatting) {
-              if (steps >= 128) {
-                type._seedSearchMarker(right, leftLen)
-              }
-            } else if (
-              hitLeft &&
-              steps >= 256 &&
-              leftLen > 0 &&
-              leftLen < type._length &&
-              (hitLeftMarker === null || (leftLen - hitLeftMarker.index) >= type._length / 80)
-            ) {
-              type._findMarker(leftLen)
-            }
-          }
-        }
-        index = baseOffset + leftLen
-      } else {
-        if (renderer !== null && rendererMode(renderer, right) === 1) {
-          /** @type {Array<import('./renderer-helpers.js').AttributedContent<any>>} */
-          const cs = []
-          renderer.readContent(cs, right._client, right._clock, right.deleted, right.content, 0)
-          const cutoff = right._clock + res.diff + (assoc >= 0 ? 0 : 1)
-          let offset = 0
-          for (let i = 0; i < cs.length; i++) {
-            const c = cs[i]
-            if (c.clock >= cutoff) break
-            if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
-              const cEnd = c.clock + c.content.getLength()
-              offset += (cEnd < cutoff ? cEnd : cutoff) - c.clock
-            }
-          }
-          index = offset
-        } else {
-          index = rendererContentLength(renderer, right) === 0 ? 0 : (res.diff + (assoc >= 0 ? 0 : 1)) // adjust position based on left association if necessary
-        }
-        let resolvedLeft = false
-        if (renderer !== null && renderer._plainUnattributed && right.parentSub === null && !type._updatingMarkers) {
-          const ctx = preparePlainRendererCursorContext(type, renderer)
-          if (ctx !== null) {
-            const searchMarker = type._searchMarker
-            const hasMarkers = searchMarker !== null && searchMarker.length > 0
-            if (ctx.delCount === 0) {
-              const rightLen = (right.info & 6) === 2 ? right.length : 0
-              let leftLen = -1
-              if (hasMarkers && right.marker) {
-                const rm = findMarkerForItem(searchMarker, right)
-                if (rm !== null) {
-                  type._refreshMarker(rm)
-                  leftLen = rm.index
-                }
-              }
-              if (leftLen === -1) {
-                let leftPtr = right.left
-                let rightPtr = right.right
-                let leftAcc = 0
-                let rightAcc = rightLen
-                let steps = 0
-                let hitLeft = false
-                /** @type {import('../ynode.js').ArraySearchMarker | null} */
-                let hitLeftMarker = null
-                while (true) {
-                  if (leftPtr === null) {
-                    leftLen = leftAcc
-                    hitLeft = true
-                    break
-                  }
-                  if ((leftPtr.info & 6) === 2) {
-                    leftAcc += leftPtr.length
-                  }
-                  if (hasMarkers && leftPtr.marker) {
-                    const lm = findMarkerForItem(searchMarker, leftPtr)
-                    if (lm !== null) {
-                      type._refreshMarker(lm)
-                      leftLen = lm.index + leftAcc
-                      hitLeft = true
-                      hitLeftMarker = lm
-                      break
-                    }
-                  }
-                  leftPtr = leftPtr.left
-                  if (rightPtr === null) {
-                    leftLen = type._length - rightAcc
-                    break
-                  }
-                  if (hasMarkers && rightPtr.marker) {
-                    const rm = findMarkerForItem(searchMarker, rightPtr)
-                    if (rm !== null) {
-                      type._refreshMarker(rm)
-                      leftLen = rm.index - rightAcc
-                      break
-                    }
-                  }
-                  if ((rightPtr.info & 6) === 2) {
-                    rightAcc += rightPtr.length
-                  }
-                  rightPtr = rightPtr.right
-                  steps++
-                }
-                if (searchMarker !== null) {
-                  if (!type._hasFormatting) {
-                    if (steps >= 128) {
-                      type._seedSearchMarker(right, leftLen)
-                    }
-                  } else if (
-                    hitLeft &&
-                    steps >= 256 &&
-                    leftLen > 0 &&
-                    leftLen < type._length &&
-                    (hitLeftMarker === null || (leftLen - hitLeftMarker.index) >= type._length / 80)
-                  ) {
-                    type._findMarker(leftLen)
-                  }
-                }
-              }
-              index += leftLen
-              resolvedLeft = true
-            } else if (hasMarkers && ctx.delBuckets !== null && ctx.delLens !== null) {
-              /** @type {import('../ynode.js').ArraySearchMarker | null} */
-              let hitMarker = null
-              let walkedRendered = 0
-              if (right.marker && (right.info & 6) === 2) {
-                const rm = findMarkerForItem(searchMarker, right)
-                if (rm !== null) {
-                  type._refreshMarker(rm)
-                  hitMarker = rm
-                }
-              }
-              let n = right.left
-              if (hitMarker === null) {
-                let steps = 0
-                while (n !== null) {
-                  walkedRendered += rendererContentLength(renderer, n)
-                  if (n.marker && (n.info & 6) === 2) {
-                    const lm = findMarkerForItem(searchMarker, n)
-                    if (lm !== null) {
-                      type._refreshMarker(lm)
-                      hitMarker = lm
-                      break
-                    }
-                  }
-                  n = n.left
-                  if (++steps > 4096) {
-                    break
-                  }
-                }
-              }
-              if (hitMarker !== null) {
-                let extraLeft = 0
-                const delBuckets = ctx.delBuckets
-                const delLens = ctx.delLens
-                const hitIdx = hitMarker.index
-                for (let i = 0; i < ctx.delCount; i++) {
-                  if (delBuckets[i] < hitIdx) {
-                    extraLeft += delLens[i]
-                  }
-                }
-                index += hitIdx + extraLeft + walkedRendered
-                resolvedLeft = true
-              } else {
-                // Either hit start (n === null) or exceeded 4096 steps — finish from n with zero wasted work
-                while (n !== null) {
-                  walkedRendered += rendererContentLength(renderer, n)
-                  n = n.left
-                }
-                index += walkedRendered
-                resolvedLeft = true
-              }
-            }
-          }
-        }
-        if (!resolvedLeft) {
-          let n = right.left
-          while (n !== null) {
-            index += rendererContentLength(renderer, n)
-            n = n.left
-          }
-        }
-      }
+      index = resolveItemWithinOffset(right, res.diff, assoc, renderer) + resolveItemLeftRenderedLen(type, right, renderer)
     }
   } else {
     if (tname !== null) {

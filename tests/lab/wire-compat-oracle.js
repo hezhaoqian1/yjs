@@ -12,6 +12,7 @@ import {
   ContentEmbed,
   ContentString,
   ContentJSON,
+  followRedone,
   YArrayRefID,
   YMapRefID,
   YTextRefID,
@@ -42,8 +43,10 @@ import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { StackItem } from '../../src/utils/UndoManager.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffInsertSetsFromStores, diffIdSetWithStructStoreInserts, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet, createMaybeAttrRange } from '../../src/utils/ids.js'
-import { AttributedContent } from '../../src/utils/renderer-helpers.js'
+import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffInsertSetsFromStores, diffIdSetWithStructStoreInserts, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet, createMaybeAttrRange, coveredLengthInRanges } from '../../src/utils/ids.js'
+import { AttributedContent, rendererContentLength, rendererMode } from '../../src/utils/renderer-helpers.js'
+import { preparePlainRendererCursorContext } from '../../src/utils/RelativePosition.js'
+import * as dpos from 'lib0/delta/position'
 import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -24151,6 +24154,377 @@ const runInteractive9Oracle = seed => {
 }
 
 /**
+ * Suite 9bi (INTERACTIVE-10): Adversarial oracle for:
+ * - `coveredLengthInRanges` boundary/straddle invariants,
+ * - `createDeltaPositionsFromRelativePositions` single-position (`n === 1`) and batched (`n > 1`)
+ *   parity against the pre-INTERACTIVE-10 per-position `createAbsolutePositionFromRelativePosition` +
+ *   `getPathTo` reference across plain, `DiffRenderer`, `AttributionsRenderer` (default & custom
+ *   `renderedContent`), custom `AbstractRenderer` subclass, and instance-patched `contentLength`/`readContent`,
+ *   including deleted ancestors, map+list deep paths, duplicate-Item targets, EOF/start (`tname`/`type`),
+ *   `followUndoneDeletions` true/false, out-of-subtree/future/null entries, and malformed throws,
+ * - `createRelativePositionsFromDeltaPositions` `_isPlainAttributions` fast path parity vs subclass,
+ * - `preparePlainRendererCursorContext` 2048-struct scan budget bound.
+ */
+const runInteractive10Oracle = () => {
+  // 9bi.1 coveredLengthInRanges exhaustive boundary checks
+  {
+    assertInvariant(coveredLengthInRanges([], 0, 10) === 0, '9bi.1: empty ranges must return 0')
+    assertInvariant(coveredLengthInRanges([new IdRange(0, 10)], 5, 0) === 0, '9bi.1: len=0 must return 0')
+    assertInvariant(coveredLengthInRanges([new IdRange(10, 5)], 0, 10) === 0, '9bi.1: before-first must return 0')
+    assertInvariant(coveredLengthInRanges([new IdRange(10, 5)], 15, 5) === 0, '9bi.1: after-last must return 0')
+    assertInvariant(coveredLengthInRanges([new IdRange(10, 10)], 12, 5) === 5, '9bi.1: single full cover mismatch')
+    assertInvariant(coveredLengthInRanges([new IdRange(10, 10)], 8, 5) === 3, '9bi.1: single left straddle mismatch')
+    assertInvariant(coveredLengthInRanges([new IdRange(10, 10)], 18, 5) === 2, '9bi.1: single right straddle mismatch')
+    const multi = [new IdRange(2, 3), new IdRange(10, 5), new IdRange(20, 4)]
+    assertInvariant(coveredLengthInRanges(multi, 5, 5) === 0, '9bi.1: gap must return 0')
+    assertInvariant(coveredLengthInRanges(multi, 11, 3) === 3, '9bi.1: multi single-range cover mismatch')
+    assertInvariant(coveredLengthInRanges(multi, 0, 30) === 12, '9bi.1: multi full span mismatch')
+    assertInvariant(coveredLengthInRanges(multi, 3, 19) === 2 + 5 + 2, '9bi.1: multi partial straddle mismatch')
+  }
+
+  // Reference pre-INTERACTIVE-10 `createDeltaPositionsFromRelativePositions` oracle
+  /**
+   * @param {Y.Node<any> | Y.Doc} root
+   * @param {Array<Y.RelativePosition | null>} rposs
+   * @param {{ renderer?: Y.AbstractRenderer | null, followUndoneDeletions?: boolean }} [opts]
+   */
+  const refDeltaPositionsFromRPos = (root, rposs, opts = {}) => {
+    const isDocRoot = Y.$doc.check(root)
+    const renderer = opts.renderer !== undefined ? opts.renderer : (isDocRoot ? null : root._renderer)
+    const followUndoneDeletions = opts.followUndoneDeletions ?? true
+    const doc = isDocRoot ? /** @type {Y.Doc} */ (root) : /** @type {Y.Node<any>} */ (root).doc
+    const results = new Array(rposs.length).fill(null)
+    if (doc === null) return results
+    const store = doc.store
+    /**
+     * @param {Y.Node<any>} node
+     * @param {string} key
+     */
+    const refMapItemGet = (node, key) => {
+      let it = node._map.get(key) ?? null
+      while (it !== null && rendererMode(renderer, it) === 2) it = it.left
+      return it === null || (it.deleted && rendererContentLength(renderer, it) === 0) ? null : it
+    }
+    /**
+     * @param {Y.Node<any>} node
+     */
+    const refPathFromRoot = node => {
+      if (isDocRoot) {
+        if (node.doc !== doc) return null
+        let top = node
+        while (top._item !== null) top = /** @type {Y.Node<any>} */ (top._item.parent)
+        return [Y.findRootTypeKey(top), ...Y.getPathTo(top, node, renderer)]
+      }
+      if (node !== root && (node._item === null || !Y.isParentOf(/** @type {Y.Node<any>} */ (root), node._item))) return null
+      return Y.getPathTo(/** @type {Y.Node<any>} */ (root), node, renderer)
+    }
+    for (let i = 0; i < rposs.length; i++) {
+      const rpos = rposs[i]
+      if (rpos == null) continue
+      /** @type {Y.Node<any>} */
+      let node
+      /** @type {string | number} */
+      let terminal
+      if (rpos.item !== null) {
+        const rightID = rpos.item
+        if (store.getClock(rightID.client) <= rightID.clock) continue
+        const { item } = followUndoneDeletions ? followRedone(store, rightID) : { item: store.getItem(rightID) }
+        if (!(item instanceof Y.Item)) continue
+        if (item.parentSub !== null) {
+          node = /** @type {Y.Node<any>} */ (item.parent)
+          if (refMapItemGet(node, item.parentSub) === null) continue
+          terminal = item.parentSub
+        } else {
+          const apos = Y.createAbsolutePositionFromRelativePosition(rpos, doc, followUndoneDeletions, renderer)
+          if (apos === null) continue
+          node = apos.type
+          terminal = apos.index
+        }
+      } else {
+        const apos = Y.createAbsolutePositionFromRelativePosition(rpos, doc, followUndoneDeletions, renderer)
+        if (apos === null) continue
+        node = apos.type
+        terminal = apos.index
+      }
+      const prefix = refPathFromRoot(node)
+      if (prefix === null) continue
+      results[i] = dpos.create(prefix.concat([terminal]), rpos.assoc < 0 ? -1 : 1)
+    }
+    return results
+  }
+
+  /**
+   * @param {Array<any>} a
+   * @param {Array<any>} b
+   * @param {string} label
+   */
+  const assertDPosEq = (a, b, label) => {
+    assertInvariant(a.length === b.length, `${label}: length mismatch (${a.length} vs ${b.length})`)
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i]
+      const y = b[i]
+      assertInvariant(
+        (x === null) === (y === null) &&
+        (x === null || (x.assoc === y.assoc && JSON.stringify(x.path) === JSON.stringify(y.path))),
+        `${label}[${i}]: mismatch got=${JSON.stringify(x)} ref=${JSON.stringify(y)}`
+      )
+    }
+  }
+
+  // 9bi.2 & 9bi.3 Comprehensive parity across plain, DiffRenderer, AttributionsRenderer (default & custom),
+  // custom AbstractRenderer subclass, and monkey-patched instance methods
+  {
+    class RefAttrRenderer extends Y.AttributionsRenderer {
+      // subclass forces _isPlainAttributions = false
+    }
+    class CustomRenderer extends Y.AbstractRenderer {
+      /**
+       * @param {Y.Item} item
+       * @return {0 | 1 | 2}
+       */
+      hasItem (item) {
+        return item.deleted ? 0 : 1
+      }
+
+      /**
+       * @param {Array<AttributedContent<any>>} contents
+       * @param {number} _client
+       * @param {number} clock
+       * @param {boolean} deleted
+       * @param {any} content
+       * @param {0 | 1 | 2 | 3} shouldRender
+       */
+      readContent (contents, _client, clock, deleted, content, shouldRender) {
+        if (!deleted) contents.push(new AttributedContent(content, clock, false, [], shouldRender))
+      }
+
+      /**
+       * @param {Y.Item} item
+       * @return {number}
+       */
+      contentLength (item) {
+        return (!item.deleted && item.countable) ? item.length : 0
+      }
+    }
+
+    const baseDoc = new Y.Doc({ gc: false })
+    const workDoc = new Y.Doc({ gc: false })
+    const otherDoc = new Y.Doc({ gc: false })
+    baseDoc.clientID = 1001
+    workDoc.clientID = 1002
+    otherDoc.clientID = 1003
+    try {
+      const rootB = baseDoc.get('root')
+      const sibB = baseDoc.get('sib')
+      sibB.insert(0, 'sibling-text')
+      otherDoc.get('root').insert(0, 'other-doc')
+
+      // Build deep structure: root -> list of paragraphs, map attr -> nested section -> list of paragraphs
+      const secB = new Y.Node('sec')
+      rootB.setAttr('meta', secB)
+      rootB.setAttr('title', 'initial-title')
+      rootB.setAttr('toDeleteAttr', 'bye')
+      for (let i = 0; i < 12; i++) {
+        const p = new Y.Node('p')
+        p.insert(0, `base_para_${i}_hello_world`, i % 2 === 0 ? { bold: true } : undefined)
+        p.setAttr('tag', `t${i}`)
+        rootB.push([p])
+      }
+      const delAncestorB = new Y.Node('delAnc')
+      const leafInDelAncB = new Y.Node('leaf')
+      leafInDelAncB.insert(0, 'inside-deleted-ancestor')
+      delAncestorB.push([leafInDelAncB])
+      rootB.push([delAncestorB])
+
+      const secChildB = new Y.Node('sp')
+      secChildB.insert(0, 'nested_in_map_attr_text')
+      secB.push([secChildB])
+
+      Y.applyUpdate(workDoc, Y.encodeStateAsUpdate(baseDoc))
+      const rootW = workDoc.get('root')
+      const secW = /** @type {Y.Node<any>} */ (rootW.getAttr('meta'))
+      const p0W = /** @type {Y.Node<any>} */ (rootW.get(0))
+      const p5W = /** @type {Y.Node<any>} */ (rootW.get(5))
+      const delAncW = /** @type {Y.Node<any>} */ (rootW.get(12))
+      const leafInDelAncW = /** @type {Y.Node<any>} */ (delAncW.get(0))
+
+      // UndoManager edit + undo on p0W so followUndoneDeletions true vs false diverges cleanly!
+      const um = new Y.UndoManager(p0W, { captureTimeout: 0 })
+      p0W.insert(4, 'MID_EDIT', { italic: true })
+      const preUndoRpos = Y.createRelativePositionFromTypeIndex(p0W, 6, 0)
+      p0W.delete(4, 8)
+      um.undo() // recreates MID_EDIT via redone chain!
+      um.destroy()
+
+      // Additional edits on workDoc: inserts, deletes, attr deletes, deleted ancestor
+      p5W.insert(2, 'SUGG_', { bold: true })
+      p5W.delete(8, 4)
+      rootW.deleteAttr('toDeleteAttr')
+      rootW.delete(12, 1) // deletes delAncW (still rendered under DiffRenderer, unrendered under plain!)
+
+      // Build multiple renderers
+      const diffR = new Y.DiffRenderer(baseDoc, workDoc)
+      const cidsBase = Y.createContentIdsFromDoc(baseDoc, false)
+      const cidsWork = Y.createContentIdsFromDoc(workDoc, false)
+      const attrMap = Y.createContentMapFromContentIds(cidsWork, [Y.createContentAttribute('insert', 'u0')], [Y.createContentAttribute('delete', 'u1')])
+      const attrDefaultR = new Y.AttributionsRenderer(attrMap)
+      const attrCustomR = new Y.AttributionsRenderer(attrMap, { renderedContent: cidsBase.inserts })
+      const refAttrDefaultR = new RefAttrRenderer(attrMap)
+      const refAttrCustomR = new RefAttrRenderer(attrMap, { renderedContent: cidsBase.inserts })
+      const customR = new CustomRenderer()
+      const patchedAttrR = new Y.AttributionsRenderer(attrMap)
+      let patchedCalls = 0
+      patchedAttrR.contentLength = item => {
+        patchedCalls++
+        return Y.AttributionsRenderer.prototype.contentLength.call(patchedAttrR, item)
+      }
+
+      try {
+        // Build rich mixed batch of RelativePositions:
+        // multiple cursors on same item, different assocs, ContentFormat, deleted items,
+        // attr leaves (live & deleted), EOF/start via tname & type, deleted ancestor leaf,
+        // out-of-subtree sibling, future clock, null entries
+        /** @type {Array<Y.RelativePosition | null>} */
+        const mixedRposs = [
+          null,
+          preUndoRpos,
+          Y.createRelativePositionFromTypeIndex(p0W, 0, 0),
+          Y.createRelativePositionFromTypeIndex(p0W, 0, -1),
+          Y.createRelativePositionFromTypeIndex(p0W, 3, 0),
+          Y.createRelativePositionFromTypeIndex(p0W, 3, -1),
+          Y.createRelativePositionFromTypeIndex(p0W, 5, 0),
+          Y.createRelativePositionFromTypeIndex(p0W, p0W.length, 0), // EOF via type
+          Y.createRelativePositionFromTypeIndex(rootW, rootW.length, 0), // EOF via tname
+          Y.createRelativePositionFromTypeIndex(rootW, 0, -1), // start via tname
+          Y.createRelativePositionFromTypeIndex(p5W, 4, 0),
+          Y.createRelativePositionFromTypeIndex(p5W, 4, -1),
+          Y.createRelativePositionFromTypeIndex(p5W, 9, 0),
+          Y.createRelativePositionFromTypeIndex(leafInDelAncW, 4, 0), // inside deleted ancestor!
+          Y.createRelativePositionFromTypeIndex(leafInDelAncW, leafInDelAncW.length, 0), // EOF inside deleted ancestor!
+          Y.createRelativePositionFromTypeIndex(/** @type {Y.Node<any>} */ (secW.get(0)), 5, 0), // deep map+list path
+          Y.createRelativePositionFromTypeIndex(workDoc.get('sib'), 2, 0), // out of rootW subtree, inside workDoc
+          Y.createRelativePositionFromTypeIndex(otherDoc.get('root'), 1, 0), // different doc (future/invalid clock)
+          Y.createRelativePositionFromDeltaPosition(workDoc, dpos.create(['root', 'title'], 1)), // live attr leaf
+          Y.createRelativePositionFromDeltaPosition(workDoc, dpos.create(['root', 0, 'tag'], -1)), // nested attr leaf
+          Y.createRelativePositionFromDeltaPosition(workDoc, dpos.create(['root', 'toDeleteAttr'], 1)), // deleted attr leaf (null in plain, live? check ref!)
+          new Y.RelativePosition(null, 'lazyNewRoot', null, 0), // lazy tname creation
+          new Y.RelativePosition(null, null, Y.createID(1001, 9999999), 0), // future clock
+          null
+        ]
+        // Also add positions targeting every paragraph in rootW (>8 distinct targets on rootW -> triggers batched walk!)
+        for (let i = 0; i < 12; i++) {
+          const p = /** @type {Y.Node<any>} */ (rootW.get(i))
+          mixedRposs.push(Y.createRelativePositionFromTypeIndex(p, 2, (i & 1) === 0 ? 0 : -1))
+        }
+
+        const renderers = /** @type {Array<[string, Y.AbstractRenderer | null]>} */ ([
+          ['plain', null],
+          ['diffR', diffR],
+          ['attrDefaultR', attrDefaultR],
+          ['attrCustomR', attrCustomR],
+          ['customR', customR],
+          ['patchedAttrR', patchedAttrR]
+        ])
+
+        for (const [rName, r] of renderers) {
+          for (const follow of [true, false]) {
+            for (const [rootName, targetRoot] of /** @type {Array<[string, Y.Doc | Y.Node<any>]>} */ ([
+              ['doc', workDoc],
+              ['rootNode', rootW],
+              ['p0Node', p0W]
+            ])) {
+              // Full batched call (n > 1)
+              const gotBatch = Y.createDeltaPositionsFromRelativePositions(targetRoot, mixedRposs, { renderer: r, followUndoneDeletions: follow })
+              const refBatch = refDeltaPositionsFromRPos(targetRoot, mixedRposs, { renderer: r, followUndoneDeletions: follow })
+              assertDPosEq(gotBatch, refBatch, `9bi.2(batch,${rName},follow=${follow},${rootName})`)
+
+              // Single-position fast path (n === 1) spot checks across representative kinds
+              for (const idx of [0, 1, 5, 7, 8, 9, 13, 14, 15, 16, 18, 19]) {
+                const gotOne = Y.createDeltaPositionsFromRelativePositions(targetRoot, [mixedRposs[idx]], { renderer: r, followUndoneDeletions: follow })
+                assertDPosEq(gotOne, [refBatch[idx]], `9bi.2(single[${idx}],${rName},follow=${follow},${rootName})`)
+              }
+            }
+          }
+        }
+        assertInvariant(patchedCalls > 0, '9bi.2: instance-patched contentLength on AttributionsRenderer was bypassed!')
+
+        // Malformed RelativePosition (item=null, type=null, tname=null) must throw in BOTH n===1 and n>1
+        const badRpos = new Y.RelativePosition(null, null, null, 0)
+        for (const batch of [[badRpos], [mixedRposs[2], badRpos]]) {
+          let threw = false
+          try {
+            Y.createDeltaPositionsFromRelativePositions(workDoc, batch)
+          } catch (_) {
+            threw = true
+          }
+          assertInvariant(threw, `9bi.2: malformed RelativePosition failed to throw for n=${batch.length}`)
+        }
+
+        // 9bi.3 Forward createRelativePositionsFromDeltaPositions _isPlainAttributions parity vs RefAttrRenderer subclass
+        const fwdPoss = []
+        for (let pos = 0; pos <= 35; pos += 2) {
+          fwdPoss.push(dpos.create([pos], (pos & 2) === 0 ? 1 : -1))
+        }
+        for (const [label, fastR, refR] of /** @type {Array<[string, Y.AttributionsRenderer, Y.AttributionsRenderer]>} */ ([
+          ['defaultRc', attrDefaultR, refAttrDefaultR],
+          ['customRc', attrCustomR, refAttrCustomR]
+        ])) {
+          const gotFwd = Y.createRelativePositionsFromDeltaPositions(p5W, fwdPoss, { renderer: fastR })
+          const refFwd = Y.createRelativePositionsFromDeltaPositions(p5W, fwdPoss, { renderer: refR })
+          assertInvariant(
+            JSON.stringify(gotFwd.map(p => p && Y.relativePositionToJSON(p))) === JSON.stringify(refFwd.map(p => p && Y.relativePositionToJSON(p))),
+            `9bi.3(${label}): forward AttributionsRenderer fast path diverged from subclass!`
+          )
+        }
+      } finally {
+        diffR.destroy()
+      }
+    } finally {
+      baseDoc.destroy()
+      workDoc.destroy()
+      otherDoc.destroy()
+    }
+  }
+
+  // 9bi.4 preparePlainRendererCursorContext 2048-struct scan budget bound + exact cursor fallback
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 1010
+    d2.clientID = 1011
+    try {
+      const t1 = d1.get('t')
+      // Create > 2500 individual non-merging items in d1 (alternating format markers prevent merge)
+      d1.transact(() => {
+        for (let i = 0; i < 1400; i++) {
+          t1.insert(t1.length, 'a', i % 2 === 0 ? { bold: true } : { italic: true })
+        }
+      })
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const t2 = d2.get('t')
+      // Delete a single contiguous range spanning > 2200 structs (<= 2 IdRanges in deletes, > 2048 structs!)
+      t2.delete(0, 1200)
+      const dr = new Y.DiffRenderer(d1, d2)
+      try {
+        const ctx = preparePlainRendererCursorContext(t2, dr, true)
+        assertInvariant(ctx === null, '9bi.4: preparePlainRendererCursorContext must abort (>2048 structs) and return null!')
+        // Cursors must still resolve 100% accurately via fallback
+        const samplePos = [dpos.create([0], 1), dpos.create([500], 1), dpos.create([1300], -1), dpos.create([1400], 1)]
+        const rposs = Y.createRelativePositionsFromDeltaPositions(t2, samplePos, { renderer: dr })
+        const back = Y.createDeltaPositionsFromRelativePositions(t2, rposs, { renderer: dr })
+        const ref = refDeltaPositionsFromRPos(t2, rposs, { renderer: dr })
+        assertDPosEq(back, ref, '9bi.4: cursor fallback parity after 2048-struct bailout')
+      } finally {
+        dr.destroy()
+      }
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -24249,7 +24623,8 @@ if (isMain) {
     { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) },
     { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) },
     { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() },
-    { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) }
+    { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) },
+    { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
