@@ -136,6 +136,26 @@ export class YEvent {
         }
       }
     }
+    if (
+      renderer === null &&
+      tr._changed === null &&
+      tr._changedType !== null &&
+      tr._changedSub !== null &&
+      tr.doc._transaction === null &&
+      tr.doc._txSeq === tr._seq
+    ) {
+      if (tr._changedType === this.target) {
+        const singleAttr = this.target._toDeltaSingleAttr(tr._changedSub, Boolean(deep), tr)
+        if (singleAttr !== null) {
+          return /** @type {any} */ (singleAttr)
+        }
+      } else if (deep) {
+        const nestedAttr = this.target._toDeltaSingleAttrNested(tr._changedType, tr._changedSub, tr)
+        if (nestedAttr !== null) {
+          return /** @type {any} */ (nestedAttr)
+        }
+      }
+    }
     const insertSet = tr.insertSet
     // content that was both inserted AND deleted by this transaction is normally invisible — but a
     // renderer may still render it (e.g. remote content integrated under a suggestion-deleted

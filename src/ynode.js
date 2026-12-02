@@ -3583,6 +3583,126 @@ const nodeToStringPlain = (node, forceTag) => {
 }
 
 /**
+ * Check whether `node` can safely take the direct `nodeToJSONPlain` fast path.
+ *
+ * @param {YNode<any>} node
+ * @return {boolean}
+ */
+const canUsePlainToJSON = node =>
+  node.toJSON === YNode.prototype.toJSON &&
+  node.doc !== null &&
+  (node._aux === null || node._aux.renderer === null) &&
+  node.toArray === YNode.prototype.toArray &&
+  node.toDelta === YNode.prototype.toDelta &&
+  node.getAttrs === YNode.prototype.getAttrs
+
+/**
+ * Direct single-pass plain `YNode#toJSON()` implementation for attached nodes with no renderer and
+ * unmodified `toArray`/`toDelta`/`getAttrs`. Eliminates throwaway `getAttrs()` objects, throwaway
+ * `toArray()` + `.map()` arrays/closures, redundant `_map` scans for `attrSize`, and incremental
+ * object hidden-class transitions.
+ *
+ * @param {YNode<any>} node
+ * @return {{ name?: string, attrs?: { [K:string|number]: any }, children?: Array<any> }}
+ */
+const nodeToJSONPlain = node => {
+  const name = node.name
+  const hasLen = node._length > 0
+  const hasMap = node._map.size > 0
+  // Fast leaf path: single live string item (e.g. prose paragraphs) with no attrs -> zero loop,
+  // zero intermediate array push, single boilerplate object literal.
+  if (hasLen && !hasMap) {
+    const first = node._start
+    if (first !== null && first.right === null && (first.info & 4) === 0 && typeof first._content === 'string') {
+      return name != null
+        ? { name, children: [first._content] }
+        : { children: [first._content] }
+    }
+  }
+  /** @type {Array<any> | null} */
+  let children = null
+  if (hasLen) {
+    if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+      /** @type {Array<any>} */
+      const out = []
+      let pendingStr = ''
+      for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+        if ((item.info & 6) !== 2) continue
+        const c = item._content
+        if (typeof c === 'string') {
+          pendingStr += c
+        } else if (c.constructor === ContentType) {
+          if (pendingStr.length > 0) {
+            out.push(pendingStr)
+            pendingStr = ''
+          }
+          const child = /** @type {ContentType} */ (c).type
+          out.push(canUsePlainToJSON(child) ? nodeToJSONPlain(child) : child.toJSON())
+        } else if (c.constructor === ContentString) {
+          pendingStr += /** @type {ContentString} */ (c).str
+        } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
+          if (pendingStr.length > 0) {
+            out.push(pendingStr)
+            pendingStr = ''
+          }
+          const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+          for (let i = 0; i < arr.length; i++) {
+            const el = arr[i]
+            out.push(el instanceof YNode ? (canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()) : el)
+          }
+        } else {
+          if (pendingStr.length > 0) {
+            out.push(pendingStr)
+            pendingStr = ''
+          }
+          const content = c.getContent()
+          for (let i = 0; i < content.length; i++) {
+            const el = content[i]
+            out.push(el instanceof YNode ? (canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()) : el)
+          }
+        }
+      }
+      if (pendingStr.length > 0) {
+        out.push(pendingStr)
+      }
+      children = out
+    } else {
+      const out = toArrayFormattedPlain(node)
+      for (let i = 0; i < out.length; i++) {
+        const el = out[i]
+        if (el instanceof YNode) {
+          out[i] = canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()
+        }
+      }
+      children = out
+    }
+  }
+  /** @type {{ [K:string]: any } | null} */
+  let attrs = null
+  if (hasMap) {
+    node._map.forEach((item, key) => {
+      if ((item.info & 4) !== 0) return
+      const attr = getContentLastValue(item._content)
+      if (attrs === null) attrs = {}
+      attrs[key] = attr instanceof YNode
+        ? (canUsePlainToJSON(attr) ? nodeToJSONPlain(attr) : attr.toJSON())
+        : attr
+    })
+  }
+  const attrObj = /** @type {{ [K:string]: any } | null} */ (attrs)
+  if (name != null) {
+    if (children !== null) {
+      return attrObj !== null ? { name, children, attrs: attrObj } : { name, children }
+    }
+    return attrObj !== null ? { name, attrs: attrObj } : { name }
+  }
+  if (children !== null) {
+    return attrObj !== null ? { children, attrs: attrObj } : { children }
+  }
+  return attrObj !== null ? { attrs: attrObj } : {}
+}
+
+/**
  * Direct zero-options full-state plain `toDelta` fast path (`renderer === null`,
  * `itemsToRender === null`, `!retainInserts`, `_prevStore === null`, `modified === null`).
  *
@@ -6473,6 +6593,131 @@ export class YNode extends ObservableV2 {
   }
 
   /**
+   * Zero-`IdSet`, zero-`Map` change-delta fast path for `YEvent#getDelta` when `renderer === null`
+   * and the entire transaction touched only a single map attribute `key` on `this` (either a live
+   * `setAttr` or a pure zero-insert `deleteAttr`). Returns `null` when fallback to full `toDelta`
+   * is needed (e.g. single-tx churn or custom `toDelta` override).
+   *
+   * @param {string} key
+   * @param {boolean} deep
+   * @param {Transaction} tr
+   * @return {delta.Delta<any> | null}
+   */
+  _toDeltaSingleAttr (key, deep, tr) {
+    if (this.toDelta !== YNode.prototype.toDelta) return null
+    const item = this._map.get(key)
+    if (item === undefined) return null
+    if ((item.info & 4) === 0) {
+      let val = getContentLastValue(item._content)
+      if (deep && val instanceof YNode) {
+        val = val.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(val, true) : val.toDelta({ renderer: null, deep: true })
+      }
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(this.name))
+      d.setAttr(key, val)
+      return /** @type {any} */ (d.done(false))
+    }
+    if (tr._insClient === -1 && tr._insertSet === null) {
+      const ds = tr._deleteSet
+      if (ds !== null && ds.intersects(item._client, item._clock, item.length)) {
+        /** @type {delta.DeltaBuilderAny} */
+        const d = /** @type {any} */ (delta.create(this.name))
+        d.deleteAttr(key)
+        return /** @type {any} */ (d.done(false))
+      }
+    }
+    return null
+  }
+
+  /**
+   * Zero-`IdSet`, zero-`Map` nested deep change-delta fast path for `YEvent#getDelta({ deep: true })`
+   * when `renderer === null` and the entire transaction touched only a single map attribute `key` on
+   * a descendant `YNode` `leaf`. Supports both list hops (`d.retain(idx).modify(childDelta)` via
+   * `findListItemIndex`) and map-attr hops (`d.modifyAttr(parentSub, childDelta)`).
+   *
+   * @param {YNode<any>} leaf
+   * @param {string} key
+   * @param {Transaction} tr
+   * @return {delta.Delta<any> | null}
+   */
+  _toDeltaSingleAttrNested (leaf, key, tr) {
+    if (this.toDelta !== YNode.prototype.toDelta) return null
+    if (this._item !== null && tr._hasInsert(this._item._client, this._item._clock)) {
+      return null
+    }
+    const leafItem = leaf._item
+    if (leafItem === null || (leafItem.info & 4) !== 0 || tr._hasInsert(leafItem._client, leafItem._clock)) {
+      return null
+    }
+    if (leafItem.parent === this) {
+      const leafSub = leafItem.parentSub
+      if (leafSub !== null) {
+        if (this._map.get(leafSub) !== leafItem) return null
+        const childDelta = leaf._toDeltaSingleAttr(key, true, tr)
+        if (childDelta === null) return null
+        /** @type {delta.DeltaBuilderAny} */
+        const d = /** @type {any} */ (delta.create(this.name))
+        d.modifyAttr(leafSub, childDelta)
+        return /** @type {any} */ (d.done(false))
+      }
+      const idx = findListItemIndex(this, leafItem)
+      if (idx < 0) return null
+      const childDelta = leaf._toDeltaSingleAttr(key, true, tr)
+      if (childDelta === null) return null
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(this.name))
+      if (idx > 0) d.retain(idx)
+      d.modify(childDelta)
+      return /** @type {any} */ (d.done(false))
+    }
+    /** @type {Array<Item>} */
+    const chain = [leafItem]
+    let curParent = leafItem.parent
+    while (curParent !== this) {
+      if (!(curParent instanceof YNode) || curParent.toDelta !== YNode.prototype.toDelta || chain.length >= 16) {
+        return null
+      }
+      const it = curParent._item
+      if (it === null || (it.info & 4) !== 0 || tr._hasInsert(it._client, it._clock)) {
+        return null
+      }
+      chain.push(it)
+      curParent = it.parent
+    }
+    /** @type {Array<number>} */
+    const indices = new Array(chain.length)
+    for (let i = 0; i < chain.length; i++) {
+      const hopItem = chain[i]
+      const anc = /** @type {YNode<any>} */ (hopItem.parent)
+      if (hopItem.parentSub !== null) {
+        if (anc._map.get(hopItem.parentSub) !== hopItem) return null
+        indices[i] = -1
+      } else {
+        const idx = findListItemIndex(anc, hopItem)
+        if (idx < 0) return null
+        indices[i] = idx
+      }
+    }
+    let childDelta = leaf._toDeltaSingleAttr(key, true, tr)
+    if (childDelta === null) return null
+    for (let i = 0; i < chain.length; i++) {
+      const hopItem = chain[i]
+      const anc = /** @type {YNode<any>} */ (hopItem.parent)
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(anc.name))
+      if (hopItem.parentSub !== null) {
+        d.modifyAttr(hopItem.parentSub, childDelta)
+      } else {
+        const idx = indices[i]
+        if (idx > 0) d.retain(idx)
+        d.modify(childDelta)
+      }
+      childDelta = /** @type {any} */ (d.done(false))
+    }
+    return childDelta
+  }
+
+  /**
    * Render the difference to another ydoc (which can be empty) and highlight the differences with
    * attributions.
    *
@@ -6729,6 +6974,50 @@ export class YNode extends ObservableV2 {
    * Removes all elements from this YMap.
    */
   clearAttrs () {
+    if (
+      this.doc !== null &&
+      (this._item === null || !this._item.deleted) &&
+      (this._aux === null || this._aux.renderer === null) &&
+      this.forEachAttr === YNode.prototype.forEachAttr &&
+      this.applyDelta === YNode.prototype.applyDelta &&
+      !this._map.has('__proto__')
+    ) {
+      if (this._map.size === 0) return
+      /** @type {string | null} */
+      let firstKey = null
+      /** @type {Array<string> | null} */
+      let liveKeys = null
+      this._map.forEach((item, key) => {
+        if ((item.info & 4) !== 0) return
+        if (liveKeys !== null) {
+          liveKeys.push(key)
+        } else if (firstKey === null) {
+          firstKey = key
+        } else {
+          liveKeys = [firstKey, key]
+        }
+      })
+      const multiKeys = /** @type {Array<string> | null} */ (liveKeys)
+      if (multiKeys !== null) {
+        transact(this.doc, transaction => {
+          for (let i = 0; i < multiKeys.length; i++) {
+            const c = this._map.get(multiKeys[i])
+            if (c !== undefined) {
+              c.delete(transaction)
+            }
+          }
+        })
+      } else if (firstKey !== null) {
+        const keyToDel = firstKey
+        transact(this.doc, transaction => {
+          const c = this._map.get(keyToDel)
+          if (c !== undefined) {
+            c.delete(transaction)
+          }
+        })
+      }
+      return
+    }
     const d = delta.create()
     this.forEachAttr((_, key) => {
       d.deleteAttr(/** @type {any} */ (key))
@@ -6744,6 +7033,22 @@ export class YNode extends ObservableV2 {
    * @public
    */
   deleteAttr (attributeName) {
+    if (
+      this.doc !== null &&
+      (this._item === null || !this._item.deleted) &&
+      (this._aux === null || this._aux.renderer === null) &&
+      typeof attributeName === 'string' &&
+      attributeName !== '__proto__' &&
+      this.applyDelta === YNode.prototype.applyDelta
+    ) {
+      transact(this.doc, transaction => {
+        const c = this._map.get(attributeName)
+        if (c !== undefined) {
+          c.delete(transaction)
+        }
+      })
+      return
+    }
     this.applyDelta(delta.create().deleteAttr(attributeName).done())
   }
 
@@ -6760,6 +7065,19 @@ export class YNode extends ObservableV2 {
    * @public
    */
   setAttr (attributeName, attributeValue) {
+    if (
+      this.doc !== null &&
+      (this._item === null || !this._item.deleted) &&
+      (this._aux === null || this._aux.renderer === null) &&
+      typeof attributeName === 'string' &&
+      attributeName !== '__proto__' &&
+      this.applyDelta === YNode.prototype.applyDelta
+    ) {
+      transact(this.doc, transaction => {
+        nodeMapSet(transaction, /** @type {any} */ (this), attributeName, attributeValue)
+      })
+      return attributeValue
+    }
     this.applyDelta(delta.create().setAttr(attributeName, attributeValue).done())
     return attributeValue
   }
@@ -7054,6 +7372,15 @@ export class YNode extends ObservableV2 {
    * @return {{ name?: string, attrs?: { [K:string|number]: any }, children?: Array<any>  }}
    */
   toJSON () {
+    if (
+      this.doc !== null &&
+      (this._aux === null || this._aux.renderer === null) &&
+      this.toArray === YNode.prototype.toArray &&
+      this.toDelta === YNode.prototype.toDelta &&
+      this.getAttrs === YNode.prototype.getAttrs
+    ) {
+      return nodeToJSONPlain(this)
+    }
     /**
      * @type {{[K:string]:any}}
      */

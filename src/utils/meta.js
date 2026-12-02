@@ -11,6 +11,8 @@ import {
   createIdSetFromIdMap,
   createDeleteSetFromStructStore,
   createInsertSetFromStructStore,
+  createVisibleAndDeletedSetsFromStructStore,
+  diffDeleteSetsFromStores,
   diffIdMap,
   mergeIdMaps,
   createIdSet,
@@ -58,10 +60,12 @@ export const createContentIdsFromContentMap = contentMap => createContentIds(
  * `false` yields only the doc's currently-visible content (`inserts − deletes`), which is what you
  * want when the snapshot defines what should render.
  */
-export const createContentIdsFromDoc = (ydoc, insertsContainDeletes) => createContentIds(
-  createInsertSetFromStructStore(ydoc.store, !insertsContainDeletes),
-  createDeleteSetFromStructStore(ydoc.store)
-)
+export const createContentIdsFromDoc = (ydoc, insertsContainDeletes) => insertsContainDeletes
+  ? createContentIds(
+    createInsertSetFromStructStore(ydoc.store, false),
+    createDeleteSetFromStructStore(ydoc.store)
+  )
+  : createVisibleAndDeletedSetsFromStructStore(ydoc.store)
 
 /**
  * Converts a (deprecated) v13 `Snapshot` — a state vector plus a delete set — into the ContentIds
@@ -87,8 +91,10 @@ export const createContentIdsFromSnapshot = (snapshot, insertsContainDeletes) =>
  * @param {import('./Doc.js').Doc} ydocPrev
  * @param {import('./Doc.js').Doc} ydocNext
  */
-export const createContentIdsFromDocDiff = (ydocPrev, ydocNext) =>
-  excludeContentIds(createContentIdsFromDoc(ydocNext, true), createContentIdsFromDoc(ydocPrev, true))
+export const createContentIdsFromDocDiff = (ydocPrev, ydocNext) => createContentIds(
+  diffIdSet(createInsertSetFromStructStore(ydocNext.store, false), createInsertSetFromStructStore(ydocPrev.store, false)),
+  diffDeleteSetsFromStores(ydocNext.store, ydocPrev.store)
+)
 
 /**
  * @param {ContentIds} content

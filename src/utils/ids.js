@@ -2227,6 +2227,63 @@ export const createInsertSetFromStructStore = (ss, filterDeleted) => {
 }
 
 /**
+ * Single-pass counterpart to `(createInsertSetFromStructStore(ss, true), createDeleteSetFromStructStore(ss))`
+ * used by `createContentIdsFromDoc(doc, false)`. Walks each client's struct array once, splitting
+ * contiguous live and deleted runs simultaneously.
+ *
+ * @param {StructStore} ss
+ * @return {{ inserts: IdSet, deletes: IdSet }}
+ *
+ * @private
+ */
+export const createVisibleAndDeletedSetsFromStructStore = ss => {
+  const inserts = createIdSet()
+  const deletes = createIdSet()
+  ss.clients.forEach((structs, client) => {
+    const n = structs.length
+    if (n === 0) return
+    /** @type {Array<IdRange>} */
+    const liveRanges = []
+    /** @type {Array<IdRange>} */
+    const delRanges = []
+    let i = 0
+    while (i < n) {
+      const s = structs[i]
+      const isDel = s.isItem === true ? (/** @type {Item} */ (s).info & 4) !== 0 : s.deleted
+      const clock = s._clock
+      let len = s.length
+      i++
+      while (i < n) {
+        const next = structs[i]
+        const nextDel = next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted
+        if (nextDel !== isDel) break
+        len += next.length
+        i++
+      }
+      if (isDel) {
+        delRanges.push(new IdRange(clock, len))
+      } else {
+        liveRanges.push(new IdRange(clock, len))
+      }
+    }
+    if (liveRanges.length > 0) {
+      const r = new IdRanges(liveRanges)
+      r.sorted = true
+      inserts.clients.set(client, r)
+    }
+    if (delRanges.length > 0) {
+      const r = new IdRanges(delRanges)
+      r.sorted = true
+      deletes.clients.set(client, r)
+    }
+  })
+  return {
+    inserts: ss.skips.isEmpty() ? inserts : diffIdSet(inserts, ss.skips),
+    deletes
+  }
+}
+
+/**
  * @param {IdSetEncoderV1 | IdSetEncoderV2} encoder
  * @param {IdSet} idSet
  *

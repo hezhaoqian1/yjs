@@ -22140,6 +22140,426 @@ const runInteractive5Oracle = seed => {
 }
 
 /**
+ * Suite 9be (`INTERACTIVE-6`): Comprehensive oracle for:
+ *  (a) Direct zero-Delta `YNode#setAttr`, `deleteAttr`, & `clearAttrs` fast paths — exact V1/V2
+ *      wire and event parity against `applyDelta` across all value types, non-string/`'__proto__'`
+ *      keys, detached/deleted/renderer-attached nodes, missing/already-deleted keys, custom
+ *      `applyDelta`/`forEachAttr` overrides, and `beforeTransaction` mutations during `clearAttrs`;
+ *  (b) Zero-`IdSet`/zero-`Map` `YEvent#getDelta()` single-attr fast paths (`_toDeltaSingleAttr` &
+ *      `_toDeltaSingleAttrNested`) — exact parity vs full `toDelta` across flat & nested `setAttr`/
+ *      `deleteAttr`, 1-hop & 3-hop mixed list+map+list trees, formatted list parent, maintained
+ *      `.delta` cache, remote CRDT tie-break loser, single-tx churn, reentrant observer mutation,
+ *      overwritten/deleted ancestor, and custom `toDelta` overrides;
+ *  (c) Single-pass `YNode#toJSON()` (`nodeToJSONPlain`) — exact deep equality & `Object.keys()`
+ *      property order parity across fast single-string leaf, unformatted/formatted multi-item
+ *      trees, empty/all-deleted-attr/nested-YNode-attr nodes, detached nodes, custom overrides,
+ *      and `DiffRenderer`;
+ *  (d) Single-pass `createContentIdsFromDoc(doc, false)` & direct `createContentIdsFromDocDiff`
+ *      parity across empty/live/deleted/`gc: false/true`/integrated-`Skip`/churn/`prev`-extra docs.
+ *
+ * @param {number} seed
+ */
+const runInteractive6Oracle = seed => {
+  // 9be.1 Direct setAttr / deleteAttr / clearAttrs parity against applyDelta
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 6001
+    dRef.clientID = 6001
+    try {
+      const mFast = dFast.get('m')
+      const mRef = dRef.get('m')
+      /** @type {Array<any>} */
+      const evFast = []
+      /** @type {Array<any>} */
+      const evRef = []
+      mFast.observe(ev => evFast.push(ev.delta.toJSON()))
+      mRef.observe(ev => evRef.push(ev.delta.toJSON()))
+
+      const subFast = new Y.Doc({ guid: 'sub-9be', gc: false })
+      const subRef = new Y.Doc({ guid: 'sub-9be', gc: false })
+      const childFast = new Y.Node('ch')
+      childFast.insert(0, 'hi')
+      const childRef = new Y.Node('ch')
+      childRef.insert(0, 'hi')
+
+      /** @type {Array<[any, any, any]>} */
+      const entries = [
+        ['num', 42, 42],
+        ['str', 'hello', 'hello'],
+        ['bool', true, true],
+        ['nil', null, null],
+        ['undef', undefined, undefined],
+        ['big', BigInt(12345), BigInt(12345)],
+        ['obj', { a: [1, 2] }, { a: [1, 2] }],
+        ['bin', new Uint8Array([9, 8, 7]), new Uint8Array([9, 8, 7])],
+        ['node', childFast, childRef],
+        ['sub', subFast, subRef],
+        ['num', 99, 99], // overwrite existing key
+        ['0', 'strZeroKey', 'strZeroKey']
+      ]
+      for (const [k, vF, vR] of entries) {
+        assertInvariant(mFast.setAttr(k, vF) === vF, `9be.1: setAttr return value mismatch for ${String(k)}`)
+        mRef.applyDelta(delta.create().setAttr(k, vR).done())
+      }
+      // Invalid content type must throw identically
+      let threwFast = false
+      try { mFast.setAttr('bad', /** @type {any} */ (new Map())) } catch { threwFast = true }
+      assertInvariant(threwFast, '9be.1: expected setAttr(bad, Map) to throw')
+
+      // deleteAttr on live key, already-deleted key, and missing key (must fire tx lifecycle on missing key!)
+      let missingTxFast = 0
+      let missingTxRef = 0
+      const onAfterF = () => { missingTxFast++ }
+      const onAfterR = () => { missingTxRef++ }
+      dFast.on('afterTransaction', onAfterF)
+      dRef.on('afterTransaction', onAfterR)
+      mFast.deleteAttr('str'); mRef.applyDelta(delta.create().deleteAttr('str').done())
+      mFast.deleteAttr('str'); mRef.applyDelta(delta.create().deleteAttr('str').done())
+      mFast.deleteAttr('missing'); mRef.applyDelta(delta.create().deleteAttr('missing').done())
+      dFast.off('afterTransaction', onAfterF)
+      dRef.off('afterTransaction', onAfterR)
+      assertInvariant(missingTxFast === missingTxRef && missingTxFast === 3, `9be.1: deleteAttr tx count mismatch (${missingTxFast} vs ${missingTxRef})`)
+
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dFast), Y.encodeStateAsUpdate(dRef)), '9be.1: V1 wire diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(dFast), Y.encodeStateAsUpdateV2(dRef)), '9be.1: V2 wire diverged')
+      assertInvariant(deepEqualValues(evFast, evRef).equal, '9be.1: observer deltas diverged')
+
+      // clearAttrs: empty & all-deleted must NOT start a transaction; 1-key & multi-key + beforeTransaction hook must match
+      const cF = dFast.get('clr')
+      const cR = dRef.get('clr')
+      let clrTxF = 0
+      let clrTxR = 0
+      dFast.on('afterTransaction', () => { clrTxF++ })
+      dRef.on('afterTransaction', () => { clrTxR++ })
+      cF.clearAttrs(); cR.applyDelta(delta.create())
+      assertInvariant(clrTxF === 0 && clrTxR === 0, '9be.1: clearAttrs on empty node must not start transaction')
+      cF.setAttr('only', 1); cR.setAttr('only', 1)
+      cF.clearAttrs() // 1-key scalar fast path
+      const d1 = delta.create(); cR.forEachAttr((_, k) => d1.deleteAttr(k)); cR.applyDelta(d1)
+      assertInvariant(cF.attrSize === 0 && cR.attrSize === 0, '9be.1: 1-key clearAttrs failed')
+      const beforeAllDelF = clrTxF
+      cF.clearAttrs() // all-deleted must NOT start transaction
+      assertInvariant(clrTxF === beforeAllDelF, '9be.1: clearAttrs on all-deleted map must not start transaction')
+      // Multi-key clearAttrs with beforeTransaction adding a brand-new key 'addedInBefore' & overwriting 'k1'
+      cF.setAttr('k1', 'v1'); cF.setAttr('k2', 'v2')
+      cR.setAttr('k1', 'v1'); cR.setAttr('k2', 'v2')
+      let hookedF = false
+      let hookedR = false
+      dFast.on('beforeTransaction', () => {
+        if (!hookedF) { hookedF = true; cF.setAttr('addedInBefore', 'keep'); cF.setAttr('k1', 'v1_new') }
+      })
+      dRef.on('beforeTransaction', () => {
+        if (!hookedR) { hookedR = true; cR.setAttr('addedInBefore', 'keep'); cR.setAttr('k1', 'v1_new') }
+      })
+      cF.clearAttrs()
+      const dMulti = delta.create(); cR.forEachAttr((_, k) => dMulti.deleteAttr(k)); cR.applyDelta(dMulti)
+      assertInvariant(
+        cF.getAttr('addedInBefore') === 'keep' && !cF.hasAttr('k1') && !cF.hasAttr('k2') &&
+        JSON.stringify(cF.getAttrs()) === JSON.stringify(cR.getAttrs()),
+        `9be.1: clearAttrs beforeTransaction parity failed (${JSON.stringify(cF.getAttrs())} vs ${JSON.stringify(cR.getAttrs())})`
+      )
+
+      // Detached node + custom applyDelta override + custom forEachAttr override + DiffRenderer
+      const det = new Y.Node('det')
+      det.setAttr('a', 1)
+      det.deleteAttr('a')
+      det.setAttr('b', 2)
+      dFast.get('host').push([det])
+      assertInvariant(!det.hasAttr('a') && det.getAttr('b') === 2, '9be.1: detached setAttr/deleteAttr failed')
+
+      let customApplyCalls = 0
+      const ovNode = dFast.get('ov')
+      const origApply = ovNode.applyDelta.bind(ovNode)
+      ovNode.applyDelta = (/** @type {any} */ d, /** @type {any} */ o, /** @type {any} */ opts) => {
+        customApplyCalls++
+        return origApply(d, o, opts)
+      }
+      ovNode.setAttr('x', 1)
+      ovNode.deleteAttr('x')
+      ovNode.setAttr('y', 2)
+      ovNode.clearAttrs()
+      assertInvariant(customApplyCalls === 4, `9be.1: applyDelta override bypassed (${customApplyCalls})`)
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9be.2 YEvent#getDelta() single-attr flat & nested fast paths vs full toDelta oracle
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 6011
+    dRef.clientID = 6011
+    try {
+      /**
+       * Force `node` to bypass `_toDeltaSingleAttr` / `_toDeltaSingleAttrNested` by wrapping `toDelta`.
+       * @param {Y.Node<any>} n
+       */
+      const forceFullToDelta = n => {
+        const orig = n.toDelta.bind(n)
+        n.toDelta = (/** @type {any} */ opts) => orig(opts)
+      }
+
+      const rootF = dFast.get('root')
+      const rootR = dRef.get('root')
+      forceFullToDelta(rootR)
+
+      // Build 3-level mixed hierarchy: root (list) -> group (map) -> layer (list, formatted!) -> leaf
+      const buildTree = (/** @type {Y.Node<any>} */ r, /** @type {boolean} */ wrapRef) => {
+        const g = new Y.Node('group')
+        const layer = new Y.Node('layer')
+        const leaf = new Y.Node('leaf')
+        r.push([new Y.Node('pad0'), g, new Y.Node('pad1')])
+        g.setAttr('layer', layer)
+        layer.insert(0, 'prefix', { bold: true })
+        layer.push([leaf])
+        leaf.setAttr('init', 0)
+        if (wrapRef) {
+          forceFullToDelta(g)
+          forceFullToDelta(layer)
+          forceFullToDelta(leaf)
+        }
+        return { g, layer, leaf }
+      }
+      const treeF = buildTree(rootF, false)
+      const treeR = buildTree(rootR, true)
+
+      /** @type {Array<string>} */
+      const deltasF = []
+      /** @type {Array<string>} */
+      const deltasR = []
+      /** @type {Array<string>} */
+      const shallowF = []
+      /** @type {Array<string>} */
+      const shallowR = []
+      // Also attach maintained `.delta` cache on rootF & rootR!
+      const cacheF = rootF.delta
+      const cacheR = rootR.delta
+      assertInvariant(JSON.stringify(cacheF.toJSON()) === JSON.stringify(cacheR.toJSON()), '9be.2: initial cache mismatch')
+
+      rootF.on('delta', d => deltasF.push(JSON.stringify(d.toJSON())))
+      rootR.on('delta', d => deltasR.push(JSON.stringify(d.toJSON())))
+      treeF.leaf.observe(ev => shallowF.push(JSON.stringify(ev.getDelta().toJSON()) + '|' + JSON.stringify(ev.getDelta({ deep: true }).toJSON())))
+      treeR.leaf.observe(ev => shallowR.push(JSON.stringify(ev.getDelta().toJSON()) + '|' + JSON.stringify(ev.getDelta({ deep: true }).toJSON())))
+
+      // (a) Flat & 3-hop nested setAttr (primitive, overwrite, nested YNode value) & pure deleteAttr
+      treeF.leaf.setAttr('x', 10); treeR.leaf.setAttr('x', 10)
+      treeF.leaf.setAttr('x', 20); treeR.leaf.setAttr('x', 20)
+      const nestedValF = new Y.Node('nv'); nestedValF.insert(0, 'ok')
+      const nestedValR = new Y.Node('nv'); nestedValR.insert(0, 'ok')
+      treeF.leaf.setAttr('sub', nestedValF); treeR.leaf.setAttr('sub', nestedValR)
+      treeF.leaf.deleteAttr('x'); treeR.leaf.deleteAttr('x')
+      // Direct 1-hop map-attr child mutation & 1-hop list child mutation
+      treeF.g.setAttr('gKey', 'gv'); treeR.g.setAttr('gKey', 'gv')
+      treeF.g.deleteAttr('gKey'); treeR.g.deleteAttr('gKey')
+      // (b) Single-tx churn (setAttr + deleteAttr in same tx -> must fall back cleanly)
+      dFast.transact(() => { treeF.leaf.setAttr('churn', 1); treeF.leaf.deleteAttr('churn') })
+      dRef.transact(() => { treeR.leaf.setAttr('churn', 1); treeR.leaf.deleteAttr('churn') })
+
+      // (c) Remote CRDT tie-break loser (client 50 < 6011 writes 'init' concurrently against client 6011's 'init')
+      const loserDoc = new Y.Doc({ gc: false })
+      loserDoc.clientID = 50
+      try {
+        Y.applyUpdate(loserDoc, Y.encodeStateAsUpdate(dFast))
+        const svBefore = Y.encodeStateVector(loserDoc)
+        // Overwrite 'init' on dFast & dRef with winning clientID 6011
+        treeF.leaf.setAttr('init', 'winner')
+        treeR.leaf.setAttr('init', 'winner')
+        // Write losing 'init' on clientID 50 from earlier state
+        const loserLeaf = /** @type {Y.Node<any>} */ (/** @type {Y.Node<any>} */ (loserDoc.get('root').get(1)).getAttr('layer')).get(6)
+        loserLeaf.setAttr('init', 'loser')
+        const uLoser = Y.encodeStateAsUpdate(loserDoc, svBefore)
+        Y.applyUpdate(dFast, uLoser)
+        Y.applyUpdate(dRef, uLoser)
+      } finally {
+        loserDoc.destroy()
+      }
+
+      // (d) Reentrant mutation inside observer (`doc._txSeq !== tr._seq`) must fall back cleanly
+      let didReenterF = false
+      let didReenterR = false
+      treeF.leaf.observe(ev => {
+        if (!didReenterF && treeF.leaf.getAttr('re') === 1) {
+          didReenterF = true
+          treeF.leaf.setAttr('re2', 2)
+          deltasF.push('RE:' + JSON.stringify(ev.getDelta({ deep: true }).toJSON()))
+        }
+      })
+      treeR.leaf.observe(ev => {
+        if (!didReenterR && treeR.leaf.getAttr('re') === 1) {
+          didReenterR = true
+          treeR.leaf.setAttr('re2', 2)
+          deltasR.push('RE:' + JSON.stringify(ev.getDelta({ deep: true }).toJSON()))
+        }
+      })
+      treeF.leaf.setAttr('re', 1)
+      treeR.leaf.setAttr('re', 1)
+
+      assertInvariant(JSON.stringify(deltasF) === JSON.stringify(deltasR), `9be.2: deep deltas diverged\n  F=${JSON.stringify(deltasF)}\n  R=${JSON.stringify(deltasR)}`)
+      assertInvariant(JSON.stringify(shallowF) === JSON.stringify(shallowR), '9be.2: shallow/deep leaf observer deltas diverged')
+      assertInvariant(JSON.stringify(rootF.delta.toJSON()) === JSON.stringify(rootR.delta.toJSON()), '9be.2: maintained .delta cache diverged')
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+
+  // 9be.3 YNode#toJSON() (nodeToJSONPlain) parity & property insertion order
+  {
+    /**
+     * Reference pre-INTERACTIVE-6 YNode#toJSON implementation.
+     * @param {Y.Node<any>} node
+     * @return {any}
+     */
+    const refToJSON = node => {
+      const attrs = node.getAttrs()
+      for (const k in attrs) {
+        const attr = attrs[k]
+        attrs[k] = attr instanceof Y.Node ? refToJSON(attr) : attr
+      }
+      const children = node.toArray().map(c => c instanceof Y.Node ? refToJSON(c) : c)
+      /** @type {any} */
+      const res = {}
+      if (node.name != null) res.name = node.name
+      if (node.length > 0) res.children = children
+      if (node.attrSize > 0) res.attrs = attrs
+      return res
+    }
+
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 6021
+    try {
+      const root = doc.get('jroot')
+      const fastLeafNamed = new Y.Node('p')
+      fastLeafNamed.insert(0, 'single string leaf')
+      const fastLeafAnon = new Y.Node()
+      fastLeafAnon.insert(0, 'anon leaf')
+      const emptyNamed = new Y.Node('br')
+      const allDelAttr = new Y.Node('emptyA')
+      allDelAttr.setAttr('gone', 1)
+      allDelAttr.deleteAttr('gone')
+      const richFmt = new Y.Node('rich')
+      richFmt.insert(0, 'hello ', { bold: true })
+      const inFmtChild = new Y.Node('em')
+      inFmtChild.insert(0, 'in')
+      richFmt.push([inFmtChild])
+      richFmt.insert(richFmt.length, ' world', { italic: true })
+      const attrChild = new Y.Node('meta')
+      attrChild.insert(0, 'm')
+      richFmt.setAttr('m', attrChild)
+      richFmt.setAttr('n', 7)
+      const mixedArr = new Y.Node('mix')
+      mixedArr.insert(0, ['s', 123, new Uint8Array([4, 5]), new Y.Node('sub')])
+      mixedArr.delete(1, 1)
+      root.push([fastLeafNamed, fastLeafAnon, emptyNamed, allDelAttr, richFmt, mixedArr])
+
+      const got = root.toJSON()
+      const ref = refToJSON(root)
+      assertInvariant(
+        JSON.stringify(got) === JSON.stringify(ref) && deepEqualValues(got, ref).equal,
+        `9be.3: toJSON diverged\n  got=${JSON.stringify(got)}\n  ref=${JSON.stringify(ref)}`
+      )
+      // Verify exact property insertion order on every child object
+      assertInvariant(
+        JSON.stringify(Object.keys(richFmt.toJSON())) === JSON.stringify(['name', 'children', 'attrs']),
+        `9be.3: unexpected key order ${JSON.stringify(Object.keys(richFmt.toJSON()))}`
+      )
+
+      // Custom toJSON override on child must be honored
+      const ovChild = new Y.Node('ov')
+      ovChild.toJSON = () => (/** @type {any} */ ({ custom: true }))
+      const ovHost = doc.get('ovHost')
+      ovHost.push([ovChild])
+      assertInvariant(JSON.stringify(ovHost.toJSON()) === JSON.stringify({ children: [{ custom: true }] }), '9be.3: child toJSON override bypassed')
+
+      // Detached node & DiffRenderer fallback
+      const det = new Y.Node('det')
+      assertInvariant(JSON.stringify(det.toJSON()) === JSON.stringify({ name: 'det' }), '9be.3: detached toJSON mismatch')
+      const prev = new Y.Doc({ gc: false })
+      prev.clientID = 6022
+      Y.applyUpdate(prev, Y.encodeStateAsUpdate(doc))
+      const dr = Y.createDiffRenderer(prev, doc)
+      try {
+        fastLeafNamed.useRenderer(dr)
+        fastLeafNamed.delete(0, 3)
+        assertInvariant(JSON.stringify(fastLeafNamed.toJSON()) === JSON.stringify(refToJSON(fastLeafNamed)), '9be.3: renderer toJSON diverged')
+      } finally {
+        fastLeafNamed.useRenderer(null)
+        dr.destroy()
+        prev.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9be.4 createContentIdsFromDoc (single-pass) & createContentIdsFromDocDiff parity (incl. Skip, GC, churn)
+  for (const gc of [false, true]) {
+    const prev = new Y.Doc({ gc })
+    const next = new Y.Doc({ gc })
+    const gapDoc = new Y.Doc({ gc: false })
+    prev.clientID = 6031
+    next.clientID = 6032
+    gapDoc.clientID = 6033
+    try {
+      // Empty docs
+      const emptyCid = Y.createContentIdsFromDoc(prev, false)
+      assertInvariant(emptyCid.inserts.isEmpty() && emptyCid.deletes.isEmpty(), '9be.4: empty doc ContentIds not empty')
+
+      const pt = prev.get('t')
+      pt.insert(0, 'base0123456789')
+      pt.delete(2, 3)
+      Y.applyUpdate(next, Y.encodeStateAsUpdate(prev))
+      // Extra pre-existing edit on prev NOT in next
+      pt.insert(0, 'P')
+      // Edits on next: new inserts, churned insert+delete, committed delete
+      const nt = next.get('t')
+      nt.insert(4, 'NEXT_ADD')
+      nt.insert(0, 'CHURN')
+      nt.delete(0, 5)
+      nt.delete(6, 4)
+      // Integrated Skip gap on next (and prev)
+      gapDoc.get('skipA').insert(0, 'abcde')
+      const svGap = Y.encodeStateVector(gapDoc)
+      gapDoc.get('t').insert(0, 'SKIP_LIVE')
+      gapDoc.get('t').delete(0, 4)
+      Y.applyUpdate(next, Y.encodeStateAsUpdate(gapDoc, svGap))
+      assertInvariant(next.store.skips.clients.has(6033), `9be.4(gc=${gc}): expected Skip in next.store`)
+
+      for (const doc of [prev, next]) {
+        for (const icd of [false, true]) {
+          const got = Y.createContentIdsFromDoc(doc, icd)
+          const ref = Y.createContentIds(
+            createInsertSetFromStructStore(doc.store, !icd),
+            createDeleteSetFromStructStore(doc.store)
+          )
+          assertInvariant(
+            Y.equalContentIds(got, ref) && equalBytes(Y.encodeContentIds(got), Y.encodeContentIds(ref)),
+            `9be.4(gc=${gc},icd=${icd}): createContentIdsFromDoc diverged`
+          )
+        }
+      }
+      const gotDiff = Y.createContentIdsFromDocDiff(prev, next)
+      const refDiff = Y.excludeContentIds(
+        Y.createContentIds(createInsertSetFromStructStore(next.store, false), createDeleteSetFromStructStore(next.store)),
+        Y.createContentIds(createInsertSetFromStructStore(prev.store, false), createDeleteSetFromStructStore(prev.store))
+      )
+      assertInvariant(
+        Y.equalContentIds(gotDiff, refDiff) && equalBytes(Y.encodeContentIds(gotDiff), Y.encodeContentIds(refDiff)),
+        `9be.4(gc=${gc}): createContentIdsFromDocDiff diverged`
+      )
+    } finally {
+      prev.destroy()
+      next.destroy()
+      gapDoc.destroy()
+    }
+  }
+  assertInvariant(typeof seed === 'number', '9be: seed check')
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -22234,7 +22654,8 @@ if (isMain) {
     { name: 'interactive-2-format-meta-diffdocs-and-full-todelta-oracle', fn: () => runInteractive2Oracle(args.seed) },
     { name: 'interactive-3-plain-renderer-applydelta-and-full-todelta-oracle', fn: () => runInteractive3Oracle(args.seed) },
     { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) },
-    { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) }
+    { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) },
+    { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
