@@ -118,6 +118,14 @@ export class AbstractRenderer extends ObservableV2 {
      * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
      */
     this._renderedDeletes = null
+    /**
+     * Whether this renderer is an un-subclassed {@link AttributionsRenderer} (whose `hasItem` and
+     * `readContent` are completely determined by `this.renderAs` and `this.renderedContent`),
+     * enabling zero-wrapper single-range attribution lookups and coalesced full-state rendering.
+     *
+     * @type {boolean}
+     */
+    this._isPlainAttributions = false
   }
 
   /**

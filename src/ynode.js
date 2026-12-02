@@ -37,7 +37,7 @@ import {
 } from './structs/Item.js'
 import { AttributedContent, rendererContentLength, rendererMode } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
-import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits, mergeIdSets } from './utils/ids.js'
+import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits, mergeIdSets, lookupIdSetCoverageInRanges, lookupIdMapAttrsInRanges } from './utils/ids.js'
 import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
 import { transact } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
@@ -134,31 +134,23 @@ export const createAttributionFromAttributionItems = (attrs, deleted) => {
   if (attrs == null) {
     return undefined
   }
+  /** @type {Array<any>} */
+  const list = []
   /**
    * @type {Attribution}
    */
-  const attribution = {}
-  if (deleted) {
-    attribution.delete = []
-  } else {
-    attribution.insert = []
-  }
-  attrs.forEach(attr => {
-    switch (attr.name) {
-      // eslint-disable-next-line no-fallthrough
-      case 'insert':
-      case 'delete': {
-        // needs to be non-ambiguous: don't add existing attr if it doesn't match the actual status
-        attribution[attr.name]?.push(attr.val)
-        break
-      }
-      default: {
-        if (attr.name[0] !== '_') {
-          /** @type {any} */ (attribution)[attr.name] = attr.val
-        }
-      }
+  const attribution = deleted ? { delete: list } : { insert: list }
+  const matchName = deleted ? 'delete' : 'insert'
+  const skipName = deleted ? 'insert' : 'delete'
+  for (let i = 0; i < attrs.length; i++) {
+    const attr = attrs[i]
+    const name = attr.name
+    if (name === matchName) {
+      list.push(attr.val)
+    } else if (name !== skipName && name.charCodeAt(0) !== 95) {
+      /** @type {any} */ (attribution)[name] = attr.val
     }
-  })
+  }
   return attribution
 }
 
@@ -1006,36 +998,45 @@ export const findMarker = (yarray, index) => {
     refreshMarkerTimestamp(marker) // we used it, we might need to use it again
   }
   // iterate to right if possible
-  while (p.right !== null && pindex < index) {
-    if (!p.deleted) {
-      if (p.countable) {
+  if (!hasFormatting) {
+    while (p.right !== null && pindex < index) {
+      if ((p.info & 6) === 2) {
         if (index < pindex + p.length) {
           break
         }
         pindex += p.length
-      } else if (hasFormatting && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
-        if (!formatsCopied) {
-          formats = formats !== null ? map.copy(formats) : new Map()
-          formatsCopied = true
-        }
-        updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p._content))
       }
+      p = p.right
     }
-    p = p.right
-  }
-  // iterate to left if necessary (unformatted mode only)
-  if (!hasFormatting) {
+    // iterate to left if necessary (unformatted mode only)
     while (p.left !== null && pindex > index) {
       p = p.left
-      if (!p.deleted && p.countable) {
+      if ((p.info & 6) === 2) {
         pindex -= p.length
       }
     }
   } else {
+    while (p.right !== null && pindex < index) {
+      if ((p.info & 4) === 0) {
+        if ((p.info & 2) !== 0) {
+          if (index < pindex + p.length) {
+            break
+          }
+          pindex += p.length
+        } else if (typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
+          if (!formatsCopied) {
+            formats = formats !== null ? map.copy(formats) : new Map()
+            formatsCopied = true
+          }
+          updateCurrentFormats(/** @type {Map<string, any>} */ (formats), /** @type {ContentFormat} */ (p._content))
+        }
+      }
+      p = p.right
+    }
     // In formatted mode, advance past deleted/format items updating `formats` so the marker
     // lands on an undeleted countable item.
-    while (p.right !== null && (p.deleted || !p.countable)) {
-      if (!p.deleted && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
+    while (p.right !== null && (p.info & 6) !== 2) {
+      if ((p.info & 4) === 0 && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
         if (!formatsCopied) {
           formats = formats !== null ? map.copy(formats) : new Map()
           formatsCopied = true
@@ -1044,7 +1045,7 @@ export const findMarker = (yarray, index) => {
       }
       p = p.right
     }
-    if (p.deleted || !p.countable) {
+    if ((p.info & 6) !== 2) {
       return null
     }
   }
@@ -2137,11 +2138,28 @@ const _scanIdSetClient = (dr, client) => {
 }
 
 /**
- * Extract fast lookup bounds and total ID count from `idSet` into module-level `_ism*` slots.
+ * Zero-closure `Map#forEach` callback computing client ID bounds only (no range-length sum) for
+ * small multi-client `IdSet`s when the caller does not read `_ismTotalIds`.
+ *
+ * @param {import('./utils/ids.js').IdRanges} dr
+ * @param {number} client
+ */
+const _scanIdSetClientBounds = (dr, client) => {
+  if (dr.getIds().length === 0) return
+  _ismTotalIds = 1
+  if (client < _ismMinClient) _ismMinClient = client
+  if (client > _ismMaxClient) _ismMaxClient = client
+}
+
+/**
+ * Extract fast lookup bounds (and optionally total ID count) from `idSet` into module-level
+ * `_ism*` slots. Pass `needTotal = false` when the caller does not consume `_ismTotalIds` to
+ * avoid O(|idSet|) scans across large multi-client sets (e.g. blame overlays on 45k-node docs).
  *
  * @param {IdSet | null} idSet
+ * @param {boolean} [needTotal=true]
  */
-const extractIdSetMeta = idSet => {
+const extractIdSetMeta = (idSet, needTotal = true) => {
   _ismSingleRanges = null
   _ismSingleMin = 0
   _ismSingleMax = 0
@@ -2184,18 +2202,29 @@ const extractIdSetMeta = idSet => {
     const lastR = sr[sr.length - 1]
     _ismSingleMax = lastR.clock + lastR.len
     _ismSingleOnly = sr.length === 1
-    if (_ismSingleOnly) {
-      _ismTotalIds = _ismSingleMax - _ismSingleMin
-    } else {
-      let tot = 0
-      for (let i = 0; i < sr.length; i++) tot += sr[i].len
-      _ismTotalIds = tot
+    if (needTotal) {
+      if (_ismSingleOnly) {
+        _ismTotalIds = _ismSingleMax - _ismSingleMin
+      } else {
+        let tot = 0
+        for (let i = 0; i < sr.length; i++) tot += sr[i].len
+        _ismTotalIds = tot
+      }
     }
+    return
+  }
+  if (!needTotal && nClients > 16) {
+    // O(1) conservative multi-client bounds: avoids scanning tens of thousands of client entries
+    // per child node during deep tree renders.
+    _ismEmpty = false
+    _ismMulti = true
+    _ismMinClient = -Infinity
+    _ismMaxClient = Infinity
     return
   }
   _ismMinClient = Infinity
   _ismMaxClient = -1
-  idSet.clients.forEach(_scanIdSetClient)
+  idSet.clients.forEach(needTotal ? _scanIdSetClient : _scanIdSetClientBounds)
   if (_ismTotalIds === 0) {
     _ismEmpty = true
     _ismMulti = false
@@ -3703,16 +3732,19 @@ const nodeToJSONPlain = node => {
 }
 
 /**
- * Direct zero-options full-state plain `toDelta` fast path (`renderer === null`,
+ * Build an unfinished plain full-state `DeltaBuilder` (`renderer === null`,
  * `itemsToRender === null`, `!retainInserts`, `_prevStore === null`, `modified === null`).
+ * Shared by `toDeltaFullPlain` and `YNode#clone()` (which attaches the builder directly to
+ * `aux.prelim` without double-copying the deep delta).
  *
  * @param {YNode<any>} node
  * @param {boolean} deep
- * @return {delta.Delta<any>}
+ * @param {string | null} name
+ * @return {delta.DeltaBuilderAny}
  */
-const toDeltaFullPlain = (node, deep) => {
+const buildDeltaFullPlain = (node, deep, name) => {
   /** @type {delta.DeltaBuilderAny} */
-  const d = /** @type {any} */ (delta.create(node.name))
+  const d = /** @type {any} */ (delta.create(name))
   if (node._map.size > 0) {
     for (const [key, item] of node._map) {
       if ((item.info & 4) !== 0) continue
@@ -3728,6 +3760,775 @@ const toDeltaFullPlain = (node, deep) => {
       renderUnformattedFull(node, d, deep)
     } else {
       renderFormattedFull(node, d, deep)
+    }
+  }
+  return d
+}
+
+/**
+ * Direct zero-options full-state plain `toDelta` fast path (`renderer === null`,
+ * `itemsToRender === null`, `!retainInserts`, `_prevStore === null`, `modified === null`).
+ *
+ * @param {YNode<any>} node
+ * @param {boolean} deep
+ * @return {delta.Delta<any>}
+ */
+const toDeltaFullPlain = (node, deep) => /** @type {any} */ (buildDeltaFullPlain(node, deep, node.name).done(false))
+
+const ATTR_STRADDLE = {}
+
+/**
+ * Fast primitive short-circuit before deep format equality comparison (`equalFormats`).
+ *
+ * @param {any} a
+ * @param {any} b
+ * @return {boolean}
+ */
+const fmtValEquals = (a, b) => a === b || (a !== null && b !== null && typeof a === 'object' && typeof b === 'object' && equalFormats(a, b))
+
+/**
+ * Pooled mutable state for attributed `ContentFormat` tracking during full-state
+ * `AttributionsRenderer` renders. Reused across sibling nodes via `AttributionsRenderCtx#afPool`
+ * (recursion-safe: popped on first attributed format marker and returned on node exit).
+ */
+class FullAttrFmtState {
+  constructor () {
+    /** @type {Map<string, any>} */
+    this.prevUnattr = new Map()
+    /** @type {Map<string, Array<any>>} */
+    this.attrFmt = new Map()
+    /** @type {any} */
+    this.formatAt = undefined
+    /** @type {Attribution | null} */
+    this.cachedObj = null
+    this.dirty = false
+  }
+
+  reset () {
+    this.prevUnattr.clear()
+    this.attrFmt.clear()
+    this.formatAt = undefined
+    this.cachedObj = null
+    this.dirty = false
+  }
+}
+
+/**
+ * Reusable 2-entry MRU lookup cache and recursion-safe object pools for full-state un-subclassed
+ * `AttributionsRenderer` renders, threaded across recursive `toDeltaFullAttributions` calls.
+ */
+class AttributionsRenderCtx {
+  /**
+   * @param {AbstractRenderer} renderer
+   */
+  constructor (renderer) {
+    const r = /** @type {import('./utils/Renderer.js').AttributionsRenderer} */ (renderer)
+    /** @type {IdSet | null} */
+    this.rc = r.renderedContent
+    /** @type {import('./utils/ids.js').IdMap<any>} */
+    this.renderAs = r.renderAs
+    this.hasRa = r.renderAs.clients.size > 0
+    this.rcClient0 = -1
+    /** @type {Array<import('./utils/ids.js').IdRange> | null} */
+    this.rcRanges0 = null
+    this.rcClient1 = -1
+    /** @type {Array<import('./utils/ids.js').IdRange> | null} */
+    this.rcRanges1 = null
+    this.raClient0 = -1
+    /** @type {Array<import('./utils/ids.js').AttrRange<any>> | null} */
+    this.raRanges0 = null
+    this.raClient1 = -1
+    /** @type {Array<import('./utils/ids.js').AttrRange<any>> | null} */
+    this.raRanges1 = null
+    /** @type {Array<Map<string, any>>} */
+    this.mapPool = []
+    /** @type {Array<FullAttrFmtState>} */
+    this.afPool = []
+  }
+}
+
+/**
+ * @param {AttributionsRenderCtx} ctx
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @return {0 | 1 | -1}
+ */
+const lookupCtxRc = (ctx, client, clock, len) => {
+  let ranges
+  if (client >= 0 && client === ctx.rcClient0) {
+    ranges = ctx.rcRanges0
+  } else if (client >= 0 && client === ctx.rcClient1) {
+    ranges = ctx.rcRanges1
+    ctx.rcClient1 = ctx.rcClient0
+    ctx.rcRanges1 = ctx.rcRanges0
+    ctx.rcClient0 = client
+    ctx.rcRanges0 = ranges
+  } else {
+    const dr = /** @type {IdSet} */ (ctx.rc).clients.get(client)
+    ranges = dr === undefined ? null : dr.getIds()
+    if (client >= 0) {
+      ctx.rcClient1 = ctx.rcClient0
+      ctx.rcRanges1 = ctx.rcRanges0
+      ctx.rcClient0 = client
+      ctx.rcRanges0 = ranges
+    }
+  }
+  return ranges === null ? 0 : lookupIdSetCoverageInRanges(ranges, clock, len)
+}
+
+/**
+ * @param {AttributionsRenderCtx} ctx
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @return {Array<ContentAttribute<any>> | null | typeof ATTR_STRADDLE}
+ */
+const lookupCtxRa = (ctx, client, clock, len) => {
+  let ranges
+  if (client >= 0 && client === ctx.raClient0) {
+    ranges = ctx.raRanges0
+  } else if (client >= 0 && client === ctx.raClient1) {
+    ranges = ctx.raRanges1
+    ctx.raClient1 = ctx.raClient0
+    ctx.raRanges1 = ctx.raRanges0
+    ctx.raClient0 = client
+    ctx.raRanges0 = ranges
+  } else {
+    const dr = ctx.renderAs.clients.get(client)
+    ranges = dr === undefined ? null : dr.getIds()
+    if (client >= 0) {
+      ctx.raClient1 = ctx.raClient0
+      ctx.raRanges1 = ctx.raRanges0
+      ctx.raClient0 = client
+      ctx.raRanges0 = ranges
+    }
+  }
+  return ranges === null ? null : lookupIdMapAttrsInRanges(ranges, clock, len, ATTR_STRADDLE)
+}
+
+/**
+ * Render a nested `YNode` under a full-state `AttributionsRenderer` render, recursing directly into
+ * `toDeltaFullAttributions` for standard `YNode` instances (both unformatted and formatted).
+ *
+ * @param {YNode<any>} child
+ * @param {AbstractRenderer} renderer
+ * @param {AttributionsRenderCtx} ctx
+ * @return {delta.Delta<any>}
+ */
+const renderAttrChildNode = (child, renderer, ctx) =>
+  child.toDelta === YNode.prototype.toDelta
+    ? toDeltaFullAttributions(child, renderer, true, ctx)
+    : /** @type {any} */ (child.toDelta({ renderer, deep: true }))
+
+/**
+ * Out-of-line full-state map attribute renderer for `toDeltaFullAttributions`.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {AbstractRenderer} renderer
+ * @param {boolean} deep
+ * @param {AttributionsRenderCtx} ctx
+ */
+const renderAttrMapFull = (node, d, renderer, deep, ctx) => {
+  const custom = ctx.rc !== null
+  const hasRa = ctx.hasRa
+  for (const [key, mapItem] of node._map) {
+    let item = mapItem
+    for (;;) {
+      const itemDeleted = (item.info & 4) !== 0
+      let inRC = !itemDeleted
+      let straddle = false
+      if (custom) {
+        const cov = lookupCtxRc(ctx, item._client, item._clock, item.length)
+        if (cov === -1) {
+          straddle = true
+        } else {
+          inRC = cov === 1
+        }
+      }
+      /** @type {Array<ContentAttribute<any>> | null} */
+      let attrs = null
+      if (!straddle && hasRa) {
+        const ra = lookupCtxRa(ctx, item._client, item._clock, item.length)
+        if (ra === ATTR_STRADDLE) {
+          straddle = true
+        } else {
+          attrs = /** @type {Array<ContentAttribute<any>> | null} */ (ra)
+        }
+      }
+      if (straddle) {
+        /** @type {Array<AttributedContent<any>>} */
+        const cs = []
+        renderer.readContent(cs, item._client, item._clock, itemDeleted, item.content, 1)
+        const last = cs.length > 0 ? cs[cs.length - 1] : null
+        if (last !== null && last.render && (!last.deleted || last.attrs != null)) {
+          let val = getContentLastValue(last.content)
+          if (deep && val instanceof YNode) {
+            val = renderAttrChildNode(val, renderer, ctx)
+          }
+          d.setAttr(key, val, createAttributionFromAttributionItems(last.attrs, last.deleted))
+        }
+        break
+      }
+      if (!inRC && attrs === null) {
+        if (custom) {
+          if (item.left === null) break
+          item = item.left
+          continue
+        }
+        break
+      }
+      let val = getContentLastValue(item._content)
+      if (deep && val instanceof YNode) {
+        val = renderAttrChildNode(val, renderer, ctx)
+      }
+      d.setAttr(key, val, attrs === null ? undefined : createAttributionFromAttributionItems(attrs, itemDeleted && !inRC))
+      break
+    }
+  }
+}
+
+/**
+ * Cold fallback for straddling items in `toDeltaFullAttributions`.
+ *
+ * @param {delta.DeltaBuilderAny} d
+ * @param {Item} item
+ * @param {AbstractRenderer} renderer
+ * @param {boolean} deep
+ * @param {AttributionsRenderCtx} ctx
+ */
+const emitAttrItemFallback = (d, item, renderer, deep, ctx) => {
+  const rawC = item._content
+  const content = typeof rawC === 'string' ? new ContentString(rawC) : rawC
+  /** @type {Array<AttributedContent<any>>} */
+  const cs = []
+  renderer.readContent(cs, item._client, item._clock, (item.info & 4) !== 0, content, 1)
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i]
+    const renderContent = c.render && (!c.deleted || c.attrs != null)
+    const renderDelete = c.render && c.deleted
+    const attribution = renderContent ? createAttributionFromAttributionItems(c.attrs, c.deleted) : undefined
+    switch (c.content.constructor) {
+      case ContentDeleted:
+        if (renderDelete && !c.fresh) {
+          d.delete(c.content.getLength())
+        }
+        break
+      case ContentString:
+        if (renderContent) {
+          d.insert(/** @type {ContentString} */ (c.content).str, undefined, attribution)
+        } else if (renderDelete) {
+          d.delete(c.content.getLength())
+        }
+        break
+      case ContentType:
+        if (renderContent) {
+          const child = /** @type {ContentType} */ (c.content).type
+          d.insert([deep ? renderAttrChildNode(child, renderer, ctx) : child], undefined, attribution)
+        } else if (renderDelete) {
+          d.delete(c.content.getLength())
+        }
+        break
+      case ContentFormat:
+        break
+      default:
+        if (renderContent) {
+          d.insert(c.content.getContent(), undefined, attribution)
+        } else if (renderDelete) {
+          d.delete(c.content.getLength())
+        }
+        break
+    }
+  }
+}
+
+/**
+ * Update `FullAttrFmtState` for a `ContentFormat` marker during a full-state (`itemsToRender === null
+ * && !retainInserts`) `AttributionsRenderer` render. Exact semantic equivalent of `processContent`'s
+ * `ContentFormat` attribution state machine, without dictionary-mode `delete`, `Object.keys`, or
+ * intermediate `Attribution` object allocations.
+ *
+ * @param {FullAttrFmtState} af
+ * @param {string} key
+ * @param {any} value
+ * @param {Array<ContentAttribute<any>> | null} attrs
+ * @param {boolean} effDeleted
+ * @param {any} currFormatVal
+ * @param {any} newCurrVal
+ */
+const applyFullAttrFormatState = (af, key, value, attrs, effDeleted, currFormatVal, newCurrVal) => {
+  if (attrs !== null && (effDeleted || !af.prevUnattr.has(key))) {
+    af.prevUnattr.set(key, effDeleted ? value : currFormatVal)
+  }
+  const hasPrev = af.prevUnattr.has(key)
+  if (attrs === null && !hasPrev) return
+  const sameAsPrev = hasPrev && fmtValEquals(af.prevUnattr.get(key), newCurrVal)
+  if (attrs === null) {
+    if (!sameAsPrev) return
+    af.prevUnattr.delete(key)
+    if (af.attrFmt.size === 0 || (af.attrFmt.size === 1 && af.attrFmt.has(key))) {
+      af.attrFmt.clear()
+      af.formatAt = undefined
+      af.cachedObj = null
+      af.dirty = true
+    }
+    return
+  }
+  const atName = effDeleted ? 'deleteAt' : 'insertAt'
+  /** @type {any} */
+  let attributedAt
+  for (let i = 0; i < attrs.length; i++) {
+    if (attrs[i].name === atName) attributedAt = attrs[i].val
+  }
+  if (sameAsPrev) {
+    af.attrFmt.delete(key)
+    af.prevUnattr.delete(key)
+    if (af.attrFmt.size === 0) {
+      af.formatAt = undefined
+    } else if (attributedAt != null) {
+      af.formatAt = attributedAt
+    }
+    af.cachedObj = null
+    af.dirty = true
+    return
+  }
+  const matchName = effDeleted ? 'delete' : 'insert'
+  const existing = af.attrFmt.get(key)
+  const by = existing !== undefined ? existing.slice() : []
+  for (let i = 0; i < attrs.length; i++) {
+    if (attrs[i].name === matchName) by.push(attrs[i].val)
+  }
+  af.attrFmt.set(key, by)
+  if (attributedAt != null) af.formatAt = attributedAt
+  af.cachedObj = null
+  af.dirty = true
+}
+
+/**
+ * Lazily materialize and install `d.useAttribution(...)` from `FullAttrFmtState` only when an
+ * item is actually emitted (avoiding all object allocations when attributed format ranges open
+ * and close with no intervening emitted items).
+ *
+ * @param {delta.DeltaBuilderAny} d
+ * @param {FullAttrFmtState | null} af
+ * @param {Attribution | null} appliedAttrFmt
+ * @return {Attribution | null}
+ */
+const syncFullAttrFmt = (d, af, appliedAttrFmt) => {
+  if (af === null) {
+    if (appliedAttrFmt !== null) d.useAttribution(null)
+    return null
+  }
+  let obj = af.cachedObj
+  if (af.dirty) {
+    af.dirty = false
+    if (af.attrFmt.size === 0) {
+      obj = null
+    } else {
+      /** @type {{ [key: string]: Array<any> }} */
+      const fmtObj = {}
+      for (const [k, v] of af.attrFmt) {
+        setOwnProp(fmtObj, k, v)
+      }
+      obj = af.formatAt !== undefined
+        ? /** @type {Attribution} */ ({ format: fmtObj, formatAt: af.formatAt })
+        : /** @type {Attribution} */ ({ format: fmtObj })
+    }
+    af.cachedObj = obj
+  }
+  if (appliedAttrFmt !== obj) {
+    d.useAttribution(obj)
+  }
+  return obj
+}
+
+/**
+ * Compact full-state unformatted child renderer for un-subclassed `AttributionsRenderer`.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {AbstractRenderer} renderer
+ * @param {boolean} deep
+ * @param {AttributionsRenderCtx} ctx
+ */
+const renderUnformattedFullAttributions = (node, d, renderer, deep, ctx) => {
+  const custom = ctx.rc !== null
+  const hasRa = ctx.hasRa
+  let pendingStr = ''
+  /** @type {Array<any> | null} */
+  let pendingChildren = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let pendingAttrs = null
+  let pendingDeleted = false
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+    const itemDeleted = (item.info & 4) !== 0
+    let inRC = !itemDeleted
+    let straddle = false
+    if (custom) {
+      const cov = lookupCtxRc(ctx, item._client, item._clock, item.length)
+      if (cov === -1) {
+        straddle = true
+      } else {
+        inRC = cov === 1
+      }
+    }
+    /** @type {Array<ContentAttribute<any>> | null} */
+    let attrs = null
+    if (!straddle && hasRa) {
+      const ra = lookupCtxRa(ctx, item._client, item._clock, item.length)
+      if (ra === ATTR_STRADDLE) {
+        straddle = true
+      } else {
+        attrs = /** @type {Array<ContentAttribute<any>> | null} */ (ra)
+      }
+    }
+    if (straddle) {
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = ''
+      } else if (pendingChildren !== null) {
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = null
+      }
+      emitAttrItemFallback(d, item, renderer, deep, ctx)
+      continue
+    }
+    if (!inRC && attrs === null) {
+      continue
+    }
+    const effDeleted = itemDeleted && !inRC
+    const rawContent = item._content
+    if (typeof rawContent === 'string') {
+      if (pendingChildren !== null) {
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = null
+      }
+      if (pendingStr.length === 0) {
+        pendingStr = rawContent
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      } else if (attrs === pendingAttrs && effDeleted === pendingDeleted) {
+        pendingStr += rawContent
+      } else {
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = rawContent
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      }
+    } else if (rawContent.constructor === ContentType) {
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = ''
+      }
+      const child = /** @type {ContentType} */ (rawContent).type
+      const val = deep ? renderAttrChildNode(child, renderer, ctx) : child
+      if (pendingChildren === null) {
+        pendingChildren = [val]
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      } else if (attrs === pendingAttrs && effDeleted === pendingDeleted) {
+        pendingChildren.push(val)
+        if (pendingChildren.length >= 4096) {
+          d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+          pendingChildren = null
+        }
+      } else {
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = [val]
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      }
+    } else {
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = ''
+      } else if (pendingChildren !== null) {
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = null
+      }
+      if (rawContent.constructor === ContentDeleted) {
+        if (effDeleted) {
+          d.delete(/** @type {ContentDeleted} */ (rawContent).getLength())
+        }
+      } else if (rawContent.constructor === ContentString) {
+        d.insert(/** @type {ContentString} */ (rawContent).str, undefined, attrs === null ? undefined : createAttributionFromAttributionItems(attrs, effDeleted))
+      } else {
+        d.insert(rawContent.getContent(), undefined, attrs === null ? undefined : createAttributionFromAttributionItems(attrs, effDeleted))
+      }
+    }
+  }
+  if (pendingStr.length > 0) {
+    d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+  } else if (pendingChildren !== null) {
+    d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+  }
+}
+
+/**
+ * Materialize (or return cached) format object for `renderFormattedFullAttributions`.
+ *
+ * @param {number} fmtCount
+ * @param {string} fmtK0
+ * @param {any} fmtV0
+ * @param {Map<string, any> | null} fmtMap
+ * @param {delta.Formats | null} cachedFmtObj
+ * @return {delta.Formats | null}
+ */
+const resolveFullAttrFmtObj = (fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj) => {
+  if (fmtCount === 0) return null
+  if (cachedFmtObj !== null) return cachedFmtObj
+  if (fmtMap !== null) return materializeFormatObj(fmtMap)
+  /** @type {delta.Formats} */
+  const obj = {}
+  setOwnProp(obj, fmtK0, fmtV0)
+  return obj
+}
+
+/**
+ * Compact full-state formatted child renderer for un-subclassed `AttributionsRenderer`.
+ * Uses zero-dictionary-mode 0/1-key inline format tracking (promoting to a pooled `Map` at
+ * `>= 2` simultaneous keys) and a pooled lazy `FullAttrFmtState` so V8 TurboFan compiles the loop
+ * cleanly with minimal GC pressure across 45k-node trees.
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {AbstractRenderer} renderer
+ * @param {boolean} deep
+ * @param {AttributionsRenderCtx} ctx
+ */
+const renderFormattedFullAttributions = (node, d, renderer, deep, ctx) => {
+  const custom = ctx.rc !== null
+  const hasRa = ctx.hasRa
+  /** @type {Map<string, any> | null} */
+  let fmtMap = null
+  let fmtCount = 0
+  let fmtK0 = ''
+  /** @type {any} */
+  let fmtV0 = null
+  /** @type {delta.Formats | null} */
+  let cachedFmtObj = null
+  /** @type {delta.Formats | null} */
+  let appliedFmt = null
+  /** @type {FullAttrFmtState | null} */
+  let af = null
+  /** @type {Attribution | null} */
+  let appliedAttrFmt = null
+  let pendingStr = ''
+  /** @type {Array<any> | null} */
+  let pendingChildren = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let pendingAttrs = null
+  let pendingDeleted = false
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+    const itemDeleted = (item.info & 4) !== 0
+    let inRC = !itemDeleted
+    let straddle = false
+    if (custom) {
+      const cov = lookupCtxRc(ctx, item._client, item._clock, item.length)
+      if (cov === -1) { straddle = true } else { inRC = cov === 1 }
+    }
+    /** @type {Array<ContentAttribute<any>> | null} */
+    let attrs = null
+    if (!straddle && hasRa) {
+      const ra = lookupCtxRa(ctx, item._client, item._clock, item.length)
+      if (ra === ATTR_STRADDLE) { straddle = true } else { attrs = /** @type {Array<ContentAttribute<any>> | null} */ (ra) }
+    }
+    const rawContent = item._content
+    if (straddle) {
+      cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+      if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+      appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = ''
+      } else if (pendingChildren !== null) {
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = null
+      }
+      emitAttrItemFallback(d, item, renderer, deep, ctx)
+      continue
+    }
+    if (!inRC && attrs === null) {
+      if (!custom && af !== null && typeof rawContent !== 'string' && rawContent.constructor === ContentFormat) {
+        const cf = /** @type {ContentFormat} */ (rawContent)
+        const key = cf.key
+        if (af.prevUnattr.has(key)) {
+          if (pendingStr.length > 0 || pendingChildren !== null) {
+            cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+            if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+            appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+            const pAttr = pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted)
+            if (pendingStr.length > 0) { d.insert(pendingStr, undefined, pAttr); pendingStr = '' } else { d.insert(/** @type {Array<any>} */ (pendingChildren), undefined, pAttr); pendingChildren = null }
+          }
+          const curVal = fmtMap !== null ? (fmtMap.has(key) ? fmtMap.get(key) : null) : (fmtCount === 1 && key === fmtK0 ? fmtV0 : null)
+          applyFullAttrFormatState(af, key, cf.value, null, true, curVal, curVal)
+        }
+      }
+      continue
+    }
+    const effDeleted = itemDeleted && !inRC
+    if (typeof rawContent === 'string') {
+      if (pendingChildren !== null) {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = null
+      }
+      if (pendingStr.length === 0) {
+        pendingStr = rawContent
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      } else if (attrs === pendingAttrs && effDeleted === pendingDeleted) {
+        pendingStr += rawContent
+      } else {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = rawContent
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      }
+    } else if (rawContent.constructor === ContentFormat) {
+      const cf = /** @type {ContentFormat} */ (rawContent)
+      const key = cf.key
+      const value = cf.value
+      const prevVal = fmtMap !== null ? (fmtMap.has(key) ? fmtMap.get(key) : null) : (fmtCount === 1 && key === fmtK0 ? fmtV0 : null)
+      const newVal = effDeleted ? prevVal : (value == null ? null : value)
+      const fmtChanged = !effDeleted && (value == null ? prevVal !== null : prevVal !== value)
+      if (!fmtChanged && attrs === null && (af === null || !af.prevUnattr.has(key))) {
+        continue
+      }
+      if (pendingStr.length > 0 || pendingChildren !== null) {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        const pAttr = pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted)
+        if (pendingStr.length > 0) { d.insert(pendingStr, undefined, pAttr); pendingStr = '' } else { d.insert(/** @type {Array<any>} */ (pendingChildren), undefined, pAttr); pendingChildren = null }
+      }
+      if (fmtChanged) {
+        if (fmtMap !== null) {
+          if (value == null) { fmtMap.delete(key) } else { fmtMap.set(key, value) }
+          fmtCount = fmtMap.size
+        } else if (value == null) {
+          fmtCount = 0; fmtK0 = ''; fmtV0 = null
+        } else if (fmtCount === 0) {
+          fmtK0 = key; fmtV0 = value; fmtCount = 1
+        } else if (key === fmtK0) {
+          fmtV0 = value
+        } else {
+          fmtMap = ctx.mapPool.length > 0 ? /** @type {Map<string, any>} */ (ctx.mapPool.pop()) : new Map()
+          fmtMap.set(fmtK0, fmtV0)
+          fmtMap.set(key, value)
+          fmtCount = 2
+        }
+        cachedFmtObj = null
+      }
+      if (attrs !== null || (af !== null && af.prevUnattr.has(key))) {
+        if (af === null) {
+          af = ctx.afPool.length > 0 ? /** @type {FullAttrFmtState} */ (ctx.afPool.pop()) : new FullAttrFmtState()
+        }
+        applyFullAttrFormatState(af, key, value, attrs, effDeleted, prevVal, newVal)
+      }
+    } else if (rawContent.constructor === ContentType) {
+      if (pendingStr.length > 0) {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        d.insert(pendingStr, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingStr = ''
+      }
+      const child = /** @type {ContentType} */ (rawContent).type
+      const val = deep ? renderAttrChildNode(child, renderer, ctx) : child
+      if (pendingChildren === null) {
+        pendingChildren = [val]
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      } else if (attrs === pendingAttrs && effDeleted === pendingDeleted) {
+        pendingChildren.push(val)
+        if (pendingChildren.length >= 4096) {
+          cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+          if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+          appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+          d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+          pendingChildren = null
+        }
+      } else {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        d.insert(pendingChildren, undefined, pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted))
+        pendingChildren = [val]
+        pendingAttrs = attrs
+        pendingDeleted = effDeleted
+      }
+    } else {
+      if (pendingStr.length > 0 || pendingChildren !== null) {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        const pAttr = pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted)
+        if (pendingStr.length > 0) { d.insert(pendingStr, undefined, pAttr); pendingStr = '' } else { d.insert(/** @type {Array<any>} */ (pendingChildren), undefined, pAttr); pendingChildren = null }
+      }
+      if (rawContent.constructor === ContentDeleted) {
+        if (effDeleted) {
+          d.delete(/** @type {ContentDeleted} */ (rawContent).getLength())
+        }
+      } else {
+        cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+        if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+        appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+        const itemAttr = attrs === null ? undefined : createAttributionFromAttributionItems(attrs, effDeleted)
+        if (rawContent.constructor === ContentString) {
+          d.insert(/** @type {ContentString} */ (rawContent).str, undefined, itemAttr)
+        } else {
+          d.insert(rawContent.getContent(), undefined, itemAttr)
+        }
+      }
+    }
+  }
+  if (pendingStr.length > 0 || pendingChildren !== null) {
+    cachedFmtObj = resolveFullAttrFmtObj(fmtCount, fmtK0, fmtV0, fmtMap, cachedFmtObj)
+    if (appliedFmt !== cachedFmtObj) { d.useFormats(cachedFmtObj); appliedFmt = cachedFmtObj }
+    appliedAttrFmt = syncFullAttrFmt(d, af, appliedAttrFmt)
+    const pAttr = pendingAttrs === null ? undefined : createAttributionFromAttributionItems(pendingAttrs, pendingDeleted)
+    if (pendingStr.length > 0) { d.insert(pendingStr, undefined, pAttr) } else { d.insert(/** @type {Array<any>} */ (pendingChildren), undefined, pAttr) }
+  }
+  if (fmtMap !== null) {
+    fmtMap.clear()
+    ctx.mapPool.push(fmtMap)
+  }
+  if (af !== null) {
+    af.reset()
+    ctx.afPool.push(af)
+  }
+}
+
+/**
+ * Direct full-state (`itemsToRender === null && !retainInserts && !retainDeletes &&
+ * _prevStore === null && modified === null`) `toDelta` fast path for un-subclassed
+ * `AttributionsRenderer` (`renderer._isPlainAttributions === true`), covering both unformatted and
+ * formatted nodes and reusing `AttributionsRenderCtx` across recursive child renders.
+ *
+ * @param {YNode<any>} node
+ * @param {AbstractRenderer} renderer
+ * @param {boolean} deep
+ * @param {AttributionsRenderCtx} ctx
+ * @return {delta.Delta<any>}
+ */
+const toDeltaFullAttributions = (node, renderer, deep, ctx) => {
+  /** @type {delta.DeltaBuilderAny} */
+  const d = /** @type {any} */ (delta.create(node.name))
+  if (node._map.size > 0) {
+    renderAttrMapFull(node, d, renderer, deep, ctx)
+  }
+  if (node._start !== null) {
+    if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+      renderUnformattedFullAttributions(node, d, renderer, deep, ctx)
+    } else {
+      renderFormattedFullAttributions(node, d, renderer, deep, ctx)
     }
   }
   return /** @type {any} */ (d.done(false))
@@ -4135,7 +4936,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let attrCovMax = 0
   let attrCovSingle = false
   if (plainRendererFast) {
-    extractIdSetMeta(/** @type {AbstractRenderer} */ (renderer).attributed)
+    extractIdSetMeta(/** @type {AbstractRenderer} */ (renderer).attributed, false)
     attrEmpty = _ismEmpty
     attrMulti = _ismMulti
     attrMinC = _ismMinClient
@@ -4229,7 +5030,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     }
     if (!narrowPlainExit) {
       earlyExitSet = _itemsSubsetOfAttributed ? rAttr : mergeIdSets([itr, rAttr])
-      extractIdSetMeta(earlyExitSet)
+      extractIdSetMeta(earlyExitSet, false)
       if (_ismEmpty) {
         eeFastSingleClient = -2
       } else if (!_ismMulti) {
@@ -6296,8 +7097,13 @@ export class YNode extends ObservableV2 {
     }
     const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false, _prevStore = null, _splitRender = false, _liveSet = null, _delSet = null, _modifiedParents = null, _itemsSubsetOfAttributed = false } = opts
     const { modified = (deep && itemsToRender) ? computeModifiedFromItems(/** @type {Doc} */ (this.doc).store, itemsToRender) : null } = opts
-    if (renderer === null && itemsToRender === null && !retainInserts && _prevStore === null && modified === null) {
-      return /** @type {any} */ (toDeltaFullPlain(this, deep))
+    if (itemsToRender === null && !retainInserts && _prevStore === null && modified === null) {
+      if (renderer === null) {
+        return /** @type {any} */ (toDeltaFullPlain(this, deep))
+      }
+      if (!retainDeletes && renderer._isPlainAttributions === true) {
+        return /** @type {any} */ (toDeltaFullAttributions(this, renderer, deep, new AttributionsRenderCtx(renderer)))
+      }
     }
     // change-scoped render (`itemsToRender` given): a type that is neither in `modified` nor itself
     // inserted by the change holds nothing of the change — render no attrs instead of falling back
@@ -6966,6 +7772,23 @@ export class YNode extends ObservableV2 {
    */
   clone () {
     const cpy = this._copy()
+    if (
+      this.doc !== null &&
+      (this._aux === null || this._aux.renderer === null) &&
+      this.toDeltaDeep === YNode.prototype.toDeltaDeep &&
+      this.toDelta === YNode.prototype.toDelta &&
+      this.applyDelta === YNode.prototype.applyDelta &&
+      cpy.doc === null &&
+      cpy._aux === null &&
+      cpy.applyDelta === YNode.prototype.applyDelta
+    ) {
+      const prelim = buildDeltaFullPlain(this, true, null)
+      if (!prelim.isEmpty()) {
+        prelim.useFormats(null)
+        ensureYNodeAux(cpy).prelim = prelim
+      }
+      return cpy
+    }
     cpy.applyDelta(this.toDeltaDeep())
     return cpy
   }
@@ -7782,6 +8605,9 @@ export const typeListSlice = (type, start, end) => {
  */
 export const typeListGet = (type, index) => {
   type.doc ?? warnPrematureAccess()
+  if (!(index >= 0 && index < type._length)) {
+    return undefined
+  }
   const marker = findMarker(type, index)
   let n = type._start
   if (marker !== null) {
@@ -7789,10 +8615,27 @@ export const typeListGet = (type, index) => {
     index -= marker.index
   }
   for (; n !== null; n = n.right) {
-    if (!n.deleted && n.countable) {
+    if ((n.info & 6) === 2) {
       if (index < n.length) {
         const raw = n._content
-        return typeof raw === 'string' ? raw[index] : raw.getContent()[index]
+        if (typeof raw === 'string') return raw[index]
+        switch (raw.constructor) {
+          case ContentType:
+            return index === 0 ? /** @type {ContentType} */ (raw).type : undefined
+          case ContentAny:
+          case ContentJSON:
+            return /** @type {ContentAny | ContentJSON} */ (raw).arr[index]
+          case ContentBinary:
+            return index === 0 ? /** @type {ContentBinary} */ (raw).content : undefined
+          case ContentEmbed:
+            return index === 0 ? /** @type {ContentEmbed} */ (raw).embed : undefined
+          case ContentDoc:
+            return index === 0 ? /** @type {ContentDoc} */ (raw).doc : undefined
+          case ContentString:
+            return /** @type {ContentString} */ (raw).str[index]
+          default:
+            return raw.getContent()[index]
+        }
       }
       index -= n.length
     }

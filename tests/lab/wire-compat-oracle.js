@@ -23103,6 +23103,520 @@ const runInteractive7Oracle = seed => {
 }
 
 /**
+ * Suite 9bg (INTERACTIVE-8): Comprehensive parity & edge-case oracle for:
+ * (1) `AttributionsRenderer` full-state unformatted & formatted fast paths (`toDeltaFullAttributions`,
+ *     `renderUnformattedFullAttributions`, `renderFormattedFullAttributions`, `FullAttrFmtState`,
+ *     `renderAttrMapFull`, `emitAttrItemFallback`, `AttributionsRenderer#readContent` single-range fast
+ *     path, and `extractIdSetMeta(..., false)` O(1) `>16`-client path) verified against an un-accelerated
+ *     `class RefAttributionsRenderer extends Y.AttributionsRenderer {}` (`_isPlainAttributions === false`)
+ *     across blame overlays, time-travel snapshots, combined overlays, simultaneous multi-key attributed
+ *     formats (including unattributed partial close & falsy `insertAt: 0` / `deleteAt: 0` & `'__proto__'`),
+ *     deleted format markers, partial-item straddles on both `renderedContent` and `renderAs`, `gc: true`
+ *     `ContentDeleted` with attributions, nested trees (`> 4096` batching + custom `child.toDelta` +
+ *     `_map` ignored `mode === 2` overwrites & straddles), non-aliasing of emitted `Attribution` objects,
+ *     and `> 16`-client change-scoped renders.
+ * (2) `YNode#clone()` direct-prelim fast path (empty, format-only, deep formatted + nested + `_map`,
+ *     post-clone pre-integrate mutations, custom overrides, detached clone).
+ * (3) `typeListGet` (`YNode#get`) and split `findMarker` parity across OOB/NaN/non-integer indices,
+ *     all content classes (preserving `ContentAny._shared === false`), deleted/format skipping, and
+ *     detached premature-access warning.
+ */
+const runInteractive8Oracle = () => {
+  /** Subclass with `_isPlainAttributions === false` forcing the original generic render path. */
+  class RefAttributionsRenderer extends Y.AttributionsRenderer {}
+
+  /**
+   * Assert exact Delta + JSON parity between un-subclassed `AttributionsRenderer` and subclass reference.
+   *
+   * @param {Y.Node<any>} node
+   * @param {Y.ContentMap} cm
+   * @param {Y.IdSet | null} renderedContent
+   * @param {boolean} deep
+   * @param {string} label
+   */
+  const assertAttrRenderParity = (node, cm, renderedContent, deep, label) => {
+    const fast = renderedContent === null
+      ? new Y.AttributionsRenderer(cm)
+      : new Y.AttributionsRenderer(cm, { renderedContent })
+    const ref = renderedContent === null
+      ? new RefAttributionsRenderer(cm)
+      : new RefAttributionsRenderer(cm, { renderedContent })
+    assertInvariant(fast._isPlainAttributions === true && ref._isPlainAttributions === false, `${label}: capability flag mismatch`)
+    const dFast = deep ? node.toDeltaDeep({ renderer: fast }) : node.toDelta({ renderer: fast })
+    const dRef = deep ? node.toDeltaDeep({ renderer: ref }) : node.toDelta({ renderer: ref })
+    assertInvariant(
+      dFast.equals(dRef) && deepEqualValues(dFast.toJSON(), dRef.toJSON()).equal,
+      `${label}: AttributionsRenderer fast path diverged from subclass reference\nfast=${JSON.stringify(dFast.toJSON())}\nref=${JSON.stringify(dRef.toJSON())}`
+    )
+    return dFast
+  }
+
+  // 9bg.1(a): Formatted rich text — blame overlay, time-travel, combined overlay, multi-key attributed
+  // formats, unattributed close under surviving key, falsy formatAt=0, empty attributed format span,
+  // deleted format markers, `__proto__`, `_internal` attr skip, straddles on rc & renderAs, non-aliasing
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      const aAlice = Y.createContentAttribute('insert', 'alice')
+      const aBob = Y.createContentAttribute('insert', 'bob')
+      const aCarol = Y.createContentAttribute('insert', 'carol')
+      const dBob = Y.createContentAttribute('delete', 'bob')
+      const tsZero = Y.createContentAttribute('insertAt', 0)
+      const dtsZero = Y.createContentAttribute('deleteAt', 0)
+      const tsLater = Y.createContentAttribute('insertAt', 1700001234)
+      const aInternal = Y.createContentAttribute('_internal', 'hidden')
+      const aCustom = Y.createContentAttribute('note', 'review')
+
+      doc.clientID = 10
+      t.insert(0, '0123456789AB') // single 12-char item [0..12) for straddle tests
+      t.insert(t.length, ' boldText', { bold: true })
+      t.insert(t.length, ' bothBI', { bold: true, italic: true })
+      t.insert(t.length, ' onlyB', { bold: true }) // unattributed close of italic while bold stays attributed!
+      t.insert(t.length, ' linkObj', { link: { href: 'https://yjs.dev' } })
+      t.insert(t.length, ' plainTail')
+
+      const snap1 = Y.createContentIdsFromDoc(doc, false)
+
+      // Second client adds edits, deletes, empty-span format markers, and __proto__ format key
+      doc.clientID = 20
+      t.insert(t.length, ' c2Text', { bold: true, italic: true })
+      t.format(t.length - 4, 2, { bold: null }) // attributed close of bold while italic stays open
+      // Empty open/close format span with no text between them
+      t.insert(t.length, 'X', { underline: true })
+      t.delete(t.length - 1, 1)
+      // Delete part of client 10's text (including a format marker boundary)
+      t.delete(13, 8)
+      // Insert with __proto__ format key
+      /** @type {Record<string, any>} */
+      const protoFmt = Object.create(null)
+      Object.defineProperty(protoFmt, '__proto__', { value: 'safeVal', enumerable: true, configurable: true, writable: true })
+      t.insert(t.length, 'protoSpan', protoFmt)
+
+      const cm = Y.createContentMap()
+      // Partial straddles inside client 10's 12-char item [0..12):
+      // [0..3): alice+tsZero, [3..6): unattributed, [6..9): bob+aInternal+aCustom, [9..12): carol+tsLater
+      cm.inserts.add(10, 0, 3, [aAlice, tsZero])
+      cm.inserts.add(10, 6, 3, [aBob, aInternal, aCustom])
+      cm.inserts.add(10, 9, 3, [aCarol, tsLater])
+      // Attribute bold & italic opening markers on client 10, leave closing italic marker unattributed!
+      const c10Clock = doc.store.getClock(10)
+      cm.inserts.add(10, 12, 12, [aAlice, tsZero]) // covers boldText + bold marker + part of bothBI
+      cm.inserts.add(10, 24, 10, [aBob, tsLater])
+      if (c10Clock > 40) {
+        cm.inserts.add(10, 40, c10Clock - 40, [aCarol])
+      }
+      // Attribute client 20's inserts & deletes (including falsy deleteAt=0 and deleted format markers)
+      const c20Clock = doc.store.getClock(20)
+      cm.inserts.add(20, 0, Math.floor(c20Clock / 2), [aBob, aCarol, tsZero])
+      cm.inserts.add(20, Math.floor(c20Clock / 2), c20Clock - Math.floor(c20Clock / 2), [aAlice, tsLater])
+      // Mark half of the deleted range in client 10 as attributed deletes (straddling delete!)
+      cm.deletes.add(10, 14, 4, [dBob, dtsZero])
+      // Custom renderedContent that ALSO straddles client 10's 12-char item [0..12) at [2..8)
+      const rcStraddle = Y.createIdSet()
+      rcStraddle.add(10, 2, 6) // overlaps [0..3), [3..6), [6..9) simultaneously!
+      rcStraddle.add(10, 15, 25)
+      rcStraddle.add(20, 0, Math.floor(c20Clock / 2))
+
+      // Pure blame overlay
+      const dBlame = assertAttrRenderParity(t, cm, null, false, '9bg.1(a):blame')
+      // Pure time-travel (empty ContentMap, snap1.inserts)
+      assertAttrRenderParity(t, Y.createContentMap(), snap1.inserts, false, '9bg.1(a):timetravel-snap1')
+      // Combined time-travel + blame overlay (snap1.inserts)
+      assertAttrRenderParity(t, cm, snap1.inserts, false, '9bg.1(a):timetravel-overlay-snap1')
+      // Double straddle (both rcStraddle AND cm straddle the same 12-char item)
+      assertAttrRenderParity(t, cm, rcStraddle, false, '9bg.1(a):double-straddle')
+
+      // Non-aliasing check: mutating an emitted op's attribution.insert must not corrupt subsequent ops or fresh renders
+      let mutatedOne = false
+      for (const op of dBlame.children) {
+        if ('attribution' in op && op.attribution && Array.isArray(op.attribution.insert)) {
+          op.attribution.insert.push('MUTATED_CALLER')
+          mutatedOne = true
+          break
+        }
+      }
+      assertInvariant(mutatedOne, '9bg.1(a): expected at least one attributed op to test non-aliasing')
+      assertAttrRenderParity(t, cm, null, false, '9bg.1(a):post-mutation-non-aliasing')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bg.1(b): Nested YNode tree — unformatted & formatted children, > 4096 batching, custom child.toDelta,
+  // _map attrs (live, deleted, ignored mode===2 left-chain walk, nested YNode attr, straddling ContentAny),
+  // non-string contents (ContentAny, ContentBinary, ContentEmbed, ContentDoc), and gc:true ContentDeleted
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const root = doc.get('root')
+      const a1 = Y.createContentAttribute('insert', 'u1')
+      const a2 = Y.createContentAttribute('insert', 'u2')
+      const d1 = Y.createContentAttribute('delete', 'u1')
+
+      doc.clientID = 31
+      root.setAttr('kLive', 'v1')
+      root.setAttr('kOver', 'oldVal')
+      root.setAttr('kDel', 'willDelete')
+      const attrChild = new Y.Node('attrNode')
+      root.setAttr('kNode', attrChild)
+      attrChild.insert(0, 'insideAttrNode', { bold: true })
+
+      // Populate > 4096 children (4,120) mixing unformatted, formatted, and 1 custom toDelta override
+      /** @type {Array<Y.Node<any>>} */
+      const childBatch = []
+      for (let i = 0; i < 4120; i++) {
+        const p = new Y.Node(i % 2 === 0 ? 'p' : 'span')
+        childBatch.push(p)
+      }
+      root.push(childBatch)
+      doc.transact(() => {
+        for (let i = 0; i < 4120; i++) {
+          const p = /** @type {Y.Node<any>} */ (childBatch[i])
+          if (i % 4 === 0) {
+            p.insert(0, `fmt${i}`, { bold: true })
+          } else {
+            p.insert(0, `raw${i}`)
+          }
+          if (i % 500 === 0) {
+            p.setAttr('idx', i)
+          }
+        }
+      })
+      // Also push non-string/non-ContentType items (ContentAny, ContentBinary, ContentEmbed, ContentDoc)
+      root.push([123, { nested: true }, new Uint8Array([7, 8, 9])])
+      const subDoc = new Y.Doc({ guid: '9bg-subdoc' })
+      root.push([subDoc])
+      root.applyDelta(delta.create().retain(root.length).insert([{ img: 'x.png' }]))
+
+      const snapBefore = Y.createContentIdsFromDoc(doc, false)
+
+      // Client 32 overwrites kOver (will be ignored mode===2 under snapBefore!), deletes kDel,
+      // and adds a multi-element merged ContentAny map item that straddles renderAs
+      doc.clientID = 32
+      root.setAttr('kOver', 'newIgnoredVal')
+      root.deleteAttr('kDel')
+      // Delete one child node so it renders as deleted-attributed under blame & restored under snapBefore
+      root.delete(10, 1)
+
+      // Custom child.toDelta override on child #5 must still be honored by renderAttrChildNode
+      let customChildCalled = 0
+      const customChild = /** @type {Y.Node<any>} */ (childBatch[5])
+      const origToDelta = customChild.toDelta.bind(customChild)
+      customChild.toDelta = opts => {
+        customChildCalled++
+        return origToDelta(opts)
+      }
+
+      const cm = Y.createContentMap()
+      const c31End = doc.store.getClock(31)
+      const c32End = doc.store.getClock(32)
+      cm.inserts.add(31, 0, Math.floor(c31End / 2), [a1])
+      cm.inserts.add(31, Math.floor(c31End / 2), c31End - Math.floor(c31End / 2), [a2])
+      cm.deletes.add(31, 0, c31End, [d1])
+      cm.inserts.add(32, 0, c32End, [a2])
+
+      // Full deep blame render (exercises > 4096 child batching, formatted + unformatted recursion, _map, custom toDelta)
+      assertAttrRenderParity(root, cm, null, true, '9bg.1(b):deep-blame-4120')
+      assertInvariant(customChildCalled === 2, `9bg.1(b): custom child.toDelta expected 2 calls (fast+ref), got ${customChildCalled}`)
+
+      // Time-travel snapBefore (exercises _map mode===2 left-chain walk back to 'oldVal' and child #10 restore!)
+      assertAttrRenderParity(root, Y.createContentMap(), snapBefore.inserts, true, '9bg.1(b):deep-timetravel-map-leftwalk')
+      assertAttrRenderParity(root, cm, snapBefore.inserts, true, '9bg.1(b):deep-timetravel-overlay')
+
+      // Shallow render (deep: false) parity
+      assertAttrRenderParity(root, cm, null, false, '9bg.1(b):shallow-blame')
+      assertAttrRenderParity(root, cm, snapBefore.inserts, false, '9bg.1(b):shallow-timetravel-overlay')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bg.1(c): gc: true ContentDeleted with attributions (both effDeleted===true -> d.delete and restored inRC -> no-op)
+  {
+    const gcDoc = new Y.Doc({ gc: true })
+    try {
+      gcDoc.clientID = 41
+      const tUnfmt = gcDoc.get('u')
+      const tFmt = gcDoc.get('f')
+      tUnfmt.insert(0, 'abcdef')
+      tUnfmt.delete(1, 3) // becomes ContentDeleted(3) under gc:true
+      tFmt.insert(0, 'abcdef', { bold: true })
+      tFmt.delete(1, 3) // becomes ContentDeleted(3) inside formatted node
+
+      const cm = Y.createContentMap()
+      cm.deletes.add(41, 0, gcDoc.store.getClock(41), [Y.createContentAttribute('delete', 'gcUser')])
+      assertAttrRenderParity(tUnfmt, cm, null, false, '9bg.1(c):gc-ContentDeleted-unfmt')
+      assertAttrRenderParity(tFmt, cm, null, false, '9bg.1(c):gc-ContentDeleted-fmt')
+
+      // Restored in renderedContent -> effDeleted === false -> no d.delete emitted
+      const rcAll = Y.createIdSet()
+      rcAll.add(41, 0, gcDoc.store.getClock(41))
+      assertAttrRenderParity(tUnfmt, cm, rcAll, false, '9bg.1(c):gc-ContentDeleted-restored-unfmt')
+      assertAttrRenderParity(tFmt, cm, rcAll, false, '9bg.1(c):gc-ContentDeleted-restored-fmt')
+    } finally {
+      gcDoc.destroy()
+    }
+  }
+
+  // 9bg.1(d): > 16-client `extractIdSetMeta(..., false)` non-vacuity on change-scoped AttributionsRenderer
+  // (exercises lines 4138 & 4232 O(1) > 16-client bounds in renderFormattedChildren)
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      const cm = Y.createContentMap()
+      const changeSet = Y.createIdSet()
+      for (let c = 1; c <= 25; c++) {
+        doc.clientID = 500 + c
+        const clk = doc.store.getClock(500 + c)
+        t.insert(t.length, `c${c}_`, c % 2 === 0 ? { bold: true } : undefined)
+        const len = doc.store.getClock(500 + c) - clk
+        cm.inserts.add(500 + c, clk, len, [Y.createContentAttribute('insert', `author${c}`)])
+        if (c === 12 || c === 25) {
+          changeSet.add(500 + c, clk, len)
+        }
+      }
+      const fast = new Y.AttributionsRenderer(cm)
+      const ref = new RefAttributionsRenderer(cm)
+      assertInvariant(fast.attributed.clients.size === 25, '9bg.1(d): expected 25 attributed clients (>16)')
+      const dFast = t.toDelta({ renderer: fast, itemsToRender: changeSet })
+      const dRef = t.toDelta({ renderer: ref, itemsToRender: changeSet })
+      assertInvariant(
+        dFast.equals(dRef) && deepEqualValues(dFast.toJSON(), dRef.toJSON()).equal,
+        '9bg.1(d): >16-client change-scoped AttributionsRenderer diverged from subclass reference'
+      )
+      // Also test full render on 25-client doc (exercises 2-entry MRU cache churn + >16 clients)
+      assertAttrRenderParity(t, cm, null, false, '9bg.1(d):25-client-full')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bg.1(e): Audit R43 P0-1 regression — `itemsToRender === null && !retainInserts && retainDeletes === true`
+  // must NOT bypass `renderFormattedChildren` (deleted attributed string, ContentType, and ContentAny emit
+  // `retain`/`modify` with `{ insert: null, insertAt: null, ... }`, not `insert`)
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      doc.clientID = 55
+      const root = doc.get('r')
+      const child = new Y.Node('p')
+      root.insert(0, 'hello')
+      root.push([child, 10, 20])
+      child.insert(0, 'inner')
+      root.delete(0, root.length) // delete string, ContentType, and ContentAny
+      const cm = Y.createContentMap()
+      cm.deletes.add(55, 0, doc.store.getClock(55), [Y.createContentAttribute('delete', 'alice')])
+      const fast = new Y.AttributionsRenderer(cm)
+      const ref = new RefAttributionsRenderer(cm)
+      for (const deep of [false, true]) {
+        const dFast = root.toDelta({ renderer: fast, retainDeletes: true, deep })
+        const dRef = root.toDelta({ renderer: ref, retainDeletes: true, deep })
+        assertInvariant(
+          dFast.equals(dRef) && deepEqualValues(dFast.toJSON(), dRef.toJSON()).equal,
+          `9bg.1(e): retainDeletes=true (deep=${deep}) diverged from subclass reference\nfast=${JSON.stringify(dFast.toJSON())}\nref=${JSON.stringify(dRef.toJSON())}`
+        )
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bg.1(f): Audit R43 P0-2 verification — `attrs !== null` on ContentFormat with empty effective list
+  // (`cm.inserts`-only on deleted marker cleaned by cleanupYTextFormatting, live marker with `delete`-only,
+  // empty `[]`, and `_internal`-only) must match `RefAttributionsRenderer` (`{ insert: [] }` / `{ delete: [] }`)
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      doc.clientID = 56
+      const t = doc.get('t')
+      t.insert(0, 'A', { bold: true })
+      t.insert(1, 'X')
+      t.insert(2, 'B', { bold: true })
+      t.delete(1, 1) // cleanupYTextFormatting deletes inner CF('bold', null) and CF('bold', true)
+      const cm = Y.createContentMap()
+      cm.inserts.add(56, 0, doc.store.getClock(56), [Y.createContentAttribute('insert', 'alice')])
+      assertAttrRenderParity(t, cm, null, false, '9bg.1(f):deleted-CF-with-inserts-only')
+    } finally {
+      doc.destroy()
+    }
+    for (const [label, attrs] of /** @type {Array<[string, Array<Y.ContentAttribute<any>>]>} */ ([
+      ['delete-only', [Y.createContentAttribute('delete', 'bob')]],
+      ['empty-attrs', []],
+      ['internal-only', [Y.createContentAttribute('_internal', 'x')]]
+    ])) {
+      const doc = new Y.Doc({ gc: false })
+      try {
+        doc.clientID = 57
+        const t = doc.get('t')
+        t.insert(0, 'Hello', { bold: true })
+        const cm = Y.createContentMap()
+        cm.inserts.add(57, 0, doc.store.getClock(57), attrs)
+        assertAttrRenderParity(t, cm, null, false, `9bg.1(f):live-CF-${label}`)
+      } finally {
+        doc.destroy()
+      }
+    }
+  }
+
+  // 9bg.2: `YNode#clone()` direct-prelim fast path parity
+  {
+    const src = new Y.Doc({ gc: false })
+    const dst = new Y.Doc({ gc: false })
+    try {
+      src.clientID = 61
+      dst.clientID = 62
+
+      // (a) Empty node clone -> _aux must remain null
+      const emptyNode = src.get('empty')
+      const emptyClone = emptyNode.clone()
+      assertInvariant(emptyClone._aux === null, '9bg.2(a): empty node clone must keep _aux === null')
+
+      // (b) Format-only node (all text deleted, only format marker remains) -> prelim is empty -> _aux null
+      const fmtOnly = src.get('fmtOnly')
+      fmtOnly.insert(0, 'tmp', { bold: true })
+      fmtOnly.delete(0, 3)
+      const fmtOnlyClone = fmtOnly.clone()
+      assertInvariant(fmtOnlyClone._aux === null, '9bg.2(b): format-only empty node clone must keep _aux === null')
+
+      // (c) Deep formatted + nested + _map attrs + binary + embed clone -> integrate & verify exact parity
+      const rich = src.get('rich')
+      rich.setAttr('title', 'doc')
+      rich.setAttr('meta', { tags: ['a', 'b'], version: 2 })
+      rich.setAttr('binAttr', new Uint8Array([4, 5, 6]))
+      rich.insert(0, 'Hello ', { bold: true })
+      rich.insert(rich.length, 'World')
+      const childP = new Y.Node('p')
+      rich.push([childP, 42, new Uint8Array([1, 2, 3])])
+      childP.insert(0, 'nestedPara', { underline: true })
+      childP.setAttr('align', 'center')
+
+      const richClone = rich.clone()
+      assertInvariant(richClone._aux !== null && richClone._aux.prelim !== null, '9bg.2(c): non-empty clone should populate prelim')
+      // Post-clone pre-integrate mutations on prelim (setAttr + insert + applyDelta)
+      richClone.setAttr('addedBeforeIntegrate', true)
+      richClone.insert(0, 'PRE:')
+      dst.get('holder').push([richClone])
+
+      // Reference clone via forced fallback (overriding toDeltaDeep)
+      const refSrc = src.get('rich')
+      const origToDeltaDeep = refSrc.toDeltaDeep
+      let fallbackUsed = false
+      refSrc.toDeltaDeep = function (opts) {
+        fallbackUsed = true
+        return origToDeltaDeep.call(this, opts)
+      }
+      const refClone = refSrc.clone()
+      refSrc.toDeltaDeep = origToDeltaDeep
+      assertInvariant(fallbackUsed, '9bg.2(c): toDeltaDeep override should bypass direct-prelim fast path')
+      refClone.setAttr('addedBeforeIntegrate', true)
+      refClone.insert(0, 'PRE:')
+      dst.get('refHolder').push([refClone])
+
+      const integratedFast = /** @type {Y.Node<any>} */ (dst.get('holder').get(0))
+      const integratedRef = /** @type {Y.Node<any>} */ (dst.get('refHolder').get(0))
+      assertInvariant(
+        integratedFast.toDeltaDeep().equals(integratedRef.toDeltaDeep()),
+        '9bg.2(c): direct-prelim clone diverged from reference clone after pre-integrate mutations'
+      )
+
+      // (d) Detached node with prelim clone falls back cleanly to upstream `toDeltaDeep()` semantics
+      const detached = new Y.Node('det')
+      detached.insert(0, 'detachedText')
+      detached.setAttr('k', 7)
+      const detClone = detached.clone()
+      const detRef = detached._copy()
+      detRef.applyDelta(detached.toDeltaDeep())
+      dst.get('detHolder').push([detClone, detRef])
+      const detInt = /** @type {Y.Node<any>} */ (dst.get('detHolder').get(0))
+      const detRefInt = /** @type {Y.Node<any>} */ (dst.get('detHolder').get(1))
+      assertInvariant(detInt.toDeltaDeep().equals(detRefInt.toDeltaDeep()), `9bg.2(d): detached clone mismatch: ${detInt.toString()} vs ${detRefInt.toString()}`)
+    } finally {
+      src.destroy()
+      dst.destroy()
+    }
+  }
+
+  // 9bg.3: `typeListGet` (`YNode#get`) & split `findMarker` parity across all content classes & index edges
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      doc.clientID = 71
+      // Unformatted list with mixed content types & 220 items (exercises forward & backward findMarker walks)
+      const list = doc.get('list')
+      const subChild = new Y.Node('child')
+      const binVal = new Uint8Array([9, 8, 7])
+      const subDoc = new Y.Doc({ guid: '9bg-get-subdoc' })
+      list.push(['a'])
+      list.push(['b', 'c']) // merges into owned ContentAny(['a', 'b', 'c']) with _shared === false
+      list.push([subChild]) // ContentType
+      list.push([binVal]) // ContentBinary
+      list.push([subDoc]) // ContentDoc
+      list.applyDelta(delta.create().retain(list.length).insert([{ embedObj: 1 }])) // ContentEmbed
+      list.insert(list.length, 'XYZ') // raw string
+      for (let i = 0; i < 220; i++) {
+        list.push([i])
+      }
+      // Delete scattered items to exercise `(p.info & 6) === 2` skipping in both forward & backward marker walks
+      for (let i = 200; i >= 10; i -= 15) {
+        list.delete(i, 1)
+      }
+
+      // Verify ContentAny._shared remains false after typeListGet reads
+      const firstItem = /** @type {Y.Item} */ (list._start)
+      const firstAny = firstItem._content
+      assertInvariant(firstAny instanceof Y.ContentAny && firstAny._shared === false, '9bg.3: expected unshared ContentAny')
+      assertInvariant(list.get(0) === 'a' && list.get(1) === 'b' && list.get(2) === 'c', '9bg.3: ContentAny get mismatch')
+      assertInvariant(firstAny instanceof Y.ContentAny && firstAny._shared === false, '9bg.3: typeListGet must not mark ContentAny._shared=true')
+
+      assertInvariant(list.get(3) === subChild, '9bg.3: ContentType get mismatch')
+      assertInvariant(list.get(4) === binVal, '9bg.3: ContentBinary get mismatch')
+      assertInvariant(list.get(5) === subDoc, '9bg.3: ContentDoc get mismatch')
+      assertInvariant(deepEqualValues(list.get(6), { embedObj: 1 }).equal, '9bg.3: ContentEmbed get mismatch')
+      assertInvariant(list.get(7) === 'X' && list.get(8) === 'Y' && list.get(9) === 'Z', '9bg.3: raw string get mismatch')
+
+      // Out-of-bounds & non-integer edge cases
+      for (const badIdx of [-1, -100, list.length, list.length + 5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, /** @type {any} */ (undefined)]) {
+        assertInvariant(list.get(badIdx) === undefined, `9bg.3: expected undefined for OOB index ${String(badIdx)}`)
+      }
+      for (const fracIdx of [0.5, 3.5, 4.5, 5.5, 6.5, 7.5]) {
+        assertInvariant(list.get(fracIdx) === undefined, `9bg.3: expected undefined for fractional index ${fracIdx}`)
+      }
+
+      // Random forward/backward jumps verifying exact parity against toArray()
+      const refArr = list.toArray()
+      // Note: toArray coalesces contiguous strings ('XYZ' as 1 element), so compare scalar tail via exact index
+      const probeIndices = [200, 20, 180, 15, 190, 50, 120, 10, list.length - 1, 0]
+      for (const idx of probeIndices) {
+        const expected = idx >= 10 ? refArr[idx - 2] : undefined // 'XYZ' (3 chars) collapsed to 1 element (-2)
+        if (idx >= 10) {
+          assertInvariant(list.get(idx) === expected, `9bg.3: jump get(${idx}) mismatch: got ${list.get(idx)}, expected ${expected}`)
+        }
+      }
+
+      // Formatted node get() skipping ContentFormat & deleted items
+      const fmtText = doc.get('fmtText')
+      for (let i = 0; i < 60; i++) {
+        fmtText.insert(fmtText.length, `ab${i % 10}`, i % 2 === 0 ? { bold: true } : { italic: true })
+      }
+      fmtText.delete(10, 15)
+      const fullStr = fmtText.toString()
+      for (const idx of [0, 5, 10, 50, 120, fullStr.length - 1]) {
+        assertInvariant(fmtText.get(idx) === fullStr[idx], `9bg.3: formatted get(${idx}) mismatch`)
+      }
+      assertInvariant(fmtText.get(fullStr.length) === undefined && fmtText.get(-1) === undefined, '9bg.3: formatted OOB get mismatch')
+
+      // Detached node still triggers warnPrematureAccess (logs warning, returns undefined)
+      const detached = new Y.Node('det')
+      assertInvariant(detached.get(0) === undefined, '9bg.3: detached get(0) must return undefined')
+    } finally {
+      doc.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -23199,7 +23713,8 @@ if (isMain) {
     { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) },
     { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) },
     { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) },
-    { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) }
+    { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) },
+    { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

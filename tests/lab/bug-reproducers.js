@@ -2241,7 +2241,7 @@ export const REPRODUCERS = [
         root1.insert(0, [section1b])
         section1b.insert(0, 'hello')
         section1b.delete(0, 5)
-        section1b.get(1) // marks the already-deleted item inside section1b._searchMarker
+        section1b._findMarker(1) // marks the already-deleted item inside section1b._searchMarker
         assertInvariant(
           section1b._searchMarker !== null && section1b._searchMarker.length > 0,
           'BUG-CONTENTTYPE-SEARCHMARKER-GC(A2): setup failed to populate section1b._searchMarker on deleted child'

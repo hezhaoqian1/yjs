@@ -4,7 +4,7 @@ import * as binary from 'lib0/binary'
 import * as math from 'lib0/math'
 
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
-import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, diffDeleteSetsFromStores, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
+import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, diffDeleteSetsFromStores, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet, getSingleIdSetCoverage, getSingleIdMapAttrs } from './ids.js'
 import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
@@ -16,6 +16,8 @@ import { UndoManager, StackItem } from './UndoManager.js'
 import { $renderer, AttributedContent } from './renderer-helpers.js'
 
 export { AbstractRenderer, rendererContentLength, $renderer } from './renderer-helpers.js'
+
+const ATTR_STRADDLE = {}
 
 /**
  * Emit a single content piece into `contents`, applying the rendering rules of
@@ -122,6 +124,10 @@ export class AttributionsRenderer extends ObservableV2 {
      * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
      */
     this._renderedDeletes = this._plainUnattributed ? this.attributed : null
+    /**
+     * @type {boolean}
+     */
+    this._isPlainAttributions = this.constructor === AttributionsRenderer
   }
 
   get $type () { return $renderer }
@@ -154,48 +160,43 @@ export class AttributionsRenderer extends ObservableV2 {
    */
   readContent (contents, client, clock, deleted, content, shouldRender) {
     const total = content.getLength()
-    const custom = this.renderedContent !== null
-    /**
-     * Segments of the item partitioned by `renderedContent`, or `null` when `inRC` is uniform over
-     * the whole item (the common case: default set, or a custom set that fully contains/excludes
-     * the item). `null` lets us slice `renderAs` once.
-     * @type {Array<import('./ids.js').MaybeIdRange>?}
-     */
-    let outer = null
+    const rc = this.renderedContent
+    const custom = rc !== null
     let inRC = !deleted // implicit default: alive ⟺ rendered normally
-    if (this.renderedContent !== null) {
-      outer = this.renderedContent.slice(client, clock, total)
-      if (outer.length === 1) {
-        inRC = outer[0].exists
-        outer = null
+    if (custom) {
+      const cov = getSingleIdSetCoverage(rc, client, clock, total)
+      if (cov === -1) {
+        // General straddling case: partition by `renderedContent` (outer), then by `renderAs` (inner).
+        const outer = rc.slice(client, clock, total)
+        let rest = content.copy()
+        for (let oi = 0; oi < outer.length; oi++) {
+          const rcSeg = outer[oi]
+          const slice = this.renderAs.slice(client, rcSeg.clock, rcSeg.len)
+          for (let ii = 0; ii < slice.length; ii++) {
+            const s = slice[ii]
+            const last = oi === outer.length - 1 && ii === slice.length - 1
+            const c = rest
+            if (!last) rest = c.splice(s.len)
+            pushAttributedPiece(contents, c, s.clock, deleted, rcSeg.exists, s.attrs, shouldRender, custom)
+          }
+        }
+        return
       }
+      inRC = cov === 1
     }
-    if (outer === null) {
-      // Uniform `inRC` — a single `renderAs` slice fixes the attribution boundaries.
-      const slice = this.renderAs.slice(client, clock, total)
-      let rest = slice.length === 1 ? content : content.copy()
-      for (let i = 0; i < slice.length; i++) {
-        const s = slice[i]
-        const c = rest
-        if (i < slice.length - 1) rest = c.splice(s.len)
-        pushAttributedPiece(contents, c, s.clock, deleted, inRC, s.attrs, shouldRender, custom)
-      }
+    // Uniform `inRC` — check allocation-free single-range attribution before falling back to `slice`.
+    const singleAttrs = getSingleIdMapAttrs(this.renderAs, client, clock, total, ATTR_STRADDLE)
+    if (singleAttrs !== ATTR_STRADDLE) {
+      pushAttributedPiece(contents, content, clock, deleted, inRC, /** @type {Array<ContentAttribute<any>> | null} */ (singleAttrs), shouldRender, custom)
       return
     }
-    // General case: partition by `renderedContent` (outer, fixes `inRC`/effectiveDeleted), then by
-    // `renderAs` (inner, fixes attrs). Multiple outer segments ⇒ multi-id (string-like) content, so
-    // copying to avoid mutating the caller's content is safe.
-    let rest = content.copy()
-    for (let oi = 0; oi < outer.length; oi++) {
-      const rcSeg = outer[oi]
-      const slice = this.renderAs.slice(client, rcSeg.clock, rcSeg.len)
-      for (let ii = 0; ii < slice.length; ii++) {
-        const s = slice[ii]
-        const last = oi === outer.length - 1 && ii === slice.length - 1
-        const c = rest
-        if (!last) rest = c.splice(s.len)
-        pushAttributedPiece(contents, c, s.clock, deleted, rcSeg.exists, s.attrs, shouldRender, custom)
-      }
+    const slice = this.renderAs.slice(client, clock, total)
+    let rest = slice.length === 1 ? content : content.copy()
+    for (let i = 0; i < slice.length; i++) {
+      const s = slice[i]
+      const c = rest
+      if (i < slice.length - 1) rest = c.splice(s.len)
+      pushAttributedPiece(contents, c, s.clock, deleted, inRC, s.attrs, shouldRender, custom)
     }
   }
 
@@ -2153,6 +2154,10 @@ export class DiffRenderer extends ObservableV2 {
      * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
      */
     this._renderedDeletes = this._plainUnattributed ? this.deletes : null
+    /**
+     * @type {boolean}
+     */
+    this._isPlainAttributions = false
   }
 
   get $type () { return $renderer }
@@ -2512,5 +2517,6 @@ export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDi
   r._rehydratesDeleted = true
   r._plainUnattributed = true
   r._renderedDeletes = r.deletes
+  r._isPlainAttributions = false
   return r
 }

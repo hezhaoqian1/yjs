@@ -4177,6 +4177,88 @@ export const diffIdMap = (set, exclude) => {
 export const intersectMaps = _intersectSets
 
 /**
+ * Allocation-free single-range coverage check on an already-normalized `IdRange` list:
+ * returns `0` (disjoint), `1` (fully covered by one range), or `-1` (partial overlap / straddle).
+ *
+ * @param {Array<IdRange>} ranges
+ * @param {number} clock
+ * @param {number} len
+ * @return {0 | 1 | -1}
+ * @private
+ */
+export const lookupIdSetCoverageInRanges = (ranges, clock, len) => {
+  if (len <= 0 || ranges.length === 0) return 0
+  const idx = findRangeStartInIdRanges(ranges, clock)
+  if (idx === null) return 0
+  const r = ranges[idx]
+  const end = clock + len
+  if (r.clock >= end) return 0
+  return (r.clock <= clock && end <= r.clock + r.len) ? 1 : -1
+}
+
+/**
+ * Allocation-free single-range coverage check on an `IdSet`:
+ * returns `0` (disjoint), `1` (fully covered by one range), or `-1` (partial overlap / straddle).
+ *
+ * @param {IdSet} idset
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @return {0 | 1 | -1}
+ * @private
+ */
+export const getSingleIdSetCoverage = (idset, client, clock, len) => {
+  if (len <= 0) return 0
+  const dr = idset.clients.get(client)
+  if (dr === undefined) return 0
+  return lookupIdSetCoverageInRanges(dr.getIds(), clock, len)
+}
+
+/**
+ * Allocation-free single-range attribute lookup on an already-normalized `AttrRange` list:
+ * returns `null` (disjoint / unattributed), the `Array<ContentAttribute>` when `[clock, clock + len)`
+ * lies completely inside a single `AttrRange`, or `straddleSentinel` when it straddles boundaries.
+ *
+ * @template T
+ * @param {Array<AttrRange<any>>} ranges
+ * @param {number} clock
+ * @param {number} len
+ * @param {T} straddleSentinel
+ * @return {Array<ContentAttribute<any>> | null | T}
+ * @private
+ */
+export const lookupIdMapAttrsInRanges = (ranges, clock, len, straddleSentinel) => {
+  if (len <= 0 || ranges.length === 0) return null
+  const idx = findRangeStartInIdRanges(ranges, clock)
+  if (idx === null) return null
+  const r = ranges[idx]
+  const end = clock + len
+  if (r.clock >= end) return null
+  return (r.clock <= clock && end <= r.clock + r.len) ? r.attrs : straddleSentinel
+}
+
+/**
+ * Allocation-free single-range attribute lookup on an `IdMap`:
+ * returns `null` (disjoint / unattributed), the `Array<ContentAttribute>` when `[clock, clock + len)`
+ * lies completely inside a single `AttrRange`, or `straddleSentinel` when it straddles boundaries.
+ *
+ * @template T
+ * @param {IdMap<any>} idmap
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @param {T} straddleSentinel
+ * @return {Array<ContentAttribute<any>> | null | T}
+ * @private
+ */
+export const getSingleIdMapAttrs = (idmap, client, clock, len, straddleSentinel) => {
+  if (len <= 0) return null
+  const dr = idmap.clients.get(client)
+  if (dr === undefined) return null
+  return lookupIdMapAttrsInRanges(dr.getIds(), clock, len, straddleSentinel)
+}
+
+/**
  * Filter attributes in an IdMap based on a predicate function.
  * Returns a new IdMap containing idranges that match the predicate.
  *
