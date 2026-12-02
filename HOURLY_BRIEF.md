@@ -1,36 +1,36 @@
-# Yjs Hardening Lab — Milestone Brief (224 Commits | Audits R1–R44 CLEAN | `INTERACTIVE-9` Landed)
+# Yjs Hardening Lab — Milestone Brief (226 Commits | Audits R1–R45 CLEAN | `INTERACTIVE-10` Landed)
 
-- **Updated**: 2026-12-02 23:50 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`224` commits through `31b16fb`; `github` at `4b28c49` — `185` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Updated**: 2026-12-03 00:24 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`226` commits through `ec9eb0e`; `github` at `4b28c49` — `187` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
 - **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..037` (`TYPING-1+2`, R32–R33) | `D-038..039` (`RECONNECT-1+2`, R34–R35) | `D-040..047` (`INTERACTIVE-1..8`, R36–R43) | **`D-048` (`INTERACTIVE-9` `31b16fb`: Store-Diff Shift Probe & Direct Insert Diff, Sorted/Canonical `IdMap` Algebra, `DiffRenderer#readContent` Fast Path, & `modeZeroCovZero`, Suite `9bh`, R44 APPROVE)**
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..037` (`TYPING-1+2`, R32–R33) | `D-038..039` (`RECONNECT-1+2`, R34–R35) | `D-040..048` (`INTERACTIVE-1..9`, R36–R44) | **`D-049` (`INTERACTIVE-10` `ec9eb0e`: Batched Single-Walk Cursor/Ancestor-Path Resolution & Bounded `preparePlainRendererCursorContext`, Suite `9bi`, R45 APPROVE)**
 
 ---
 
-## 1. Latest Cut: `INTERACTIVE-9` (`31b16fb`, Audit R44 APPROVE) — Store Diffs, `IdMap` Algebra, & `DiffRenderer`
+## 1. Latest Cut: `INTERACTIVE-10` (`ec9eb0e`, Audit R45 APPROVE) — Batched Position & Cursor Resolution
 
-*Strict same-machine 3-round interleaved A/B (`ef67443` → `31b16fb`, median-of-3, Node v24.19.0 win32-x64). **`ALL_EXACT=true`** (100% bit-exact Delta/Wire SHA-256 across all workloads).*
+*Strict same-machine 3-round interleaved A/B (`58d5eed` → `ec9eb0e`, median-of-3, Node v24.19.0 win32-x64). **`ALL_EXACT=true`** (100% bit-exact DeltaPosition/RelativePosition SHA-256 across all 8 workloads).*
 
-| Scenario | Workload / Document Profile | p50 (`ef67443` → `31b16fb`) | p50 Speedup | Mean Speedup | p99 Before → After |
+| Scenario | Workload / Document Profile | p50 (`58d5eed` → `ec9eb0e`) | p50 Speedup | Mean Speedup | p99 Before → After |
 |---|---|---:|---:|---:|---:|
-| **S1b `intersectSets` 2k vs 3** | Asymmetric 2,000-client vs 3-client `IdSet` intersection | `59.00 → 1.40 μs` | **`42.14×`** | **`22.52×`** | `90.5 → 27.7 μs` |
-| **S2 `intersectMaps` + `getIds`** | 40k-range 6-author `IdMap ∩ IdMap` + sorted read | `19.42 → 4.43 ms` | **`4.38×`** | **`3.56×`** | `28.5 → 11.5 ms` |
-| **S4 `insertIntoIdMap` + `getIds`** | 40k-range 6-author `IdMap` insert + sorted read | `6.93 → 3.36 ms` | **`2.06×`** | **`1.76×`** | `12.8 → 8.7 ms` |
-| **S1 `intersectSets` `doc2` vs 3** | 12-client 40k-range `doc2` vs 3-client `IdSet` | `2.30 → 1.20 μs` | **`1.92×`** | **`1.48×`** | `28.1 → 24.7 μs` |
-| **D2 `doc2` 45k `diffDocsToDelta`** | Real 45k-node / 791k-struct doc diff → Delta | `24.75 → 14.29 ms` | **`1.73×`** | **`1.65×`** | `35.6 → 21.6 ms` |
-| **S3 `diffIdMap` + `getIds`** | 40k-range 6-author `IdMap \ IdMap` + sorted read | `6.70 → 4.18 ms` | **`1.60×`** | **`1.87×`** | `18.2 → 6.8 ms` |
-| **D3 `doc2` `ContentIds` diff** | Real 45k-node `createContentIdsFromDocDiff` | `9.90 → 7.22 ms` | **`1.37×`** | **`1.52×`** | `19.2 → 8.7 ms` |
-| **D1 `doc2` `DiffRenderer` ctor** | Real 45k-node `new DiffRenderer(prev, next)` | `10.58 → 8.86 ms` | **`1.19×`** | **`1.15×`** | `13.1 → 16.6 ms` |
-| **DR1 Rich-text `DiffRenderer`** | 4k-seg rich-text + 1.5k suggestions `toDelta` | `5.44 → 5.36 ms` | **`1.01×`** | **`1.01×`** | `6.5 → 6.8 ms` |
+| **P3 `doc2` 45k 500 marks `AttrR`** | 500 marks across 45k-node `doc2` (`AttributionsRenderer`) | `14,108.78 → 10.78 ms` | **`1,308.72×`** | **`1,343.49×`** | `14,109 → 10.8 ms` |
+| **P6 Rich-text 500 marks `AttrR`** | 160k-char 6-author time-travel `rpos → deltaPos` | `407.29 → 1.81 ms` | **`224.93×`** | **`210.57×`** | `441.1 → 2.8 ms` |
+| **P5 Rich-text 500 marks `DiffR`** | 160k-char + 200 suggestions `rpos → deltaPos` | `124.64 → 0.87 ms` | **`143.46×`** | **`135.33×`** | `141.8 → 1.2 ms` |
+| **P7 Rich-text 500 fwd `AttrR`** | 160k-char 6-author forward `deltaPos → rpos` | `3.17 → 0.73 ms` | **`4.33×`** | **`3.36×`** | `4.3 → 1.6 ms` |
+| **P4 Rich-text 500 marks plain** | 160k-char formatted `rpos → deltaPos` (`renderer=null`) | `2.19 → 1.14 ms` | **`1.92×`** | **`2.93×`** | `5.8 → 1.4 ms` |
+| **P2 `doc2` 45k 500 marks `DiffR`** | 500 marks across 45k-node `doc2` (`DiffRenderer`) | `13.02 → 8.04 ms` | **`1.62×`** | **`1.60×`** | `19.4 → 9.7 ms` |
+| **P1 `doc2` 45k 500 marks plain** | 500 marks across 45k-node `doc2` (`renderer=null`) | `8.98 → 7.32 ms` | **`1.23×`** | **`1.20×`** | `10.1 → 10.1 ms` |
+| **P8 `doc2` 45k 1 mark plain** | Single-cursor guard (`rposs.length === 1`) | `3.20 → 2.60 μs` | **`1.23×`** | **`0.91×`** | `94.2 → 68.9 μs` |
 
-- **`INTERACTIVE-9` Mechanics (`31b16fb`)**: (a) `src/utils/ids.js`: Hoisted `diffClientDeleteSets` with O(1) aligned-shift probe (`cand = i - shift`, `cand >= pi && cand < pLen`, post-run `shift = i + 1 - pi`); added `@private` `diffInsertSetsFromStores` & `diffIdSetWithStructStoreInserts` (zero-alloc skip-free fast paths + exact `diffSortedIdRanges` `Skip` subtraction); smaller-side client iteration + `aHasAttrs`/`bHasAttrs` guard + 1-attr/join caches + `pushAttrSeg` + `sorted = true` in `_intersectSets`; single-pass lazy-interning `diffAttrRangesMapped` + immutable canonical `AttrRange` reuse via `pushAttrSegOrReuse` (`diffIdMap = _diffSet`); strictly-appending `sorted = true` + `EMPTY_ATTRS` in `insertIntoIdMap` (empirical note: speculative `writeIdSet`/`readIdSet` rewrite regressed 2-byte varUint branches `0.81×–0.94×` and was cleanly reverted); (b) `src/utils/Renderer.js`, `src/utils/delta-helpers.js`, `src/utils/meta.js`: Wired `diffInsertSetsFromStores` & `diffIdSetWithStructStoreInserts` (removing eager `_nextDocInserts`/`_prevDocInserts` in `DiffRenderer`) and added single-range `getSingleIdMapAttrs` fast path in `DiffRenderer#readContent`; (c) `src/ynode.js`: Added `modeZeroCovZero = plainRendererFast && _itemsSubsetOfAttributed` skipping redundant `itemCoverage` calls in `renderFormattedChildren` on `mode === 0` items.
-- **Audit R44 (`Sync V2 Encode Reviewer` `7e26739f`, retained)**: Single-round **`VERDICT: APPROVE` (0 P0 / 0 P1 / 0 P2)**.
+- **`INTERACTIVE-10` Mechanics (`ec9eb0e`)**: (a) `src/utils/ids.js`: Added internal `@private` `coveredLengthInRanges` (NOT exported from `src/index.js`) and widened `findRangeStartInIdRanges` JSDoc; (b) `src/utils/RelativePosition.js`: Bounded `preparePlainRendererCursorContext` with two-step `totalRanges > 128` pre-check + strict `scannedStructs > 2048` cap (eliminating a 17.5 ms × N = 14s O(N × |store|) cliff on wide deleted ranges) and extracted `@private` `resolveItemWithinOffset` & `resolveItemLeftRenderedLen`; (c) `src/utils/position-helpers.js`: Added zero-Map `n === 1` fast path (`resolveSingleDeltaPosition`) and unified batched `createDeltaPositionsFromRelativePositions` resolving both leaf cursors and shared ancestor path indices in a single walk per node (`Item | Set<Item>` `batchItemSets`, 1-entry client-range cached `_isPlainAttributions`/`_plainUnattributed` walks with `hasOwn` monkey-patch guards), plus 1-client-cached `_isPlainAttributions` `getStepLen` in `createRelativePositionsFromDeltaPositions`.
+- **Audit R45 (`Sync V2 Encode Reviewer` `7e26739f`, retained)**: Single-round **`VERDICT: APPROVE` (0 P0 / 0 P1 / 0 P2)**.
 
 ---
 
-## 2. Prior Cuts Summary (`ENCODE-V2-FAST` → `INTERACTIVE-8`)
+## 2. Prior Cuts Summary (`ENCODE-V2-FAST` → `INTERACTIVE-9`)
 
 | Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Memory / Alloc Delta |
 |---|---|---:|---:|---:|
+| **`INTERACTIVE-9`** `31b16fb` (R44) | `S1b` `intersectSets` / `S2` `intersectMaps` / `S4` / `D2` `diffDocsToDelta` | `59→1.4 μs`; `19.4→4.4` / `24.8→14.3 ms` | **`1.19×–42.14×`** | `v1/v2.alloc 13.34 MB` |
 | **`INTERACTIVE-8`** `60d0985` (R43) | `AR4` `doc2` 45k blame / `AR1..3` / `CL1` `clone()` | `20,009→817` / `19.3→6.9` / `1.53→0.62 ms` | **`2.13×–24.48×`** | `v1/v2.alloc 13.44 MB` |
 | **`INTERACTIVE-7`** `c185d58` (R42) | `AttributionsRenderer` ctor / `decodeContentMap` / `doc1/doc2` intersect | `16.5→3.2` / `3.9→1.5` / `336→159 ms` | **`1.13×–5.14×`** | `v1/v2.alloc 13.39 MB` |
 | **`INTERACTIVE-6`** `50cffd7` (R41) | `setAttr`/`deleteAttr` / `ContentIds` / `doc2` `toJSON` | `23.0→10.7 μs`; `1,838→880 μs`; `77.2→73.4 ms` | **`1.05×–2.15×`** | `v1/v2.encode 9.88 ms` |
@@ -49,16 +49,16 @@
 
 ---
 
-## 3. Quiet `perf-gate.js` & Quality Gates (`31b16fb`)
+## 3. Quiet `perf-gate.js` & Quality Gates (`ec9eb0e`)
 
-| Metric | Upstream (`15b0a62`) | `60d0985` (`INTERACTIVE-8`) | **`31b16fb` (`INTERACTIVE-9`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `31b16fb` (`INTERACTIVE-9`) | **`ec9eb0e` (`INTERACTIVE-10`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`13/13`) | **exact (`13/13`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `9.75 / 9.88 ms` | **`13.63 / 13.63 ms`** | **`-68.3% / -74.2%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360 / 375 ms` | `156 / 218 ms` | **`172 / 203 ms`** | **`-52.2% / -45.9%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.44 / 13.42 MB` | **`13.34 / 13.26 MB`** | **`-76.8% / -74.5%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.81 / 8.82 MB` | **`8.82 / 8.81 MB`** | **`-44.7% / -45.2%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `13.63 / 13.63 ms` | **`17.63 / 19.50 ms`** | **`-59.0% / -63.1%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360 / 375 ms` | `172 / 203 ms` | **`173 / 219 ms`** | **`-51.9% / -41.6%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.34 / 13.26 MB` | **`13.51 / 13.27 MB`** | **`-76.5% / -74.5%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.81 MB` | **`8.75 / 8.82 MB`** | **`-45.2% / -45.1%`** | PASS |
 
-- **All Verification Gates 100% GREEN (`31b16fb`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **68 / 68** (Suite `9bh` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R44 **CLEAN** ✅.
-- **Next Cut Active (`INTERACTIVE-10`)**: Batched single-walk cursor & ancestor-path resolution in `createDeltaPositionsFromRelativePositions` (`src/utils/position-helpers.js`), eliminating duplicate `followRedone`, repeated `preparePlainRendererCursorContext` rebuilds, and O(M × N) per-mark walks across large nested docs and `AttributionsRenderer`/`DiffRenderer` views.
+- **All Verification Gates 100% GREEN (`ec9eb0e`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **69 / 69** (Suite `9bi` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R45 **CLEAN** ✅.
+- **Next Cut Active (`INTERACTIVE-11`)**: Full-state `DiffRenderer` `toDelta`/`toDeltaDeep` fast path (`src/ynode.js`, suggestion-mode initial load counterpart to `INTERACTIVE-8`) & `YNode#applyDelta` bulk/nested delta ingestion.
 - **Open User Decisions**: (1) 3 upstream wire/API trade-offs (`Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`); (2) Windows GCM re-auth before pushing `github`.
