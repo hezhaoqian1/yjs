@@ -461,4 +461,34 @@ Records all architectural, prioritization, and engineering decisions from human 
      - `R3c` (`perf112p` V1 live reconnect): **`73.00 → 59.72 ms` (`1.22×`)**, alloc **`23.39 → 14.94 MB` (`-36.1%`)**.
      - `R3b` (`perf112p` V2 live reconnect): **`69.11 → 60.20 ms` (`1.15×`)**, alloc **`22.70 → 15.30 MB` (`-32.6%`)**.
   5. **Verification Gates (`cd34b4b`)**: Native `353/353`, `wire-compat-oracle` `58/58` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadAlloc = 13.41/13.36 MB` `-76.7%/-74.3%` all-time low, `v1/v2.coldLoadCpuMs = 233/234 ms` `-35.3%/-37.6%`, `v1/v2.encodeCpuMs = 19.50/21.63 ms`, `v1/v2.coldLoadRetainedHeap = 8.82/8.82 MB`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
-- **Status**: Committed locally at `cd34b4b` + docs (no push); next candidates on reconnect track: `RECONNECT-2` (live UI `renderFormattedChildren` on reconnect `42%` CPU in `R1b`, `StructBTree.fromArray` `13%–21%` CPU in `R1c`/`R2c`, or stateless `mergeUpdatesV2/V1` `360–447 ms / 140 MB` compaction).
+- **Status**: Committed locally at `cd34b4b` + docs (`b2dab07`, no push); continued to `RECONNECT-2`.
+
+
+## D-039 (2026-12-02 13:08 +08:00) — `RECONNECT-2` (`fdfe473`) Landed, Red-Team Audit R35 APPROVE (206 Commits)
+- **Context**: After `RECONNECT-1`, live UI reconnect on formatted docs still spent `42%–51%` CPU in `renderFormattedChildren` (`R1b`, `R5a`, `R3b`/`R3c`), and stateless offline compaction (`R4c`/`R4d`/`R5b`) spent `9%–37%` CPU re-sorting duplicate DeleteSet ranges inside `IdRanges#_flushPending`.
+- **Outcome**:
+  1. **Key Diagnostic Findings**:
+     - A monolithic 713-line `renderFormattedPlainChildren` triggered 235k+ V8 `[delaying optimization, IC changed]` ticks and stayed in the interpreter across all 712,427 items of `doc1` (`R1b`); splitting into compact `renderFormattedFull` + `renderFormattedPlainChange` + out-of-line cold helpers enabled instant TurboFan compilation.
+     - Combining live inserts (`5` server clients) and historical deletes (`17` clients, `732` ranges) into one `itemsToRender` caused `~500,000` untouched historical live items in `R1b` to run binary searches against delete ranges; splitting disjoint `_liveSet` (`I \ D`) and `_delSet` (`D \ I`) cached once per transaction during observer dispatch rejected `99.6%` of historical live items in two client-bound compares.
+     - `perf-gate.js` caught that in-place `null`-overwrite on `fmtMap` altered `JSON.stringify(op.format)` property insertion order (`wire.deltaSha256`); switching `fmtMap` and `changedMap` to `Map#delete` (within V8's minimum 4-slot table for typical 0–5 active format keys) restored exact `JSON.stringify` key order (`3/3` SHA-256 exact).
+  2. **Landed `RECONNECT-2` (`fdfe473`)**:
+     - `src/ynode.js`: Added compact `renderFormattedFull` (`itemsToRender === null`) + `renderFormattedPlainChange` (`itemsToRender !== null`) + out-of-line cold helpers (`emitDeletedSlice`, `emitFormattedStringSlice`, `emitFormattedOtherItem`, `syncUntouchedPlainFormat`, `applyRenderedPlainFormat`, `materializeFormatObj`, `seedSearchMarkerFromMap`, `extractIdSetMeta`, `lookupInRanges`), wired `_splitRender`/`_liveSet`/`_delSet` and `_modifiedParents` into both `renderFormattedPlainChange` and `renderUnformattedChildren`.
+     - `src/utils/Transaction.js` & `src/utils/YEvent.js`: Added `_inObservers`, `_plainRenderCache`, `_modifiedParents` on `Transaction`, active strictly during `cleanupTransactions` observer dispatch and unconditionally cleared in `finally` before formatting cleanup / GC / struct merges. `_splitRender` & `_modifiedParents` are gated on `tr.doc._transaction === null && tr.doc._txSeq === tr._seq` so re-entrant observer mutations fall back safely.
+     - `src/utils/ids.js`: Added exponential galloping subsumption cursor (`step *= 2`, gated on `incomingCount >= 16 && eLen >= 16` so 1-range offline logs stay zero-alloc) in `readIdSetInto` with clean out-of-order bailout, pure-tail `appendIds`, and amortized-linear `_mergePureSorted`; added sorted-`_ids` 2-way merge fast path in `IdRanges#_flushPending`.
+     - `src/utils/encoding.js`: Passed `n >= 4 || totalInputBytes >= 4096` to `createFastUpdateEncoderV2` in `mergeUpdatesV2`.
+     - `tests/lab/wire-compat-oracle.js`: Added Suite `9ay` (`reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle`, `59/59 PASS`, `10/10` SHA-256).
+  3. **Red-Team Audit R35 (Reused `Sync V2 Encode Reviewer` `7e26739f`, retained per `SUBAGENT_POLICY.md`)**:
+     - Round 1 cleared all `src/` semantics with **0 P0 / 0 P1** and caught 2 P2 items (`step <<= 1` → `step *= 2` hygiene; 4 tightened sub-cases in Suite `9ay`). Both fixed, full 8-step chain re-verified (`59/59`, `353/353`), Round 2 signed off **`VERDICT: APPROVE` (0/0/0)**.
+  4. **Verified 3-Round Interleaved A/B (`b2dab07` → `fdfe473`, `ALL_HASH_MATCH=true`)**:
+     - `R5b` (8-peer `mergeUpdatesV2`): **`13.11 → 8.05 ms` (`1.63×`)**, alloc **`7.98 → 2.95 MB` (`-63.0%`)**.
+     - `R3c` (`perf112p` V1 live reconnect): **`56.73 → 39.58 ms` (`1.43×`)** *(cum. `1.84×`)*.
+     - `R5a` (8-peer conflict live): **`129.39 → 92.70 ms` (`1.40×`)** *(cum. `2.19×`)*.
+     - `R1b` (`doc1` 6.23M live UI reconnect): **`288.95 → 207.31 ms` (`1.39×`)** *(cum. `2.14×` vs `444.04 ms`)*.
+     - `R4a` (`mergeUpdatesV2` 1.5k log): **`7.03 → 5.99 ms` (`1.17×`)**.
+     - `R4d` (`mergeUpdatesV1` `doc1`+offline): **`384.59 → 343.61 ms` (`1.12×`)**, alloc **`-17.3%`**.
+     - `R4c` (`mergeUpdatesV2` `doc1`+offline): **`427.97 → 390.22 ms` (`1.10×`)**, alloc **`-17.9%`**.
+     - `R3b` (`perf112p` V2 live reconnect): **`51.87 → 47.89 ms` (`1.08×`)** *(cum. `1.44×`)*.
+     - `R4b` (`mergeUpdatesV1` 1.5k log): **`4.39 → 4.05 ms` (`1.08×`)**, alloc **`-13.2%`**.
+     - `R2b` (`doc2` 45k live reconnect): **`146.05 → 145.83 ms` (`1.00×`)** *(cum. `1.98×`)*.
+  5. **Verification Gates (`fdfe473`)**: Native `353/353`, `wire-compat-oracle` `59/59` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.encodeCpuMs = 15.63/17.63 ms` `-63.7%/-66.7%`, `v1/v2.coldLoadAlloc = 13.36/13.68 MB` `-76.8%/-73.7%`, `v1/v2.coldLoadRetainedHeap = 8.82/8.82 MB`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
+- **Status**: Committed locally at `fdfe473` + docs (no push); profiling next user-facing interactive / large-doc hotspot (`bench_interactive_survey.mjs`) and adopting dual-track workflow during future red-team reviews per user directive.
