@@ -109,6 +109,15 @@ export class AbstractRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._plainUnattributed = false
+    /**
+     * When `_plainUnattributed === true`, a live `IdSet` or `IdMap` over-approximating deleted
+     * items that may render with `contentLength(item) > 0` (`DiffRenderer#deletes` or
+     * `AttributionsRenderer#attributed`), enabling O(1) `rendererContentLength` and
+     * marker-accelerated `applyDelta` seeks.
+     *
+     * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
+     */
+    this._renderedDeletes = null
   }
 
   /**
@@ -170,6 +179,16 @@ export const $renderer = AbstractRenderer.prototype.$type = s.$type('y:renderer'
 export const rendererContentLength = (renderer, item) => {
   if (renderer === null) {
     return (item.deleted || !item.countable) ? 0 : item.length
+  }
+  if (renderer._plainUnattributed) {
+    if (!item.deleted) {
+      return item.countable ? item.length : 0
+    }
+    const delSet = renderer._renderedDeletes
+    if (delSet !== null && (delSet.clients.size === 0 || !delSet.clients.has(item._client))) {
+      return 0
+    }
+    return renderer.contentLength(item)
   }
   const mode = rendererMode(renderer, item)
   return mode === 2

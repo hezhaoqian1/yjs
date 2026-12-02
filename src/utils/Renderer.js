@@ -118,6 +118,10 @@ export class AttributionsRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._plainUnattributed = this.constructor === AttributionsRenderer && renderedContent === null
+    /**
+     * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
+     */
+    this._renderedDeletes = this._plainUnattributed ? this.attributed : null
   }
 
   get $type () { return $renderer }
@@ -1842,13 +1846,21 @@ export class DiffRenderer extends ObservableV2 {
     // update before observer calls fired
     this._nextBOH = nextDoc.on('beforeObserverCalls', tr => {
       // update inserts
-      const diffInserts = diffIdSet(tr.insertSet, _prevDocInserts)
-      insertIntoIdMap(this.inserts, extractAttributions(attributions?.inserts, diffInserts))
+      if (tr.insertSet.clients.size > 0) {
+        const diffInserts = diffIdSet(tr.insertSet, _prevDocInserts)
+        if (diffInserts.clients.size > 0) {
+          insertIntoIdMap(this.inserts, extractAttributions(attributions?.inserts, diffInserts))
+          insertIntoIdSet(this.attributed, diffInserts)
+        }
+      }
       // update deletes
-      const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, getPrevDocDeletes()), this.inserts)
-      insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
-      insertIntoIdSet(this.attributed, diffInserts)
-      insertIntoIdSet(this.attributed, diffDeletes)
+      if (tr.deleteSet.clients.size > 0) {
+        const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, getPrevDocDeletes()), this.inserts)
+        if (diffDeletes.clients.size > 0) {
+          insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
+          insertIntoIdSet(this.attributed, diffDeletes)
+        }
+      }
       // @todo fire update ranges on `diffInserts` and `diffDeletes`
     })
     this._prevBOH = prevDoc.on('beforeObserverCalls', tr => {
@@ -1870,6 +1882,9 @@ export class DiffRenderer extends ObservableV2 {
         })
       } else {
         this.deletes = diffIdMap(this.deletes, tr.deleteSet)
+        if (this._plainUnattributed) {
+          this._renderedDeletes = this.deletes
+        }
       }
       // evict the accepted/rejected ranges from the coverage set, then re-add whatever the maps
       // still claim: `tr.insertSet` only evicts insert-attributions and `tr.deleteSet` only evicts
@@ -1932,6 +1947,10 @@ export class DiffRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._plainUnattributed = this.constructor === DiffRenderer
+    /**
+     * @type {{ clients: Map<number, { getIds: () => Array<{ clock: number, len: number }> }> } | null}
+     */
+    this._renderedDeletes = this._plainUnattributed ? this.deletes : null
   }
 
   get $type () { return $renderer }
@@ -2281,5 +2300,6 @@ export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDi
   r._clearsInsertOnDelete = false
   r._rehydratesDeleted = true
   r._plainUnattributed = true
+  r._renderedDeletes = r.deletes
   return r
 }

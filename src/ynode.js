@@ -1768,6 +1768,301 @@ const findChangeRenderStartSingle = (node, client, rClock, rLen) => {
 }
 
 /**
+ * Scratch output slots for `findRenderedMarkerForPlainRenderer` (non-reentrant: caller reads
+ * immediately after `true` return and clears `_rmpMarker = null`).
+ * @type {ArraySearchMarker | null}
+ */
+let _rmpMarker = null
+let _rmpIndex = 0
+
+/**
+ * Resolve the closest `ArraySearchMarker` strictly before `targetRenderedIndex` under a
+ * `_plainUnattributed` renderer (un-subclassed `DiffRenderer` or `AttributionsRenderer` with
+ * `renderedContent === null`).
+ *
+ * Every live item renders with its exact live length and `ItemTextListPosition#forward` only
+ * applies live `ContentFormat` items, so `marker.formats` is always exact and:
+ *   `renderedIndex(m) = m.index + sum_{d in localRenderedDeletes, bucket(d) < m.index} len(d)`
+ * where `bucket(d)` is the index of the nearest `ArraySearchMarker` strictly left of deleted
+ * item `d` (or `-1` if none).
+ *
+ * @param {YNode<any>} node
+ * @param {AbstractRenderer} renderer
+ * @param {number} targetRenderedIndex
+ * @return {boolean}
+ */
+const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex) => {
+  const doc = node.doc
+  const searchMarker = node._searchMarker
+  const delSet = renderer._renderedDeletes
+  if (
+    doc === null ||
+    searchMarker === null ||
+    delSet === null ||
+    (node._flags & (YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UPDATING_MARKERS)) !== 0
+  ) {
+    return false
+  }
+  if (delSet.clients.size === 0) {
+    if (targetRenderedIndex <= node._length) {
+      const marker = findMarker(node, targetRenderedIndex - 1)
+      if (marker !== null && marker.index < targetRenderedIndex) {
+        _rmpMarker = marker
+        _rmpIndex = marker.index
+        return true
+      }
+    }
+    return false
+  }
+  /** @type {Array<Item>} */
+  const localDelItems = []
+  /** @type {Array<number>} */
+  const localDelLens = []
+  let totalRanges = 0
+  const storeClients = doc.store.clients
+  for (const [client, dr] of delSet.clients) {
+    const ranges = dr.getIds()
+    totalRanges += ranges.length
+    if (totalRanges > 128) {
+      return false
+    }
+    const structs = storeClients.get(client)
+    if (structs === undefined || structs.length === 0) continue
+    const firstClock = structs[0]._clock
+    const lastStruct = structs[structs.length - 1]
+    const lastEnd = lastStruct._clock + lastStruct.length
+    /** @type {Item | null} */
+    let lastSeen = null
+    for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+      const range = ranges[rIdx]
+      const rClock = range.clock
+      const rEnd = rClock + range.len
+      if (rClock >= lastEnd || rEnd <= firstClock) continue
+      let sIdx = rClock < firstClock ? 0 : findIndexSS(structs, rClock)
+      while (sIdx < structs.length) {
+        const s = structs[sIdx++]
+        if (s._clock >= rEnd) break
+        if (s instanceof Item && s !== lastSeen && s.parent === node && s.parentSub === null && s.deleted) {
+          lastSeen = s
+          const dLen = rendererContentLength(renderer, s)
+          if (dLen > 0) {
+            if (localDelItems.length >= 64) {
+              return false
+            }
+            localDelItems.push(s)
+            localDelLens.push(dLen)
+          }
+        }
+      }
+    }
+  }
+  const delCount = localDelItems.length
+  if (delCount === 0) {
+    if (targetRenderedIndex <= node._length) {
+      const marker = findMarker(node, targetRenderedIndex - 1)
+      if (marker !== null && marker.index < targetRenderedIndex) {
+        _rmpMarker = marker
+        _rmpIndex = marker.index
+        return true
+      }
+    }
+    return false
+  }
+  const mLen = searchMarker.length
+  if (mLen === 0) {
+    return false
+  }
+  /** @type {Array<number>} */
+  const delBuckets = new Array(delCount)
+  /** @type {Map<Item, number> | null} */
+  const resolved = delCount >= 4 ? new Map() : null
+  let walkSteps = 0
+  for (let i = 0; i < delCount; i++) {
+    const dItem = localDelItems[i]
+    let p = dItem.left
+    let bucketIdx = -1
+    while (p !== null) {
+      if (p.marker && (p.info & 6) === 2) {
+        let foundIdx = -2
+        for (let mIdx = 0; mIdx < mLen; mIdx++) {
+          const m = searchMarker[mIdx]
+          if (m.p === p) {
+            foundIdx = m.index
+            break
+          }
+        }
+        if (foundIdx === -2) {
+          return false
+        }
+        bucketIdx = foundIdx
+        break
+      }
+      if (resolved !== null) {
+        const cached = resolved.get(p)
+        if (cached !== undefined) {
+          bucketIdx = cached
+          break
+        }
+      }
+      if (++walkSteps > 4096) {
+        return false
+      }
+      p = p.left
+    }
+    delBuckets[i] = bucketIdx
+    if (resolved !== null) {
+      resolved.set(dItem, bucketIdx)
+    }
+  }
+  /** @type {ArraySearchMarker | null} */
+  let bestMarker = null
+  let bestRIdx = -1
+  for (let mIdx = 0; mIdx < mLen; mIdx++) {
+    const m = searchMarker[mIdx]
+    if (m.p.deleted || !m.p.countable) continue
+    let extra = 0
+    for (let i = 0; i < delCount; i++) {
+      if (delBuckets[i] < m.index) {
+        extra += localDelLens[i]
+      }
+    }
+    const rIdx = m.index + extra
+    if (rIdx < targetRenderedIndex && rIdx > bestRIdx) {
+      bestRIdx = rIdx
+      bestMarker = m
+    }
+  }
+  if (bestMarker === null) {
+    return false
+  }
+  refreshMarkerTimestamp(bestMarker)
+  _rmpMarker = bestMarker
+  _rmpIndex = bestRIdx
+  return true
+}
+
+/**
+ * Inspect `renderer.attributed` for items belonging to `node` when `renderer._plainUnattributed`
+ * holds. Returns `true` iff `renderer.attributed` has at most 128 ranges total, contains ZERO
+ * `ContentFormat` and ZERO `ContentDeleted` items in `node`, and at most 64 deleted-and-rendered
+ * countable items in `node` (appended to `delItemsOut` / `delLensOut`).
+ *
+ * When `true`, no item in `renderer.attributed` can alter format or format-attribution state in
+ * `node`, so `renderFormattedChildren` can narrow its start/exit set to `itemsToRender` alone and
+ * adjust the starting `ArraySearchMarker` retain offset by `computeRenderedOffsetBeforeMarker`.
+ *
+ * @param {YNode<any>} node
+ * @param {AbstractRenderer} renderer
+ * @param {Array<Item>} delItemsOut
+ * @param {Array<number>} delLensOut
+ * @return {boolean}
+ */
+const collectPlainRendererNodeDeletes = (node, renderer, delItemsOut, delLensOut) => {
+  const doc = node.doc
+  if (doc === null || renderer._renderedDeletes === null) return false
+  const storeClients = doc.store.clients
+  let totalRanges = 0
+  for (const [client, dr] of renderer.attributed.clients) {
+    const ranges = dr.getIds()
+    totalRanges += ranges.length
+    if (totalRanges > 128) return false
+    const structs = storeClients.get(client)
+    if (structs === undefined || structs.length === 0) continue
+    const firstClock = structs[0]._clock
+    const lastStruct = structs[structs.length - 1]
+    const lastEnd = lastStruct._clock + lastStruct.length
+    /** @type {Item | null} */
+    let lastSeen = null
+    for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+      const range = ranges[rIdx]
+      const rClock = range.clock
+      const rEnd = rClock + range.len
+      if (rClock >= lastEnd || rEnd <= firstClock) continue
+      let sIdx = rClock < firstClock ? 0 : findIndexSS(structs, rClock)
+      while (sIdx < structs.length) {
+        const s = structs[sIdx++]
+        if (s._clock >= rEnd) break
+        if (s instanceof Item && s !== lastSeen && s.parent === node && s.parentSub === null) {
+          lastSeen = s
+          const c = s._content
+          if (typeof c !== 'string' && (c.constructor === ContentFormat || c.constructor === ContentDeleted || (s.deleted && c.constructor === ContentType))) {
+            return false
+          }
+          if (s.deleted) {
+            const dLen = rendererContentLength(renderer, s)
+            if (dLen > 0) {
+              if (delItemsOut.length >= 64) return false
+              delItemsOut.push(s)
+              delLensOut.push(dLen)
+            }
+          }
+        }
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * Sum the rendered lengths of deleted-and-rendered items in `delItems` that lie strictly to the
+ * left of `sm.p` on `node`. Returns `-1` if the bounded leftward walk exceeds 4096 steps or
+ * encounters an unknown marker.
+ *
+ * @param {YNode<any>} node
+ * @param {ArraySearchMarker} sm
+ * @param {Array<Item>} delItems
+ * @param {Array<number>} delLens
+ * @return {number}
+ */
+const computeRenderedOffsetBeforeMarker = (node, sm, delItems, delLens) => {
+  const searchMarker = node._searchMarker
+  if (searchMarker === null || (sm.p.info & 6) !== 2) return -1
+  const mLen = searchMarker.length
+  const delCount = delItems.length
+  const targetIdx = sm.index
+  /** @type {Map<Item, number> | null} */
+  const resolved = delCount >= 4 ? new Map() : null
+  let walkSteps = 0
+  let extraLeft = 0
+  for (let i = 0; i < delCount; i++) {
+    const dItem = delItems[i]
+    let p = dItem.left
+    let bucketIdx = -1
+    while (p !== null) {
+      if (p.marker && (p.info & 6) === 2) {
+        let foundIdx = -2
+        for (let mIdx = 0; mIdx < mLen; mIdx++) {
+          const m = searchMarker[mIdx]
+          if (m.p === p) {
+            foundIdx = m.index
+            break
+          }
+        }
+        if (foundIdx === -2) return -1
+        bucketIdx = foundIdx
+        break
+      }
+      if (resolved !== null) {
+        const cached = resolved.get(p)
+        if (cached !== undefined) {
+          bucketIdx = cached
+          break
+        }
+      }
+      if (++walkSteps > 4096) return -1
+      p = p.left
+    }
+    if (resolved !== null) {
+      resolved.set(dItem, bucketIdx)
+    }
+    if (bucketIdx < targetIdx) {
+      extraLeft += delLens[i]
+    }
+  }
+  return extraLeft
+}
+
+/**
  * Non-closure `itemsToRender` overlap classifier for `renderUnformattedChildren`:
  * `singleClient === -2` encodes an empty `itemsToRender`; `singleClient >= 0` uses pre-extracted
  * single-client bounds; `singleClient === -1` queries `itemsToRender.clients`.
@@ -2323,6 +2618,64 @@ const emitFormattedOtherItem = (node, d, opts, optsAll, liveSet, item, rawConten
 }
 
 /**
+ * Compact full-state (`itemsToRender === null`) unformatted child renderer for `YNode.prototype.toDelta`
+ * when `renderer === null && !retainInserts && _prevStore === null`. Coalesces contiguous string items
+ * and batches contiguous `ContentType` children in stack-safe chunks (<= 4096).
+ *
+ * @param {YNode<any>} node
+ * @param {delta.DeltaBuilderAny} d
+ * @param {boolean} deep
+ */
+const renderUnformattedFull = (node, d, deep) => {
+  let pendingStr = ''
+  /** @type {Array<any> | null} */
+  let pendingChildren = null
+  for (let item = node._start; item !== null; item = item.right) {
+    if ((item.info & 4) !== 0) continue
+    const rawContent = item._content
+    if (typeof rawContent === 'string') {
+      if (pendingChildren !== null) {
+        d.insert(pendingChildren)
+        pendingChildren = null
+      }
+      pendingStr = pendingStr.length === 0 ? rawContent : (pendingStr + rawContent)
+    } else if (rawContent.constructor === ContentType) {
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr)
+        pendingStr = ''
+      }
+      const child = /** @type {ContentType} */ (rawContent).type
+      const val = deep
+        ? (child.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(child, true) : child.toDelta({ renderer: null, deep: true }))
+        : child
+      if (pendingChildren === null) {
+        pendingChildren = [val]
+      } else {
+        pendingChildren.push(val)
+        if (pendingChildren.length >= 4096) {
+          d.insert(pendingChildren)
+          pendingChildren = null
+        }
+      }
+    } else {
+      if (pendingStr.length > 0) {
+        d.insert(pendingStr)
+        pendingStr = ''
+      } else if (pendingChildren !== null) {
+        d.insert(pendingChildren)
+        pendingChildren = null
+      }
+      d.insert(rawContent.getContent())
+    }
+  }
+  if (pendingStr.length > 0) {
+    d.insert(pendingStr)
+  } else if (pendingChildren !== null) {
+    d.insert(pendingChildren)
+  }
+}
+
+/**
  * Lightweight zero-closure, zero-format-object child renderer for `YNode.prototype.toDelta`
  * when `renderer === null && !node._hasFormatting && !retainInserts`.
  *
@@ -2340,27 +2693,7 @@ const emitFormattedOtherItem = (node, d, opts, optsAll, liveSet, item, rawConten
  */
 const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts, optsAll, splitRender = false, liveSet = null, delSet = null, modifiedParents = null) => {
   if (itemsToRender === null) {
-    let pendingStr = ''
-    for (let item = node._start; item !== null; item = item.right) {
-      if ((item.info & 4) !== 0) continue
-      const rawContent = item._content
-      if (typeof rawContent === 'string') {
-        pendingStr = pendingStr.length === 0 ? rawContent : (pendingStr + rawContent)
-      } else {
-        if (pendingStr.length > 0) {
-          d.insert(pendingStr)
-          pendingStr = ''
-        }
-        if (deep && rawContent.constructor === ContentType) {
-          d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
-        } else {
-          d.insert(rawContent.getContent())
-        }
-      }
-    }
-    if (pendingStr.length > 0) {
-      d.insert(pendingStr)
-    }
+    renderUnformattedFull(node, d, deep)
     return
   }
   const effLiveSet = splitRender ? liveSet : itemsToRender
@@ -2692,29 +3025,47 @@ const renderUnformattedChildren = (node, d, itemsToRender, deep, modified, opts,
 
 /**
  * Compact full-state (`itemsToRender === null`) formatted child renderer for `YNode.prototype.toDelta`
- * when `renderer === null && !retainInserts && _prevStore === null`.
+ * when `renderer === null && !retainInserts && _prevStore === null`. Uses a zero-allocation inline
+ * 0/1-key format slot (promoting lazily to a `Map` only when `>= 2` keys are simultaneously active),
+ * coalesces contiguous same-format strings, and batches contiguous `ContentType` children in
+ * stack-safe chunks (<= 4096).
  *
  * @param {YNode<any>} node
  * @param {delta.DeltaBuilderAny} d
  * @param {boolean} deep
  */
 const renderFormattedFull = (node, d, deep) => {
-  /** @type {Map<string, any>} */
-  const fmtMap = new Map()
+  /** @type {Map<string, any> | null} */
+  let fmtMap = null
+  let fmtCount = 0
+  let fmtK0 = ''
+  /** @type {any} */
+  let fmtV0 = null
   /** @type {delta.Formats | null} */
   let cachedFmtObj = null
   /** @type {delta.Formats | null} */
   let appliedFmt = null
   let pendingStr = ''
+  /** @type {Array<any> | null} */
+  let pendingChildren = null
   for (let item = node._start; item !== null; item = item.right) {
     if ((item.info & 4) !== 0) continue
     const rawContent = item._content
     if (typeof rawContent === 'string') {
+      if (pendingChildren !== null) {
+        d.insert(pendingChildren)
+        pendingChildren = null
+      }
       if (pendingStr.length === 0) {
         let fmt = null
-        if (fmtMap.size > 0) {
+        if (fmtCount > 0) {
           if (cachedFmtObj === null) {
-            cachedFmtObj = materializeFormatObj(fmtMap)
+            if (fmtMap !== null) {
+              cachedFmtObj = materializeFormatObj(fmtMap)
+            } else {
+              cachedFmtObj = {}
+              setOwnProp(cachedFmtObj, fmtK0, fmtV0)
+            }
           }
           fmt = cachedFmtObj
         }
@@ -2730,29 +3081,109 @@ const renderFormattedFull = (node, d, deep) => {
       const key = /** @type {ContentFormat} */ (rawContent).key
       const value = /** @type {ContentFormat} */ (rawContent).value
       let changed = false
-      if (value == null) {
-        if (fmtMap.size > 0 && fmtMap.delete(key)) {
+      if (fmtMap !== null) {
+        if (value == null) {
+          if (fmtMap.size > 0 && fmtMap.delete(key)) {
+            fmtCount = fmtMap.size
+            cachedFmtObj = null
+            changed = true
+          }
+        } else if (fmtMap.get(key) !== value) {
+          fmtMap.set(key, value)
+          fmtCount = fmtMap.size
           cachedFmtObj = null
           changed = true
         }
-      } else if (fmtMap.get(key) !== value) {
+      } else if (value == null) {
+        if (fmtCount === 1 && key === fmtK0) {
+          fmtCount = 0
+          fmtK0 = ''
+          fmtV0 = null
+          cachedFmtObj = null
+          changed = true
+        }
+      } else if (fmtCount === 0) {
+        fmtK0 = key
+        fmtV0 = value
+        fmtCount = 1
+        cachedFmtObj = null
+        changed = true
+      } else if (key === fmtK0) {
+        if (fmtV0 !== value) {
+          fmtV0 = value
+          cachedFmtObj = null
+          changed = true
+        }
+      } else {
+        fmtMap = new Map()
+        fmtMap.set(fmtK0, fmtV0)
         fmtMap.set(key, value)
+        fmtCount = 2
         cachedFmtObj = null
         changed = true
       }
-      if (changed && pendingStr.length > 0) {
+      if (changed) {
+        if (pendingStr.length > 0) {
+          d.insert(pendingStr)
+          pendingStr = ''
+        } else if (pendingChildren !== null) {
+          d.insert(pendingChildren)
+          pendingChildren = null
+        }
+      }
+    } else if (rawContent.constructor === ContentType) {
+      if (pendingStr.length > 0) {
         d.insert(pendingStr)
         pendingStr = ''
+      }
+      if (pendingChildren === null) {
+        let fmt = null
+        if (fmtCount > 0) {
+          if (cachedFmtObj === null) {
+            if (fmtMap !== null) {
+              cachedFmtObj = materializeFormatObj(fmtMap)
+            } else {
+              cachedFmtObj = {}
+              setOwnProp(cachedFmtObj, fmtK0, fmtV0)
+            }
+          }
+          fmt = cachedFmtObj
+        }
+        if (appliedFmt !== fmt) {
+          d.useFormats(fmt)
+          appliedFmt = fmt
+        }
+      }
+      const child = /** @type {ContentType} */ (rawContent).type
+      const val = deep
+        ? (child.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(child, true) : child.toDelta({ renderer: null, deep: true }))
+        : child
+      if (pendingChildren === null) {
+        pendingChildren = [val]
+      } else {
+        pendingChildren.push(val)
+        if (pendingChildren.length >= 4096) {
+          d.insert(pendingChildren)
+          pendingChildren = null
+        }
       }
     } else {
       if (pendingStr.length > 0) {
         d.insert(pendingStr)
         pendingStr = ''
+      } else if (pendingChildren !== null) {
+        d.insert(pendingChildren)
+        pendingChildren = null
       }
       let fmt = null
-      if (fmtMap.size > 0) {
+      if (fmtCount > 0) {
         if (cachedFmtObj === null) {
-          cachedFmtObj = materializeFormatObj(fmtMap)
+          if (fmtMap !== null) {
+            cachedFmtObj = materializeFormatObj(fmtMap)
+          } else {
+            cachedFmtObj = {}
+            setOwnProp(cachedFmtObj, fmtK0, fmtV0)
+          }
         }
         fmt = cachedFmtObj
       }
@@ -2760,16 +3191,45 @@ const renderFormattedFull = (node, d, deep) => {
         d.useFormats(fmt)
         appliedFmt = fmt
       }
-      if (deep && rawContent.constructor === ContentType) {
-        d.insert([/** @type {ContentType} */(rawContent).type.toDelta({ renderer: null, deep: true })])
-      } else {
-        d.insert(rawContent.getContent())
-      }
+      d.insert(rawContent.getContent())
     }
   }
   if (pendingStr.length > 0) {
     d.insert(pendingStr)
+  } else if (pendingChildren !== null) {
+    d.insert(pendingChildren)
   }
+}
+
+/**
+ * Direct zero-options full-state plain `toDelta` fast path (`renderer === null`,
+ * `itemsToRender === null`, `!retainInserts`, `_prevStore === null`, `modified === null`).
+ *
+ * @param {YNode<any>} node
+ * @param {boolean} deep
+ * @return {delta.Delta<any>}
+ */
+const toDeltaFullPlain = (node, deep) => {
+  /** @type {delta.DeltaBuilderAny} */
+  const d = /** @type {any} */ (delta.create(node.name))
+  if (node._map.size > 0) {
+    for (const [key, item] of node._map) {
+      if ((item.info & 4) !== 0) continue
+      let c = getContentLastValue(item._content)
+      if (deep && c instanceof YNode) {
+        c = c.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(c, true) : c.toDelta({ renderer: null, deep: true })
+      }
+      d.setAttr(key, c)
+    }
+  }
+  if (node._start !== null) {
+    if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+      renderUnformattedFull(node, d, deep)
+    } else {
+      renderFormattedFull(node, d, deep)
+    }
+  }
+  return /** @type {any} */ (d.done(false))
 }
 
 /**
@@ -3236,22 +3696,51 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let eeSingleRanges = null
   let eeSingleMin = 0
   let eeSingleMax = 0
+  let narrowPlainExit = false
+  /** @type {Array<Item> | null} */
+  let narrowDelItems = null
+  /** @type {Array<number> | null} */
+  let narrowDelLens = null
   if (plainRendererEarlyExit) {
     const rAttr = /** @type {AbstractRenderer} */ (renderer).attributed
     const itr = /** @type {IdSet} */ (itemsToRender)
-    earlyExitSet = _itemsSubsetOfAttributed ? rAttr : mergeIdSets([itr, rAttr])
-    extractIdSetMeta(earlyExitSet)
-    if (_ismEmpty) {
-      eeFastSingleClient = -2
-    } else if (!_ismMulti) {
-      eeFastSingleClient = _ismMinClient
-      eeSingleRanges = _ismSingleRanges
-      eeSingleMin = _ismSingleMin
-      eeSingleMax = _ismSingleMax
-    } else {
-      eeFastSingleClient = -1
+    if (
+      !_itemsSubsetOfAttributed &&
+      (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) === 0 &&
+      rAttr.clients.size > 0
+    ) {
+      /** @type {Array<Item>} */
+      const delItems = []
+      /** @type {Array<number>} */
+      const delLens = []
+      if (collectPlainRendererNodeDeletes(node, /** @type {AbstractRenderer} */ (renderer), delItems, delLens)) {
+        narrowPlainExit = true
+        if (delItems.length > 0) {
+          narrowDelItems = delItems
+          narrowDelLens = delLens
+        }
+        earlyExitSet = itr
+        eeFastSingleClient = fastSingleClient
+        eeSingleRanges = singleRanges
+        eeSingleMin = singleMin
+        eeSingleMax = singleMax
+      }
     }
-    _ismSingleRanges = null
+    if (!narrowPlainExit) {
+      earlyExitSet = _itemsSubsetOfAttributed ? rAttr : mergeIdSets([itr, rAttr])
+      extractIdSetMeta(earlyExitSet)
+      if (_ismEmpty) {
+        eeFastSingleClient = -2
+      } else if (!_ismMulti) {
+        eeFastSingleClient = _ismMinClient
+        eeSingleRanges = _ismSingleRanges
+        eeSingleMin = _ismSingleMin
+        eeSingleMax = _ismSingleMax
+      } else {
+        eeFastSingleClient = -1
+      }
+      _ismSingleRanges = null
+    }
   }
   let remainingModifiedChildren = canEarlyExit
     ? collectModifiedChildren(node, modified, itemsToRender, fastSingleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd)
@@ -3712,6 +4201,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let usePlainRendererExit = false
   let remainingExitIds = 0
   let visitedLiveCountable = 0
+  let extraStartRetain = 0
   try {
     if (canEarlyExit && startItem !== null && findChangeRenderStart(node, /** @type {IdSet} */ (itemsToRender), fastSingleClient, singleRanges, _cmcItems, remainingModifiedChildren)) {
       const localIds = _crsLocalIds
@@ -3746,17 +4236,23 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         usePlainRendererExit = true
         remainingExitIds = localIds
         if (sm !== null && (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) === 0) {
-          refreshMarkerTimestamp(sm)
-          startItem = sm.p
-          pendingRetain = sm.index
-          visitedLiveCountable = sm.index
-          if (node._hasFormatting && sm.formats !== null && sm.formats.size > 0) {
-            sm.formats.forEach((v, k) => {
-              if (v != null) {
-                setOwnProp(currentFormats, k, v)
-                previousFormats[k] = v
-              }
-            })
+          const extra = narrowDelItems !== null
+            ? computeRenderedOffsetBeforeMarker(node, sm, narrowDelItems, /** @type {Array<number>} */ (narrowDelLens))
+            : 0
+          if (extra >= 0) {
+            refreshMarkerTimestamp(sm)
+            startItem = sm.p
+            extraStartRetain = extra
+            pendingRetain = sm.index + extra
+            visitedLiveCountable = sm.index
+            if (node._hasFormatting && sm.formats !== null && sm.formats.size > 0) {
+              sm.formats.forEach((v, k) => {
+                if (v != null) {
+                  setOwnProp(currentFormats, k, v)
+                  previousFormats[k] = v
+                }
+              })
+            }
           }
         }
       }
@@ -3769,10 +4265,14 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     return
   }
   let walkedSteps = 0
-  let exactIndexValid = canEarlyExit || usePlainRendererExit
+  let exactIndexValid = (canEarlyExit || usePlainRendererExit) && extraStartRetain === 0
   for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
+    const itemLiveIdx = visitedLiveCountable
     if ((item.info & 6) === 2) {
       visitedLiveCountable += item.length
+      if (usePlainRendererExit && !exactIndexValid && (walkedSteps & 511) === 256 && changedFormatsCount === 0 && d.usedAttribution == null) {
+        seedSearchMarkerInternal(node, item, itemLiveIdx, currentFormats)
+      }
     }
     let mode = 0
     /** @type {0 | 1 | 2} */
@@ -3813,7 +4313,12 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
       mode = rendererMode(renderer, item)
     }
     if (usePlainRendererExit) {
-      if (_itemsSubsetOfAttributed) {
+      if (narrowPlainExit) {
+        const rCov = itemCoverage(item._client, item._clock, item.length)
+        if (rCov !== 0) {
+          remainingExitIds -= rCov === 1 ? item.length : /** @type {IdSet} */ (itemsToRender).coveredLength(item._client, item._clock, item.length)
+        }
+      } else if (_itemsSubsetOfAttributed) {
         if (attrCov !== 0) {
           remainingExitIds -= attrCov === 1 ? item.length : /** @type {IdSet} */ (earlyExitSet).coveredLength(item._client, item._clock, item.length)
         }
@@ -4386,7 +4891,10 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
       }
     }
     if (usePlainRendererExit && remainingExitIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0 && object.isEmpty(previousUnattributedFormats)) {
-      if (d.usedAttribution != null) {
+      if (d.usedAttribution == null) {
+        break
+      }
+      if (!narrowPlainExit || narrowDelItems === null) {
         const remainingLiveLen = node._length - visitedLiveCountable
         if (remainingLiveLen > 0) {
           if (pendingRetain > 0) {
@@ -4396,8 +4904,8 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           }
           pendingStyledRetain += remainingLiveLen
         }
+        break
       }
-      break
     }
     walkedSteps++
   }
@@ -5277,10 +5785,19 @@ export class YNode extends ObservableV2 {
    *
    * @public
    */
-  toDelta (opts = {}) {
+  toDelta (opts) {
     const defaultRenderer = this._aux !== null ? this._aux.renderer : null
+    if (opts === undefined) {
+      if (defaultRenderer === null) {
+        return /** @type {any} */ (toDeltaFullPlain(this, false))
+      }
+      opts = {}
+    }
     const { renderer = defaultRenderer, itemsToRender = null, retainInserts = false, retainDeletes = false, insertedItems = null, deep = false, _prevStore = null, _splitRender = false, _liveSet = null, _delSet = null, _modifiedParents = null, _itemsSubsetOfAttributed = false } = opts
     const { modified = (deep && itemsToRender) ? computeModifiedFromItems(/** @type {Doc} */ (this.doc).store, itemsToRender) : null } = opts
+    if (renderer === null && itemsToRender === null && !retainInserts && _prevStore === null && modified === null) {
+      return /** @type {any} */ (toDeltaFullPlain(this, deep))
+    }
     // change-scoped render (`itemsToRender` given): a type that is neither in `modified` nor itself
     // inserted by the change holds nothing of the change — render no attrs instead of falling back
     // to "render all" (which would re-emit every attr as a `setAttr`, with nested values rendered
@@ -5582,8 +6099,11 @@ export class YNode extends ObservableV2 {
    * @param {AbstractRenderer?} [opts.renderer] - renders the content (with attributions); defaults to this type's active renderer (see {@link YNode#useRenderer}), i.e. `null` (render as-is) unless changed
    * @return {delta.Delta<DConf>}
    */
-  toDeltaDeep (opts = {}) {
-    return /** @type {any} */ (this.toDelta({ ...opts, deep: true }))
+  toDeltaDeep (opts) {
+    if (opts === undefined && (this._aux === null || this._aux.renderer === null) && this.toDelta === YNode.prototype.toDelta) {
+      return /** @type {any} */ (toDeltaFullPlain(this, true))
+    }
+    return /** @type {any} */ (this.toDelta(opts === undefined ? { deep: true } : { ...opts, deep: true }))
   }
 
   /**
@@ -5663,14 +6183,62 @@ export class YNode extends ObservableV2 {
         for (const op of d.children) {
           if (isFirstOp) {
             isFirstOp = false
-            if (manageMarkers && delta.$retainOp.check(op) && isEmptyFormat(op.format) && op.retain > 0 && op.retain <= this._length) {
-              const marker = findMarker(/** @type {any} */ (this), op.retain - 1)
-              if (marker !== null && marker.index < op.retain) {
-                const initFormats = marker.formats !== null ? map.copy(marker.formats) : new Map()
-                currPos = new ItemTextListPosition(marker.p.left, marker.p, marker.index, initFormats, null)
-                currPos.formatText(transaction, /** @type {any} */ (this), op.retain - marker.index, emptyFormats)
-                expectedIndex += op.length
-                continue
+            if (delta.$retainOp.check(op) && isEmptyFormat(op.format) && op.retain > 0) {
+              if (manageMarkers && op.retain <= this._length) {
+                const marker = findMarker(/** @type {any} */ (this), op.retain - 1)
+                if (marker !== null && marker.index < op.retain) {
+                  const initFormats = marker.formats !== null ? map.copy(marker.formats) : new Map()
+                  currPos = new ItemTextListPosition(marker.p.left, marker.p, marker.index, initFormats, null)
+                  currPos.formatText(transaction, /** @type {any} */ (this), op.retain - marker.index, emptyFormats)
+                  expectedIndex += op.length
+                  continue
+                }
+              } else if (renderer !== null && renderer._plainUnattributed) {
+                if (findRenderedMarkerForPlainRenderer(this, renderer, op.retain)) {
+                  const marker = /** @type {ArraySearchMarker} */ (_rmpMarker)
+                  const rIdx = _rmpIndex
+                  _rmpMarker = null
+                  const seekStart = marker.p
+                  const seekStartLiveIdx = marker.index
+                  const stepLen = op.retain - rIdx
+                  const initFormats = marker.formats !== null ? map.copy(marker.formats) : new Map()
+                  currPos = new ItemTextListPosition(seekStart.left, seekStart, rIdx, initFormats, renderer)
+                  currPos.formatText(transaction, /** @type {any} */ (this), stepLen, emptyFormats)
+                  if (stepLen >= 64 && currPos.right !== null && (currPos.right.info & 6) === 2 && !currPos.right.marker && this._searchMarker !== null && (this._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) === 0) {
+                    let p = /** @type {Item | null} */ (seekStart)
+                    let liveIdx = seekStartLiveIdx
+                    let walked = 0
+                    while (p !== null && p !== currPos.right && walked <= 8192) {
+                      if ((p.info & 6) === 2) liveIdx += p.length
+                      p = p.right
+                      walked++
+                    }
+                    if (p === currPos.right) {
+                      seedSearchMarkerFromMap(this, currPos.right, liveIdx, currPos.currentFormats)
+                    }
+                  }
+                  expectedIndex += op.length
+                  continue
+                } else if (op.retain >= 64 && this._searchMarker !== null && (this._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) === 0 && this._start !== null) {
+                  const seekStart = this._start
+                  currPos = new ItemTextListPosition(null, seekStart, 0, new Map(), renderer)
+                  currPos.formatText(transaction, /** @type {any} */ (this), op.retain, emptyFormats)
+                  if (currPos.right !== null && (currPos.right.info & 6) === 2 && !currPos.right.marker) {
+                    let p = /** @type {Item | null} */ (seekStart)
+                    let liveIdx = 0
+                    let walked = 0
+                    while (p !== null && p !== currPos.right && walked <= 65536) {
+                      if ((p.info & 6) === 2) liveIdx += p.length
+                      p = p.right
+                      walked++
+                    }
+                    if (p === currPos.right) {
+                      seedSearchMarkerFromMap(this, currPos.right, liveIdx, currPos.currentFormats)
+                    }
+                  }
+                  expectedIndex += op.length
+                  continue
+                }
               }
             }
             currPos = new ItemTextListPosition(null, this._start, 0, new Map(), renderer)
