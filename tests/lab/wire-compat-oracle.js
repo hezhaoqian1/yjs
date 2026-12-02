@@ -41,7 +41,7 @@ import {
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
 import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -20063,6 +20063,569 @@ const runInteractive1Oracle = seed => {
 }
 
 /**
+ * Suite 9ba (`INTERACTIVE-2`): Verify O(1) `_createInsertSliceFromStructs(..., false)`, lockstep
+ * two-pointer `diffDeleteSetsFromStores` (new clients, gallop skips, partial splits, GC-merged
+ * mixed `[del, live, del]` subtraction, `Skip` holes, canonical coalescing), `diffDocsToDelta` +
+ * `createOneShotDiffRenderer` + lazy `prevDocDeletes` in `DiffRenderer`, `renderFormattedChildren`
+ * `plainRendererFast` / `usePlainRendererExit` (early break, trailing `remainingLiveLen` styled
+ * retain, unclosed format non-break, churn, nested `ContentType`, `AttributionsRenderer` with
+ * outside-attributed `itemsToRender` & custom `renderedContent`, cold periodic marker seeding,
+ * bit-64 guard, `findChangeRenderStart` `reusedPrev`), `renderFormattedFull` /
+ * `renderUnformattedChildren` string coalescing, and `UndoManager#recordStackItemFormatMeta`
+ * bounded leftward walk + `ArraySearchMarker` short-circuit.
+ *
+ * @param {number} seed
+ */
+const runInteractive2Oracle = seed => {
+  // 9ba.1(a): _createInsertSliceFromStructs & diffDeleteSetsFromStores bit-exact parity
+  {
+    assertInvariant(_createInsertSliceFromStructs([], false).length === 0, '9ba.1(a): empty false')
+    assertInvariant(_createInsertSliceFromStructs([], true).length === 0, '9ba.1(a): empty true')
+
+    const dPrev = new Y.Doc({ gc: false })
+    const dNext = new Y.Doc({ gc: true })
+    const dSrc = new Y.Doc({ gc: false })
+    try {
+      // Build 120 disjoint items for client 95001, plus client 95002 (present in both) and 95003 (new in dNext)
+      dSrc.transact(() => {
+        for (let i = 0; i < 120; i++) {
+          dSrc.clientID = (i % 5 === 0) ? 95002 : 95001
+          dSrc.get('t').insert(dSrc.get('t').length, 'abcd')
+        }
+        // Delete 40 scattered items in base so dPrev and dNext share identical pre-existing tombstones
+        for (let i = 0; i < 40; i++) {
+          dSrc.get('t').delete(i * 4, 2)
+        }
+      })
+      const baseU = Y.encodeStateAsUpdateV2(dSrc)
+      Y.applyUpdateV2(dPrev, baseU)
+      Y.applyUpdateV2(dNext, baseU)
+
+      // In dNext: (1) partially split & delete inside live items; (2) delete adjacent items that GC-merge
+      // across pre-existing [deleted, live, deleted] in dPrev; (3) add brand-new client 95003 with deletes.
+      dNext.clientID = 95003
+      dNext.transact(() => {
+        const tn = dNext.get('t')
+        tn.delete(10, 45) // spans multiple previously-live + previously-deleted structs -> GC merges in dNext!
+        tn.delete(120, 3) // partial split of a 4-char live item
+        tn.insert(tn.length, 'new_client_95003_payload')
+        tn.delete(tn.length - 10, 4)
+        tn.delete(tn.length - 3, 2)
+      })
+
+      // Also introduce a Skip hole in dPrev for client 95004 whose range is deleted in dNext!
+      const pSkip = new Y.Doc({ gc: true })
+      pSkip.clientID = 95004
+      pSkip.get('s1').insert(0, 'AAAAA') // 0..5
+      const u4a = Y.encodeStateAsUpdateV2(pSkip)
+      const sv4a = Y.encodeStateVector(pSkip)
+      pSkip.get('s1').insert(5, 'BBBBB') // 5..10 (withheld in dPrev -> Skip!)
+      const u4b = Y.encodeStateAsUpdateV2(pSkip, sv4a)
+      const sv4b = Y.encodeStateVector(pSkip)
+      pSkip.get('s2').insert(0, 'CCCCC') // 10..15
+      const u4c = Y.encodeStateAsUpdateV2(pSkip, sv4b)
+      const sv4c = Y.encodeStateVector(pSkip)
+      pSkip.get('s1').delete(2, 8) // deletes 2..10 (overlaps Skip 5..10 in dPrev!)
+      const u4d = Y.encodeStateAsUpdateV2(pSkip, sv4c)
+      Y.applyUpdateV2(dPrev, u4a)
+      Y.applyUpdateV2(dPrev, u4c) // Skip at [5..10) in dPrev!
+      Y.applyUpdateV2(dNext, u4a)
+      Y.applyUpdateV2(dNext, u4b)
+      Y.applyUpdateV2(dNext, u4c)
+      Y.applyUpdateV2(dNext, u4d)
+      pSkip.destroy()
+
+      // Compare diffDeleteSetsFromStores vs reference diffIdSet(createDeleteSetFromStructStore(...))
+      const fastDelDiff = diffDeleteSetsFromStores(dNext.store, dPrev.store)
+      const refDelDiff = diffIdSet(createDeleteSetFromStructStore(dNext.store), createDeleteSetFromStructStore(dPrev.store))
+      assertInvariant(Y.equalIdSets(fastDelDiff, refDelDiff), '9ba.1(a): diffDeleteSetsFromStores diverged from reference')
+      // Verify canonical non-adjacent sorted ranges in every client of fastDelDiff
+      fastDelDiff.clients.forEach((idr, cl) => {
+        const arr = idr.getIds()
+        for (let i = 1; i < arr.length; i++) {
+          assertInvariant(
+            arr[i - 1].clock + arr[i - 1].len < arr[i].clock,
+            `9ba.1(a): non-coalesced or unsorted ranges in fastDelDiff client ${cl}`
+          )
+        }
+      })
+
+      // Compare createInsertSetFromStructStore(store, false) and (store, true) on store with Skip!
+      const insFalse = createInsertSetFromStructStore(dPrev.store, false)
+      assertInvariant(!insFalse.intersects(95004, 5, 5), '9ba.1(a): Skip range must be excluded from createInsertSetFromStructStore(..., false)')
+      assertInvariant(insFalse.covers(95004, 0, 5) && insFalse.covers(95004, 10, 5), '9ba.1(a): live ranges around Skip must remain covered')
+      const insTrue = createInsertSetFromStructStore(dNext.store, true)
+      const refLive = diffIdSet(createInsertSetFromStructStore(dNext.store, false), createDeleteSetFromStructStore(dNext.store))
+      assertInvariant(Y.equalIdSets(insTrue, refLive), '9ba.1(a): filterDeleted=true insertSet diverged from inserts\\deletes')
+    } finally {
+      dPrev.destroy()
+      dNext.destroy()
+      dSrc.destroy()
+    }
+  }
+
+  // 9ba.1(b): diffDocsToDelta, DiffRenderer (_plainUnattributed, lazy prevDocDeletes, early exit,
+  // trailing remainingLiveLen, unclosed format, churn, nested ContentType, AttributionsRenderer,
+  // cold marker seeding, bit-64 guard, reusedPrev) vs unoptimized subclass reference!
+  class RefDiffRenderer extends Y.DiffRenderer {}
+  class RefAttrRenderer extends Y.AttributionsRenderer {}
+
+  for (const gc of [false, true]) {
+    const prevDoc = new Y.Doc({ gc })
+    const nextDoc = new Y.Doc({ gc })
+    try {
+      const base = new Y.Doc({ gc: false })
+      base.transact(() => {
+        const t = base.get('text')
+        for (let i = 0; i < 180; i++) {
+          base.clientID = 96000 + (i % 3)
+          t.insert(t.length, `w${i}_`, (i % 10 === 0) ? { bold: true } : undefined)
+        }
+        const root = base.get('root')
+        const paras = []
+        for (let i = 0; i < 80; i++) {
+          const p = new Y.Node('p')
+          p.insert(0, `para_${i}_body`)
+          paras.push(p)
+        }
+        root.insert(0, paras)
+      })
+      const baseU = Y.encodeStateAsUpdateV2(base)
+      base.destroy()
+      Y.applyUpdateV2(prevDoc, baseU)
+      Y.applyUpdateV2(nextDoc, baseU)
+
+      // Helper asserting exact JSON parity between fast default diffDocsToDelta and RefDiffRenderer (_plainUnattributed=false)
+      const assertDiffParity = (/** @type {string} */ label) => {
+        const refRend = new RefDiffRenderer(prevDoc, nextDoc)
+        assertInvariant(refRend._plainUnattributed === false, `9ba.1(b,${label}): RefDiffRenderer must bypass fast path`)
+        try {
+          const fastJson = JSON.stringify(Y.diffDocsToDelta(prevDoc, nextDoc).toJSON())
+          const refJson = JSON.stringify(Y.diffDocsToDelta(prevDoc, nextDoc, { renderer: refRend }).toJSON())
+          assertInvariant(fastJson === refJson, `9ba.1(b,gc=${gc},${label}): diffDocsToDelta diverged from RefDiffRenderer\nFAST=${fastJson.slice(0, 300)}\nREF=${refJson.slice(0, 300)}`)
+        } finally {
+          refRend.destroy()
+        }
+      }
+
+      const tn = nextDoc.get('text')
+      const rn = nextDoc.get('root')
+      nextDoc.clientID = 96100
+
+      // 1. Pure text insert + delete (d.usedAttribution === null -> O(1) early break!) + cold empty markers
+      tn.insert(300, 'INSERTED_MID_')
+      tn.delete(340, 15)
+      if (tn._searchMarker) { tn._searchMarker.forEach(m => { m.p.marker = false }); tn._searchMarker.length = 0 }
+      assertDiffParity('cold-pure-text-early-break')
+      assertInvariant(tn._searchMarker !== null && tn._searchMarker.length > 0, `9ba.1(b,gc=${gc}): expected cold diff to seed periodic search markers`)
+      assertSearchMarkersExact(tn, `9ba.1(b,gc=${gc}):cold-seeded`)
+      assertDiffParity('warm-pure-text-early-break')
+
+      // 2. Format + insert + delete (d.usedAttribution = { format: { bold: null, italic: null } } -> O(1) remainingLiveLen!)
+      tn.insert(310, 'BOLD_ADD', { bold: true })
+      tn.format(360, 40, { italic: true })
+      assertDiffParity('format-trailing-styled-retain')
+      assertSearchMarkersExact(tn, `9ba.1(b,gc=${gc}):post-format-diff`)
+
+      // 3. Churn (inserted AND deleted between v1 and v2, both text & ContentFormat!)
+      tn.insert(200, 'CHURN_TXT', { underline: true })
+      tn.delete(200, 9)
+      assertDiffParity('churn-text-and-format')
+
+      // 4. Nested ContentType modified child + root edit
+      rn.get(40).insert(5, '_EDITED_')
+      const extraP = new Y.Node('p')
+      extraP.insert(0, 'new_para')
+      rn.insert(60, [extraP])
+      rn.delete(10, 1)
+      assertDiffParity('nested-contenttype-diff')
+
+      // 5. Unclosed format diff running to EOF (previousUnattributedFormats non-empty -> MUST NOT break early!)
+      tn.format(tn.length - 50, 50, { color: '#f00' })
+      assertDiffParity('unclosed-format-to-eof')
+
+      // 5b. Plain diffDocsToDelta(..., { renderer: null }) with unbolding under gc:true/false
+      // (exercises pendingStyledRetain flush before _prevStore ContentDeleted format rehydration!)
+      {
+        const v1p = new Y.Doc({ gc })
+        const v2p = new Y.Doc({ gc })
+        v1p.clientID = 96150
+        v2p.clientID = 96151
+        try {
+          v1p.get('t').insert(0, 'hello', { bold: true })
+          v1p.get('t').insert(5, ' world')
+          Y.applyUpdateV2(v2p, Y.encodeStateAsUpdateV2(v1p))
+          v2p.get('t').format(0, 5, { bold: null })
+          const diffPlain = Y.diffDocsToDelta(v1p, v2p, { renderer: null })
+          const childDiff = diffPlain.attrs.t?.value
+          assertInvariant(childDiff !== undefined, `9ba.1(b,gc=${gc},plain-unbold): expected t diff`)
+          const applied = delta.create().apply(v1p.get('t').toDelta({ deep: true })).apply(/** @type {any} */ (childDiff)).done()
+          assertInvariant(
+            JSON.stringify(applied.toJSON()) === JSON.stringify(v2p.get('t').toDelta({ deep: true }).toJSON()),
+            `9ba.1(b,gc=${gc},plain-unbold): plain diffDocsToDelta unbold diverged`
+          )
+        } finally {
+          v1p.destroy()
+          v2p.destroy()
+        }
+      }
+
+      // 6. Synthetic ContentFormat('bold', undefined) (bit 64 -> must skip sm & match RefDiffRenderer!)
+      if (!gc) {
+        nextDoc.transact(tr => {
+          let p = /** @type {Y.Item} */ (tn._start)
+          for (let k = 0; k < 5 && p.right !== null; k++) p = p.right
+          const cfU = new Y.Item(Y.createID(96100, nextDoc.store.getClock(96100)), p, p.lastId, p.right, p.right ? p.right.id : null, tn, null, new Y.ContentFormat('bold', /** @type {any} */ (undefined)))
+          cfU.integrate(tr, 0)
+        })
+        assertInvariant((tn._flags & 64) !== 0, '9ba.1(b): expected bit 64 set')
+        assertDiffParity('undef-format-bit64')
+      }
+    } finally {
+      prevDoc.destroy()
+      nextDoc.destroy()
+    }
+  }
+
+  // 9ba.1(b.2): AttributionsRenderer (_plainUnattributed=true when renderedContent===null with
+  // outside-attributed itemsToRender, and _plainUnattributed=false when custom renderedContent given)
+  // + live DiffRenderer lazy prevDocDeletes mutation-order parity!
+  {
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 96201
+    try {
+      const t = doc.get('t')
+      for (let i = 0; i < 120; i++) {
+        doc.clientID = 96201 + (i & 1)
+        t.insert(t.length, `a${i}_`, (i % 8 === 0) ? { bold: true } : undefined)
+      }
+      doc.clientID = 96201
+      for (let idx = 30; idx < t.length - 20; idx += 40) t.get(idx)
+      const insMap = Y.createIdMap()
+      insMap.add(96201, 60, 10, [Y.createContentAttribute('insert', 'alice')])
+      const attrs = { inserts: insMap, deletes: Y.createIdMap() }
+      const fastAR = Y.createAttributionsRenderer(attrs)
+      const refAR = new RefAttrRenderer(attrs)
+      assertInvariant(fastAR._plainUnattributed === true && refAR._plainUnattributed === false, '9ba.1(b.2): AttributionsRenderer _plainUnattributed flag mismatch')
+      // itemsToRender contains IDs OUTSIDE fastAR.attributed (client 96202!) -> exercises _itemsSubsetOfAttributed=false merge!
+      const itr = Y.createIdSet()
+      itr.add(96202, 120, 8)
+      itr.add(96201, 60, 10)
+      assertInvariant(
+        JSON.stringify(t.toDelta({ renderer: fastAR, itemsToRender: itr }).toJSON()) ===
+        JSON.stringify(t.toDelta({ renderer: refAR, itemsToRender: itr }).toJSON()),
+        '9ba.1(b.2): AttributionsRenderer(null) change render diverged from RefAttrRenderer'
+      )
+      // Custom renderedContent -> _plainUnattributed MUST be false
+      const customRC = Y.createIdSet()
+      customRC.add(96201, 0, 100)
+      const customAR = Y.createAttributionsRenderer(attrs, { renderedContent: customRC })
+      assertInvariant(customAR._plainUnattributed === false, '9ba.1(b.2): custom renderedContent must have _plainUnattributed=false')
+      assertInvariant(
+        JSON.stringify(t.toDelta({ renderer: customAR, itemsToRender: itr }).toJSON()) ===
+        JSON.stringify(t.toDelta({ renderer: new RefAttrRenderer(attrs, { renderedContent: customRC }), itemsToRender: itr }).toJSON()),
+        '9ba.1(b.2): custom renderedContent diverged'
+      )
+    } finally {
+      doc.destroy()
+    }
+
+    // Regression for R37 P0-1: mode===0 ContentFormat calling processContent under a _plainUnattributed
+    // renderer can flush pendingRetain->0 and set d.usedAttribution; a subsequent live closer clearing
+    // changedFormatsCount->0 must NEVER allow a later cov===1 item to seed a marker at stale pendingRetain=0!
+    {
+      const p0Doc = new Y.Doc({ gc: false })
+      try {
+        const pt = p0Doc.get('pt')
+        p0Doc.transact(() => {
+          for (let i = 0; i < 65; i++) {
+            p0Doc.clientID = 96350 + (i & 1)
+            pt.insert(pt.length, 'a', { color: 'red' })
+          }
+          p0Doc.clientID = 96360
+          pt.insert(pt.length, 'bb', { color: 'blue' })
+          p0Doc.clientID = 96361
+          pt.insert(pt.length, 'Z')
+        })
+        /** @type {Y.Item | null} */
+        let cfOpen = null
+        /** @type {Y.Item | null} */
+        let cfClose = null
+        /** @type {Y.Item | null} */
+        let itemZ = null
+        for (let it = pt._start; it !== null; it = it.right) {
+          if (it._content instanceof Y.ContentFormat) {
+            if (it._content.key === 'color' && it._content.value === 'blue') cfOpen = it
+            else if (it._content.key === 'color' && it._content.value === null) cfClose = it
+          } else if (it._content === 'Z') {
+            itemZ = it
+          }
+        }
+        assertInvariant(cfOpen !== null && cfClose !== null && itemZ !== null, '9ba.1(b.2):P0-1 setup items missing')
+        const cfOpenItem = /** @type {Y.Item} */ (cfOpen)
+        const cfCloseItem = /** @type {Y.Item} */ (cfClose)
+        const itemZNode = /** @type {Y.Item} */ (itemZ)
+        p0Doc.transact(tr => {
+          pt.delete(65, 2)
+          cfOpenItem.delete(tr)
+        })
+        assertInvariant(cfOpenItem.deleted && !cfCloseItem.deleted, '9ba.1(b.2):P0-1 expected deleted CF_open and live CF_close')
+        if (pt._searchMarker) {
+          pt._searchMarker.forEach(m => { m.p.marker = false })
+          pt._searchMarker.length = 0
+        }
+        const emptyAttr = Y.createAttributionsRenderer({ inserts: Y.createIdMap(), deletes: Y.createIdMap() })
+        const emptyAttrRef = new RefAttrRenderer({ inserts: Y.createIdMap(), deletes: Y.createIdMap() })
+        const p0Itr = Y.createIdSet()
+        p0Itr.add(cfOpenItem._client, cfOpenItem._clock, 1)
+        p0Itr.add(itemZNode._client, itemZNode._clock, 1)
+        const fastD = pt.toDelta({ renderer: emptyAttr, itemsToRender: p0Itr })
+        assertSearchMarkersExact(pt, '9ba.1(b.2):p0-1-no-stale-seed')
+        const refD = pt.toDelta({ renderer: emptyAttrRef, itemsToRender: p0Itr })
+        assertInvariant(JSON.stringify(fastD.toJSON()) === JSON.stringify(refD.toJSON()), '9ba.1(b.2):P0-1 delta diverged from RefAttrRenderer')
+        assertInvariant(pt.get(65) === 'Z', '9ba.1(b.2):P0-1 post-render lookup diverged')
+      } finally {
+        p0Doc.destroy()
+      }
+    }
+
+    // Live DiffRenderer lazy prevDocDeletes: mutate prevDoc FIRST (delete item X), mirror to nextDoc,
+    // verify X is NOT falsely attributed as a suggested delete; then mutate nextDoc (suggestionMode true & false)!
+    const pD = new Y.Doc({ gc: false })
+    const nD = new Y.Doc({ gc: false })
+    const pDRef = new Y.Doc({ gc: false })
+    const nDRef = new Y.Doc({ gc: false })
+    try {
+      pD.clientID = 96301; pDRef.clientID = 96301
+      pD.get('t').insert(0, 'hello world from prevDoc')
+      const u0 = Y.encodeStateAsUpdateV2(pD)
+      Y.applyUpdateV2(nD, u0)
+      Y.applyUpdateV2(pDRef, u0)
+      Y.applyUpdateV2(nDRef, u0)
+      nD.clientID = 96302; nDRef.clientID = 96302
+      const dr = Y.createDiffRenderer(pD, nD)
+      const drRef = new RefDiffRenderer(pDRef, nDRef)
+      try {
+        // 1. Delete on prevDoc FIRST (before nextDoc ever mutates!)
+        pD.get('t').delete(0, 6)
+        pDRef.get('t').delete(0, 6)
+        assertInvariant(dr.deletes.clients.size === 0, '9ba.1(b.2): prevDoc delete mirrored to nextDoc must not become suggested delete')
+        // 2. Delete on nextDoc (materializes lazy prevDocDeletes)
+        nD.get('t').delete(0, 5)
+        nDRef.get('t').delete(0, 5)
+        // 3. Insert on nextDoc
+        nD.get('t').insert(0, 'SUGG_')
+        nDRef.get('t').insert(0, 'SUGG_')
+        assertInvariant(
+          JSON.stringify(nD.get('t').toDelta({ renderer: dr }).toJSON()) ===
+          JSON.stringify(nDRef.get('t').toDelta({ renderer: drRef }).toJSON()),
+          '9ba.1(b.2): live DiffRenderer lazy prevDocDeletes diverged'
+        )
+        // 4. Accept & verify convergence
+        dr.acceptAllChanges()
+        drRef.acceptAllChanges()
+        assertInvariant(
+          equalBytes(Y.encodeStateAsUpdateV2(pD), Y.encodeStateAsUpdateV2(pDRef)),
+          '9ba.1(b.2): acceptAllChanges diverged'
+        )
+      } finally {
+        dr.destroy()
+        drRef.destroy()
+      }
+    } finally {
+      pD.destroy(); nD.destroy(); pDRef.destroy(); nDRef.destroy()
+    }
+  }
+
+  // 9ba.1(c): renderFormattedFull & renderUnformattedChildren string coalescing (exact key order,
+  // no-op formats, equal-object links, interleaved embeds/YNodes, __proto__/constructor keys)
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const tf = doc.get('tf')
+      const tu = doc.get('tu')
+      doc.transact(() => {
+        for (let i = 0; i < 20; i++) {
+          doc.clientID = 96400 + (i & 1)
+          tu.insert(tu.length, `u${i}`)
+          if (i === 10) {
+            const sub = new Y.Node('sub')
+            sub.insert(0, 'inner')
+            tu.insert(tu.length, [sub])
+          }
+          tf.insert(tf.length, `f${i}`, i >= 4 && i < 12 ? { bold: true, link: { href: 'https://a.test' } } : undefined)
+          if (i === 8) {
+            tf.insert(tf.length, [new Y.Node('br')])
+          }
+        }
+        // Interleave own __proto__ and constructor format keys
+        const protoFmt = Object.defineProperty(
+          Object.assign(Object.create(null), { constructor: 'c' }),
+          '__proto__',
+          { value: 'p', enumerable: true, configurable: true, writable: true }
+        )
+        tf.format(2, 6, protoFmt)
+      })
+      // Compare full toDelta (renderFormattedFull / renderUnformattedChildren) against reference
+      // via retainInserts=false with RefAttrRenderer (empty attributions -> runs renderFormattedChildren without coalescing!)
+      const emptyAttrRef = new RefAttrRenderer({ inserts: Y.createIdMap(), deletes: Y.createIdMap() })
+      const tfFullJson = tf.toDelta({ deep: true }).toJSON()
+      assertInvariant(
+        JSON.stringify(tfFullJson) === JSON.stringify(tf.toDelta({ deep: true, renderer: emptyAttrRef }).toJSON()),
+        '9ba.1(c): renderFormattedFull coalescing diverged from uncoalesced reference'
+      )
+      const hasOwnProtoFmt = /** @type {any[]} */ (tfFullJson.children || []).some(op =>
+        op.format != null &&
+        Object.prototype.hasOwnProperty.call(op.format, '__proto__') &&
+        Object.getOwnPropertyDescriptor(op.format, '__proto__')?.value === 'p' &&
+        op.format.constructor === 'c'
+      )
+      assertInvariant(hasOwnProtoFmt, '9ba.1(c): expected own __proto__ and constructor format keys in rendered delta')
+      assertInvariant(
+        JSON.stringify(tu.toDelta({ deep: true }).toJSON()) === JSON.stringify(tu.toDelta({ deep: true, renderer: emptyAttrRef }).toJSON()),
+        '9ba.1(c): renderUnformattedChildren coalescing diverged from uncoalesced reference'
+      )
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9ba.1(d): UndoManager#recordStackItemFormatMeta bounded leftward walk + ArraySearchMarker short-circuit
+  // (single rare key, multi-key with intermediate format deletes, multi-closer same-key fallback,
+  // churn format in same tx including single-closer dedup, captureTimeout merge onto non-format & format StackItems,
+  // bit-64 guard, verified under both gc:false and gc:true!)
+  for (const gc of [false, true]) {
+    const dFast = new Y.Doc({ gc })
+    const dRef = new Y.Doc({ gc })
+    try {
+      const setup = (/** @type {Y.Doc} */ d, /** @type {boolean} */ disableMarkers) => {
+        const t = d.get('t')
+        if (disableMarkers) t._searchMarker = null
+        d.transact(() => {
+          for (let i = 0; i < 100; i++) {
+            d.clientID = 96500 + (i & 1)
+            t.insert(t.length, `seg${i}_`, (i % 7 === 0) ? { bold: true } : undefined)
+          }
+          d.clientID = 96500
+          t.format(100, 120, { italic: true })
+        }, 'init')
+        if (!disableMarkers) {
+          for (let idx = 30; idx < t.length - 20; idx += 35) t.get(idx)
+        }
+        return t
+      }
+      const tF = setup(dFast, false)
+      const tR = setup(dRef, true)
+      const umF = new Y.UndoManager(tF, { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+      const umR = new Y.UndoManager(tR, { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+      try {
+        const checkUndoRedo = (/** @type {string} */ label, /** @type {(t: Y.Node<any>, d: Y.Doc) => void} */ fn, /** @type {number} */ steps = 1) => {
+          fn(tF, dFast)
+          fn(tR, dRef)
+          assertSearchMarkersExact(tF, `9ba.1(d,gc=${gc},${label}):post-edit`)
+          for (let s = 0; s < steps; s++) {
+            umF.undo(); umR.undo()
+            assertSearchMarkersExact(tF, `9ba.1(d,gc=${gc},${label}):undo-${s}`)
+            assertInvariant(
+              JSON.stringify(tF.toDeltaDeep().toJSON()) === JSON.stringify(tR.toDeltaDeep().toJSON()),
+              `9ba.1(d,gc=${gc},${label}): undo-${s} diverged from no-marker reference`
+            )
+          }
+          for (let s = 0; s < steps; s++) {
+            umF.redo(); umR.redo()
+            assertSearchMarkersExact(tF, `9ba.1(d,gc=${gc},${label}):redo-${s}`)
+            assertInvariant(
+              JSON.stringify(tF.toDeltaDeep().toJSON()) === JSON.stringify(tR.toDeltaDeep().toJSON()),
+              `9ba.1(d,gc=${gc},${label}): redo-${s} diverged from no-marker reference`
+            )
+          }
+        }
+
+        // 1. Multi-key format spanning existing bold/italic toggles (forces m.hasFormatDeletes=true, bypassing fastExternal!)
+        checkUndoRedo('multi-key-with-del', (t, d) => {
+          d.transact(() => { t.format(90, 90, { bold: true, italic: false, underline: true }) }, 'u')
+        })
+
+        // 2. Single rare key spanning deleted intermediate format + untracked overlap
+        checkUndoRedo('rare-key-overlap', (t, d) => {
+          d.transact(() => { t.format(200, 80, { strike: true }) }, 'u')
+          d.transact(() => { t.format(190, 20, { strike: true }) }, 'other')
+        })
+
+        // 3. Multi-closer same key in single tx (hasMultiCloserForKey === true fallback!)
+        checkUndoRedo('multi-closer-same-key', (t, d) => {
+          d.transact(() => {
+            t.format(60, 30, { code: true })
+            t.format(240, 30, { code: true })
+          }, 'u')
+          d.transact(() => { t.format(50, 20, { code: true }) }, 'other')
+        })
+
+        // 4. Churn format (inserted + deleted in same tx alongside a live format)
+        checkUndoRedo('churn-format-same-tx', (t, d) => {
+          d.transact(() => {
+            t.insert(150, 'TMP', { color: '#123' })
+            t.delete(150, 3)
+            t.format(140, 50, { color: '#456', bold: true })
+          }, 'u')
+        })
+
+        // 4b. Single-closer-per-key churn (hasMultiCloserForKey === false -> exercises txFmtByParent Set dedup
+        // and, under gc:true, ContentDeleted/GC tombstone marker-disable guard!)
+        checkUndoRedo('churn-single-closer-dedup', (t, d) => {
+          d.transact(() => {
+            t.insert(150, 'TMP', { bg: '#111' })
+            t.delete(150, 3)
+            t.format(140, 20, { bg: null })
+            t.format(200, 40, { color: '#789' })
+          }, 'u')
+        })
+
+        // 5. captureTimeout > 0 merge onto existing non-format StackItem (didAdd=false, hadFormatsBeforeTx=false)
+        // AND then merge onto existing format StackItem (hadFormatsBeforeTx=true)!
+        umF.captureTimeout = 10000
+        umR.captureTimeout = 10000
+        umF.stopCapturing()
+        umR.stopCapturing()
+        checkUndoRedo('merge-onto-nonfmt-and-fmt-stackitem', (t, d) => {
+          d.transact(() => { t.insert(300, 'abc') }, 'u') // creates non-format StackItem
+          d.transact(() => { t.format(100, 80, { bold: true, underline: true }) }, 'u') // didAdd=false, hadFormatsBeforeTx=false
+          d.transact(() => { t.format(150, 60, { italic: true, underline: null }) }, 'u') // didAdd=false, hadFormatsBeforeTx=true
+        })
+        umF.captureTimeout = 0
+        umR.captureTimeout = 0
+
+        // 6. Synthetic ContentFormat('bold', undefined) (bit 64 disables marker shortcut in recordStackItemFormatMeta)
+        const addUndef = (/** @type {Y.Node<any>} */ t, /** @type {Y.Doc} */ d) => {
+          d.transact(tr => {
+            let p = /** @type {Y.Item} */ (t._start)
+            for (let k = 0; k < 4 && p.right !== null; k++) p = p.right
+            const cf = new Y.Item(Y.createID(96500, d.store.getClock(96500)), p, p.lastId, p.right, p.right ? p.right.id : null, t, null, new Y.ContentFormat('bold', /** @type {any} */ (undefined)))
+            cf.integrate(tr, 0)
+          }, 'init')
+        }
+        addUndef(tF, dFast)
+        addUndef(tR, dRef)
+        assertInvariant((tF._flags & 64) !== 0, `9ba.1(d,gc=${gc}): expected bit 64 set`)
+        tF.get(350) // seeds findMarker marker with bold => undefined
+        checkUndoRedo('bit64-record-format-meta', (t, d) => {
+          d.transact(() => { t.format(360, 40, { bold: true, underline: true }) }, 'u')
+        })
+      } finally {
+        umF.destroy()
+        umR.destroy()
+      }
+      verifyDocInvariants(dFast, { label: `9ba.1(d,gc=${gc},fast)` })
+      verifyDocInvariants(dRef, { label: `9ba.1(d,gc=${gc},ref)` })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+  }
+  assertInvariant(typeof seed === 'number', '9ba: seed check')
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -20153,7 +20716,8 @@ if (isMain) {
     { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() },
     { name: 'reconnect-1-deferred-apply-ds-targeted-merge-and-cleanup-oracle', fn: () => runReconnect1Oracle(args.seed) },
     { name: 'reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle', fn: () => runReconnect2Oracle(args.seed) },
-    { name: 'interactive-1-incremental-searchMarker-and-bounded-undo-format-oracle', fn: () => runInteractive1Oracle(args.seed) }
+    { name: 'interactive-1-incremental-searchMarker-and-bounded-undo-format-oracle', fn: () => runInteractive1Oracle(args.seed) },
+    { name: 'interactive-2-format-meta-diffdocs-and-full-todelta-oracle', fn: () => runInteractive2Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

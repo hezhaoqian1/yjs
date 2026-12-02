@@ -100,6 +100,15 @@ export class AbstractRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._rehydratesDeleted = false
+    /**
+     * Whether every item outside `this.attributed` is guaranteed to return `hasItem(item) === 0`
+     * with no custom `renderedContent` filter (true on un-subclassed `DiffRenderer` and on
+     * `AttributionsRenderer` when `renderedContent === null`), enabling O(1) attributed-range
+     * fast-reject and `ArraySearchMarker` start + early-exit in `renderFormattedChildren`.
+     *
+     * @type {boolean}
+     */
+    this._plainUnattributed = false
   }
 
   /**

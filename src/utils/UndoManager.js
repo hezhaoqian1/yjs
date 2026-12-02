@@ -1506,6 +1506,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
     if (hasTxClosings) {
       const closings = /** @type {Array<Item>} */ (transaction._closingFormats)
       const fastExternal = !hadFormatsBeforeTx && !m.hasFormatDeletes && !transaction._hasMultiFormatOps
+      const isFreshFormatMeta = !hadFormatsBeforeTx && m.closers === null
       if (fastExternal) {
         for (let i = 0; i < closings.length; i++) {
           const closer = closings[i]
@@ -1515,7 +1516,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           }
           addCloserToMeta(m, (/** @type {ContentFormat} */ (cc)).key, closer._client, closer._clock)
         }
-      } else if (closings.length === 1) {
+      } else if (closings.length === 1 && !isFreshFormatMeta) {
         const closer = closings[0]
         const cc = closer._content
         if (typeof cc !== 'string' && cc.constructor === ContentFormat && isItemInScope(doc, scope, closer)) {
@@ -1577,11 +1578,13 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
         }
       } else {
         /**
-         * Group multi-closer classifications by parent so we classify all K closers in a single
-         * O(N + K) left-to-right pass instead of O(K * N) backward linked-list scans.
-         * @type {Map<YNode, { keys: Set<string>, closers: Set<Item> }>}
+         * Group closer classifications by parent so single-closer-per-key fresh `StackItem`s
+         * resolve in O(1) via bounded leftward walk + `ArraySearchMarker` short-circuit, and
+         * general multi-closer batches classify all K closers in a single O(N + K) forward pass.
+         * @type {Map<YNode, { keys: Set<string>, closers: Set<Item>, singleByKey: Map<string, Item>, hasMultiCloserForKey: boolean }>}
          */
         const byParent = new Map()
+        let hasAnySingleCloserParent = false
         for (let i = 0; i < closings.length; i++) {
           const closer = closings[i]
           const cc = closer._content
@@ -1591,13 +1594,168 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
           const parent = /** @type {YNode} */ (closer.parent)
           let entry = byParent.get(parent)
           if (entry === undefined) {
-            entry = { keys: new Set(), closers: new Set() }
+            entry = { keys: new Set(), closers: new Set(), singleByKey: new Map(), hasMultiCloserForKey: false }
             byParent.set(parent, entry)
           }
-          entry.keys.add((/** @type {ContentFormat} */ (cc)).key)
-          entry.closers.add(closer)
+          const key = (/** @type {ContentFormat} */ (cc)).key
+          if (!entry.closers.has(closer)) {
+            entry.closers.add(closer)
+            if (entry.keys.has(key)) {
+              entry.hasMultiCloserForKey = true
+            } else {
+              entry.keys.add(key)
+              entry.singleByKey.set(key, closer)
+            }
+          }
+        }
+        if (isFreshFormatMeta && byParent.size > 0) {
+          byParent.forEach(entry => {
+            if (!entry.hasMultiCloserForKey) {
+              hasAnySingleCloserParent = true
+            }
+          })
+        }
+        /** @type {Map<YNode, Map<string, Set<Item>>> | null} */
+        let txFmtByParent = null
+        let canTrustMarkers = false
+        if (isFreshFormatMeta && hasAnySingleCloserParent) {
+          canTrustMarkers = true
+          const storeClients = doc.store.clients
+          /**
+           * @param {Item} it
+           */
+          const recordTxFmt = it => {
+            if (it.parentSub !== null) return
+            const c = it._content
+            if (typeof c === 'string' || c.constructor !== ContentFormat) return
+            const parent = /** @type {YNode} */ (it.parent)
+            const entry = byParent.get(parent)
+            if (entry === undefined || entry.hasMultiCloserForKey) return
+            const key = /** @type {ContentFormat} */ (c).key
+            const closer = entry.singleByKey.get(key)
+            if (closer === undefined || it === closer) return
+            if (txFmtByParent === null) txFmtByParent = new Map()
+            let byKey = txFmtByParent.get(parent)
+            if (byKey === undefined) {
+              byKey = new Map()
+              txFmtByParent.set(parent, byKey)
+            }
+            let setForKey = byKey.get(key)
+            if (setForKey === undefined) {
+              setForKey = new Set()
+              byKey.set(key, setForKey)
+            }
+            setForKey.add(it)
+          }
+          // Read-only scan of this transaction's inserted items (no splits, no _insertSet materialization)
+          if (transaction._insertSet === null) {
+            if (transaction._insClient !== -1 && transaction._insLen > 0) {
+              const structs = storeClients.get(transaction._insClient)
+              if (structs !== undefined && structs.length > 0) {
+                const rEnd = transaction._insClock + transaction._insLen
+                for (let si = findIndexSS(structs, transaction._insClock); si < structs.length; si++) {
+                  const st = structs[si]
+                  if (st._clock >= rEnd) break
+                  if (st.isItem) recordTxFmt(/** @type {Item} */ (st))
+                }
+              }
+            }
+          } else {
+            transaction._insertSet.clients.forEach((idr, client) => {
+              const structs = storeClients.get(client)
+              if (structs === undefined || structs.length === 0) return
+              const ranges = idr.getIds()
+              for (let r = 0; r < ranges.length; r++) {
+                const rng = ranges[r]
+                const rEnd = rng.clock + rng.len
+                for (let si = findIndexSS(structs, rng.clock); si < structs.length; si++) {
+                  const st = structs[si]
+                  if (st._clock >= rEnd) break
+                  if (st.isItem) recordTxFmt(/** @type {Item} */ (st))
+                }
+              }
+            })
+          }
+          // Read-only scan of this transaction's deleted items; disable marker shortcut if any
+          // deleted entry is already a GC or ContentDeleted struct.
+          if (transaction._deleteSet !== null && !transaction._deleteSet.isEmpty()) {
+            transaction._deleteSet.clients.forEach((idr, client) => {
+              const structs = storeClients.get(client)
+              if (structs === undefined || structs.length === 0) return
+              const ranges = idr.getIds()
+              for (let r = 0; r < ranges.length; r++) {
+                const rng = ranges[r]
+                const rEnd = rng.clock + rng.len
+                for (let si = findIndexSS(structs, rng.clock); si < structs.length; si++) {
+                  const st = structs[si]
+                  if (st._clock >= rEnd) break
+                  if (!st.isItem) {
+                    canTrustMarkers = false
+                  } else {
+                    const it = /** @type {Item} */ (st)
+                    const ic = it._content
+                    if (typeof ic !== 'string' && ic.constructor === ContentDeleted) {
+                      canTrustMarkers = false
+                    } else {
+                      recordTxFmt(it)
+                    }
+                  }
+                }
+              }
+            })
+          }
         }
         byParent.forEach((entry, parent) => {
+          if (isFreshFormatMeta && !entry.hasMultiCloserForKey) {
+            const sm = (canTrustMarkers && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+              ? parent._searchMarker
+              : null
+            const parentTxFmt = txFmtByParent !== null ? (txFmtByParent.get(parent) || null) : null
+            entry.singleByKey.forEach((closer, key) => {
+              const cf = /** @type {ContentFormat} */ (closer._content)
+              const txItems = parentTxFmt !== null ? (parentTxFmt.get(key) || null) : null
+              let remaining = txItems !== null ? txItems.size : 0
+              /** @type {any} */
+              let extVal = null
+              let cur = closer.left
+              while (cur !== null) {
+                const curContent = cur._content
+                if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === key) {
+                  if (txItems !== null && txItems.has(cur)) {
+                    remaining--
+                  }
+                  const isExternal = !stackItemHasInsert(targetStackItem, cur._client, cur._clock)
+                  if (isExternal) {
+                    if ((cur.info & 4) === 0) {
+                      extVal = (/** @type {ContentFormat} */ (curContent)).value
+                      break
+                    } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
+                      extVal = (/** @type {ContentFormat} */ (curContent)).value
+                      break
+                    }
+                  }
+                } else if (remaining === 0 && sm !== null && (cur.info & 6) === 2 && cur.marker) {
+                  /** @type {import('../ynode.js').ArraySearchMarker | null} */
+                  let found = null
+                  for (let mi = 0; mi < sm.length; mi++) {
+                    if (sm[mi].p === cur) {
+                      found = sm[mi]
+                      break
+                    }
+                  }
+                  if (found !== null) {
+                    extVal = (found.formats !== null && found.formats.has(key)) ? found.formats.get(key) : null
+                    break
+                  }
+                }
+                cur = cur.left
+              }
+              if (equalFormats(cf.value, extVal)) {
+                addCloserToMeta(m, key, closer._client, closer._clock)
+              }
+            })
+            return
+          }
           /** @type {Map<string, { preTxLiveVal: any, extVal: any }>} */
           const keyState = new Map()
           entry.keys.forEach(k => {

@@ -4,7 +4,7 @@ import * as binary from 'lib0/binary'
 import * as math from 'lib0/math'
 
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
-import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
+import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, diffDeleteSetsFromStores, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet } from './ids.js'
 import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
@@ -114,6 +114,10 @@ export class AttributionsRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._rehydratesDeleted = false
+    /**
+     * @type {boolean}
+     */
+    this._plainUnattributed = this.constructor === AttributionsRenderer && renderedContent === null
   }
 
   get $type () { return $renderer }
@@ -1818,10 +1822,11 @@ export class DiffRenderer extends ObservableV2 {
     super()
     const _nextDocInserts = createInsertSetFromStructStore(nextDoc.store, false) // unmaintained
     const _prevDocInserts = createInsertSetFromStructStore(prevDoc.store, false) // unmaintained
-    const nextDocDeletes = createDeleteSetFromStructStore(nextDoc.store) // maintained
-    const prevDocDeletes = createDeleteSetFromStructStore(prevDoc.store) // maintained
+    /** @type {IdSet | null} */
+    let prevDocDeletes = null
+    const getPrevDocDeletes = () => prevDocDeletes ?? (prevDocDeletes = createDeleteSetFromStructStore(prevDoc.store))
     const insertDiff = diffIdSet(_nextDocInserts, _prevDocInserts)
-    const deleteDiff = diffIdSet(nextDocDeletes, prevDocDeletes)
+    const deleteDiff = diffDeleteSetsFromStores(nextDoc.store, prevDoc.store)
     this.inserts = extractAttributions(attributions?.inserts, insertDiff)
     this.deletes = extractAttributions(attributions?.deletes, deleteDiff)
     /**
@@ -1840,7 +1845,7 @@ export class DiffRenderer extends ObservableV2 {
       const diffInserts = diffIdSet(tr.insertSet, _prevDocInserts)
       insertIntoIdMap(this.inserts, extractAttributions(attributions?.inserts, diffInserts))
       // update deletes
-      const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, prevDocDeletes), this.inserts)
+      const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, getPrevDocDeletes()), this.inserts)
       insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
       insertIntoIdSet(this.attributed, diffInserts)
       insertIntoIdSet(this.attributed, diffDeletes)
@@ -1848,7 +1853,9 @@ export class DiffRenderer extends ObservableV2 {
     })
     this._prevBOH = prevDoc.on('beforeObserverCalls', tr => {
       insertIntoIdSet(_prevDocInserts, tr.insertSet)
-      insertIntoIdSet(prevDocDeletes, tr.deleteSet)
+      if (prevDocDeletes !== null) {
+        insertIntoIdSet(prevDocDeletes, tr.deleteSet)
+      }
       if (tr.insertSet.clients.size < 2) {
         tr.insertSet.forEach((attrRange, client) => {
           this.inserts.delete(client, attrRange.clock, attrRange.len)
@@ -1921,6 +1928,10 @@ export class DiffRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._rehydratesDeleted = true
+    /**
+     * @type {boolean}
+     */
+    this._plainUnattributed = this.constructor === DiffRenderer
   }
 
   get $type () { return $renderer }
@@ -2243,3 +2254,32 @@ export class DiffRenderer extends ObservableV2 {
  * @param {ContentMap?} [options.attributions] - the attributions to apply to the diff
  */
 export const createDiffRenderer = (prevDoc, nextDoc, options) => new DiffRenderer(prevDoc, nextDoc, options)
+
+/**
+ * Internal non-subscribing one-shot `DiffRenderer` factory used by `diffDocsToDelta` so
+ * precomputed `insertDiff` / `deleteDiff` are reused without duplicate full-store scans or
+ * attaching/detaching 6 document event listeners.
+ *
+ * @param {Doc} prevDoc
+ * @param {Doc} nextDoc
+ * @param {IdSet} insertDiff
+ * @param {IdSet} deleteDiff
+ * @param {IdSet} attributed
+ * @return {DiffRenderer}
+ */
+export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDiff, attributed) => {
+  /** @type {DiffRenderer} */
+  const r = Object.create(DiffRenderer.prototype)
+  r.inserts = createIdMapFromIdSet(insertDiff, [])
+  r.deletes = createIdMapFromIdSet(deleteDiff, [])
+  r.attributed = attributed
+  r._prevDoc = prevDoc
+  r._prevDocStore = prevDoc.store
+  r._nextDoc = nextDoc
+  r.suggestionMode = true
+  r.suggestionOrigins = null
+  r._clearsInsertOnDelete = false
+  r._rehydratesDeleted = true
+  r._plainUnattributed = true
+  return r
+}

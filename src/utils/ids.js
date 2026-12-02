@@ -2040,25 +2040,171 @@ export const writeDeleteSetFromStructStore = (encoder, store) => {
  *
  */
 export const _createInsertSliceFromStructs = (structs, filterDeleted) => {
+  const n = structs.length
+  if (n === 0) {
+    return []
+  }
+  if (!filterDeleted) {
+    const first = structs[0]
+    const last = structs[n - 1]
+    return [new IdRange(first._clock, last._clock + last.length - first._clock)]
+  }
   /**
    * @type {Array<IdRange>}
    */
   const iditems = []
-  for (let i = 0; i < structs.length; i++) {
+  for (let i = 0; i < n; i++) {
     const struct = structs[i]
-    if (!(filterDeleted && struct.deleted)) {
+    const isDel = struct.isItem === true ? (/** @type {Item} */ (struct).info & 4) !== 0 : struct.deleted
+    if (!isDel) {
       const clock = struct._clock
       let len = struct.length
-      if (i + 1 < structs.length) {
-        // eslint-disable-next-line
-        for (let next = structs[i + 1]; i + 1 < structs.length && !(filterDeleted && next.deleted); next = structs[++i + 1]) {
-          len += next.length
+      while (i + 1 < n) {
+        const next = structs[i + 1]
+        if (next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted) {
+          break
         }
+        len += next.length
+        i++
       }
       iditems.push(new IdRange(clock, len))
     }
   }
   return iditems
+}
+
+/**
+ * Directly compute `diffIdSet(createDeleteSetFromStructStore(nextStore), createDeleteSetFromStructStore(prevStore))`
+ * in a single lockstep two-pointer sweep per client, skipping identical pre-existing tombstones
+ * without allocating full intermediate DeleteSets.
+ *
+ * @param {StructStore} nextStore
+ * @param {StructStore} prevStore
+ * @return {IdSet}
+ */
+export const diffDeleteSetsFromStores = (nextStore, prevStore) => {
+  const ds = createIdSet()
+  const prevClients = prevStore.clients
+  nextStore.clients.forEach((nextStructs, client) => {
+    const nLen = nextStructs.length
+    if (nLen === 0) return
+    const prevStructs = prevClients.get(client)
+    /** @type {Array<IdRange> | null} */
+    let out = null
+    if (prevStructs === undefined || prevStructs.length === 0) {
+      for (let i = 0; i < nLen; i++) {
+        const s = nextStructs[i]
+        if (s.isItem === true ? (/** @type {Item} */ (s).info & 4) !== 0 : s.deleted) {
+          const clock = s._clock
+          let runLen = s.length
+          while (i + 1 < nLen) {
+            const next = nextStructs[i + 1]
+            if (!(next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted)) break
+            runLen += next.length
+            i++
+          }
+          if (out === null) out = []
+          out.push(new IdRange(clock, runLen))
+        }
+      }
+    } else {
+      const pLen = prevStructs.length
+      let pi = 0
+      for (let i = 0; i < nLen; i++) {
+        const s = nextStructs[i]
+        if (!(s.isItem === true ? (/** @type {Item} */ (s).info & 4) !== 0 : s.deleted)) continue
+        const sClock = s._clock
+        const sEnd = sClock + s.length
+        // Fast lockstep advance & skip when prevStructs[pi] covers this deleted struct and is also deleted
+        if (pi < pLen) {
+          let ps = prevStructs[pi]
+          let psEnd = ps._clock + ps.length
+          if (psEnd <= sClock) {
+            // Advance pi to the first struct with psEnd > sClock (linear for short hops, gallop for long)
+            let step = 1
+            while (pi + step < pLen && prevStructs[pi + step]._clock + prevStructs[pi + step].length <= sClock) {
+              pi += step
+              step *= 2
+            }
+            let hi = pi + step < pLen ? pi + step : pLen - 1
+            let lo = pi
+            while (lo <= hi) {
+              const mid = (lo + hi) >>> 1
+              if (prevStructs[mid]._clock + prevStructs[mid].length <= sClock) {
+                lo = mid + 1
+              } else {
+                hi = mid - 1
+              }
+            }
+            pi = lo
+            if (pi < pLen) {
+              ps = prevStructs[pi]
+              psEnd = ps._clock + ps.length
+            }
+          }
+          if (pi < pLen && ps._clock <= sClock && psEnd >= sEnd && (ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted)) {
+            if (psEnd === sEnd) pi++
+            continue
+          }
+        }
+        // Merge contiguous deleted run in nextStructs before subtracting prevStructs
+        let runEnd = sEnd
+        while (i + 1 < nLen) {
+          const next = nextStructs[i + 1]
+          if (!(next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted)) break
+          runEnd += next.length
+          i++
+        }
+        let pos = sClock
+        while (pos < runEnd && pi < pLen) {
+          const ps = prevStructs[pi]
+          const psStart = ps._clock
+          if (psStart >= runEnd) break
+          if (psStart > pos) {
+            const gapEnd = psStart < runEnd ? psStart : runEnd
+            if (out === null) {
+              out = [new IdRange(pos, gapEnd - pos)]
+            } else {
+              const last = out[out.length - 1]
+              if (last.clock + last.len === pos) last.len += gapEnd - pos
+              else out.push(new IdRange(pos, gapEnd - pos))
+            }
+            pos = gapEnd
+            if (pos >= runEnd) break
+          }
+          const psEnd = psStart + ps.length
+          const ovEnd = runEnd < psEnd ? runEnd : psEnd
+          const pDel = ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted
+          if (!pDel && ovEnd > pos) {
+            if (out === null) {
+              out = [new IdRange(pos, ovEnd - pos)]
+            } else {
+              const last = out[out.length - 1]
+              if (last.clock + last.len === pos) last.len += ovEnd - pos
+              else out.push(new IdRange(pos, ovEnd - pos))
+            }
+          }
+          pos = ovEnd
+          if (psEnd <= runEnd) pi++
+        }
+        if (pos < runEnd) {
+          if (out === null) {
+            out = [new IdRange(pos, runEnd - pos)]
+          } else {
+            const last = out[out.length - 1]
+            if (last.clock + last.len === pos) last.len += runEnd - pos
+            else out.push(new IdRange(pos, runEnd - pos))
+          }
+        }
+      }
+    }
+    if (out !== null && out.length > 0) {
+      const ranges = new IdRanges(out)
+      ranges.sorted = true
+      ds.clients.set(client, ranges)
+    }
+  })
+  return ds
 }
 
 /**
