@@ -2,10 +2,14 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`99f3160` + docs（已完成十三刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → `INTERACTIVE-2` `35004c7` R37 → `INTERACTIVE-3` `b9a8a1e` R38 → `INTERACTIVE-4` `40bbd51` R39 → **`INTERACTIVE-5` `99f3160` R40**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `216` 提交）。
+- **最新提交 `HEAD`**：`50cffd7` + docs（已完成十四刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → `INTERACTIVE-2` `35004c7` R37 → `INTERACTIVE-3` `b9a8a1e` R38 → `INTERACTIVE-4` `40bbd51` R39 → `INTERACTIVE-5` `99f3160` R40 → **`INTERACTIVE-6` `50cffd7` R41**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `218` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R40 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R41 `CLEAN`）
+- **属性快路径、`toJSON` 与 `ContentIds` 第六刀 `INTERACTIVE-6`（`50cffd7`，Suite `9be`，Audit R41 首轮 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-045`）**：
+  - `src/ynode.js` + `src/utils/YEvent.js`：零 `Delta` 直写 `setAttr`/`deleteAttr`/`clearAttrs`（严守已挂载/未删/无 renderer/字符串/非 `'__proto__'`/未覆写 `applyDelta` & `forEachAttr`，保留事务次数与 `beforeTransaction` 变更）；`_toDeltaSingleAttr` & `_toDeltaSingleAttrNested` 单属性零 `IdSet`/零 `Map` 增量 delta 快路径（含 `<=16` 跳混合 list+map 祖先链与非重入事务守卫）；单遍 `nodeToJSONPlain` 保持精确 `['name','children','attrs']` 键序与自定义覆写兼容。
+  - `src/utils/ids.js` + `src/utils/meta.js`：内部单遍 `createVisibleAndDeletedSetsFromStructStore`（未导出至 `src/index.js`，含 `Skip` 扣除）接入 `createContentIdsFromDoc(doc, false)`；`createContentIdsFromDocDiff` 直连 `diffDeleteSetsFromStores`。
+  - **同机 3 轮交错 A/B（`fb05676 → 50cffd7`，`ALL_EXACT=true`）**：嵌套 `deleteAttr` p50 **`1.53×–2.15×`**、`createContentIdsFromDoc(false)` **`1.25×–2.09×`**、`setAttr` 有/无监听 **`1.48×–1.93×` / `1.29×–1.92×`**、`createContentIdsFromDocDiff` **`1.27×–1.83×`**、嵌套 `setAttr` **`1.24×–1.45×`**、`doc2 toJSON` **`1.05×`**；`perf-gate` `13/13 PASS`（`v1/v2.encodeCpuMs 9.88/9.88 ms`，`v1/v2.coldLoadAlloc 13.66/13.46 MB`，常驻堆 `8.82/8.81 MB`，`3/3` SHA-256）、Native `353/353`、`wire-compat-oracle` `65/65`。
 - **建议模式批量同步与大文档读路径第五刀 `INTERACTIVE-5`（`99f3160`，Suite `9bd`，Audit R40 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-044`）**：
   - `src/utils/Renderer.js`：`encodeDiffUpdateFromNextToPrev` 接入 `acceptAllChanges`/`rejectAllChanges`（仅编码 `prevStore` 连续 SV 后增量 struct + `O(|tx|)` 维护 `_pendingNextDeletes`，经 `_mirroringPrevDeletes = prevTr._deleteSet` 捕获镜像期间解封的 `pendingDs` 与 churn 建议删，对 `Skip`/pending/非零起始时钟与 `destroy()` 后安全回退）；`getCurrentFormatValue` 与 `getBaselineFormatValue`（16 步零开销近邻扫描 + 有界 `diffSet` 与右剪枝）接入存活可计数 `ArraySearchMarker` 短路。
   - `src/ynode.js`：零 Delta 格式化 `toArrayFormattedPlain`（0/1/2 内联键值槽+3 键升级/降级与 `equalFormats` 精确合并匹配 `lib0/delta`）+ 紧凑 `ConsString` `nodeToStringPlain`（`(item.info & 6) !== 2` 单掩码跳过非可计数/已删项、零 `{ forceTag: true }` 与单属性免排）。
@@ -79,8 +83,8 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R40，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-4277`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
-2. **下一步已锁定（`INTERACTIVE-6`）**：`YNode#setAttr`/`deleteAttr`/`clearAttrs` 零 Delta 直写 + `YEvent#getDelta()` 单属性零 `IdSet`/零 `Map` 快路径（平铺与 45k 节点深层 `observeDeep`/`on('delta')`）、单遍零浪费 `YNode#toJSON()`、`createContentIdsFromDoc`/`createContentIdsFromDocDiff` 单遍扫描与直接差集。
+1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R41，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-4277`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
+2. **下一步已锁定（`INTERACTIVE-7`）**：零 `Item` 流式 `intersectUpdateWithContentIds` / `intersectUpdateWithContentIdsV2`（`src/utils/updates.js`）+ `IdMap`/`ContentMap` 编解码、合并与转换加速（`src/utils/ids.js`：`writeIdMap`/`readIdMap`/`mergeIdMaps`/`createIdSetFromIdMap`/`createIdMapFromIdSet`）。
 3. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
 4. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
 5. **已缓存的大文档基准与二进制样本**：
