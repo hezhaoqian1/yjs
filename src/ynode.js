@@ -2630,7 +2630,7 @@ const renderUnformattedFull = (node, d, deep) => {
   let pendingStr = ''
   /** @type {Array<any> | null} */
   let pendingChildren = null
-  for (let item = node._start; item !== null; item = item.right) {
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
     if ((item.info & 4) !== 0) continue
     const rawContent = item._content
     if (typeof rawContent === 'string') {
@@ -3048,7 +3048,7 @@ const renderFormattedFull = (node, d, deep) => {
   let pendingStr = ''
   /** @type {Array<any> | null} */
   let pendingChildren = null
-  for (let item = node._start; item !== null; item = item.right) {
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
     if ((item.info & 4) !== 0) continue
     const rawContent = item._content
     if (typeof rawContent === 'string') {
@@ -3199,6 +3199,387 @@ const renderFormattedFull = (node, d, deep) => {
   } else if (pendingChildren !== null) {
     d.insert(pendingChildren)
   }
+}
+
+/**
+ * Compare a saved pending-string format snapshot `(pCount, pK0, pV0, pK1, pV1, pMap)` against the
+ * current active format state `(fmtCount, fmtK0, fmtV0, fmtK1, fmtV1, fmtMap)` using `equalFormats`
+ * (`fun.equalityDeep`), matching `lib0/delta`'s `TextOp` coalescing check exactly with zero Map
+ * or iterator allocation for 0–2 simultaneous keys.
+ *
+ * @param {number} pCount
+ * @param {string} pK0
+ * @param {any} pV0
+ * @param {string} pK1
+ * @param {any} pV1
+ * @param {Map<string, any> | null} pMap
+ * @param {number} fmtCount
+ * @param {string} fmtK0
+ * @param {any} fmtV0
+ * @param {string} fmtK1
+ * @param {any} fmtV1
+ * @param {Map<string, any> | null} fmtMap
+ * @return {boolean}
+ */
+const formattedStateEqualsSnapshot = (pCount, pK0, pV0, pK1, pV1, pMap, fmtCount, fmtK0, fmtV0, fmtK1, fmtV1, fmtMap) => {
+  if (pCount !== fmtCount) return false
+  if (pCount === 0) return true
+  if (pCount === 1) {
+    return pK0 === fmtK0 && (pV0 === fmtV0 || equalFormats(pV0, fmtV0))
+  }
+  if (pCount === 2) {
+    if (pK0 === fmtK0 && pK1 === fmtK1) {
+      return (pV0 === fmtV0 || equalFormats(pV0, fmtV0)) && (pV1 === fmtV1 || equalFormats(pV1, fmtV1))
+    }
+    if (pK0 === fmtK1 && pK1 === fmtK0) {
+      return (pV0 === fmtV1 || equalFormats(pV0, fmtV1)) && (pV1 === fmtV0 || equalFormats(pV1, fmtV0))
+    }
+    return false
+  }
+  const pm = /** @type {Map<string, any>} */ (pMap)
+  const fm = /** @type {Map<string, any>} */ (fmtMap)
+  for (const [k, pv] of pm) {
+    if (!fm.has(k)) return false
+    const fv = fm.get(k)
+    if (pv !== fv && !equalFormats(pv, fv)) return false
+  }
+  return true
+}
+
+/**
+ * Direct zero-Delta formatted `toArray()` fast path for `YNode`s with `renderer === null` and
+ * unmodified `toDelta`. Uses 0/1/2 inline key-value slots (promoting to a reusable `Map` only at
+ * `>= 3` simultaneous keys and demoting back to inline slots at `<= 2`), splitting contiguous text
+ * runs ONLY when the effective active format changes (using exact `equalFormats` equality, matching
+ * `toDelta()` + `lib0/delta` `TextOp` coalescing).
+ *
+ * @param {YNode<any>} node
+ * @return {Array<any>}
+ */
+const toArrayFormattedPlain = node => {
+  /** @type {Array<any>} */
+  const children = []
+  if (node._start === null) {
+    return children
+  }
+  /** @type {Map<string, any> | null} */
+  let fmtMap = null
+  /** @type {Map<string, any> | null} */
+  let pooledFmtMap = null
+  let fmtCount = 0
+  let fmtK0 = ''
+  /** @type {any} */
+  let fmtV0 = null
+  let fmtK1 = ''
+  /** @type {any} */
+  let fmtV1 = null
+  /** @type {Map<string, any> | null} */
+  let pMap = null
+  let pCount = 0
+  let pK0 = ''
+  /** @type {any} */
+  let pV0 = null
+  let pK1 = ''
+  /** @type {any} */
+  let pV1 = null
+  let fmtTouchedSinceStr = false
+  let pendingStr = ''
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+    if ((item.info & 4) !== 0) continue
+    const c = item._content
+    if (typeof c === 'string') {
+      if (c.length === 0) continue
+      if (pendingStr.length === 0) {
+        pendingStr = c
+        fmtTouchedSinceStr = false
+      } else if (!fmtTouchedSinceStr) {
+        pendingStr += c
+      } else {
+        if (formattedStateEqualsSnapshot(pCount, pK0, pV0, pK1, pV1, pMap, fmtCount, fmtK0, fmtV0, fmtK1, fmtV1, fmtMap)) {
+          pendingStr += c
+        } else {
+          children.push(pendingStr)
+          pendingStr = c
+        }
+        fmtTouchedSinceStr = false
+      }
+    } else if (c.constructor === ContentFormat) {
+      const key = /** @type {ContentFormat} */ (c).key
+      const value = /** @type {ContentFormat} */ (c).value
+      // Fast no-op check before snapshotting `pendingStr`'s format.
+      if (fmtCount === 0) {
+        if (value == null) continue
+      } else if (fmtCount === 1) {
+        if (value == null) {
+          if (key !== fmtK0) continue
+        } else if (key === fmtK0 && fmtV0 === value) {
+          continue
+        }
+      } else if (fmtCount === 2) {
+        if (value == null) {
+          if (key !== fmtK0 && key !== fmtK1) continue
+        } else if ((key === fmtK0 && fmtV0 === value) || (key === fmtK1 && fmtV1 === value)) {
+          continue
+        }
+      } else {
+        const fm = /** @type {Map<string, any>} */ (fmtMap)
+        if (value == null) {
+          if (!fm.has(key)) continue
+        } else if (fm.get(key) === value) {
+          continue
+        }
+      }
+      if (pendingStr.length > 0 && !fmtTouchedSinceStr) {
+        pCount = fmtCount
+        if (fmtCount === 1) {
+          pK0 = fmtK0
+          pV0 = fmtV0
+        } else if (fmtCount === 2) {
+          pK0 = fmtK0
+          pV0 = fmtV0
+          pK1 = fmtK1
+          pV1 = fmtV1
+        } else if (fmtCount >= 3) {
+          if (pMap === null) {
+            pMap = new Map()
+          } else {
+            pMap.clear()
+          }
+          const fm = /** @type {Map<string, any>} */ (fmtMap)
+          for (const [k, v] of fm) {
+            pMap.set(k, v)
+          }
+        }
+        fmtTouchedSinceStr = true
+      }
+      if (fmtCount === 0) {
+        fmtK0 = key
+        fmtV0 = value
+        fmtCount = 1
+      } else if (fmtCount === 1) {
+        if (value == null) {
+          fmtCount = 0
+          fmtK0 = ''
+          fmtV0 = null
+        } else if (key === fmtK0) {
+          fmtV0 = value
+        } else {
+          fmtK1 = key
+          fmtV1 = value
+          fmtCount = 2
+        }
+      } else if (fmtCount === 2) {
+        if (value == null) {
+          if (key === fmtK0) {
+            fmtK0 = fmtK1
+            fmtV0 = fmtV1
+          }
+          fmtK1 = ''
+          fmtV1 = null
+          fmtCount = 1
+        } else if (key === fmtK0) {
+          fmtV0 = value
+        } else if (key === fmtK1) {
+          fmtV1 = value
+        } else {
+          const fm = pooledFmtMap ?? (pooledFmtMap = new Map())
+          fm.clear()
+          fm.set(fmtK0, fmtV0)
+          fm.set(fmtK1, fmtV1)
+          fm.set(key, value)
+          fmtMap = fm
+          fmtCount = 3
+        }
+      } else {
+        const fm = /** @type {Map<string, any>} */ (fmtMap)
+        if (value == null) {
+          fm.delete(key)
+          fmtCount = fm.size
+          if (fmtCount === 2) {
+            let i = 0
+            for (const [k, v] of fm) {
+              if (i === 0) { fmtK0 = k; fmtV0 = v } else { fmtK1 = k; fmtV1 = v }
+              i++
+            }
+            fmtMap = null
+          }
+        } else {
+          fm.set(key, value)
+          fmtCount = fm.size
+        }
+      }
+    } else if (c.constructor === ContentDeleted) {
+      // non-rendered
+    } else if (c.constructor === ContentString) {
+      const str = /** @type {ContentString} */ (c).str
+      if (str.length === 0) continue
+      if (pendingStr.length === 0) {
+        pendingStr = str
+        fmtTouchedSinceStr = false
+      } else if (!fmtTouchedSinceStr) {
+        pendingStr += str
+      } else {
+        if (formattedStateEqualsSnapshot(pCount, pK0, pV0, pK1, pV1, pMap, fmtCount, fmtK0, fmtV0, fmtK1, fmtV1, fmtMap)) {
+          pendingStr += str
+        } else {
+          children.push(pendingStr)
+          pendingStr = str
+        }
+        fmtTouchedSinceStr = false
+      }
+    } else if (c.constructor === ContentType) {
+      if (pendingStr.length > 0) {
+        children.push(pendingStr)
+        pendingStr = ''
+        fmtTouchedSinceStr = false
+      }
+      children.push(/** @type {ContentType} */ (c).type)
+    } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
+      const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+      if (arr.length > 0) {
+        if (pendingStr.length > 0) {
+          children.push(pendingStr)
+          pendingStr = ''
+          fmtTouchedSinceStr = false
+        }
+        for (let i = 0; i < arr.length; i++) {
+          children.push(arr[i])
+        }
+      }
+    } else {
+      const content = c.getContent()
+      if (content.length > 0) {
+        if (pendingStr.length > 0) {
+          children.push(pendingStr)
+          pendingStr = ''
+          fmtTouchedSinceStr = false
+        }
+        for (let i = 0; i < content.length; i++) {
+          children.push(content[i])
+        }
+      }
+    }
+  }
+  if (pendingStr.length > 0) {
+    children.push(pendingStr)
+  }
+  return children
+}
+
+/**
+ * Serialize a plain (`renderer === null`) `YNode`'s non-deleted `_map` attributes for `toString()`,
+ * avoiding array/sort/join overhead when `0` or `1` live attribute exists.
+ *
+ * @param {Map<string, Item>} map
+ * @return {string}
+ */
+const serializePlainNodeAttrs = map => {
+  let hasFirst = false
+  /** @type {string | number} */
+  let firstKey = ''
+  /** @type {string | undefined} */
+  let firstVal
+  /** @type {Array<[string | number, string | undefined]> | null} */
+  let attrs = null
+  map.forEach((item, key) => {
+    if ((item.info & 4) !== 0) return
+    const attr = getContentLastValue(item._content)
+    const valStr = attr instanceof YNode
+      ? (attr.toString === YNode.prototype.toString && (attr._aux === null || attr._aux.renderer === null) && attr.forEachAttr === YNode.prototype.forEachAttr
+          ? nodeToStringPlain(attr, true)
+          : attr.toString({ forceTag: true }))
+      : JSON.stringify(attr)
+    if (attrs !== null) {
+      attrs.push([key, valStr])
+    } else if (!hasFirst) {
+      hasFirst = true
+      firstKey = key
+      firstVal = valStr
+    } else {
+      attrs = [[firstKey, firstVal], [key, valStr]]
+    }
+  })
+  const attrList = /** @type {Array<[string | number, string | undefined]> | null} */ (attrs)
+  if (attrList !== null) {
+    attrList.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1)
+    let s = ''
+    for (let i = 0; i < attrList.length; i++) {
+      s += ' ' + attrList[i][0] + '=' + attrList[i][1]
+    }
+    return s
+  }
+  return hasFirst ? ' ' + firstKey + '=' + firstVal : ''
+}
+
+/**
+ * Cold fallback for non-text/non-YNode content items in `nodeToStringPlain`.
+ *
+ * @param {AbstractContent} c
+ * @return {string}
+ */
+const serializeNonTextContentToString = c => {
+  const arr = (c.constructor === ContentAny || c.constructor === ContentJSON)
+    ? /** @type {ContentAny | ContentJSON} */ (c).arr
+    : c.getContent()
+  let out = ''
+  for (let i = 0; i < arr.length; i++) {
+    const el = arr[i]
+    if (typeof el === 'string') {
+      out += el
+    } else if (el instanceof YNode) {
+      out += (el.toString === YNode.prototype.toString && (el._aux === null || el._aux.renderer === null) && el.forEachAttr === YNode.prototype.forEachAttr)
+        ? nodeToStringPlain(el, true)
+        : el.toString({ forceTag: true })
+    } else {
+      const sEl = JSON.stringify(el)
+      if (sEl !== undefined) out += sEl
+    }
+  }
+  return out
+}
+
+/**
+ * Compact plain (`renderer === null`) `YNode#toString()` implementation kept small for V8
+ * TurboFan optimization: avoids per-child `{ forceTag: true }` option objects, out-of-lines
+ * attr & non-text serialization, and checks `ContentFormat`/`ContentDeleted` before `ContentType`.
+ *
+ * @param {YNode<any>} node
+ * @param {boolean} forceTag
+ * @return {string}
+ */
+const nodeToStringPlain = (node, forceTag) => {
+  const attrsString = node._map.size > 0 ? serializePlainNodeAttrs(node._map) : ''
+  const untagged = node.name == null && !forceTag && attrsString.length === 0
+  if (!untagged) {
+    node.doc ?? warnPrematureAccess()
+    if (node._length === 0) {
+      return '<' + (node.name ?? '') + attrsString + ' />'
+    }
+  }
+  let children = ''
+  for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+    // Only live countable items contribute to `toString()`: `BIT2` (2) is clear solely on
+    // `ContentFormat` and `ContentDeleted`, and `BIT3` (4) is set on deleted items.
+    if ((item.info & 6) !== 2) continue
+    const c = item._content
+    if (typeof c === 'string') {
+      children += c
+    } else if (c.constructor === ContentType) {
+      const child = /** @type {ContentType} */ (c).type
+      children += (child.toString === YNode.prototype.toString && (child._aux === null || child._aux.renderer === null) && child.forEachAttr === YNode.prototype.forEachAttr)
+        ? nodeToStringPlain(child, true)
+        : child.toString({ forceTag: true })
+    } else if (c.constructor === ContentString) {
+      children += /** @type {ContentString} */ (c).str
+    } else {
+      children += serializeNonTextContentToString(c)
+    }
+  }
+  if (untagged) {
+    return children
+  }
+  const tag = node.name ?? ''
+  return '<' + tag + attrsString + '>' + children + '</' + tag + '>'
 }
 
 /**
@@ -6606,45 +6987,50 @@ export class YNode extends ObservableV2 {
    * @return {Array<delta.DeltaConfGetChildren<DConf> | delta.DeltaConfGetText<DConf>>}
    */
   toArray () {
-    if ((this._aux === null || this._aux.renderer === null) && (this._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
-      /**
-       * @type {Array<any>}
-       */
-      const children = []
-      let pendingStr = ''
-      for (let item = this._start; item !== null; item = item.right) {
-        if (item.deleted) continue
-        const c = item._content
-        if (typeof c === 'string') {
-          pendingStr += c
-        } else if (c.constructor === ContentString) {
-          pendingStr += /** @type {ContentString} */ (c).str
-        } else if (c.constructor === ContentFormat || c.constructor === ContentDeleted) {
-          // non-rendered
-        } else {
-          if (pendingStr.length > 0) {
-            children.push(pendingStr)
-            pendingStr = ''
-          }
-          if (c.constructor === ContentType) {
-            children.push(/** @type {ContentType} */ (c).type)
-          } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
-            const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
-            for (let i = 0; i < arr.length; i++) {
-              children.push(arr[i])
-            }
+    if (this._aux === null || this._aux.renderer === null) {
+      if ((this._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+        /**
+         * @type {Array<any>}
+         */
+        const children = []
+        let pendingStr = ''
+        for (let item = this._start; item !== null; item = item.right) {
+          if (item.deleted) continue
+          const c = item._content
+          if (typeof c === 'string') {
+            pendingStr += c
+          } else if (c.constructor === ContentString) {
+            pendingStr += /** @type {ContentString} */ (c).str
+          } else if (c.constructor === ContentFormat || c.constructor === ContentDeleted) {
+            // non-rendered
           } else {
-            const content = c.getContent()
-            for (let i = 0; i < content.length; i++) {
-              children.push(content[i])
+            if (pendingStr.length > 0) {
+              children.push(pendingStr)
+              pendingStr = ''
+            }
+            if (c.constructor === ContentType) {
+              children.push(/** @type {ContentType} */ (c).type)
+            } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
+              const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+              for (let i = 0; i < arr.length; i++) {
+                children.push(arr[i])
+              }
+            } else {
+              const content = c.getContent()
+              for (let i = 0; i < content.length; i++) {
+                children.push(content[i])
+              }
             }
           }
         }
+        if (pendingStr.length > 0) {
+          children.push(pendingStr)
+        }
+        return children
       }
-      if (pendingStr.length > 0) {
-        children.push(pendingStr)
+      if (this.toDelta === YNode.prototype.toDelta) {
+        return toArrayFormattedPlain(this)
       }
-      return children
     }
     const dcontent = this.toDelta()
     /**
@@ -6698,6 +7084,9 @@ export class YNode extends ObservableV2 {
    * @param {boolean} [opts.forceTag] enforce creating a surrouning <name /> tag, even if it is null.
    */
   toString ({ forceTag = false } = {}) {
+    if ((this._aux === null || this._aux.renderer === null) && this.forEachAttr === YNode.prototype.forEachAttr) {
+      return nodeToStringPlain(this, forceTag)
+    }
     let attrsString = ''
     let hasAttrs = false
     if (this._map.size > 0) {

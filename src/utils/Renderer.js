@@ -8,7 +8,7 @@ import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructSto
 import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
-import { applyUpdate, encodeStateAsUpdate } from './encoding.js'
+import { applyUpdate, encodeStateAsUpdate, writeClientsStructs } from './encoding.js'
 import { UpdateEncoderV1 } from './UpdateEncoder.js'
 import { transact } from './Transaction.js'
 import { UndoManager, StackItem } from './UndoManager.js'
@@ -566,8 +566,88 @@ const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes
  */
 const getBaselineFormatValue = (renderer, item, key) => {
   const prevStore = renderer._prevDocStore
+  /** @type {Array<import('../ynode.js').ArraySearchMarker> | null} */
+  let sm = null
+  /** @type {Set<Item> | null} */
+  let diffSet = null
+  let canUseMarker = false
   let cur = item.left
+  let walked = 0
   while (cur !== null) {
+    if (walked === 16) {
+      const rawParent = item.parent
+      const parent = (rawParent !== null && typeof rawParent === 'object' && /** @type {import('../ynode.js').YNode} */ (rawParent)._searchMarker !== undefined)
+        ? /** @type {import('../ynode.js').YNode} */ (rawParent)
+        : null
+      if (parent !== null && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        sm = parent._searchMarker
+        const nextStore = renderer._nextDoc.store
+        canUseMarker = true
+        let totalRanges = 0
+        let visitedStructs = 0
+        // Collect any items in `parent` whose format state for `key` can differ between live
+        // `nextDoc` and committed `prevDoc`. Once all such items have been passed (or pruned to
+        // the right of `cur`), any live countable `ArraySearchMarker` has identical `key` format
+        // in both docs.
+        for (let pass = 0; pass < 2 && canUseMarker; pass++) {
+          const isInserts = pass === 0
+          const map = isInserts ? renderer.inserts : renderer.deletes
+          for (const [client, attrRanges] of map.clients) {
+            const ranges = attrRanges.getIds()
+            totalRanges += ranges.length
+            if (totalRanges > 64) {
+              canUseMarker = false
+              break
+            }
+            const structs = nextStore.clients.get(client)
+            if (structs === undefined || structs.length === 0) continue
+            const firstClock = structs[0]._clock
+            const last = structs[structs.length - 1]
+            const lastEnd = last._clock + last.length
+            for (let ri = 0; ri < ranges.length && canUseMarker; ri++) {
+              const r = ranges[ri]
+              const startC = r.clock > firstClock ? r.clock : firstClock
+              const endC = r.clock + r.len < lastEnd ? r.clock + r.len : lastEnd
+              if (startC >= endC) continue
+              let idx = findIndexSS(structs, startC)
+              while (idx < structs.length) {
+                const s = structs[idx++]
+                if (s._clock >= endC) break
+                if (++visitedStructs > 256) {
+                  canUseMarker = false
+                  break
+                }
+                if (s.isItem === true && s !== item) {
+                  const si = /** @type {Item} */ (s)
+                  if (si.parent === parent) {
+                    const sc = si._content
+                    if (typeof sc !== 'string') {
+                      if (isInserts) {
+                        if ((si.info & 4) === 0 && sc instanceof ContentFormat && sc.key === key) {
+                          if (diffSet === null) diffSet = new Set()
+                          diffSet.add(si)
+                        }
+                      } else if ((si.info & 4) !== 0 && ((sc instanceof ContentFormat && sc.key === key) || sc instanceof ContentDeleted)) {
+                        if (diffSet === null) diffSet = new Set()
+                        diffSet.add(si)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (canUseMarker && diffSet !== null && diffSet.size > 0) {
+          // Prune any diff items strictly to the right of `cur` (the 16 already-passed items plus
+          // up to 64 items right of `item`, e.g. a matching format closer).
+          let r = cur.right
+          for (let steps = 0; r !== null && steps < 80 && diffSet.size > 0; steps++, r = r.right) {
+            diffSet.delete(r)
+          }
+        }
+      }
+    }
     const cc = cur._content
     if (
       typeof cc !== 'string' &&
@@ -603,7 +683,19 @@ const getBaselineFormatValue = (renderer, item, key) => {
           }
         }
       }
+    } else if (canUseMarker && (diffSet === null || diffSet.size === 0) && cur.marker && (cur.info & 6) === 2) {
+      const markers = /** @type {Array<import('../ynode.js').ArraySearchMarker>} */ (sm)
+      for (let mi = 0; mi < markers.length; mi++) {
+        const m = markers[mi]
+        if (m.p === cur) {
+          return (m.formats !== null && m.formats.has(key)) ? m.formats.get(key) : null
+        }
+      }
     }
+    if (diffSet !== null && diffSet.size > 0) {
+      diffSet.delete(cur)
+    }
+    walked++
     cur = cur.left
   }
   return null
@@ -617,12 +709,27 @@ const getBaselineFormatValue = (renderer, item, key) => {
  * @return {any}
  */
 const getCurrentFormatValue = (item, key) => {
+  const rawParent = item.parent
+  const parent = (rawParent !== null && typeof rawParent === 'object' && /** @type {import('../ynode.js').YNode} */ (rawParent)._searchMarker !== undefined)
+    ? /** @type {import('../ynode.js').YNode} */ (rawParent)
+    : null
+  const sm = (parent !== null && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+    ? parent._searchMarker
+    : null
   let cur = item.left
   while (cur !== null) {
-    if (!cur.deleted) {
+    if ((cur.info & 4) === 0) {
       const cc = cur._content
       if (typeof cc !== 'string' && cc instanceof ContentFormat && cc.key === key) {
         return cc.value
+      }
+      if (sm !== null && cur.marker && (cur.info & 2) !== 0) {
+        for (let mi = 0; mi < sm.length; mi++) {
+          const m = sm[mi]
+          if (m.p === cur) {
+            return (m.formats !== null && m.formats.has(key)) ? m.formats.get(key) : null
+          }
+        }
       }
     }
     cur = cur.left
@@ -1801,6 +1908,52 @@ const closeCausalDependenciesForPrevDoc = (renderer, inserts, deletes) => {
 const extractAttributions = (attrs, slice) => attrs == null ? createIdMapFromIdSet(slice, []) : mergeIdMaps([intersectMaps(attrs, slice), createIdMapFromIdSet(slice, [])])
 
 /**
+ * Encode only the structs and deletes present in `nextDoc` that are missing from `prevDoc`.
+ * Falls back to full `encodeStateAsUpdate(nextDoc)` when either store has `Skip`s, pending
+ * structs/deletes, or non-zero initial client clocks.
+ *
+ * @param {Doc} nextDoc
+ * @param {Doc} prevDoc
+ * @param {IdSet | null} [knownPendingDeletes]
+ * @return {Uint8Array<ArrayBuffer>}
+ */
+const encodeDiffUpdateFromNextToPrev = (nextDoc, prevDoc, knownPendingDeletes = null) => {
+  const nextStore = nextDoc.store
+  const prevStore = prevDoc.store
+  if (
+    nextStore.pendingStructs !== null ||
+    nextStore.pendingDs !== null ||
+    prevStore.pendingStructs !== null ||
+    prevStore.pendingDs !== null ||
+    nextStore.skips.clients.size > 0 ||
+    prevStore.skips.clients.size > 0
+  ) {
+    return encodeStateAsUpdate(nextDoc)
+  }
+  /** @type {Map<number, number>} */
+  const targetSV = new Map()
+  for (const [client, prevStructs] of prevStore.clients) {
+    if (prevStructs.length === 0) continue
+    if (prevStructs[0]._clock !== 0) {
+      return encodeStateAsUpdate(nextDoc)
+    }
+    const last = prevStructs[prevStructs.length - 1]
+    targetSV.set(client, last._clock + last.length)
+  }
+  const encoder = new UpdateEncoderV1()
+  writeClientsStructs(encoder, nextStore, targetSV)
+  const deleteDiff = knownPendingDeletes !== null
+    ? knownPendingDeletes
+    : diffDeleteSetsFromStores(nextStore, prevStore)
+  if (deleteDiff.clients.size === 0) {
+    encoding.writeVarUint(encoder.restEncoder, 0)
+  } else {
+    writeIdSet(encoder, deleteDiff)
+  }
+  return encoder.toUint8Array()
+}
+
+/**
  * Internal non-null transaction origins used by {@link DiffRenderer} accept/reject operations so
  * they never masquerade as default `null`-origin local edits (which would pollute user
  * `UndoManager`s on `prevDoc` / `nextDoc` and wipe their `redoStack`s), while remaining distinct
@@ -1840,6 +1993,19 @@ export class DiffRenderer extends ObservableV2 {
      * @type {IdSet}
      */
     this.attributed = mergeIdSets([insertDiff, deleteDiff])
+    /**
+     * Exact superset of deletes present in `nextDoc` that have not yet been observed in `prevDoc`
+     * (including deletions of suggested inserts that `this.deletes` omits). Maintained in O(|tx|)
+     * across `_nextBOH`/`_prevBOH` so `acceptAllChanges`/`rejectAllChanges` avoid scanning the
+     * entire `StructStore` when `!this._destroyed`.
+     * @type {IdSet}
+     */
+    this._pendingNextDeletes = createIdSet()
+    insertIntoIdSet(this._pendingNextDeletes, deleteDiff)
+    /** @type {IdSet | null} */
+    this._mirroringPrevDeletes = null
+    this._mirroringFromPrev = false
+    this._destroyed = false
     this._prevDoc = prevDoc
     this._prevDocStore = prevDoc.store
     this._nextDoc = nextDoc
@@ -1855,6 +2021,22 @@ export class DiffRenderer extends ObservableV2 {
       }
       // update deletes
       if (tr.deleteSet.clients.size > 0) {
+        if (this._mirroringFromPrev && tr.origin === this) {
+          // Even during a prevDoc -> nextDoc mirror, unblocked `nextDoc.store.pendingDs` or
+          // `beforeTransaction` listeners can delete items in `nextDoc` that are still live in
+          // `prevDoc`; record any delete not originating from the mirrored `prevTr._deleteSet`.
+          const mirrored = this._mirroringPrevDeletes
+          if (mirrored === null || mirrored.clients.size === 0) {
+            insertIntoIdSet(this._pendingNextDeletes, tr.deleteSet)
+          } else {
+            const extra = diffIdSet(tr.deleteSet, mirrored)
+            if (extra.clients.size > 0) {
+              insertIntoIdSet(this._pendingNextDeletes, extra)
+            }
+          }
+        } else {
+          insertIntoIdSet(this._pendingNextDeletes, tr.deleteSet)
+        }
         const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, getPrevDocDeletes()), this.inserts)
         if (diffDeletes.clients.size > 0) {
           insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
@@ -1867,6 +2049,15 @@ export class DiffRenderer extends ObservableV2 {
       insertIntoIdSet(_prevDocInserts, tr.insertSet)
       if (prevDocDeletes !== null) {
         insertIntoIdSet(prevDocDeletes, tr.deleteSet)
+      }
+      if (tr.deleteSet.clients.size > 0 && this._pendingNextDeletes.clients.size > 0) {
+        if (tr.deleteSet.clients.size < 2) {
+          tr.deleteSet.forEach((r, client) => {
+            this._pendingNextDeletes.delete(client, r.clock, r.len)
+          })
+        } else {
+          this._pendingNextDeletes = diffIdSet(this._pendingNextDeletes, tr.deleteSet)
+        }
       }
       if (tr.insertSet.clients.size < 2) {
         tr.insertSet.forEach((attrRange, client) => {
@@ -1900,8 +2091,19 @@ export class DiffRenderer extends ObservableV2 {
     })
     // changes from prevDoc should always flow into suggestionDoc
     // changes from suggestionDoc only flow into ydoc if suggestion-mode is disabled
-    this._prevUpdateListener = prevDoc.on('update', (update, origin) => {
-      origin !== this && applyUpdate(nextDoc, update, this)
+    this._prevUpdateListener = prevDoc.on('update', (update, origin, _doc, prevTr) => {
+      if (origin !== this) {
+        const prevMirroring = this._mirroringFromPrev
+        const prevMirrorDels = this._mirroringPrevDeletes
+        this._mirroringFromPrev = true
+        this._mirroringPrevDeletes = prevTr._deleteSet
+        try {
+          applyUpdate(nextDoc, update, this)
+        } finally {
+          this._mirroringFromPrev = prevMirroring
+          this._mirroringPrevDeletes = prevMirrorDels
+        }
+      }
     })
     this._ndUpdateListener = nextDoc.on('update', (update, origin, _doc, tr) => {
       // only if event is local and suggestion mode is disabled
@@ -1964,6 +2166,7 @@ export class DiffRenderer extends ObservableV2 {
   }
 
   destroy () {
+    this._destroyed = true
     super.destroy()
     this._nextDoc.off('destroy', this._destroyHandler)
     this._prevDoc.off('destroy', this._destroyHandler)
@@ -1975,12 +2178,20 @@ export class DiffRenderer extends ObservableV2 {
   }
 
   acceptAllChanges () {
-    applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc), diffRendererAcceptOrigin)
+    applyUpdate(
+      this._prevDoc,
+      encodeDiffUpdateFromNextToPrev(this._nextDoc, this._prevDoc, this._destroyed ? null : this._pendingNextDeletes),
+      diffRendererAcceptOrigin
+    )
   }
 
   rejectAllChanges () {
     this._prevDoc.transact(tr => {
-      applyUpdate(this._prevDoc, encodeStateAsUpdate(this._nextDoc), diffRendererRejectOrigin)
+      applyUpdate(
+        this._prevDoc,
+        encodeDiffUpdateFromNextToPrev(this._nextDoc, this._prevDoc, this._destroyed ? null : this._pendingNextDeletes),
+        diffRendererRejectOrigin
+      )
       const um = new UndoManager(this._prevDoc, { ignoreRemoteAttributeChanges: true })
       try {
         um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))

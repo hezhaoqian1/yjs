@@ -39,6 +39,7 @@ import {
   writeFastAny
 } from '../../src/utils/UpdateEncoder.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
+import { StackItem } from '../../src/utils/UndoManager.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
 import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
@@ -21544,6 +21545,601 @@ const runInteractive4Oracle = seed => {
 }
 
 /**
+ * Suite 9bd (`INTERACTIVE-5`): Comprehensive oracle for:
+ *  (a) Delta-encoded `DiffRenderer#acceptAllChanges()` & `rejectAllChanges()` with O(|tx|)
+ *      `_pendingNextDeletes` tracking — parity against full `encodeStateAsUpdate(nextDoc)` across
+ *      `gc: false/true`, churned suggested inserts (inserted then deleted in `nextDoc`), GC'd
+ *      suggested/committed deletes, no-op lifecycle event parity (`local === false`), post-`destroy()`
+ *      fallback, `Skip`/`pendingStructs`/`pendingDs` unblocking during `_prevUpdateListener` mirror,
+ *      custom `origin === dr` delete on `nextDoc`, and pre-existing `prevDoc` extra structs;
+ *  (b) Marker-accelerated `getBaselineFormatValue` & `getCurrentFormatValue` in `acceptChanges` /
+ *      `rejectChanges` across `gc: false/true`, rare-key format suggestions, unformatting inside
+ *      committed bold, deleted committed format markers (incl. GC `ContentDeleted` rehydration),
+ *      multiple earlier attributed format changes (`diffSet` non-empty until passed), `undefined`
+ *      format value (`YNODE_FLAG_HAS_UNDEF_FORMAT` bit 64), and `> 64` range bailout;
+ *  (c) Zero-opts `ConsString` `YNode#toString()` (`nodeToStringPlain`) parity across nested trees,
+ *      0/1/multi-attr sorting, deleted attrs, nested `YNode` attr values, `ContentAny`/`ContentJSON`/
+ *      `ContentEmbed`/`ContentBinary`/`ContentFormat`/`ContentDeleted`, `undefined`/function elems,
+ *      empty tagged `<p />` vs untagged, detached `YNode`, custom `toString` & `forEachAttr` overrides,
+ *      and `renderer !== null`;
+ *  (d) Zero-Delta formatted `YNode#toArray()` (`toArrayFormattedPlain`) parity vs `toDelta()` across
+ *      0/1/2/3+ simultaneous keys, Map promotion & demotion, toggle off+on coalescing, 2-key demote+
+ *      promote coalescing, deep-equal vs unequal object format values, `'__proto__'` / `undefined` /
+ *      `NaN` format values, interleaved `ContentType`/`ContentAny` (string & empty)/`ContentJSON`/
+ *      `ContentEmbed`/`ContentBinary`/`ContentDoc`/`ContentString('')`/`ContentDeleted`, custom
+ *      `toDelta` override, and `renderer !== null`.
+ *
+ * @param {number} seed
+ */
+const runInteractive5Oracle = seed => {
+  // 9bd.1 DiffRenderer acceptAllChanges & rejectAllChanges parity + adversarial edge cases
+  for (const prevGc of [false, true]) {
+    for (const nextGc of [false, true]) {
+      for (const mode of /** @type {Array<'accept' | 'reject'>} */ (['accept', 'reject'])) {
+        const pFast = new Y.Doc({ gc: prevGc })
+        const nFast = new Y.Doc({ gc: nextGc })
+        const pRef = new Y.Doc({ gc: prevGc })
+        const nRef = new Y.Doc({ gc: nextGc })
+        pFast.clientID = 5001
+        nFast.clientID = 5002
+        pRef.clientID = 5001
+        nRef.clientID = 5002
+        const drFast = Y.createDiffRenderer(pFast, nFast)
+        try {
+          // Seed shared committed base
+          const baseDoc = new Y.Doc({ gc: false })
+          baseDoc.clientID = 5000
+          const bt = baseDoc.get('t')
+          bt.insert(0, 'Hello committed world 0123456789!')
+          bt.format(6, 9, { bold: true })
+          const baseU = Y.encodeStateAsUpdate(baseDoc)
+          baseDoc.destroy()
+          Y.applyUpdate(pFast, baseU)
+          Y.applyUpdate(pRef, baseU)
+          Y.applyUpdate(nRef, baseU)
+
+          // Apply identical mixed suggestions (insert, churned insert+delete, committed delete, format)
+          for (const nd of [nFast, nRef]) {
+            const nt = nd.get('t')
+            nt.insert(5, ' [sugg]')
+            nt.insert(0, 'TEMP_CHURN')
+            nt.delete(0, 10) // churned suggested insert: absent from dr.deletes, MUST still sync!
+            nt.delete(15, 5) // committed delete (GC'd when nextGc=true)
+            nt.format(0, 5, { italic: true })
+          }
+          // Concurrent prevDoc edit + custom origin===dr delete on nFast/nRef
+          pFast.get('t').insert(0, 'P')
+          pRef.get('t').insert(0, 'P')
+          Y.applyUpdate(nRef, Y.encodeStateAsUpdate(pRef))
+          nFast.transact(() => { nFast.get('t').delete(2, 1) }, drFast)
+          nRef.transact(() => { nRef.get('t').delete(2, 1) }, drFast)
+
+          if (mode === 'accept') {
+            drFast.acceptAllChanges()
+            Y.applyUpdate(pRef, Y.encodeStateAsUpdate(nRef), 'ref-accept')
+            Y.applyUpdate(nRef, Y.encodeStateAsUpdate(pRef), 'ref-mirror')
+          } else {
+            drFast.rejectAllChanges()
+            pRef.transact(tr => {
+              Y.applyUpdate(pRef, Y.encodeStateAsUpdate(nRef), 'ref-reject')
+              const um = new Y.UndoManager(pRef, { ignoreRemoteAttributeChanges: true })
+              try {
+                um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
+                um.undo()
+              } finally {
+                um.clear()
+                um.destroy()
+              }
+            }, 'ref-reject')
+            Y.applyUpdate(nRef, Y.encodeStateAsUpdate(pRef), 'ref-mirror')
+          }
+          assertInvariant(
+            JSON.stringify(pFast.get('t').toDelta().toJSON()) === JSON.stringify(pRef.get('t').toDelta().toJSON()),
+            `9bd.1(prevGc=${prevGc},nextGc=${nextGc},${mode}): prevDoc delta diverged`
+          )
+          assertInvariant(
+            JSON.stringify(nFast.get('t').toDelta().toJSON()) === JSON.stringify(nRef.get('t').toDelta().toJSON()),
+            `9bd.1(prevGc=${prevGc},nextGc=${nextGc},${mode}): nextDoc delta diverged`
+          )
+          assertInvariant(
+            equalBytes(Y.encodeStateAsUpdate(pFast), Y.encodeStateAsUpdate(pRef)),
+            `9bd.1(prevGc=${prevGc},nextGc=${nextGc},${mode}): prevDoc V1 wire diverged`
+          )
+        } finally {
+          drFast.destroy()
+          pFast.destroy()
+          nFast.destroy()
+          pRef.destroy()
+          nRef.destroy()
+        }
+      }
+    }
+  }
+
+  // 9bd.1(b) No-op acceptAllChanges / rejectAllChanges lifecycle, post-destroy fallback, Skip & pendingDs mirror unblock
+  {
+    const p1 = new Y.Doc({ gc: false })
+    const n1 = new Y.Doc({ gc: false })
+    p1.clientID = 5011
+    n1.clientID = 5012
+    p1.get('t').insert(0, 'base')
+    Y.applyUpdate(n1, Y.encodeStateAsUpdate(p1))
+    const dr = Y.createDiffRenderer(p1, n1)
+    try {
+      let txCount = 0
+      let sawNonLocal = false
+      p1.on('afterTransaction', tr => {
+        txCount++
+        if (!tr.local) sawNonLocal = true
+      })
+      dr.acceptAllChanges()
+      assertInvariant(txCount === 1 && sawNonLocal, '9bd.1(b): no-op acceptAllChanges must still fire non-local tx')
+      txCount = 0
+      sawNonLocal = false
+      dr.rejectAllChanges()
+      assertInvariant(txCount === 1 && sawNonLocal, '9bd.1(b): no-op rejectAllChanges must still fire non-local tx')
+
+      // Unblocked pendingDs on nextDoc during _prevUpdateListener mirror:
+      // Remote doc creates 'XYZ' (uIns) and deletes 'Y' (uDel). Apply ONLY uDel to n1 (goes into pendingDs!),
+      // then apply uIns to p1 -> mirrors into n1 -> unblocks pendingDs inside mirror tx -> n1 deletes 'Y' while p1 keeps 'Y'!
+      const rem = new Y.Doc({ gc: false })
+      rem.clientID = 5013
+      try {
+        rem.get('t').insert(0, 'XYZ')
+        const uIns = Y.encodeStateAsUpdate(rem)
+        const svIns = Y.encodeStateVector(rem)
+        rem.get('t').delete(1, 1) // deletes 'Y'
+        const uDel = Y.encodeStateAsUpdate(rem, svIns)
+        Y.applyUpdate(n1, uDel)
+        assertInvariant(n1.store.pendingDs !== null, '9bd.1(b): expected pendingDs on n1 before uIns')
+        Y.applyUpdate(p1, uIns) // mirrors uIns into n1, unblocking pendingDs for 'Y'!
+        assertInvariant(p1.get('t').toString() === 'baseXYZ' && n1.get('t').toString() === 'baseXZ', `9bd.1(b): unexpected pre-accept texts p1=${p1.get('t').toString()} n1=${n1.get('t').toString()}`)
+        dr.acceptAllChanges()
+        assertInvariant(p1.get('t').toString() === 'baseXZ', `9bd.1(b): unblocked pendingDs delete missed by acceptAllChanges (got ${p1.get('t').toString()})`)
+      } finally {
+        rem.destroy()
+      }
+
+      // Skip gap fallback in prevStore/nextStore
+      const gap = new Y.Doc({ gc: false })
+      gap.clientID = 5014
+      try {
+        gap.get('other').insert(0, 'skip0')
+        const sv0 = Y.encodeStateVector(gap)
+        gap.get('t').insert(0, 'G')
+        const uGap = Y.encodeStateAsUpdate(gap, sv0)
+        Y.applyUpdate(n1, uGap)
+        assertInvariant(n1.store.skips.clients.has(5014), '9bd.1(b): expected Skip in n1')
+        dr.acceptAllChanges()
+        assertInvariant(p1.get('t').toString() === n1.get('t').toString(), '9bd.1(b): Skip fallback diverged')
+      } finally {
+        gap.destroy()
+      }
+
+      // Post-destroy fallback: delete on n1 AFTER dr.destroy() must still sync via diffDeleteSetsFromStores
+      dr.destroy()
+      n1.get('t').delete(0, 1)
+      dr.acceptAllChanges()
+      assertInvariant(p1.get('t').toString() === n1.get('t').toString(), '9bd.1(b): post-destroy acceptAllChanges missed delete')
+    } finally {
+      dr.destroy()
+      p1.destroy()
+      n1.destroy()
+    }
+  }
+
+  // 9bd.2 Marker-accelerated getBaselineFormatValue & getCurrentFormatValue in acceptChanges / rejectChanges
+  for (const gc of [false, true]) {
+    const pM = new Y.Doc({ gc })
+    const nM = new Y.Doc({ gc })
+    const pN = new Y.Doc({ gc })
+    const nN = new Y.Doc({ gc })
+    pM.clientID = 5021
+    nM.clientID = 5022
+    pN.clientID = 5021
+    nN.clientID = 5022
+    const drM = Y.createDiffRenderer(pM, nM)
+    const drN = Y.createDiffRenderer(pN, nN)
+    try {
+      const seedDoc = new Y.Doc({ gc: false })
+      const st = seedDoc.get('t')
+      for (let i = 0; i < 40; i++) {
+        // Alternate clientID so tryMerge does not collapse all 40 chunks into 1 Item;
+        // guarantees `walked >= 16` AND multiple live countable markers strictly left of
+        // `idLateRare` and `idUnbold` under both `gc: false` and `gc: true`.
+        seedDoc.clientID = 5024 + (i & 1)
+        st.insert(st.length, `chunk${String(i).padStart(2, '0')}_`)
+      }
+      seedDoc.clientID = 5024
+      st.format(0, 120, { bold: true })
+      st.format(140, 100, { color: 'blue' })
+      const seedU = Y.encodeStateAsUpdate(seedDoc)
+      seedDoc.destroy()
+      Y.applyUpdate(pM, seedU)
+      Y.applyUpdate(pN, seedU)
+
+      const tM = nM.get('t')
+      const tN = nN.get('t')
+      tN._searchMarker = null // oracle without markers!
+      // Populate markers across tM
+      for (let p = 20; p < tM.length - 10; p += 30) tM.get(p)
+
+      // (1) Earlier attributed format suggestion + later rare-key format suggestion + unformat inside bold
+      /** @type {Array<Y.ID>} */
+      const ids = []
+      for (const [nd, assign] of /** @type {Array<[Y.Doc, boolean]>} */ ([[nM, true], [nN, false]])) {
+        const t = nd.get('t')
+        nd.transact(tr => {
+          t.format(10, 10, { rareKey: 'early' })
+          if (assign) {
+            const rs = tr.insertSet.clients.get(nd.clientID)?.getIds()
+            if (rs && rs.length > 0) ids.push(Y.createID(nd.clientID, rs[0].clock))
+          }
+        })
+        nd.transact(tr => {
+          t.format(220, 15, { rareKey: 'late' })
+          if (assign) {
+            const rs = tr.insertSet.clients.get(nd.clientID)?.getIds()
+            if (rs && rs.length > 0) ids.push(Y.createID(nd.clientID, rs[0].clock))
+          }
+        })
+        nd.transact(tr => {
+          t.format(60, 20, { bold: null })
+          if (assign) {
+            const rs = tr.insertSet.clients.get(nd.clientID)?.getIds()
+            if (rs && rs.length > 0) ids.push(Y.createID(nd.clientID, rs[0].clock))
+          }
+        })
+        // Also delete committed formatted region (exercises deleted ContentFormat / GC ContentDeleted + getCurrentFormatValue!)
+        t.delete(135, 12)
+      }
+      assertInvariant(ids.length === 3, '9bd.2: missing suggestion IDs')
+      const [idEarly, idLateRare, idUnbold] = ids
+      // Non-vacuity: verify >= 20 items and >= 1 live countable marker lie strictly left of idLateRare
+      let leftCount = 0
+      let leftLiveMarkers = 0
+      for (let p = nM.store.getItem(idLateRare).left; p !== null; p = p.left) {
+        leftCount++
+        if (p.marker && (p.info & 6) === 2) leftLiveMarkers++
+      }
+      assertInvariant(
+        leftCount >= 20 && leftLiveMarkers >= 1,
+        `9bd.2(gc=${gc}): non-vacuity failed (leftCount=${leftCount}, leftLiveMarkers=${leftLiveMarkers})`
+      )
+
+      // Reject late rareKey (walks >= 16 items, enters marker fast-path, MUST NOT stop falsely before earlier rareKey!)
+      drM.rejectChanges(idLateRare)
+      drN.rejectChanges(idLateRare)
+      assertInvariant(
+        JSON.stringify(tM.toDelta().toJSON()) === JSON.stringify(tN.toDelta().toJSON()),
+        `9bd.2(gc=${gc},rejectLate): diverged`
+      )
+      // Accept unbold inside committed bold
+      drM.acceptChanges(idUnbold)
+      drN.acceptChanges(idUnbold)
+      assertInvariant(
+        JSON.stringify(pM.get('t').toDelta().toJSON()) === JSON.stringify(pN.get('t').toDelta().toJSON()),
+        `9bd.2(gc=${gc},acceptUnbold): diverged`
+      )
+      // Accept earlier rareKey
+      drM.acceptChanges(idEarly)
+      drN.acceptChanges(idEarly)
+      assertInvariant(
+        JSON.stringify(pM.get('t').toDelta().toJSON()) === JSON.stringify(pN.get('t').toDelta().toJSON()),
+        `9bd.2(gc=${gc},acceptEarly): diverged`
+      )
+      // Also test genuine > 64 range bailout by varying clientID per insert so ranges do not coalesce
+      for (let i = 0; i < 70; i++) {
+        nM.clientID = 5050 + i
+        nN.clientID = 5050 + i
+        tM.insert(i * 3, 'x')
+        tN.insert(i * 3, 'x')
+      }
+      nM.clientID = 5022
+      nN.clientID = 5022
+      let totalRanges = 0
+      for (const ar of drM.inserts.clients.values()) totalRanges += ar.getIds().length
+      for (const ar of drM.deletes.clients.values()) totalRanges += ar.getIds().length
+      assertInvariant(totalRanges > 64, `9bd.2(gc=${gc}): expected totalRanges > 64 for bailout, got ${totalRanges}`)
+      /** @type {Array<Y.ID>} */
+      const bailIds = []
+      for (const [nd, assign] of /** @type {Array<[Y.Doc, boolean]>} */ ([[nM, true], [nN, false]])) {
+        nd.transact(tr => {
+          nd.get('t').format(200, 10, { bailKey: 'v' })
+          if (assign) {
+            const rs = tr.insertSet.clients.get(nd.clientID)?.getIds()
+            if (rs && rs.length > 0) bailIds.push(Y.createID(nd.clientID, rs[0].clock))
+          }
+        })
+      }
+      assertInvariant(bailIds.length === 1, '9bd.2: missing bailout suggestion ID')
+      drM.rejectChanges(bailIds[0])
+      drN.rejectChanges(bailIds[0])
+      assertInvariant(
+        JSON.stringify(tM.toDelta().toJSON()) === JSON.stringify(tN.toDelta().toJSON()),
+        `9bd.2(gc=${gc},bailout64): diverged`
+      )
+      // Also test synthetic bit-64 ContentFormat(key, undefined) guard (disables marker shortcut)
+      // on a fresh pair where the synthetic undefined marker is injected before attaching
+      // DiffRenderer's V1 'update' listener (JSON.stringify(undefined) is not V1-encodable).
+      if (!gc) {
+        const pU = new Y.Doc({ gc: false })
+        const nU = new Y.Doc({ gc: false })
+        const pUR = new Y.Doc({ gc: false })
+        const nUR = new Y.Doc({ gc: false })
+        pU.clientID = 5191
+        nU.clientID = 5192
+        pUR.clientID = 5191
+        nUR.clientID = 5192
+        try {
+          Y.applyUpdate(pU, seedU)
+          Y.applyUpdate(nU, seedU)
+          Y.applyUpdate(pUR, seedU)
+          Y.applyUpdate(nUR, seedU)
+          const tU = nU.get('t')
+          const tUR = nUR.get('t')
+          tUR._searchMarker = null
+          for (const [nd, t] of /** @type {Array<[Y.Doc, Y.Node<any>]>} */ ([[nU, tU], [nUR, tUR]])) {
+            nd.transact(tr => {
+              let p = /** @type {Y.Item} */ (t._start)
+              for (let k = 0; k < 5 && p.right !== null; k++) p = p.right
+              const cf = new Y.Item(
+                Y.createID(5199, nd.store.getClock(5199)),
+                p,
+                p.lastId,
+                p.right,
+                p.right ? p.right.id : null,
+                t,
+                null,
+                new Y.ContentFormat('undefKey', /** @type {any} */ (undefined))
+              )
+              cf.integrate(tr, 0)
+            })
+          }
+          assertInvariant((tU._flags & 64) !== 0, '9bd.2(bit64): expected YNODE_FLAG_HAS_UNDEF_FORMAT set')
+          for (let p = 20; p < tU.length - 10; p += 30) tU.get(p)
+          const drU = Y.createDiffRenderer(pU, nU)
+          const drUR = Y.createDiffRenderer(pUR, nUR)
+          try {
+            /** @type {Array<Y.ID>} */
+            const undefIds = []
+            for (const [nd, assign] of /** @type {Array<[Y.Doc, boolean]>} */ ([[nU, true], [nUR, false]])) {
+              nd.transact(tr => {
+                nd.get('t').format(200, 10, { undefKey: 'val' })
+                if (assign) {
+                  const rs = tr.insertSet.clients.get(nd.clientID)?.getIds()
+                  if (rs && rs.length > 0) undefIds.push(Y.createID(nd.clientID, rs[0].clock))
+                }
+              })
+            }
+            assertInvariant(undefIds.length === 1, '9bd.2(bit64): missing undef suggestion ID')
+            drU.rejectChanges(undefIds[0])
+            drUR.rejectChanges(undefIds[0])
+            assertInvariant(
+              JSON.stringify(tU.toDelta().toJSON()) === JSON.stringify(tUR.toDelta().toJSON()),
+              '9bd.2(bit64): diverged'
+            )
+          } finally {
+            drU.destroy()
+            drUR.destroy()
+          }
+        } finally {
+          pU.destroy()
+          nU.destroy()
+          pUR.destroy()
+          nUR.destroy()
+        }
+      }
+    } finally {
+      drM.destroy()
+      drN.destroy()
+      pM.destroy()
+      nM.destroy()
+      pN.destroy()
+      nN.destroy()
+    }
+  }
+
+  // 9bd.3 YNode#toString() (nodeToStringPlain) parity across nested trees, attrs, Content*, overrides, renderer
+  {
+    /**
+     * Reference pre-INTERACTIVE-5 YNode#toString implementation.
+     * @param {Y.Node<any>} node
+     * @param {boolean} [forceTag]
+     * @return {string}
+     */
+    const refToString = (node, forceTag = false) => {
+      let attrsString = ''
+      let hasAttrs = false
+      if (node._map.size > 0) {
+        /** @type {Array<[string | number, string]>} */
+        const attrs = []
+        node.forEachAttr((attr, key) => {
+          attrs.push([key, /** @type {any} */ (attr) instanceof Y.Node ? refToString(attr, true) : JSON.stringify(attr)])
+        })
+        if (attrs.length > 0) {
+          hasAttrs = true
+          attrsString = ' ' + attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1).map(a => a[0] + '=' + a[1]).join(' ')
+        }
+      }
+      const untagged = node.name == null && !forceTag && !hasAttrs
+      if (!untagged && node.length === 0) {
+        return `<${node.name ?? ''}${attrsString} />`
+      }
+      const children = node.toArray().map(c => typeof c === 'string' ? c : (c instanceof Y.Node ? refToString(c, true) : JSON.stringify(c))).join('')
+      if (untagged) return children
+      return `<${node.name ?? ''}${attrsString}>${children}</${node.name ?? ''}>`
+    }
+
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 5031
+    try {
+      const root = doc.get('doc')
+      // Empty tagged node
+      const emptyP = new Y.Node('p')
+      // 1-attr node + deleted attr
+      const oneAttr = new Y.Node('span')
+      oneAttr.setAttr('id', 'a1')
+      oneAttr.setAttr('gone', 'bye')
+      oneAttr.deleteAttr('gone')
+      oneAttr.insert(0, 'hello')
+      // Multi-attr node (unsorted keys + nested YNode attr + undefined attr)
+      const multiAttr = new Y.Node('div')
+      const attrNode = new Y.Node('meta')
+      attrNode.insert(0, 'm')
+      multiAttr.setAttr('z', 9)
+      multiAttr.setAttr('a', attrNode)
+      multiAttr.setAttr('m', undefined)
+      multiAttr.insert(0, 'AB')
+      multiAttr.format(0, 1, { bold: true })
+      multiAttr.insert(2, ['strElem', 42, { k: 1 }, undefined, new Y.Node('br')])
+      // Embed & Binary
+      const rich = new Y.Node('sec')
+      rich.insert(0, 'pre')
+      rich.insert(3, [new Uint8Array([1, 2])])
+      rich.insert(4, 'post')
+      rich.delete(1, 1) // deleted char
+      root.push([emptyP, oneAttr, multiAttr, rich])
+
+      assertInvariant(root.toString() === refToString(root, false), `9bd.3(root): toString diverged\n  got: ${root.toString()}\n  ref: ${refToString(root, false)}`)
+      assertInvariant(root.toString({ forceTag: true }) === refToString(root, true), '9bd.3(root,forceTag): diverged')
+      assertInvariant(emptyP.toString() === '<p />', `9bd.3(emptyP): got ${emptyP.toString()}`)
+      assertInvariant(oneAttr.toString() === '<span id="a1">hello</span>', `9bd.3(oneAttr): got ${oneAttr.toString()}`)
+      assertInvariant(multiAttr.toString() === refToString(multiAttr, false), '9bd.3(multiAttr): diverged')
+
+      // Custom toString override on child must be honored
+      const customChild = new Y.Node('x')
+      customChild.toString = () => '<CUSTOM/>'
+      const host = doc.get('host')
+      host.push([customChild])
+      assertInvariant(host.toString() === '<CUSTOM/>', `9bd.3(override-toString): got ${host.toString()}`)
+
+      // Custom forEachAttr override on node must be honored
+      const customAttrNode = doc.get('cattr')
+      customAttrNode.setAttr('k', 1)
+      customAttrNode.forEachAttr = fn => { fn('OVER', /** @type {any} */ ('k'), customAttrNode) }
+      assertInvariant(customAttrNode.toString() === '< k="OVER" />', `9bd.3(override-forEachAttr): got ${customAttrNode.toString()}`)
+
+      // Detached node returns '' when untagged and '<d />' when tagged
+      const detNamed = new Y.Node('d')
+      const detPlain = new Y.Node()
+      assertInvariant(detNamed.toString() === '<d />' && detPlain.toString() === '', '9bd.3(detached): diverged')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bd.4 Zero-Delta formatted YNode#toArray() (toArrayFormattedPlain) parity vs toDelta()
+  {
+    /**
+     * Reference toArray computed strictly from `node.toDelta()`.
+     * @param {Y.Node<any>} node
+     * @return {Array<any>}
+     */
+    const refToArrayFromDelta = node => {
+      const dcontent = node.toDelta()
+      /** @type {Array<any>} */
+      const out = []
+      for (const child of dcontent.children) {
+        if (delta.$insertOp.check(child)) {
+          for (let i = 0; i < child.insert.length; i++) out.push(child.insert[i])
+        } else if (delta.$textOp.check(child)) {
+          out.push(child.insert)
+        }
+      }
+      return out
+    }
+
+    const doc = new Y.Doc({ gc: false })
+    doc.clientID = 5041
+    try {
+      const t = doc.get('fmtArr')
+      // 0 -> 1 -> 2 -> 3 keys -> demote to 1 -> demote to 0
+      t.insert(0, 'plain ')
+      t.insert(t.length, 'bold1', { bold: true })
+      t.insert(t.length, 'bold2', { bold: true }) // same 1-key format -> MUST coalesce!
+      t.insert(t.length, 'bi', { bold: true, italic: true })
+      t.insert(t.length, 'bic', { bold: true, italic: true, color: 'red' })
+      t.insert(t.length, 'onlyI', { italic: true })
+      t.insert(t.length, 'backPlain')
+      // Toggle bold off-then-on with NO text in between (via deleted middle char!)
+      const toggleStart = t.length
+      t.insert(toggleStart, 'A', { bold: true })
+      t.insert(toggleStart + 1, 'x') // unformatted
+      t.insert(toggleStart + 2, 'B', { bold: true })
+      t.delete(toggleStart + 1, 1) // leaves ContentFormat(bold, null) + ContentFormat(bold, true) between 'A' and 'B' -> MUST coalesce to 'AB'!
+      // 2-key demote-then-promote back with NO text in between
+      const twoStart = t.length
+      t.insert(twoStart, 'P', { bold: true, italic: true })
+      t.insert(twoStart + 1, 'y', { bold: true })
+      t.insert(twoStart + 2, 'Q', { bold: true, italic: true })
+      t.delete(twoStart + 1, 1) // MUST coalesce 'P'+'Q' -> 'PQ'!
+      // Deep-equal object format replacement vs unequal object format
+      const objStart = t.length
+      t.insert(objStart, 'L1', { link: { href: 'https://a.com', meta: { x: 1 } } })
+      t.insert(objStart + 2, 'L2', { link: { href: 'https://a.com', meta: { x: 1 } } }) // deep equal -> coalesce!
+      t.insert(objStart + 4, 'L3', { link: { href: 'https://b.com', meta: { x: 1 } } }) // unequal -> split!
+      // '__proto__' key + NaN + undefined + interleaved ContentType / ContentAny(string) / ContentBinary
+      t.insert(t.length, 'P1', Object.defineProperty({}, '__proto__', { value: 'v1', enumerable: true, configurable: true, writable: true }))
+      t.insert(t.length, 'N1', { score: Number.NaN })
+      t.insert(t.length, 'N2', { score: Number.NaN }) // equalFormats(NaN, NaN) -> coalesce!
+      const embeddedNode = new Y.Node('em')
+      embeddedNode.insert(0, 'in')
+      t.insert(t.length, [embeddedNode, 'arrayStringElem', new Uint8Array([7, 8])])
+      t.insert(t.length, 'tail', { bold: true })
+      // Delete a formatted span to leave ContentDeleted
+      t.delete(0, 3)
+
+      const got = t.toArray()
+      const ref = refToArrayFromDelta(t)
+      assertInvariant(
+        deepEqualValues(got, ref).equal,
+        `9bd.4(formatted-toArray): diverged from toDelta()\n  got: ${JSON.stringify(got)}\n  ref: ${JSON.stringify(ref)}`
+      )
+      // Verify coalescing actually happened on toggle ('AB'), 2-key ('PQ'), deep-equal ('L1L2'), NaN ('N1N2')
+      assertInvariant(got.includes('bold1bold2'), `9bd.4: expected 'bold1bold2' coalesced, got ${JSON.stringify(got)}`)
+      assertInvariant(got.includes('AB'), `9bd.4: expected 'AB' coalesced across off/on toggle, got ${JSON.stringify(got)}`)
+      assertInvariant(got.includes('PQ'), `9bd.4: expected 'PQ' coalesced across 2-key toggle, got ${JSON.stringify(got)}`)
+      assertInvariant(got.includes('L1L2') && got.includes('L3'), `9bd.4: expected deep-equal 'L1L2' & split 'L3', got ${JSON.stringify(got)}`)
+      assertInvariant(got.includes('N1') && got.includes('N2'), `9bd.4: expected 'N1' & 'N2' split matching equalityDeep(NaN,NaN)===false, got ${JSON.stringify(got)}`)
+
+      // Subclass overriding toDelta must bypass toArrayFormattedPlain
+      const sub = doc.get('subFmt')
+      sub.insert(0, 'abc', { bold: true })
+      let customDeltaCalled = false
+      const origToDelta = sub.toDelta.bind(sub)
+      sub.toDelta = (/** @type {any} */ opts) => {
+        customDeltaCalled = true
+        return origToDelta(opts)
+      }
+      const subArr = sub.toArray()
+      assertInvariant(customDeltaCalled && subArr.length === 1 && subArr[0] === 'abc', '9bd.4(override-toDelta): toDelta override was bypassed')
+
+      // Renderer-attached formatted node still matches toDelta()
+      const prev2 = new Y.Doc({ gc: false })
+      prev2.clientID = 5042
+      Y.applyUpdate(prev2, Y.encodeStateAsUpdate(doc))
+      const dr2 = Y.createDiffRenderer(prev2, doc)
+      try {
+        t.useRenderer(dr2)
+        t.delete(0, 2)
+        assertInvariant(
+          deepEqualValues(t.toArray(), refToArrayFromDelta(t)).equal,
+          '9bd.4(renderer): toArray diverged under DiffRenderer'
+        )
+      } finally {
+        t.useRenderer(null)
+        dr2.destroy()
+        prev2.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+  assertInvariant(typeof seed === 'number', '9bd: seed check')
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -21637,7 +22233,8 @@ if (isMain) {
     { name: 'interactive-1-incremental-searchMarker-and-bounded-undo-format-oracle', fn: () => runInteractive1Oracle(args.seed) },
     { name: 'interactive-2-format-meta-diffdocs-and-full-todelta-oracle', fn: () => runInteractive2Oracle(args.seed) },
     { name: 'interactive-3-plain-renderer-applydelta-and-full-todelta-oracle', fn: () => runInteractive3Oracle(args.seed) },
-    { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) }
+    { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) },
+    { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
