@@ -6,7 +6,7 @@ import * as math from 'lib0/math'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet, mergeIdSets, iterateStructsByIdSet, iterateStructsByIdSetWithoutSplits, diffIdSet, intersectSets } from './ids.js'
-import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat, getItemOriginClient, getItemOriginClock, hasKeptChildren } from '../structs/Item.js'
+import { Item, createItemRaw, ContentType, ContentDeleted, ContentFormat, getItemOriginClient, getItemOriginClock, hasKeptChildren, evictParentSearchMarkersForFormat, clearParentSearchMarkers } from '../structs/Item.js'
 
 import { transact } from './Transaction.js'
 import { createID } from './ID.js'
@@ -43,6 +43,21 @@ const stackItemFormatMeta = new WeakMap()
  */
 const parentsWithRedoneMapItems = new WeakSet()
 
+/**
+ * Shared read-only empty `Set<Item>` sentinel passed to `redoItem` on single-item redos.
+ * @type {Set<Item>}
+ */
+const EMPTY_ITEM_SET = new Set()
+
+/**
+ * Default `UndoManagerOptions#captureTransaction` predicate so the default case can skip
+ * an indirect closure call per transaction.
+ *
+ * @param {Transaction} _tr
+ * @return {boolean}
+ */
+const defaultCaptureTransaction = _tr => true
+
 export class StackItem {
   /**
    * @param {IdSet} insertions
@@ -62,11 +77,17 @@ export class StackItem {
     /** @type {number} */
     this._insLen = 0
     /**
-     * Backing field for {@link StackItem#deletes} (`null` for delete-free stack items until
-     * first external read).
+     * Backing field for {@link StackItem#deletes} (`null` while empty or represented inline in
+     * `_delClient`/`_delClock`/`_delLen` prior to first external read).
      * @type {IdSet | null}
      */
     this._deletes = deletions
+    /** @type {number} */
+    this._delClient = -1
+    /** @type {number} */
+    this._delClock = 0
+    /** @type {number} */
+    this._delLen = 0
     /**
      * Backing field for {@link StackItem#meta} (lazily allocated on first access).
      * @type {Map<any, any> | null}
@@ -102,13 +123,23 @@ export class StackItem {
    * @type {IdSet}
    */
   get deletes () {
-    return this._deletes ?? (this._deletes = createIdSet())
+    let ds = this._deletes
+    if (ds === null) {
+      ds = createIdSet()
+      if (this._delClient !== -1) {
+        ds.add(this._delClient, this._delClock, this._delLen)
+        this._delClient = -1
+      }
+      this._deletes = ds
+    }
+    return ds
   }
 
   /**
    * @param {IdSet} v
    */
   set deletes (v) {
+    this._delClient = -1
     this._deletes = v
   }
 
@@ -145,23 +176,76 @@ const stackItemHasInsert = (stackItem, client, clock) => {
 }
 
 /**
- * Create a `StackItem` with optional inline single-range `inserts` (`insertions === null`) and
- * optional lazy empty `deletes` (`deletions === null`). Because the first property read of
- * `StackItem#inserts` materializes `_inserts`, subsequent `captureTimeout` merges detect any
- * external reference in O(1) and allocate a fresh `IdSet`.
+ * Check whether `[clock, clock + len)` for `client` is completely covered by `stackItem.inserts`
+ * without materializing `_inserts`.
  *
- * @param {IdSet | null} insertions
+ * @param {StackItem} stackItem
  * @param {number} client
  * @param {number} clock
  * @param {number} len
+ * @return {boolean}
+ */
+const stackItemCoversInsert = (stackItem, client, clock, len) => {
+  const ins = stackItem._inserts
+  if (ins !== null) return ins.covers(client, clock, len)
+  return stackItem._insClient === client && clock >= stackItem._insClock && clock + len <= stackItem._insClock + stackItem._insLen
+}
+
+/**
+ * Check whether `(client, clock)` was deleted by `stackItem` without materializing `_deletes`
+ * on single-range stack items.
+ *
+ * @param {StackItem} stackItem
+ * @param {number} client
+ * @param {number} clock
+ * @return {boolean}
+ */
+const stackItemHasDelete = (stackItem, client, clock) => {
+  const del = stackItem._deletes
+  if (del !== null) return del.has(client, clock)
+  return stackItem._delClient === client && clock >= stackItem._delClock && clock < stackItem._delClock + stackItem._delLen
+}
+
+/**
+ * Check whether `[clock, clock + len)` for `client` is completely covered by `stackItem.deletes`
+ * without materializing `_deletes`.
+ *
+ * @param {StackItem} stackItem
+ * @param {number} client
+ * @param {number} clock
+ * @param {number} len
+ * @return {boolean}
+ */
+const stackItemCoversDelete = (stackItem, client, clock, len) => {
+  const del = stackItem._deletes
+  if (del !== null) return del.covers(client, clock, len)
+  return stackItem._delClient === client && clock >= stackItem._delClock && clock + len <= stackItem._delClock + stackItem._delLen
+}
+
+/**
+ * Create a `StackItem` with optional inline single-range `inserts` (`insertions === null`) and
+ * optional inline single-range or lazy empty `deletes` (`deletions === null`). Because the first
+ * property read of `StackItem#inserts` / `StackItem#deletes` materializes the backing `IdSet`,
+ * subsequent `captureTimeout` merges detect any external reference in O(1) and allocate a fresh `IdSet`.
+ *
+ * @param {IdSet | null} insertions
+ * @param {number} insClient
+ * @param {number} insClock
+ * @param {number} insLen
  * @param {IdSet | null} deletions
+ * @param {number} [delClient=-1]
+ * @param {number} [delClock=0]
+ * @param {number} [delLen=0]
  * @return {StackItem}
  */
-const createInternalStackItem = (insertions, client, clock, len, deletions) => {
+const createInternalStackItem = (insertions, insClient, insClock, insLen, deletions, delClient = -1, delClock = 0, delLen = 0) => {
   const item = new StackItem(/** @type {any} */ (insertions), /** @type {any} */ (deletions))
-  item._insClient = client
-  item._insClock = clock
-  item._insLen = len
+  item._insClient = insClient
+  item._insClock = insClock
+  item._insLen = insLen
+  item._delClient = delClient
+  item._delClock = delClock
+  item._delLen = delLen
   return item
 }
 
@@ -347,7 +431,7 @@ const isScopeChanged = (doc, scope, changedParentTypes) => {
 
 /**
  * Check whether any type in `scope` was affected by `transaction` without materializing
- * `transaction.changedParentTypes` when a single changed type is deferred in `_singleCptEvent`.
+ * `transaction.changedParentTypes` when deferred in `_singleCptEvent` or `_observersSkipped`.
  *
  * @param {Doc} doc
  * @param {Array<YNode | Doc>} scope
@@ -355,48 +439,142 @@ const isScopeChanged = (doc, scope, changedParentTypes) => {
  * @return {boolean}
  */
 const isScopeChangedTransaction = (doc, scope, transaction) => {
-  if (transaction._changedParentTypes !== null || transaction._observersSkipped) {
-    return isScopeChanged(doc, scope, transaction.changedParentTypes)
+  if (transaction._changedParentTypes !== null) {
+    return isScopeChanged(doc, scope, transaction._changedParentTypes)
   }
   const singleEv = transaction._singleCptEvent
-  if (singleEv === null) {
+  if (singleEv !== null) {
+    const target = singleEv.target
+    const store = doc.store
+    for (let i = 0; i < scope.length; i++) {
+      const type = scope[i]
+      if (type === doc || (type instanceof YNode && typeOrRedoneMatchesTarget(store, type, target))) {
+        return true
+      }
+    }
     return false
   }
-  const target = singleEv.target
-  const store = doc.store
-  for (let i = 0; i < scope.length; i++) {
-    const type = scope[i]
-    if (type === doc || (type instanceof YNode && typeOrRedoneMatchesTarget(store, type, target))) {
-      return true
+  if (transaction._observersSkipped) {
+    const ch = transaction._changed
+    const store = doc.store
+    if (ch === null) {
+      const target = transaction._changedType
+      if (target === null) {
+        return false
+      }
+      for (let i = 0; i < scope.length; i++) {
+        const type = scope[i]
+        if (type === doc || (type instanceof YNode && typeOrRedoneMatchesTarget(store, type, target))) {
+          return true
+        }
+      }
+      return false
+    }
+    if (ch.size === 0) {
+      return false
+    }
+    for (const target of ch.keys()) {
+      for (let i = 0; i < scope.length; i++) {
+        const type = scope[i]
+        if (type === doc || (type instanceof YNode && typeOrRedoneMatchesTarget(store, type, target))) {
+          return true
+        }
+      }
     }
   }
   return false
 }
 
 /**
- * Mark every deleted in-scope `Item` in `deleteSet` as `keep = true` so GC does not reclaim it
- * while referenced by an undo/redo stack item. When `markBoundary` is true (bounded `maxStackSize`
- * under `doc.gc === true`), stamps `binary.BIT9` on the leading item of each contiguous kept range
- * unless the immediately preceding clock `(client, clock - 1)` was already deleted by the same
- * `StackItem` (`sameOpDeletes`), preventing cross-`StackItem` tombstone merges across both new and
- * `captureTimeout`-merged transactions while preserving intra-`StackItem` compaction.
+ * Mark every deleted in-scope `Item` in `deleteSet` (or a single inline range
+ * `[singleDelClock, singleDelClock + singleDelLen)` on `singleDelClient`) as `keep = true` so
+ * GC does not reclaim it while referenced by an undo/redo stack item. When `markBoundary` is true
+ * (bounded `maxStackSize` under `doc.gc === true`), stamps `binary.BIT9` on the leading item of
+ * each contiguous kept range unless the immediately preceding clock `(client, clock - 1)` was
+ * already deleted by the same `StackItem` (`sameOpDeletes` or `sameOpDel*`), preventing
+ * cross-`StackItem` tombstone merges across both new and `captureTimeout`-merged transactions
+ * while preserving intra-`StackItem` compaction.
  *
  * @param {Transaction} transaction
  * @param {Array<YNode | Doc>} scope
  * @param {IdSet} deleteSet
  * @param {boolean} [markBoundary=false]
  * @param {IdSet | null} [sameOpDeletes=null]
+ * @param {number} [singleDelClient=-1]
+ * @param {number} [singleDelClock=0]
+ * @param {number} [singleDelLen=0]
+ * @param {number} [sameOpDelClient=-1]
+ * @param {number} [sameOpDelClock=0]
+ * @param {number} [sameOpDelLen=0]
  */
-const keepDeletedItemsInScope = (transaction, scope, deleteSet, markBoundary = false, sameOpDeletes = null) => {
+const keepDeletedItemsInScope = (
+  transaction,
+  scope,
+  deleteSet,
+  markBoundary = false,
+  sameOpDeletes = null,
+  singleDelClient = -1,
+  singleDelClock = 0,
+  singleDelLen = 0,
+  sameOpDelClient = -1,
+  sameOpDelClock = 0,
+  sameOpDelLen = 0
+) => {
+  const doc = transaction.doc
+  if (singleDelClient !== -1) {
+    const structs = doc.store.clients.get(singleDelClient)
+    if (structs === undefined || structs.length === 0) return
+    const firstClock = structs[0]._clock
+    const lastStruct = structs[structs.length - 1]
+    const nextClock = lastStruct._clock + lastStruct.length
+    const startClock = math.max(singleDelClock, firstClock)
+    const endClock = math.min(singleDelClock + singleDelLen, nextClock)
+    if (startClock >= endClock) return
+    let si = findIndexSS(structs, startClock)
+    if (structs[si].isItem && structs[si]._clock < startClock) {
+      getItemCleanStartRaw(transaction, singleDelClient, startClock)
+      si = findIndexSS(structs, startClock)
+    }
+    let lastEnd = -1
+    while (si < structs.length) {
+      let struct = structs[si]
+      if (struct._clock >= endClock) break
+      if (struct.isItem && struct._clock + struct.length > endClock) {
+        struct = getItemCleanEndRaw(transaction, doc.store, singleDelClient, endClock - 1)
+      }
+      if (struct.isItem) {
+        const item = /** @type {Item} */ (struct)
+        if (isItemInScope(doc, scope, item)) {
+          keepItem(item, true)
+          if (
+            markBoundary &&
+            item._clock !== lastEnd &&
+            (item._clock === 0 || (
+              (sameOpDeletes === null || !sameOpDeletes.has(singleDelClient, item._clock - 1)) &&
+              !(sameOpDelClient === singleDelClient && item._clock - 1 >= sameOpDelClock && item._clock - 1 < sameOpDelClock + sameOpDelLen)
+            ))
+          ) {
+            item.info |= binary.BIT9
+          }
+          lastEnd = item._clock + item.length
+        }
+      }
+      si++
+    }
+    return
+  }
   let lastClient = -1
   let lastEnd = -1
   iterateStructsByIdSet(transaction, deleteSet, /** @param {Item|GC} item */ item => {
-    if (item instanceof Item && isItemInScope(transaction.doc, scope, item)) {
+    if (item instanceof Item && isItemInScope(doc, scope, item)) {
       keepItem(item, true)
       if (
         markBoundary &&
         (item._client !== lastClient || item._clock !== lastEnd) &&
-        (sameOpDeletes === null || item._clock === 0 || !sameOpDeletes.has(item._client, item._clock - 1))
+        (item._clock === 0 || (
+          (sameOpDeletes === null || !sameOpDeletes.has(item._client, item._clock - 1)) &&
+          !(sameOpDelClient === item._client && item._clock - 1 >= sameOpDelClock && item._clock - 1 < sameOpDelClock + sameOpDelLen)
+        ))
       ) {
         item.info |= binary.BIT9
       }
@@ -512,13 +690,33 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
     let rekeepSet = null
     /** @type {Array<IdSet> | null} */
     let overlappingDels = null
-    const stacks = [otherUm.undoStack, otherUm.redoStack]
-    for (let si = 0; si < 2; si++) {
-      const stack = stacks[si]
+    /** @type {IdSet | null} */
+    let overlappingInline = null
+    let fullyCovered = false
+    for (let si = 0; si < 2 && !fullyCovered; si++) {
+      const stack = si === 0 ? otherUm.undoStack : otherUm.redoStack
       if (isSingleUnkeptRange) {
         for (let i = 0; i < stack.length; i++) {
-          const del = stack[i]._deletes
-          if (del === null || del.clients.size === 0) continue
+          const item = stack[i]
+          const del = item._deletes
+          if (del === null) {
+            if (item._delClient !== singleClient) continue
+            const rStart = item._delClock
+            const rEnd = rStart + item._delLen
+            if (rEnd <= uStart || rStart >= uEnd) continue
+            const ovStart = rStart > uStart ? rStart : uStart
+            const ovEnd = rEnd < uEnd ? rEnd : uEnd
+            if (rekeepSet === null) {
+              rekeepSet = createIdSet()
+            }
+            rekeepSet.add(singleClient, ovStart, ovEnd - ovStart)
+            if (ovStart === uStart && ovEnd === uEnd) {
+              fullyCovered = true
+              break
+            }
+            continue
+          }
+          if (del.clients.size === 0) continue
           const ranges = del.clients.get(singleClient)
           if (ranges === undefined) continue
           const ids = ranges.getIds()
@@ -528,20 +726,46 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
           if (last.clock + last.len <= uStart || ids[0].clock >= uEnd) continue
           for (let ri = 0; ri < idsLen; ri++) {
             const r = ids[ri]
-            const ovStart = math.max(r.clock, uStart)
-            const ovEnd = math.min(r.clock + r.len, uEnd)
+            const ovStart = r.clock > uStart ? r.clock : uStart
+            const ovEnd = (r.clock + r.len) < uEnd ? (r.clock + r.len) : uEnd
             if (ovEnd > ovStart) {
               if (rekeepSet === null) {
                 rekeepSet = createIdSet()
               }
               rekeepSet.add(singleClient, ovStart, ovEnd - ovStart)
+              if (ovStart === uStart && ovEnd === uEnd) {
+                fullyCovered = true
+                break
+              }
             }
           }
+          if (fullyCovered) break
         }
       } else {
         for (let i = 0; i < stack.length; i++) {
-          const del = stack[i]._deletes
-          if (del === null || !deletesOverlapBounds(del, singleClient, singleMin, singleMax, multiBounds)) {
+          const item = stack[i]
+          const del = item._deletes
+          if (del === null) {
+            const dc = item._delClient
+            if (dc === -1) continue
+            const rStart = item._delClock
+            const rEnd = rStart + item._delLen
+            let overlaps = false
+            if (multiBounds === null) {
+              overlaps = dc === singleClient && rEnd > singleMin && rStart < singleMax
+            } else {
+              const b = multiBounds.get(dc)
+              overlaps = b !== undefined && rEnd > b.min && rStart < b.max
+            }
+            if (overlaps) {
+              if (overlappingInline === null) {
+                overlappingInline = createIdSet()
+              }
+              overlappingInline.add(dc, rStart, item._delLen)
+            }
+            continue
+          }
+          if (!deletesOverlapBounds(del, singleClient, singleMin, singleMax, multiBounds)) {
             continue
           }
           if (overlappingDels === null) {
@@ -552,11 +776,17 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
         }
       }
     }
-    if (!isSingleUnkeptRange && overlappingDels !== null) {
-      rekeepSet = intersectSets(
-        overlappingDels.length === 1 ? overlappingDels[0] : mergeIdSets(overlappingDels),
-        unkeptIds
-      )
+    if (!isSingleUnkeptRange && (overlappingDels !== null || overlappingInline !== null)) {
+      let mergedOverlaps
+      if (overlappingDels === null) {
+        mergedOverlaps = /** @type {IdSet} */ (overlappingInline)
+      } else if (overlappingInline === null) {
+        mergedOverlaps = overlappingDels.length === 1 ? overlappingDels[0] : mergeIdSets(overlappingDels)
+      } else {
+        overlappingDels.push(overlappingInline)
+        mergedOverlaps = mergeIdSets(overlappingDels)
+      }
+      rekeepSet = intersectSets(mergedOverlaps, unkeptIds)
     }
     if (rekeepSet === null || rekeepSet.isEmpty()) {
       continue
@@ -583,55 +813,188 @@ const rekeepOverlappingUndoManagers = (tr, doc, unkeptIds, singleClient, singleM
 }
 
 /**
- * Release `keep = true` on all in-scope deleted items referenced by `stackItems` (already removed
- * from `um.undoStack` / `um.redoStack`), re-keep any overlapping structs still protected by
- * remaining `StackItem`s across active `UndoManager`s on `tr.doc`, and schedule newly unkept
- * deleted structs for GC & merging in `cleanupTransactions` when `tr.doc.gc` is enabled.
- *
- * - Coalesces `stackItems[i].deletes` first so full `clear()` / `destroy()` performs zero splits
- *   on merged deleted `ConsString` items.
- * - Never preemptively splits merged items before unkeeping (preventing orphaned `keep = true` on
- *   unowned merged remote halves); `rekeepOverlappingUndoManagers` splits only genuinely overlapping
- *   ranges still owned by surviving `StackItem`s.
- * - Uses O(1) `hasKeptChildren` per `YNode` so releasing a `ContentType` or walking ancestors
- *   runs in strict O(depth) with zero `_start`/`_map` scans while preserving the ancestor `keep`
- *   invariant.
+ * Release `keep = true` for a single `StackItem` without allocating a wrapper `[stackItem]` array,
+ * and without allocating `unkeptIds` when `um` is the only active `UndoManager` on `doc` and no
+ * unkept struct extends beyond the released range (or unkeeps an ancestor).
  *
  * @param {Transaction} tr
  * @param {UndoManager} um
- * @param {Array<StackItem>} stackItems
- * @param {IdSet | null} [recordMapDeletes]
+ * @param {StackItem} stackItem
+ * @param {IdSet | null} [recordMapDeletes=null]
  */
-const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
-  if (stackItems.length === 0) {
+const releaseSingleStackItem = (tr, um, stackItem, recordMapDeletes = null) => {
+  const del = stackItem._deletes
+  if (del === null) {
+    if (stackItem._delClient === -1) {
+      return
+    }
+    releaseInlineRange(tr, um, stackItem._delClient, stackItem._delClock, stackItem._delLen, recordMapDeletes)
     return
   }
+  if (del.clients.size === 0) {
+    return
+  }
+  releaseDeleteIdSet(tr, um, del, recordMapDeletes)
+}
+
+/**
+ * Release `keep = true` over a single inline `[clock, clock + len)` range for `client`.
+ *
+ * @param {Transaction} tr
+ * @param {UndoManager} um
+ * @param {number} client
+ * @param {number} rClock
+ * @param {number} rLen
+ * @param {IdSet | null} recordMapDeletes
+ */
+const releaseInlineRange = (tr, um, client, rClock, rLen, recordMapDeletes) => {
+  const doc = tr.doc
+  const store = doc.store
+  const structs = /** @type {Array<GC|Item>} */ (store.clients.get(client))
+  if (structs == null || structs.length === 0) {
+    return
+  }
+  const firstClock = structs[0]._clock
+  const lastStruct = structs[structs.length - 1]
+  const nextClock = lastStruct._clock + lastStruct.length
+  const startClock = math.max(rClock, firstClock)
+  const endClock = math.min(rClock + rLen, nextClock)
+  if (startClock >= endClock) {
+    return
+  }
+  const scope = um.scope
+  const gcEnabled = doc.gc
+  const ums = docUndoManagers.get(doc)
+  const hasOtherUms = ums !== undefined && (ums.size > 1 || (ums.size === 1 && !ums.has(um)))
   /** @type {IdSet | null} */
-  let releasedDeletes = null
-  /** @type {Array<IdSet> | null} */
-  let nonEmptyList = null
-  for (let i = 0; i < stackItems.length; i++) {
-    const del = stackItems[i]._deletes
-    if (del === null || del.clients.size === 0) continue
-    if (releasedDeletes === null) {
-      releasedDeletes = del
-    } else {
-      if (nonEmptyList === null) {
-        nonEmptyList = [releasedDeletes]
+  let unkeptIds = null
+  let singleClient = -1
+  let singleMin = 0
+  let singleMax = 0
+  /** @type {Map<number, { min: number, max: number }> | null} */
+  let multiBounds = null
+  /** @type {IdSet | null} */
+  let gcSet = tr._gcIds
+  let extendedBeyondReleased = false
+
+  /**
+   * @param {number} c
+   * @param {number} clk
+   * @param {number} len
+   */
+  const recordUnkept = (c, clk, len) => {
+    const end = clk + len
+    if (unkeptIds === null) {
+      unkeptIds = createIdSet()
+      singleClient = c
+      singleMin = clk
+      singleMax = end
+    } else if (multiBounds === null) {
+      if (c === singleClient) {
+        if (clk < singleMin) singleMin = clk
+        if (end > singleMax) singleMax = end
+      } else {
+        multiBounds = new Map()
+        multiBounds.set(singleClient, { min: singleMin, max: singleMax })
+        multiBounds.set(c, { min: clk, max: end })
       }
-      nonEmptyList.push(del)
+    } else {
+      const b = multiBounds.get(c)
+      if (b === undefined) {
+        multiBounds.set(c, { min: clk, max: end })
+      } else {
+        if (clk < b.min) b.min = clk
+        if (end > b.max) b.max = end
+      }
+    }
+    unkeptIds.add(c, clk, len)
+  }
+
+  let si = findIndexSS(structs, startClock)
+  while (si < structs.length) {
+    const struct = structs[si]
+    if (struct._clock >= endClock) break
+    si++
+    if (!struct.isItem) continue
+    const item = /** @type {Item} */ (struct)
+    if (!isItemInScope(doc, scope, item)) continue
+    const sEnd = item._clock + item.length
+    if (recordMapDeletes !== null && item.parentSub !== null) {
+      const ovStart = math.max(item._clock, startClock)
+      const ovEnd = math.min(sEnd, endClock)
+      if (ovEnd > ovStart) {
+        recordMapDeletes.add(client, ovStart, ovEnd - ovStart)
+      }
+    }
+    if (item.keep) {
+      if (typeof item._content !== 'string' && item._content instanceof ContentType && hasKeptChildren(item._content.type)) {
+        continue
+      }
+      item.keep = false
+      const itemExtended = item._clock < startClock || sEnd > endClock
+      if (itemExtended) {
+        extendedBeyondReleased = true
+      }
+      if (hasOtherUms || itemExtended) {
+        recordUnkept(item._client, item._clock, item.length)
+      }
+      if (gcEnabled && item.deleted) {
+        if (gcSet === null) {
+          gcSet = createIdSet()
+          tr._gcIds = gcSet
+        }
+        gcSet.add(item._client, item._clock, item.length)
+      }
+      /** @type {Item | null} */
+      let anc = /** @type {YNode} */ (item.parent)._item
+      while (anc !== null) {
+        const ac = anc._content
+        if (typeof ac !== 'string' && ac instanceof ContentType && hasKeptChildren(ac.type)) {
+          break
+        }
+        if (anc.keep) {
+          anc.keep = false
+          extendedBeyondReleased = true
+          recordUnkept(anc._client, anc._clock, anc.length)
+          if (gcEnabled && anc.deleted) {
+            if (gcSet === null) {
+              gcSet = createIdSet()
+              tr._gcIds = gcSet
+            }
+            gcSet.add(anc._client, anc._clock, anc.length)
+          }
+        } else if (gcEnabled && anc.deleted && typeof ac !== 'string' && ac instanceof ContentType) {
+          if (gcSet === null) {
+            gcSet = createIdSet()
+            tr._gcIds = gcSet
+          }
+          gcSet.add(anc._client, anc._clock, anc.length)
+        }
+        anc = /** @type {YNode} */ (anc.parent)._item
+      }
     }
   }
-  if (releasedDeletes === null) {
-    return
+
+  if (unkeptIds !== null) {
+    rekeepOverlappingUndoManagers(tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds, extendedBeyondReleased ? null : um)
   }
-  if (nonEmptyList !== null) {
-    releasedDeletes = mergeIdSets(nonEmptyList)
-  }
+}
+
+/**
+ * Release `keep = true` over a coalesced `IdSet` `releasedDeletes`.
+ *
+ * @param {Transaction} tr
+ * @param {UndoManager} um
+ * @param {IdSet} releasedDeletes
+ * @param {IdSet | null} recordMapDeletes
+ */
+const releaseDeleteIdSet = (tr, um, releasedDeletes, recordMapDeletes) => {
   const doc = tr.doc
   const store = doc.store
   const scope = um.scope
   const gcEnabled = doc.gc
+  const ums = docUndoManagers.get(doc)
+  const hasOtherUms = ums !== undefined && (ums.size > 1 || (ums.size === 1 && !ums.has(um)))
   /** @type {IdSet | null} */
   let unkeptIds = null
   let singleClient = -1
@@ -710,10 +1073,13 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
             continue
           }
           item.keep = false
-          if (item._clock < startClock || sEnd > endClock) {
+          const itemExtended = item._clock < startClock || sEnd > endClock
+          if (itemExtended) {
             extendedBeyondReleased = true
           }
-          recordUnkept(item._client, item._clock, item.length)
+          if (hasOtherUms || itemExtended) {
+            recordUnkept(item._client, item._clock, item.length)
+          }
           if (gcEnabled && item.deleted) {
             if (gcSet === null) {
               gcSet = createIdSet()
@@ -756,6 +1122,71 @@ const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
   if (unkeptIds !== null) {
     rekeepOverlappingUndoManagers(tr, doc, unkeptIds, singleClient, singleMin, singleMax, multiBounds, extendedBeyondReleased ? null : um)
   }
+}
+
+/**
+ * Release `keep = true` on all in-scope deleted items referenced by `stackItems` (already removed
+ * from `um.undoStack` / `um.redoStack`), re-keep any overlapping structs still protected by
+ * remaining `StackItem`s across active `UndoManager`s on `tr.doc`, and schedule newly unkept
+ * deleted structs for GC & merging in `cleanupTransactions` when `tr.doc.gc` is enabled.
+ *
+ * @param {Transaction} tr
+ * @param {UndoManager} um
+ * @param {Array<StackItem>} stackItems
+ * @param {IdSet | null} [recordMapDeletes]
+ */
+const releaseStackItems = (tr, um, stackItems, recordMapDeletes = null) => {
+  if (stackItems.length === 0) {
+    return
+  }
+  if (stackItems.length === 1) {
+    releaseSingleStackItem(tr, um, stackItems[0], recordMapDeletes)
+    return
+  }
+  /** @type {IdSet | null} */
+  let releasedDeletes = null
+  /** @type {Array<IdSet> | null} */
+  let nonEmptyList = null
+  /** @type {IdSet | null} */
+  let inlineSet = null
+  for (let i = 0; i < stackItems.length; i++) {
+    const si = stackItems[i]
+    const del = si._deletes
+    if (del === null) {
+      if (si._delClient === -1) continue
+      if (inlineSet === null) {
+        inlineSet = createIdSet()
+      }
+      inlineSet.add(si._delClient, si._delClock, si._delLen)
+      continue
+    }
+    if (del.clients.size === 0) continue
+    if (releasedDeletes === null) {
+      releasedDeletes = del
+    } else {
+      if (nonEmptyList === null) {
+        nonEmptyList = [releasedDeletes]
+      }
+      nonEmptyList.push(del)
+    }
+  }
+  if (inlineSet !== null) {
+    if (releasedDeletes === null) {
+      releasedDeletes = inlineSet
+    } else {
+      if (nonEmptyList === null) {
+        nonEmptyList = [releasedDeletes]
+      }
+      nonEmptyList.push(inlineSet)
+    }
+  }
+  if (releasedDeletes === null) {
+    return
+  }
+  if (nonEmptyList !== null) {
+    releasedDeletes = mergeIdSets(nonEmptyList)
+  }
+  releaseDeleteIdSet(tr, um, releasedDeletes, recordMapDeletes)
 }
 
 /**
@@ -819,7 +1250,7 @@ const hasConflictedOriginSuffix = (conflictedMapHeads, stackItem, client, startC
     const s = slices[i]
     if (s.exists) {
       const c = s.clock + s.len - 1
-      if (stackItem.inserts.covers(client, c, originClock - c + 1) && stackItem.deletes.covers(client, c, originClock - c + 1)) {
+      if (stackItemCoversInsert(stackItem, client, c, originClock - c + 1) && stackItemCoversDelete(stackItem, client, c, originClock - c + 1)) {
         return true
       }
     }
@@ -851,13 +1282,13 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
   while (cur !== null) {
     const curLastClock = cur._clock + cur.length - 1
     if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock <= curLastClock) {
-      if (originClock < curLastClock && !stackItem.inserts.has(cur._client, curLastClock) && !stackItem.deletes.has(cur._client, curLastClock)) {
+      if (originClock < curLastClock && !stackItemHasInsert(stackItem, cur._client, curLastClock) && !stackItemHasDelete(stackItem, cur._client, curLastClock)) {
         return true
       }
       if (hasConflictedOriginSuffix(conflictedMapHeads, stackItem, cur._client, cur._clock, originClock)) {
         return true
       }
-      if (stackItem.inserts.covers(cur._client, cur._clock, cur.length) && stackItem.deletes.covers(cur._client, cur._clock, cur.length)) {
+      if (stackItemCoversInsert(stackItem, cur._client, cur._clock, cur.length) && stackItemCoversDelete(stackItem, cur._client, cur._clock, cur.length)) {
         hasOrigin = (cur.info & binary.BIT8) !== 0
         originClient = hasOrigin ? getItemOriginClient(cur) : 0
         originClock = hasOrigin ? getItemOriginClock(cur) : 0
@@ -866,7 +1297,7 @@ const hasConcurrentMapSibling = (item, stackItem, conflictedMapHeads = null) => 
       }
       return false
     }
-    if (!stackItem.inserts.has(cur._client, curLastClock) && !stackItem.deletes.has(cur._client, curLastClock)) {
+    if (!stackItemHasInsert(stackItem, cur._client, curLastClock) && !stackItemHasDelete(stackItem, cur._client, curLastClock)) {
       return true
     }
     cur = cur.left
@@ -911,6 +1342,112 @@ const hasConcurrentMapSiblingInRedoneChain = (store, client, clock, stackItem, c
 }
 
 /**
+ * Check a single modified map `(parent, sub)` entry for a concurrent remote LWW sibling loss.
+ *
+ * @param {UndoManager} um
+ * @param {Transaction} transaction
+ * @param {YNode} parent
+ * @param {string} sub
+ */
+const recordConcurrentMapConflictForSub = (um, transaction, parent, sub) => {
+  const head = parent._map.get(sub)
+  if (head === undefined || transaction._hasInsert(head._client, head._clock)) {
+    return
+  }
+  if (!isItemInScope(transaction.doc, um.scope, head)) {
+    return
+  }
+  const insSet = transaction._insertSet
+  const insClient = transaction._insClient
+  const insClock = transaction._insClock
+  const insEnd = insClock + transaction._insLen
+  const headClient = head._client
+  let hasOrigin = (head.info & binary.BIT8) !== 0
+  let originClient = hasOrigin ? getItemOriginClient(head) : 0
+  let originClock = hasOrigin ? getItemOriginClock(head) : 0
+  let cur = head.left
+  while (cur !== null) {
+    const hitInsert = insSet !== null
+      ? insSet.intersects(cur._client, cur._clock, cur.length)
+      : (cur._client === insClient && cur._clock + cur.length > insClock && cur._clock < insEnd)
+    if (hitInsert) {
+      /** @type {Item | null} */
+      let w = head
+      /** @type {IdSet | null} */
+      let overwrittenIds = null
+      const checkRedoneDeletes = (head.deleted || head.left !== cur) && parentsWithRedoneMapItems.has(parent)
+      while (w !== null && w !== cur) {
+        if (w._client === headClient) {
+          um._conflictedMapHeads.add(w._client, w._clock, w.length)
+        }
+        if (checkRedoneDeletes && (w !== head || head.deleted)) {
+          if (overwrittenIds === null) {
+            overwrittenIds = createIdSet()
+          }
+          overwrittenIds.add(w._client, w._clock, w.length)
+        }
+        w = w.left
+      }
+      if (overwrittenIds !== null) {
+        const store = transaction.doc.store
+        /** @type {Set<Item> | null} */
+        let visitedRedone = null
+        /** @type {Item | null} */
+        let p = cur.left
+        while (p !== null) {
+          if (p.redone !== null) {
+            /** @type {ID | null} */
+            let nextID = p.redone
+            let diff = 0
+            while (nextID !== null) {
+              const nextClient = nextID.client
+              const nextClock = nextID.clock + diff
+              if (overwrittenIds.has(nextClient, nextClock)) {
+                um._conflictedRedoneDeletes.add(nextClient, nextClock, 1)
+              }
+              const structs = store.clients.get(nextClient)
+              if (structs === undefined || structs.length === 0) {
+                break
+              }
+              const lastStruct = structs[structs.length - 1]
+              if (nextClock < structs[0]._clock || nextClock >= lastStruct._clock + lastStruct.length) {
+                break
+              }
+              const hop = store.getRaw(nextClient, nextClock)
+              if (!hop.isItem) {
+                break
+              }
+              const hopItem = /** @type {Item} */ (hop)
+              if (visitedRedone === null) {
+                visitedRedone = new Set()
+              } else if (visitedRedone.has(hopItem)) {
+                break
+              }
+              visitedRedone.add(hopItem)
+              diff = nextClock - hopItem._clock
+              nextID = hopItem.redone
+            }
+          }
+          p = p.left
+        }
+      }
+      return
+    }
+    if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
+      if (cur.deleted && cur._client === headClient) {
+        hasOrigin = (cur.info & binary.BIT8) !== 0
+        originClient = hasOrigin ? getItemOriginClient(cur) : 0
+        originClock = hasOrigin ? getItemOriginClock(cur) : 0
+        cur = cur.left
+        continue
+      }
+      return
+    }
+    cur = cur.left
+  }
+}
+
+/**
  * When an untracked/remote transaction integrates a map attribute item that loses YATA LWW
  * to an existing map head `head` (sitting between `head`'s deleted same-client origin chain
  * and `head`), record `head`'s ID range in `um._conflictedMapHeads`. Distinguishes true
@@ -921,108 +1458,35 @@ const hasConcurrentMapSiblingInRedoneChain = (store, client, clock, stackItem, c
  * @param {Transaction} transaction
  */
 const recordConcurrentMapConflicts = (um, transaction) => {
-  if (transaction.insertSet.isEmpty() || transaction.changed.size === 0 || (um.undoStack.length === 0 && um.redoStack.length === 0)) {
+  if (um.undoStack.length === 0 && um.redoStack.length === 0) {
     return
   }
-  if (!isScopeChanged(transaction.doc, um.scope, transaction.changedParentTypes)) {
+  if (transaction._insertSet === null ? transaction._insClient === -1 : transaction._insertSet.isEmpty()) {
     return
   }
-  const insertSet = transaction.insertSet
-  transaction.changed.forEach((subs, parent) => {
+  const changed = transaction._changed
+  if (changed === null) {
+    const singleSub = transaction._changedSub
+    const singleParent = transaction._changedType
+    if (singleSub === null || singleParent === null || singleParent._map.size === 0) {
+      return
+    }
+    if (!isScopeChangedTransaction(transaction.doc, um.scope, transaction)) {
+      return
+    }
+    recordConcurrentMapConflictForSub(um, transaction, singleParent, singleSub)
+    return
+  }
+  if (changed.size === 0 || !isScopeChangedTransaction(transaction.doc, um.scope, transaction)) {
+    return
+  }
+  changed.forEach((subs, parent) => {
     if (parent._map.size === 0) {
       return
     }
     subs.forEach(sub => {
-      if (sub === null) {
-        return
-      }
-      const head = parent._map.get(sub)
-      if (head === undefined || insertSet.has(head._client, head._clock)) {
-        return
-      }
-      if (!isItemInScope(transaction.doc, um.scope, head)) {
-        return
-      }
-      const headClient = head._client
-      let hasOrigin = (head.info & binary.BIT8) !== 0
-      let originClient = hasOrigin ? getItemOriginClient(head) : 0
-      let originClock = hasOrigin ? getItemOriginClock(head) : 0
-      let cur = head.left
-      while (cur !== null) {
-        if (insertSet.intersects(cur._client, cur._clock, cur.length)) {
-          /** @type {Item | null} */
-          let w = head
-          /** @type {IdSet | null} */
-          let overwrittenIds = null
-          const checkRedoneDeletes = (head.deleted || head.left !== cur) && parentsWithRedoneMapItems.has(parent)
-          while (w !== null && w !== cur) {
-            if (w._client === headClient) {
-              um._conflictedMapHeads.add(w._client, w._clock, w.length)
-            }
-            if (checkRedoneDeletes && (w !== head || head.deleted)) {
-              if (overwrittenIds === null) {
-                overwrittenIds = createIdSet()
-              }
-              overwrittenIds.add(w._client, w._clock, w.length)
-            }
-            w = w.left
-          }
-          if (overwrittenIds !== null) {
-            const store = transaction.doc.store
-            /** @type {Set<Item> | null} */
-            let visitedRedone = null
-            /** @type {Item | null} */
-            let p = cur.left
-            while (p !== null) {
-              if (p.redone !== null) {
-                /** @type {ID | null} */
-                let nextID = p.redone
-                let diff = 0
-                while (nextID !== null) {
-                  const nextClient = nextID.client
-                  const nextClock = nextID.clock + diff
-                  if (overwrittenIds.has(nextClient, nextClock)) {
-                    um._conflictedRedoneDeletes.add(nextClient, nextClock, 1)
-                  }
-                  const structs = store.clients.get(nextClient)
-                  if (structs === undefined || structs.length === 0) {
-                    break
-                  }
-                  const lastStruct = structs[structs.length - 1]
-                  if (nextClock < structs[0]._clock || nextClock >= lastStruct._clock + lastStruct.length) {
-                    break
-                  }
-                  const hop = store.getRaw(nextClient, nextClock)
-                  if (!hop.isItem) {
-                    break
-                  }
-                  const hopItem = /** @type {Item} */ (hop)
-                  if (visitedRedone === null) {
-                    visitedRedone = new Set()
-                  } else if (visitedRedone.has(hopItem)) {
-                    break
-                  }
-                  visitedRedone.add(hopItem)
-                  diff = nextClock - hopItem._clock
-                  nextID = hopItem.redone
-                }
-              }
-              p = p.left
-            }
-          }
-          return
-        }
-        if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
-          if (cur.deleted && cur._client === headClient) {
-            hasOrigin = (cur.info & binary.BIT8) !== 0
-            originClient = hasOrigin ? getItemOriginClient(cur) : 0
-            originClock = hasOrigin ? getItemOriginClock(cur) : 0
-            cur = cur.left
-            continue
-          }
-          return
-        }
-        cur = cur.left
+      if (sub !== null) {
+        recordConcurrentMapConflictForSub(um, transaction, parent, sub)
       }
     })
   })
@@ -1205,7 +1669,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
         const curContent = cur._content
         if (typeof curContent !== 'string' && curContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (curContent)).key === rec.key) {
           if (!cur.deleted) {
-            const isLocalNonCloser = topStackItem.inserts.has(cur._client, cur._clock) && !metaClosers.has(cur._client, cur._clock)
+            const isLocalNonCloser = stackItemHasInsert(topStackItem, cur._client, cur._clock) && !metaClosers.has(cur._client, cur._clock)
             if (!isLocalNonCloser) {
               if (sawLiveLocalNonCloser && firstRestoredExternal !== null) {
                 rec.val = (/** @type {ContentFormat} */ (firstRestoredExternal._content)).value
@@ -1232,7 +1696,7 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
             }
           } else if (deleteSet.has(cur._client, cur._clock)) {
             sawRemoteDeleteForKey = true
-            if (isOldOpener || !topStackItem.inserts.has(cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock)) {
+            if (isOldOpener || !stackItemHasInsert(topStackItem, cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock)) {
               sawExternalOrOpenerDelete = true
             }
           } else if (isOldOpener && deleteSet.has(rec.openerClient, rec.openerClock)) {
@@ -1241,8 +1705,8 @@ const refreshRemoteDeletedClosers = (transaction, topStackItem, metaClosers, rec
           } else if (
             firstRestoredExternal === null &&
             cur.redone === null &&
-            topStackItem.deletes.has(cur._client, cur._clock) &&
-            (!topStackItem.inserts.has(cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock))
+            stackItemHasDelete(topStackItem, cur._client, cur._clock) &&
+            (!stackItemHasInsert(topStackItem, cur._client, cur._clock) || metaClosers.has(cur._client, cur._clock))
           ) {
             firstRestoredExternal = cur
           }
@@ -1356,7 +1820,7 @@ const recordRemoteDeletedClosers = (um, transaction) => {
       const rContent = r._content
       if (typeof rContent !== 'string' && rContent.constructor === ContentFormat && (/** @type {ContentFormat} */ (rContent)).key === key) {
         if (
-          topStackItem.inserts.has(r._client, r._clock) &&
+          stackItemHasInsert(topStackItem, r._client, r._clock) &&
           !metaClosers.has(r._client, r._clock) &&
           (!r.deleted || (transaction.deleteSet.has(r._client, r._clock) && equalFormats((/** @type {ContentFormat} */ (rContent)).value, adoptedVal)))
         ) {
@@ -1454,7 +1918,19 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       if (cs.exists) {
         const del = targetStackItem._deletes
         if (del === null) {
-          return cs.clock + cs.len - 1
+          if (targetStackItem._delClient !== item._client) {
+            return cs.clock + cs.len - 1
+          }
+          const dStart = targetStackItem._delClock
+          const dEnd = dStart + targetStackItem._delLen
+          const csEnd = cs.clock + cs.len
+          if (csEnd > dEnd) {
+            return csEnd - 1
+          }
+          if (cs.clock < dStart) {
+            return (dStart < csEnd ? dStart : csEnd) - 1
+          }
+          continue
         }
         const dSlices = del.slice(item._client, cs.clock, cs.len)
         for (let j = dSlices.length - 1; j >= 0; j--) {
@@ -1488,7 +1964,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
       if (opMeta.deletedClosers !== null) {
         forEachResolvedFormatItem(store, opMeta.deletedClosers, resolved => {
           const rc = resolved._content
-          if (transaction.insertSet.has(resolved._client, resolved._clock) && typeof rc !== 'string' && rc.constructor === ContentFormat) {
+          if (transaction._hasInsert(resolved._client, resolved._clock) && typeof rc !== 'string' && rc.constructor === ContentFormat) {
             const m = ensureMeta()
             addCloserToMeta(m, (/** @type {ContentFormat} */ (rc)).key, resolved._client, resolved._clock)
             m.hasFormats = true
@@ -1542,7 +2018,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                   if (!cur.deleted) {
                     extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
-                  } else if (isCloser && (targetStackItem._deletes === null || !targetStackItem._deletes.has(cur._client, cur._clock))) {
+                  } else if (isCloser && !stackItemHasDelete(targetStackItem, cur._client, cur._clock)) {
                     // A remote peer deleted this StackItem's earlier closer, adopting the exact
                     // format value that was live immediately before that closer at the moment of
                     // the remote deletion (falling back to pre-tx live value if unrecorded).
@@ -1552,7 +2028,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                       break
                     }
                     hitRemoteDeletedCloser = true
-                  } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
+                  } else if (cur.redone === null && stackItemHasDelete(targetStackItem, cur._client, cur._clock)) {
                     extVal = (/** @type {ContentFormat} */ (curContent)).value
                     break
                   }
@@ -1729,7 +2205,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                     if ((cur.info & 4) === 0) {
                       extVal = (/** @type {ContentFormat} */ (curContent)).value
                       break
-                    } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
+                    } else if (cur.redone === null && stackItemHasDelete(targetStackItem, cur._client, cur._clock)) {
                       extVal = (/** @type {ContentFormat} */ (curContent)).value
                       break
                     }
@@ -1783,10 +2259,10 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
                 if (isExternal || isCloser) {
                   if (!cur.deleted) {
                     st.extVal = cf.value
-                  } else if (isCloser && (targetStackItem._deletes === null || !targetStackItem._deletes.has(cur._client, cur._clock))) {
+                  } else if (isCloser && !stackItemHasDelete(targetStackItem, cur._client, cur._clock)) {
                     const rec = m.remoteDeletedCloserVals !== null ? m.remoteDeletedCloserVals.get(cur._client)?.get(cur._clock) : undefined
                     st.extVal = rec !== undefined ? rec.val : st.preTxLiveVal
-                  } else if (cur.redone === null && targetStackItem._deletes !== null && targetStackItem._deletes.has(cur._client, cur._clock)) {
+                  } else if (cur.redone === null && stackItemHasDelete(targetStackItem, cur._client, cur._clock)) {
                     st.extVal = cf.value
                   }
                 }
@@ -2019,6 +2495,192 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
 }
 
 /**
+ * Flush deferred `ContentFormat` search-marker evictions accumulated while redoing a `StackItem`
+ * with known `deletedClosers`. Because both opening and closing `ContentFormat` markers are now
+ * live in the linked list:
+ * - For any `(parent, key)` with a single live redone `closer` where all other redone formats for
+ *   that `(parent, key)` sit strictly to its left with no intervening external same-key format and
+ *   the pre-redo active format strictly to the left equals `closer.value`, `closer` is proven
+ *   net-zero to its right: skip evicting at `closer` and run `evictParentSearchMarkersForFormat`
+ *   only on the opening marker(s), which now see `closer` as a bounded right override and preserve
+ *   all `ArraySearchMarker`s outside `[opener, closer)`.
+ * - Otherwise run `evictParentSearchMarkersForFormat` on every redone `ContentFormat` for that key.
+ *
+ * @param {Transaction} transaction
+ * @param {Array<{ parent: YNode, item: Item, isCloser: boolean }>} deferredFormats
+ */
+const flushDeferredRedoneFormatMarkers = (transaction, deferredFormats) => {
+  if (deferredFormats.length === 2) {
+    const r0 = deferredFormats[0]
+    const r1 = deferredFormats[1]
+    if (r0.parent === r1.parent && r0.isCloser !== r1.isCloser) {
+      const parent = r0.parent
+      const sm = parent._searchMarker
+      if (sm === null || sm.length === 0) return
+      const key0 = /** @type {ContentFormat} */ (r0.item._content).key
+      const key1 = /** @type {ContentFormat} */ (r1.item._content).key
+      if (key0 === key1) {
+        const closer = r0.isCloser ? r0.item : r1.item
+        const opener = r0.isCloser ? r1.item : r0.item
+        let skipCloser = false
+        if ((closer.info & 4) === 0) {
+          let sawOpener = false
+          /** @type {any} */
+          let prevVal = null
+          let aborted = false
+          const canUseMarkers = (parent._flags & 64) === 0
+          let p = closer.left
+          while (p !== null) {
+            if ((p.info & 4) === 0) {
+              const pc = p._content
+              if (typeof pc !== 'string' && pc.constructor === ContentFormat && /** @type {ContentFormat} */ (pc).key === key0) {
+                if (p === opener) {
+                  sawOpener = true
+                } else if (!sawOpener) {
+                  aborted = true
+                  break
+                } else {
+                  if (transaction._hasInsert(p._client, p._clock)) {
+                    aborted = true
+                  } else {
+                    prevVal = /** @type {ContentFormat} */ (pc).value
+                  }
+                  break
+                }
+              } else if (sawOpener && canUseMarkers && (p.info & 6) === 2 && p.marker) {
+                /** @type {import('../ynode.js').ArraySearchMarker | null} */
+                let found = null
+                for (let mi = 0; mi < sm.length; mi++) {
+                  if (sm[mi].p === p) {
+                    found = sm[mi]
+                    break
+                  }
+                }
+                if (found !== null) {
+                  prevVal = (found.formats !== null && found.formats.has(key0)) ? found.formats.get(key0) : null
+                  break
+                }
+              }
+            }
+            p = p.left
+          }
+          if (!aborted && sawOpener && equalFormats(prevVal, /** @type {ContentFormat} */ (closer._content).value)) {
+            skipCloser = true
+          }
+        }
+        if ((opener.info & 4) === 0 && sm.length > 0) {
+          if (++transaction._markerOps > 32) {
+            clearParentSearchMarkers(parent)
+            return
+          }
+          evictParentSearchMarkersForFormat(parent, sm, opener)
+        }
+        if (!skipCloser && (closer.info & 4) === 0 && sm.length > 0) {
+          if (++transaction._markerOps > 32) {
+            clearParentSearchMarkers(parent)
+            return
+          }
+          evictParentSearchMarkersForFormat(parent, sm, closer)
+        }
+        return
+      }
+    }
+  }
+  /** @type {Map<YNode, Map<string, { items: Array<Item>, closerCount: number, singleCloser: Item | null }>>} */
+  const byParent = new Map()
+  for (let i = 0; i < deferredFormats.length; i++) {
+    const rec = deferredFormats[i]
+    const parent = rec.parent
+    const sm = parent._searchMarker
+    if (sm === null || sm.length === 0) continue
+    let byKey = byParent.get(parent)
+    if (byKey === undefined) {
+      byKey = new Map()
+      byParent.set(parent, byKey)
+    }
+    const key = /** @type {ContentFormat} */ (rec.item._content).key
+    let entry = byKey.get(key)
+    if (entry === undefined) {
+      entry = { items: [], closerCount: 0, singleCloser: null }
+      byKey.set(key, entry)
+    }
+    entry.items.push(rec.item)
+    if (rec.isCloser) {
+      entry.closerCount++
+      entry.singleCloser = entry.closerCount === 1 ? rec.item : null
+    }
+  }
+  byParent.forEach((byKey, parent) => {
+    const sm = parent._searchMarker
+    if (sm === null || sm.length === 0) return
+    byKey.forEach((entry, key) => {
+      if (sm.length === 0) return
+      const items = entry.items
+      /** @type {Item | null} */
+      let skipCloser = null
+      if (entry.closerCount === 1 && items.length >= 2 && entry.singleCloser !== null && (entry.singleCloser.info & 4) === 0) {
+        const closer = entry.singleCloser
+        const otherItem = items.length === 2 ? (items[0] === closer ? items[1] : items[0]) : null
+        const itemSet = otherItem === null ? new Set(items) : null
+        let remaining = items.length - 1
+        /** @type {any} */
+        let prevVal = null
+        let aborted = false
+        const canUseMarkers = (parent._flags & 64) === 0
+        let p = closer.left
+        while (p !== null) {
+          if ((p.info & 4) === 0) {
+            const pc = p._content
+            if (typeof pc !== 'string' && pc.constructor === ContentFormat && /** @type {ContentFormat} */ (pc).key === key) {
+              if (otherItem !== null ? p === otherItem : /** @type {Set<Item>} */ (itemSet).has(p)) {
+                remaining--
+              } else if (remaining > 0) {
+                aborted = true
+                break
+              } else {
+                if (transaction._hasInsert(p._client, p._clock)) {
+                  aborted = true
+                } else {
+                  prevVal = /** @type {ContentFormat} */ (pc).value
+                }
+                break
+              }
+            } else if (remaining === 0 && canUseMarkers && (p.info & 6) === 2 && p.marker) {
+              /** @type {import('../ynode.js').ArraySearchMarker | null} */
+              let found = null
+              for (let mi = 0; mi < sm.length; mi++) {
+                if (sm[mi].p === p) {
+                  found = sm[mi]
+                  break
+                }
+              }
+              if (found !== null) {
+                prevVal = (found.formats !== null && found.formats.has(key)) ? found.formats.get(key) : null
+                break
+              }
+            }
+          }
+          p = p.left
+        }
+        if (!aborted && remaining === 0 && equalFormats(prevVal, /** @type {ContentFormat} */ (closer._content).value)) {
+          skipCloser = closer
+        }
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i]
+        if (it === skipCloser || (it.info & 4) !== 0) continue
+        if (sm.length === 0) break
+        if (++transaction._markerOps > 32) {
+          clearParentSearchMarkers(parent)
+          break
+        }
+        evictParentSearchMarkersForFormat(parent, sm, it)
+      }
+    })
+  })
+}
+
+/**
  * @param {UndoManager} undoManager
  * @param {Array<StackItem>} stack
  * @param {'undo'|'redo'} eventType
@@ -2050,30 +2712,34 @@ const popStackItem = (undoManager, stack, eventType) => {
           activeStackItem = stackItem
           performedChange = false
           clockBeforeRedo = store.getClock(doc.clientID)
-          /**
-           * @type {Set<Item>}
-           */
-          const itemsToRedo = new Set()
+          /** @type {Set<Item> | null} */
+          let itemsToRedo = null
           /**
            * Capture redo ranges by ID as well so that if `redoItem` (via `getRedoneItem` ->
            * `getItemCleanStart`) splits an `Item` already queued in `itemsToRedo`, the newly
            * split right-half is also redone instead of being dropped.
            *
-           * @type {IdSet}
+           * @type {IdSet | null}
            */
-          const redoIds = createIdSet()
+          let redoIds = null
+          /** @type {Item | null} */
+          let singleRedoItem = null
+          let singleRedoEnd = 0
           /**
            * Capture resolved live delete ranges by ID before `stackItem.deletes` or `redoItem`
            * (via `getItemCleanStart`) can split any of those items in `StructStore`.
            *
-           * @type {IdSet}
+           * @type {IdSet | null}
            */
-          const deleteIds = createIdSet()
+          let deleteIds = null
+          /** @type {Item | null} */
+          let singleDeleteItem = null
+          let singleDeleteClient = -1
+          let singleDeleteClock = 0
+          let singleDeleteLen = 0
           /**
            * Specific live map head `Item`s whose own origin/redone chain conflicted with a
            * concurrent remote attribute write under `ignoreRemoteAttributeChanges === false`.
-           * Keyed by exact `Item` identity (not `(parent, parentSub)`) so a conflict on an
-           * earlier overwritten value never freezes undo of a later uncontested local write.
            *
            * @type {{ set: Set<Item>|null }}
            */
@@ -2087,39 +2753,103 @@ const popStackItem = (undoManager, stack, eventType) => {
             }
             conflictedItems.set.add(item)
           }
-          iterateStructsByIdSet(transaction, stackItem.inserts, struct => {
-            if (struct instanceof Item) {
-              if (struct.redone !== null) {
-                const origClient = struct._client
-                const origClock = struct._clock
-                const origLen = struct.length
+          /**
+           * @param {Item | null} liveItem
+           * @param {number} client
+           * @param {number} clock
+           * @param {number} len
+           */
+          const queueDeleteRange = (liveItem, client, clock, len) => {
+            if (
+              deleteIds === null &&
+              singleDeleteClient === -1 &&
+              liveItem !== null &&
+              liveItem._clock === clock &&
+              liveItem.length === len
+            ) {
+              singleDeleteItem = liveItem
+              singleDeleteClient = client
+              singleDeleteClock = clock
+              singleDeleteLen = len
+              return
+            }
+            if (deleteIds === null) {
+              deleteIds = createIdSet()
+              if (singleDeleteClient !== -1) {
+                deleteIds.add(singleDeleteClient, singleDeleteClock, singleDeleteLen)
+                singleDeleteItem = null
+                singleDeleteClient = -1
+              }
+            }
+            deleteIds.add(client, clock, len)
+          }
+          /**
+           * @param {Item | GC | Skip} struct
+           */
+          const processInsertStruct = struct => {
+            if (struct.isItem) {
+              const item = /** @type {Item} */ (struct)
+              if (item.redone !== null) {
+                const origClient = item._client
+                const origClock = item._clock
+                const origLen = item.length
                 let offset = 0
                 while (offset < origLen) {
                   const hopClock = origClock + offset
-                  const { item, diff, len } = followRedoneRange(store, origClient, hopClock, origLen - offset)
-                  if (item.isItem && !item.deleted && isItemInScope(doc, scope, /** @type {Item} */ (item))) {
-                    const liveItem = /** @type {Item} */ (item)
+                  const { item: resolved, diff, len } = followRedoneRange(store, origClient, hopClock, origLen - offset)
+                  if (resolved.isItem && !resolved.deleted && isItemInScope(doc, scope, /** @type {Item} */ (resolved))) {
+                    const liveItem = /** @type {Item} */ (resolved)
                     if (!undoManager.ignoreRemoteAttributeChanges && liveItem.parentSub !== null && liveItem.right === null && hasConcurrentMapSiblingInRedoneChain(store, origClient, hopClock, stackItem, undoManager._conflictedMapHeads)) {
                       markConflictedItem(liveItem)
                     } else {
-                      deleteIds.add(liveItem._client, liveItem._clock + diff, len)
+                      queueDeleteRange(diff === 0 && len === liveItem.length ? liveItem : null, liveItem._client, liveItem._clock + diff, len)
                     }
                   }
                   offset += len
                 }
-              } else if (!struct.deleted && isItemInScope(doc, scope, struct)) {
-                if (!undoManager.ignoreRemoteAttributeChanges && struct.parentSub !== null && struct.right === null && hasConcurrentMapSibling(struct, stackItem, undoManager._conflictedMapHeads)) {
-                  markConflictedItem(struct)
+              } else if (!item.deleted && isItemInScope(doc, scope, item)) {
+                if (!undoManager.ignoreRemoteAttributeChanges && item.parentSub !== null && item.right === null && hasConcurrentMapSibling(item, stackItem, undoManager._conflictedMapHeads)) {
+                  markConflictedItem(item)
                 } else {
-                  deleteIds.add(struct._client, struct._clock, struct.length)
+                  queueDeleteRange(item, item._client, item._clock, item.length)
                 }
               }
             }
-          })
-          const sDel = stackItem._deletes
-          const deletesToRedo = (sDel === null || sDel.isEmpty())
-            ? null
-            : (stackItem.inserts.isEmpty() ? sDel : diffIdSet(sDel, stackItem.inserts))
+          }
+
+          const sIns = stackItem._inserts
+          const hasSingleIns = sIns === null && stackItem._insClient !== -1
+          const insEmpty = sIns === null ? !hasSingleIns : sIns.isEmpty()
+          if (hasSingleIns) {
+            const insClient = stackItem._insClient
+            const structs = store.clients.get(insClient)
+            if (structs !== undefined && structs.length > 0) {
+              const firstClock = structs[0]._clock
+              const lastStruct = structs[structs.length - 1]
+              const nextClock = lastStruct._clock + lastStruct.length
+              const startClock = math.max(stackItem._insClock, firstClock)
+              const endClock = math.min(stackItem._insClock + stackItem._insLen, nextClock)
+              if (startClock < endClock) {
+                let si = findIndexSS(structs, startClock)
+                if (structs[si].isItem && structs[si]._clock < startClock) {
+                  getItemCleanStartRaw(transaction, insClient, startClock)
+                  si = findIndexSS(structs, startClock)
+                }
+                while (si < structs.length) {
+                  let struct = structs[si]
+                  if (struct._clock >= endClock) break
+                  if (struct.isItem && struct._clock + struct.length > endClock) {
+                    struct = getItemCleanEndRaw(transaction, store, insClient, endClock - 1)
+                  }
+                  processInsertStruct(struct)
+                  si++
+                }
+              }
+            }
+          } else if (!insEmpty) {
+            iterateStructsByIdSet(transaction, /** @type {IdSet} */ (sIns), processInsertStruct)
+          }
+
           /**
            * When multiple deleted map items target the same `(canonicalParent, parentSub)` in one
            * `StackItem` (e.g. multiple remote overwrites deleted within `captureTimeout`), keep only
@@ -2128,166 +2858,327 @@ const popStackItem = (undoManager, stack, eventType) => {
            * @type {Map<YNode, Map<string, { item: Item, hops: number }>> | null}
            */
           let mapRedoByParent = null
-          if (deletesToRedo !== null) {
-            iterateStructsByIdSet(transaction, deletesToRedo, struct => {
-              if (
-                struct instanceof Item &&
-                isItemInScope(doc, scope, struct)
-              ) {
-                const sc = struct._content
-                const isGcdUnredone = struct.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
-                // Merged deleted map items represent multiple sequential overwrites; only the
-                // last clock holds the winning value. Split off the last clock so `redoItem`
-                // never creates a live `length > 1` map head or leaks superseded values.
-                if (!isGcdUnredone && struct.parentSub !== null && struct.length > 1) {
-                  getItemCleanStartRaw(transaction, struct._client, struct._clock + struct.length - 1)
-                  return
-                }
-                if (struct.parentSub !== null) {
-                  const { type: canonParent, hops } = resolveParentRedone(store, /** @type {YNode} */ (struct.parent))
-                  if (mapRedoByParent === null) {
-                    mapRedoByParent = new Map()
-                  }
-                  let bySub = mapRedoByParent.get(canonParent)
-                  if (bySub === undefined) {
-                    bySub = new Map()
-                    mapRedoByParent.set(canonParent, bySub)
-                  }
-                  const prev = bySub.get(struct.parentSub)
-                  if (prev !== undefined) {
-                    let structIsNewer = false
-                    if (hops !== prev.hops) {
-                      structIsNewer = hops < prev.hops
-                    } else {
-                      let cur = prev.item.right
-                      while (cur !== null && cur !== struct) {
-                        cur = cur.right
-                      }
-                      structIsNewer = cur === struct
-                    }
-                    if (!structIsNewer) {
-                      return
-                    }
-                    itemsToRedo.delete(prev.item)
-                    redoIds.delete(prev.item._client, prev.item._clock, prev.item.length)
-                  }
-                  bySub.set(struct.parentSub, { item: struct, hops })
-                }
-                if (isGcdUnredone) {
-                  return
-                }
-                itemsToRedo.add(struct)
-                redoIds.add(struct._client, struct._clock, struct.length)
+          /**
+           * @param {Item | GC | Skip} struct
+           */
+          const processDeleteStruct = struct => {
+            if (struct.isItem && isItemInScope(doc, scope, /** @type {Item} */ (struct))) {
+              const item = /** @type {Item} */ (struct)
+              const sc = item._content
+              const isGcdUnredone = item.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
+              // Merged deleted map items represent multiple sequential overwrites; only the
+              // last clock holds the winning value. Split off the last clock so `redoItem`
+              // never creates a live `length > 1` map head or leaks superseded values.
+              if (!isGcdUnredone && item.parentSub !== null && item.length > 1) {
+                getItemCleanStartRaw(transaction, item._client, item._clock + item.length - 1)
+                return
               }
-            })
+              if (item.parentSub !== null) {
+                const { type: canonParent, hops } = resolveParentRedone(store, /** @type {YNode} */ (item.parent))
+                if (mapRedoByParent === null) {
+                  mapRedoByParent = new Map()
+                }
+                let bySub = mapRedoByParent.get(canonParent)
+                if (bySub === undefined) {
+                  bySub = new Map()
+                  mapRedoByParent.set(canonParent, bySub)
+                }
+                const prev = bySub.get(item.parentSub)
+                if (prev !== undefined) {
+                  let structIsNewer = false
+                  if (hops !== prev.hops) {
+                    structIsNewer = hops < prev.hops
+                  } else {
+                    let cur = prev.item.right
+                    while (cur !== null && cur !== item) {
+                      cur = cur.right
+                    }
+                    structIsNewer = cur === item
+                  }
+                  if (!structIsNewer) {
+                    return
+                  }
+                  if (itemsToRedo !== null) itemsToRedo.delete(prev.item)
+                  if (redoIds !== null) redoIds.delete(prev.item._client, prev.item._clock, prev.item.length)
+                }
+                bySub.set(item.parentSub, { item, hops })
+              }
+              if (isGcdUnredone) {
+                return
+              }
+              if (itemsToRedo === null) {
+                itemsToRedo = new Set()
+                redoIds = createIdSet()
+              }
+              itemsToRedo.add(item)
+              ;/** @type {IdSet} */ (redoIds).add(item._client, item._clock, item.length)
+            }
           }
+
+          const sDel = stackItem._deletes
+          const hasSingleDel = sDel === null && stackItem._delClient !== -1
+          const delEmpty = sDel === null ? !hasSingleDel : sDel.isEmpty()
+          if (hasSingleDel) {
+            const delClient = stackItem._delClient
+            const delClock = stackItem._delClock
+            const delLen = stackItem._delLen
+            const delDisjoint = insEmpty || (
+              hasSingleIns
+                ? (delClient !== stackItem._insClient || delClock + delLen <= stackItem._insClock || stackItem._insClock + stackItem._insLen <= delClock)
+                : !(/** @type {IdSet} */ (sIns)).intersects(delClient, delClock, delLen)
+            )
+            if (delDisjoint) {
+              const structs = store.clients.get(delClient)
+              if (structs !== undefined && structs.length > 0) {
+                const firstClock = structs[0]._clock
+                const lastStruct = structs[structs.length - 1]
+                const nextClock = lastStruct._clock + lastStruct.length
+                const startClock = math.max(delClock, firstClock)
+                const endClock = math.min(delClock + delLen, nextClock)
+                if (startClock < endClock) {
+                  let si = findIndexSS(structs, startClock)
+                  if (structs[si].isItem && structs[si]._clock < startClock) {
+                    getItemCleanStartRaw(transaction, delClient, startClock)
+                    si = findIndexSS(structs, startClock)
+                  }
+                  let firstStruct = structs[si]
+                  if (firstStruct.isItem && firstStruct._clock + firstStruct.length > endClock) {
+                    firstStruct = getItemCleanEndRaw(transaction, store, delClient, endClock - 1)
+                  }
+                  if (firstStruct._clock + firstStruct.length >= endClock) {
+                    // Single struct covers the entire deleted range: skip Set/IdSet/mapRedoByParent.
+                    if (firstStruct.isItem && isItemInScope(doc, scope, /** @type {Item} */ (firstStruct))) {
+                      let item = /** @type {Item} */ (firstStruct)
+                      const sc = item._content
+                      const isGcdUnredone = item.redone === null && typeof sc !== 'string' && sc instanceof ContentDeleted
+                      if (!isGcdUnredone) {
+                        if (item.parentSub !== null && item.length > 1) {
+                          item = getItemCleanStartRaw(transaction, item._client, item._clock + item.length - 1)
+                        }
+                        singleRedoItem = item
+                        singleRedoEnd = item._clock + item.length
+                      }
+                    }
+                  } else {
+                    processDeleteStruct(firstStruct)
+                    si++
+                    while (si < structs.length) {
+                      let struct = structs[si]
+                      if (struct._clock >= endClock) break
+                      if (struct.isItem && struct._clock + struct.length > endClock) {
+                        struct = getItemCleanEndRaw(transaction, store, delClient, endClock - 1)
+                      }
+                      processDeleteStruct(struct)
+                      si++
+                    }
+                  }
+                }
+              }
+            } else {
+              const deletesToRedo = diffIdSet(stackItem.deletes, stackItem.inserts)
+              iterateStructsByIdSet(transaction, deletesToRedo, processDeleteStruct)
+            }
+          } else if (!delEmpty) {
+            const deletesToRedo = insEmpty ? /** @type {IdSet} */ (sDel) : diffIdSet(/** @type {IdSet} */ (sDel), stackItem.inserts)
+            iterateStructsByIdSet(transaction, deletesToRedo, processDeleteStruct)
+          }
+
           /**
            * Live map head `Item`s rejected by `undoManager.deleteFilter` during `redoItem` so
            * recursive parent redos and the subsequent `itemsToDelete` loop do not invoke
-           * `deleteFilter` a second time or delete a rejected item. Kept separate from
-           * `conflictedItems` because a `COLLAB-01`-conflicted head may still be replaced by
-           * an earlier local value in `redoItem` (only bare deletion to `undefined` is vetoed).
+           * `deleteFilter` a second time or delete a rejected item.
            *
            * @type {{ set: Set<Item>|null }}
            */
           const filteredDeleteItems = { set: null }
-          // Track actual `doc.clientID` clock advancement rather than `redoItem(...) !== null`:
-          // `redoItem` returns an existing target when `item.redone !== null` without mutating the
-          // doc (e.g. overlapping UndoManagers or DiffRenderer.rejectChanges), while a recursive
-          // parent redo may still integrate a restored parent even if a child later returns `null`
-          // or throws inside `deleteFilter`.
-          let mergeLenBefore = transaction._mergeStructs.length
-          itemsToRedo.forEach(struct => {
-            redoItem(transaction, struct, itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems)
-          })
-          // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
-          // right-halves too so no deleted range in `redoIds` is silently dropped.
-          while (!redoIds.isEmpty() && transaction._mergeStructs.length > mergeLenBefore) {
-            mergeLenBefore = transaction._mergeStructs.length
+          const formatMeta = stackItemFormatMeta.get(stackItem)
+          // Track actual `doc.clientID` clock advancement rather than `redoItem(...) !== null`.
+          let mergeLenBefore = transaction._mergeStructsArr !== null ? transaction._mergeStructsArr.length : 0
+          if (singleRedoItem !== null) {
+            redoItem(transaction, singleRedoItem, EMPTY_ITEM_SET, stackItem._inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems, stackItem)
+            if (
+              transaction._mergeStructsArr !== null &&
+              transaction._mergeStructsArr.length > mergeLenBefore &&
+              singleRedoItem._clock + singleRedoItem.length < singleRedoEnd
+            ) {
+              itemsToRedo = new Set()
+              itemsToRedo.add(singleRedoItem)
+              redoIds = createIdSet()
+              redoIds.add(singleRedoItem._client, singleRedoItem._clock, singleRedoEnd - singleRedoItem._clock)
+            }
+          }
+          if (itemsToRedo !== null) {
+            const deletedClosers = (formatMeta !== undefined && mapRedoByParent === null) ? formatMeta.deletedClosers : null
+            /** @type {Array<{ parent: YNode, item: Item, isCloser: boolean }> | null} */
+            let deferredFormats = null
+            let deferredSuccess = false
             /**
-             * @type {Array<Item>}
+             * @param {Item} struct
              */
-            const splitRedos = []
-            iterateStructsByIdSet(transaction, redoIds, struct => {
-              if (struct instanceof Item && !itemsToRedo.has(struct) && struct.redone === null) {
-                const sc = struct._content
-                if (typeof sc === 'string' || !(sc instanceof ContentDeleted)) {
-                  itemsToRedo.add(struct)
-                  splitRedos.push(struct)
+            const redoOne = struct => {
+              if (
+                deletedClosers !== null &&
+                struct.redone === null &&
+                struct.parentSub === null &&
+                typeof struct._content !== 'string' &&
+                struct._content.constructor === ContentFormat
+              ) {
+                const p = /** @type {YNode} */ (struct.parent)
+                if ((p._item === null || !p._item.deleted) && p._searchMarker !== null && p._searchMarker.length > 0 && (p._flags & 8) === 0) {
+                  p._flags |= 8
+                  /** @type {Item | null} */
+                  let redone = null
+                  try {
+                    redone = redoItem(transaction, struct, /** @type {Set<Item>} */ (itemsToRedo), stackItem._inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems, stackItem)
+                  } finally {
+                    p._flags &= ~8
+                  }
+                  if (redone !== null && redone.parent === p && (redone.info & 4) === 0 && typeof redone._content !== 'string' && redone._content.constructor === ContentFormat) {
+                    if (deferredFormats === null) {
+                      deferredFormats = []
+                    }
+                    deferredFormats.push({ parent: p, item: redone, isCloser: deletedClosers.has(struct._client, struct._clock) })
+                  }
+                  return
                 }
               }
-            })
-            if (splitRedos.length === 0) {
-              break
+              redoItem(transaction, struct, /** @type {Set<Item>} */ (itemsToRedo), stackItem._inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems, stackItem)
             }
-            for (let i = 0; i < splitRedos.length; i++) {
-              redoItem(transaction, splitRedos[i], itemsToRedo, stackItem.inserts, undoManager.ignoreRemoteAttributeChanges, undoManager, stackItem._deletes, filteredDeleteItems)
+            try {
+              if (singleRedoItem === null) {
+                itemsToRedo.forEach(redoOne)
+              }
+              // If `redoItem` split any `Item` already queued in `itemsToRedo`, redo the newly split
+              // right-halves too so no deleted range in `redoIds` is silently dropped.
+              if (redoIds !== null && !redoIds.isEmpty()) {
+                while (transaction._mergeStructsArr !== null && transaction._mergeStructsArr.length > mergeLenBefore) {
+                  mergeLenBefore = transaction._mergeStructsArr.length
+                  /**
+                   * @type {Array<Item>}
+                   */
+                  const splitRedos = []
+                  iterateStructsByIdSet(transaction, redoIds, struct => {
+                    if (struct instanceof Item && !(/** @type {Set<Item>} */ (itemsToRedo)).has(struct) && struct.redone === null) {
+                      const sc = struct._content
+                      if (typeof sc === 'string' || !(sc instanceof ContentDeleted)) {
+                        ;/** @type {Set<Item>} */ (itemsToRedo).add(struct)
+                        splitRedos.push(struct)
+                      }
+                    }
+                  })
+                  if (splitRedos.length === 0) {
+                    break
+                  }
+                  for (let i = 0; i < splitRedos.length; i++) {
+                    redoOne(splitRedos[i])
+                  }
+                }
+              }
+              const df = /** @type {Array<{ parent: YNode, item: Item, isCloser: boolean }> | null} */ (deferredFormats)
+              if (df !== null) {
+                flushDeferredRedoneFormatMarkers(transaction, df)
+              }
+              deferredSuccess = true
+            } finally {
+              const df = /** @type {Array<{ parent: YNode, item: Item, isCloser: boolean }> | null} */ (deferredFormats)
+              if (df !== null && !deferredSuccess) {
+                for (let i = 0; i < df.length; i++) {
+                  clearParentSearchMarkers(df[i].parent)
+                }
+              }
             }
           }
           if (store.getClock(doc.clientID) !== clockBeforeRedo) {
             performedChange = true
           }
-          /**
-           * @type {Array<Item>}
-           */
-          const itemsToDelete = []
-          if (!deleteIds.isEmpty()) {
-            iterateStructsByIdSet(transaction, deleteIds, struct => {
-              if (struct instanceof Item && !struct.deleted) {
-                itemsToDelete.push(struct)
-              }
-            })
+
+          let sDelItem = /** @type {Item | null} */ (singleDeleteItem)
+          let dIds = /** @type {IdSet | null} */ (deleteIds)
+          // If `redoItem` split the queued `sDelItem`, promote it to `dIds` so both
+          // halves are visited and deleted (AUDIT-07).
+          if (sDelItem !== null && (sDelItem._clock !== singleDeleteClock || sDelItem.length !== singleDeleteLen)) {
+            dIds = createIdSet()
+            dIds.add(singleDeleteClient, singleDeleteClock, singleDeleteLen)
+            sDelItem = null
           }
-          /** @type {{ set: Set<Item>|null }} */
-          const approvedDeleteItems = { set: null }
-          /** @type {{ set: Set<Item>|null }} */
-          const redundantSingleClosers = { set: null }
-          const protectedFormatDeletes = collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems, redundantSingleClosers)
-          /** @type {Array<Item> | null} */
-          let deferredRedundantClosers = null
-          // We want to delete in reverse order so that children are deleted before
-          // parents, so we have more information available when items are filtered.
-          for (let i = itemsToDelete.length - 1; i >= 0; i--) {
-            const item = itemsToDelete[i]
+
+          if (sDelItem !== null && dIds === null && (formatMeta === undefined || formatMeta.closers === null)) {
             if (
-              !item.deleted &&
-              !(conflictedItems.set !== null && conflictedItems.set.has(item)) &&
-              !(filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item)) &&
-              !(protectedFormatDeletes !== null && protectedFormatDeletes.has(item)) &&
-              ((approvedDeleteItems.set !== null && approvedDeleteItems.set.has(item)) || undoManager.deleteFilter(item))
+              !sDelItem.deleted &&
+              !(conflictedItems.set !== null && conflictedItems.set.has(sDelItem)) &&
+              !(filteredDeleteItems.set !== null && filteredDeleteItems.set.has(sDelItem)) &&
+              undoManager.deleteFilter(sDelItem)
             ) {
-              if (redundantSingleClosers.set !== null && redundantSingleClosers.set.has(item) && item.parentSub === null) {
-                // Defer verified net-zero single-closer ContentFormat deletion until after its
-                // paired opener(s) are deleted so the opener sees `closer` as a bounded right
-                // override for SearchMarker preservation, and deleting `closer` itself is a no-op
-                // on all markers to its right.
-                if (deferredRedundantClosers === null) {
-                  deferredRedundantClosers = []
+              sDelItem.delete(transaction)
+              performedChange = true
+            }
+          } else if (sDelItem !== null || (dIds !== null && !dIds.isEmpty())) {
+            /**
+             * @type {Array<Item>}
+             */
+            const itemsToDelete = []
+            if (sDelItem !== null) {
+              if (!sDelItem.deleted) {
+                itemsToDelete.push(sDelItem)
+              }
+            } else if (dIds !== null && !dIds.isEmpty()) {
+              iterateStructsByIdSet(transaction, dIds, struct => {
+                if (struct instanceof Item && !struct.deleted) {
+                  itemsToDelete.push(struct)
                 }
-                deferredRedundantClosers.push(item)
-              } else {
-                item.delete(transaction)
-                performedChange = true
+              })
+            }
+            if (itemsToDelete.length > 0) {
+              /** @type {{ set: Set<Item>|null }} */
+              const approvedDeleteItems = { set: null }
+              /** @type {{ set: Set<Item>|null }} */
+              const redundantSingleClosers = { set: null }
+              const protectedFormatDeletes = (formatMeta !== undefined && formatMeta.closers !== null)
+                ? collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems, redundantSingleClosers)
+                : null
+              /** @type {Array<Item> | null} */
+              let deferredRedundantClosers = null
+              // We want to delete in reverse order so that children are deleted before
+              // parents, so we have more information available when items are filtered.
+              for (let i = itemsToDelete.length - 1; i >= 0; i--) {
+                const item = itemsToDelete[i]
+                if (
+                  !item.deleted &&
+                  !(conflictedItems.set !== null && conflictedItems.set.has(item)) &&
+                  !(filteredDeleteItems.set !== null && filteredDeleteItems.set.has(item)) &&
+                  !(protectedFormatDeletes !== null && protectedFormatDeletes.has(item)) &&
+                  ((approvedDeleteItems.set !== null && approvedDeleteItems.set.has(item)) || undoManager.deleteFilter(item))
+                ) {
+                  if (redundantSingleClosers.set !== null && redundantSingleClosers.set.has(item) && item.parentSub === null) {
+                    if (deferredRedundantClosers === null) {
+                      deferredRedundantClosers = []
+                    }
+                    deferredRedundantClosers.push(item)
+                  } else {
+                    item.delete(transaction)
+                    performedChange = true
+                  }
+                }
+              }
+              if (deferredRedundantClosers !== null) {
+                for (let i = 0; i < deferredRedundantClosers.length; i++) {
+                  const closer = deferredRedundantClosers[i]
+                  if (!closer.deleted) {
+                    const parent = /** @type {YNode} */ (closer.parent)
+                    const prevUpdating = (parent._flags & 8) !== 0
+                    if (!prevUpdating) parent._flags |= 8
+                    try {
+                      closer.delete(transaction)
+                    } finally {
+                      if (!prevUpdating) parent._flags &= ~8
+                    }
+                    performedChange = true
+                  }
+                }
               }
             }
           }
-          if (deferredRedundantClosers !== null) {
-            for (let i = 0; i < deferredRedundantClosers.length; i++) {
-              const closer = deferredRedundantClosers[i]
-              if (!closer.deleted) {
-                const parent = /** @type {YNode} */ (closer.parent)
-                const prevUpdating = (parent._flags & 8) !== 0
-                if (!prevUpdating) parent._flags |= 8
-                try {
-                  closer.delete(transaction)
-                } finally {
-                  if (!prevUpdating) parent._flags &= ~8
-                }
-                performedChange = true
-              }
-            }
-          }
-          releaseStackItems(transaction, undoManager, [stackItem])
+          releaseSingleStackItem(transaction, undoManager, stackItem)
           if (performedChange) {
             undoManager.currStackItem = stackItem
             popState.stackItem = stackItem
@@ -2299,7 +3190,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           if (!performedChange && doc.store.getClock(doc.clientID) !== clockBeforeRedo) {
             performedChange = true
           }
-          releaseStackItems(transaction, undoManager, [activeStackItem])
+          releaseSingleStackItem(transaction, undoManager, activeStackItem)
           if (popState.stackItem === null && performedChange) {
             undoManager.currStackItem = activeStackItem
             popState.stackItem = activeStackItem
@@ -2310,6 +3201,7 @@ const popStackItem = (undoManager, stack, eventType) => {
           if (entry === undefined) {
             entry = { ops: [], clearUndo: false, clearRedo: false }
             undoManager._txOps.set(transaction, entry)
+            undoManager._pendingTxOpsCount++
           }
           entry.ops.push({ mode: eventType, stackItem: popState.stackItem })
           if (eventType === 'undo') {
@@ -2368,7 +3260,7 @@ export class UndoManager extends ObservableV2 {
   constructor (typeScope, {
     captureTimeout = 500,
     maxStackSize = Infinity,
-    captureTransaction = _tr => true,
+    captureTransaction = defaultCaptureTransaction,
     deleteFilter = () => true,
     trackedOrigins = new Set([null]),
     ignoreRemoteAttributeChanges = false,
@@ -2414,6 +3306,8 @@ export class UndoManager extends ObservableV2 {
      * @type {WeakMap<Transaction, { ops: Array<{ mode: 'undo'|'redo', stackItem: StackItem }>, clearUndo: boolean, clearRedo: boolean }>}
      */
     this._txOps = new WeakMap()
+    /** @type {number} */
+    this._pendingTxOpsCount = 0
     /**
      * Saved `(undoing, redoing, currStackItem)` state per transaction synced in `beforeObserverCalls`
      * so `observe`/`observeDeep`/`delta` listeners always observe the exact flags for the current
@@ -2423,6 +3317,10 @@ export class UndoManager extends ObservableV2 {
      * @type {WeakMap<Transaction, { undoing: boolean, redoing: boolean, currStackItem: StackItem|null }>}
      */
     this._savedTxState = new WeakMap()
+    /** @type {number} */
+    this._savedTxStateCount = 0
+    /** @type {boolean} */
+    this._isAlive = true
     /**
      * IDs of map head `Item`s that defeated a concurrent untracked/remote sibling via YATA LWW
      * while tracked by this `UndoManager` (handles deleted local origin chains without false
@@ -2462,9 +3360,12 @@ export class UndoManager extends ObservableV2 {
      * @param {Transaction} transaction
      */
     this.beforeObserverCallsHandler = transaction => {
-      const txEntry = this._txOps.get(transaction)
+      const txEntry = this._pendingTxOpsCount > 0 ? this._txOps.get(transaction) : undefined
       if (txEntry === undefined && !this.undoing && !this.redoing && this.currStackItem === null) {
         return
+      }
+      if (!this._savedTxState.has(transaction)) {
+        this._savedTxStateCount++
       }
       this._savedTxState.set(transaction, {
         undoing: this.undoing,
@@ -2480,37 +3381,43 @@ export class UndoManager extends ObservableV2 {
      * @param {Transaction} transaction
      */
     this.afterTransactionCleanupHandler = transaction => {
-      const savedState = this._savedTxState.get(transaction)
-      if (savedState !== undefined) {
-        this._savedTxState.delete(transaction)
-        this.undoing = savedState.undoing
-        this.redoing = savedState.redoing
-        this.currStackItem = savedState.currStackItem
+      if (this._savedTxStateCount > 0) {
+        const savedState = this._savedTxState.get(transaction)
+        if (savedState !== undefined) {
+          this._savedTxState.delete(transaction)
+          this._savedTxStateCount--
+          this.undoing = savedState.undoing
+          this.redoing = savedState.redoing
+          this.currStackItem = savedState.currStackItem
+        }
       }
-      this._txOps.delete(transaction)
+      if (this._pendingTxOpsCount > 0 && this._txOps.delete(transaction)) {
+        this._pendingTxOpsCount--
+      }
     }
     /**
      * @param {Transaction} transaction
      */
     this.afterTransactionHandler = transaction => {
-      const savedState = this._savedTxState.get(transaction)
+      const savedState = this._savedTxStateCount > 0 ? this._savedTxState.get(transaction) : undefined
       if (savedState !== undefined) {
         this._savedTxState.delete(transaction)
+        this._savedTxStateCount--
       }
       const prevUndoing = savedState !== undefined ? savedState.undoing : this.undoing
       const prevRedoing = savedState !== undefined ? savedState.redoing : this.redoing
       const prevCurrStackItem = savedState !== undefined ? savedState.currStackItem : this.currStackItem
       try {
-        const txEntry = this._txOps.get(transaction)
-        if (txEntry !== undefined) {
-          this._txOps.delete(transaction)
+        const txEntry = this._pendingTxOpsCount > 0 ? this._txOps.get(transaction) : undefined
+        if (txEntry !== undefined && this._txOps.delete(transaction)) {
+          this._pendingTxOpsCount--
         }
         const txOps = txEntry !== undefined ? txEntry.ops : undefined
-        // Only track certain transactions
+        // Only track certain transactions (check trackedOrigins before scope ancestor walk)
         const shouldCapture =
-          this.captureTransaction(transaction) &&
-          isScopeChangedTransaction(this.doc, this.scope, transaction) &&
-          (txOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor)))
+          (this.captureTransaction === defaultCaptureTransaction || this.captureTransaction(transaction)) &&
+          (txOps !== undefined || this.trackedOrigins.has(transaction.origin) || (Boolean(transaction.origin) && this.trackedOrigins.has(transaction.origin.constructor))) &&
+          isScopeChangedTransaction(this.doc, this.scope, transaction)
         if (!shouldCapture && txOps === undefined) {
           recordConcurrentMapConflicts(this, transaction)
           recordRemoteDeletedClosers(this, transaction)
@@ -2537,7 +3444,7 @@ export class UndoManager extends ObservableV2 {
           }
           // Re-check liveness and bind `stack` AFTER `clearStacks` because a `'stack-cleared'`
           // listener may have called `um.clear()` (replacing `this.undoStack`) or `um.destroy()`.
-          if (docUndoManagers.get(this.doc)?.has(this) === true) {
+          if (this._isAlive) {
             const stack = undoing ? this.redoStack : this.undoStack
             const maxSize = normalizeMaxStackSize(this.maxStackSize)
             if (maxSize === 0) {
@@ -2588,28 +3495,70 @@ export class UndoManager extends ObservableV2 {
                 }
               }
               const hasAnyIns = hasSingleIns || (txInsSet !== null && !txInsSet.isEmpty())
+              let hasSingleDel = false
+              let singleDelClient = -1
+              let singleDelClock = 0
+              let singleDelLen = 0
+              if (hasTxDeletes && /** @type {IdSet} */ (txDs).clients.size === 1) {
+                for (const [c, r] of /** @type {IdSet} */ (txDs).clients) {
+                  const ids = r.getIds()
+                  if (ids.length === 1 && !r._hasAttrs) {
+                    hasSingleDel = true
+                    singleDelClient = c
+                    singleDelClock = ids[0].clock
+                    singleDelLen = ids[0].len
+                  }
+                }
+              }
               const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
               const now = time.getUnixTime()
               let didAdd = false
               /** @type {IdSet | null} */
               let prevOpDeletes = null
+              let prevDelInlineClient = -1
+              let prevDelInlineClock = 0
+              let prevDelInlineLen = 0
               if (this.lastChange > 0 && now - this.lastChange < this.captureTimeout && stack.length > 0 && !undoing && !redoing) {
                 // append change to last stack op
                 const lastOp = stack[stack.length - 1]
                 if (hasTxDeletes) {
-                  const prevDel = lastOp._deletes
                   const delSet = /** @type {IdSet} */ (txDs)
-                  if (prevDel !== null && prevDel.clients.size > 0) {
-                    prevOpDeletes = prevDel
-                    lastOp.deletes = mergeIdSets([prevDel, delSet])
+                  if (!hasStackObs && hasSingleDel && lastOp._deletes === null) {
+                    if (lastOp._delClient === -1) {
+                      lastOp._delClient = singleDelClient
+                      lastOp._delClock = singleDelClock
+                      lastOp._delLen = singleDelLen
+                    } else if (lastOp._delClient === singleDelClient && singleDelClock + singleDelLen === lastOp._delClock) {
+                      prevDelInlineClient = lastOp._delClient
+                      prevDelInlineClock = lastOp._delClock
+                      prevDelInlineLen = lastOp._delLen
+                      lastOp._delClock = singleDelClock
+                      lastOp._delLen += singleDelLen
+                    } else if (lastOp._delClient === singleDelClient && lastOp._delClock + lastOp._delLen === singleDelClock) {
+                      prevDelInlineClient = lastOp._delClient
+                      prevDelInlineClock = lastOp._delClock
+                      prevDelInlineLen = lastOp._delLen
+                      lastOp._delLen += singleDelLen
+                    } else {
+                      const prevDel = lastOp.deletes
+                      prevOpDeletes = prevDel
+                      lastOp.deletes = mergeIdSets([prevDel, delSet])
+                    }
                   } else {
-                    lastOp.deletes = mergeIdSets([delSet])
+                    const prevDel = lastOp._deletes !== null ? lastOp._deletes : (lastOp._delClient !== -1 ? lastOp.deletes : null)
+                    if (prevDel !== null && prevDel.clients.size > 0) {
+                      prevOpDeletes = prevDel
+                      lastOp.deletes = mergeIdSets([prevDel, delSet])
+                    } else {
+                      lastOp.deletes = mergeIdSets([delSet])
+                    }
                   }
                 } else if (hasStackObs) {
-                  const prevDel = lastOp._deletes
-                  lastOp.deletes = prevDel === null || prevDel.clients.size === 0
-                    ? createIdSet()
-                    : mergeIdSets([prevDel])
+                  if (lastOp._deletes === null && lastOp._delClient === -1) {
+                    lastOp.deletes = createIdSet()
+                  } else {
+                    lastOp.deletes = mergeIdSets([lastOp.deletes])
+                  }
                 }
                 if (!hasAnyIns) {
                   if (hasStackObs) {
@@ -2630,36 +3579,68 @@ export class UndoManager extends ObservableV2 {
                 }
               } else {
                 // create a new stack op
-                const del = hasTxDeletes ? /** @type {IdSet} */ (txDs) : null
+                const del = (hasTxDeletes && !hasSingleDel) ? /** @type {IdSet} */ (txDs) : null
+                const dc = hasSingleDel ? singleDelClient : -1
+                const dk = hasSingleDel ? singleDelClock : 0
+                const dl = hasSingleDel ? singleDelLen : 0
                 if (hasSingleIns || !hasAnyIns) {
                   stack.push(createInternalStackItem(
                     null,
                     hasSingleIns ? singleInsClient : -1,
                     hasSingleIns ? singleInsClock : 0,
                     hasSingleIns ? singleInsLen : 0,
-                    del
+                    del,
+                    dc,
+                    dk,
+                    dl
                   ))
                 } else {
-                  stack.push(createInternalStackItem(txInsSet, -1, 0, 0, del))
+                  stack.push(createInternalStackItem(txInsSet, -1, 0, 0, del, dc, dk, dl))
                 }
                 didAdd = true
               }
               if (!undoing && !redoing) {
                 this.lastChange = now
               }
-              if (transaction._closingFormats !== null || transaction._hasFormatChange || (txOps !== undefined && txOps.length > 0)) {
+              let needsFormatMeta = transaction._closingFormats !== null || transaction._hasFormatChange
+              if (!needsFormatMeta && txOps !== undefined) {
+                for (let i = 0; i < txOps.length; i++) {
+                  if (stackItemFormatMeta.has(txOps[i].stackItem)) {
+                    needsFormatMeta = true
+                    break
+                  }
+                }
+              }
+              if (needsFormatMeta) {
                 recordStackItemFormatMeta(this.doc, this.scope, transaction, stack[stack.length - 1], didAdd, txOps)
               }
               // make sure that deleted structs are not gc'd
               if (hasTxDeletes) {
-                keepDeletedItemsInScope(transaction, this.scope, /** @type {IdSet} */ (txDs), this.doc.gc && maxSize < Infinity, prevOpDeletes)
+                keepDeletedItemsInScope(
+                  transaction,
+                  this.scope,
+                  /** @type {IdSet} */ (txDs),
+                  this.doc.gc && maxSize < Infinity,
+                  prevOpDeletes,
+                  singleDelClient,
+                  singleDelClock,
+                  singleDelLen,
+                  prevDelInlineClient,
+                  prevDelInlineClock,
+                  prevDelInlineLen
+                )
               }
               // Evict oldest StackItems exceeding maxStackSize directly on the active transaction
               // so released deleted structs are reclaimed in cleanupTransactions with zero extra tx.
               if (stack.length > maxSize) {
-                const evicted = stack.splice(0, stack.length - maxSize)
                 const recordEvicted = (stack === this.redoStack && this.undoStack.length > 0) ? this._evictedRedoDeletes : null
-                releaseStackItems(transaction, this, evicted, recordEvicted)
+                if (stack.length - maxSize === 1) {
+                  const evictedItem = /** @type {StackItem} */ (stack.shift())
+                  releaseSingleStackItem(transaction, this, evictedItem, recordEvicted)
+                } else {
+                  const evicted = stack.splice(0, stack.length - maxSize)
+                  releaseStackItems(transaction, this, evicted, recordEvicted)
+                }
               }
               const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
               if (this._observers.size > 0 && this._observers.has(eventName)) {
@@ -2840,6 +3821,7 @@ export class UndoManager extends ObservableV2 {
   }
 
   destroy () {
+    this._isAlive = false
     const ums = docUndoManagers.get(this.doc)
     if (ums !== undefined) {
       ums.delete(this)
@@ -2931,8 +3913,7 @@ const resolveParentRedone = (store, parent) => {
  */
 const isClockDeletedByUndoStack = (stack, client, clock) => {
   for (let i = 0; i < stack.length; i++) {
-    const del = stack[i]._deletes
-    if (del !== null && del.has(client, clock)) {
+    if (stackItemHasDelete(stack[i], client, clock)) {
       return true
     }
   }
@@ -2940,15 +3921,25 @@ const isClockDeletedByUndoStack = (stack, client, clock) => {
 }
 
 /**
- * Check whether every clock of `item` (`[clock, clock + length)`) is contained in `idSet`.
+ * Check whether every clock of `item` (`[clock, clock + length)`) is contained in `itemsToDelete`
+ * or `stackItem` inserts without materializing `stackItem._inserts`.
  *
- * @param {IdSet} idSet
+ * @param {IdSet | null} idSet
+ * @param {StackItem | null} stackItem
  * @param {Item} item
  * @return {boolean}
  */
-const isMapItemCoveredByIdSet = (idSet, item) => item.length === 1
-  ? idSet.has(item._client, item._clock)
-  : idSet.covers(item._client, item._clock, item.length)
+const isMapItemCoveredByIdSet = (idSet, stackItem, item) => {
+  if (stackItem !== null) {
+    return item.length === 1
+      ? stackItemHasInsert(stackItem, item._client, item._clock)
+      : stackItemCoversInsert(stackItem, item._client, item._clock, item.length)
+  }
+  if (idSet === null) return false
+  return item.length === 1
+    ? idSet.has(item._client, item._clock)
+    : idSet.covers(item._client, item._clock, item.length)
+}
 
 /**
  * Check whether a single clock `(client, clock)` is authorized by `itemsToDelete`
@@ -2956,12 +3947,13 @@ const isMapItemCoveredByIdSet = (idSet, item) => item.length === 1
  *
  * @param {number} client
  * @param {number} clock
- * @param {IdSet} itemsToDelete
+ * @param {IdSet | null} itemsToDelete
+ * @param {StackItem | null} stackItem
  * @param {UndoManager} um
  * @return {boolean}
  */
-const isClockAuthorized = (client, clock, itemsToDelete, um) =>
-  itemsToDelete.has(client, clock) ||
+const isClockAuthorized = (client, clock, itemsToDelete, stackItem, um) =>
+  (stackItem !== null ? stackItemHasInsert(stackItem, client, clock) : (itemsToDelete !== null && itemsToDelete.has(client, clock))) ||
   isClockDeletedByUndoStack(um.undoStack, client, clock) ||
   isClockDeletedByUndoStack(um.redoStack, client, clock) ||
   um._evictedRedoDeletes.has(client, clock)
@@ -2972,21 +3964,22 @@ const isClockAuthorized = (client, clock, itemsToDelete, um) =>
  * `itemsToDelete` (`stackItem.inserts`) or by `um.undoStack`/`um.redoStack` deletes.
  *
  * @param {Item} item
- * @param {IdSet} itemsToDelete
+ * @param {IdSet | null} itemsToDelete
+ * @param {StackItem | null} stackItem
  * @param {UndoManager} um
  * @return {boolean}
  */
-const isMapItemAuthorized = (item, itemsToDelete, um) => {
+const isMapItemAuthorized = (item, itemsToDelete, stackItem, um) => {
   const client = item._client
   const start = item._clock
   if (item.length === 1) {
-    return isClockAuthorized(client, start, itemsToDelete, um)
+    return isClockAuthorized(client, start, itemsToDelete, stackItem, um)
   }
-  if (itemsToDelete.covers(client, start, item.length)) {
+  if (stackItem !== null ? stackItemCoversInsert(stackItem, client, start, item.length) : (itemsToDelete !== null && itemsToDelete.covers(client, start, item.length))) {
     return true
   }
   for (let c = start, end = start + item.length; c < end; c++) {
-    if (!isClockAuthorized(client, c, itemsToDelete, um)) {
+    if (!isClockAuthorized(client, c, itemsToDelete, stackItem, um)) {
       return false
     }
   }
@@ -3001,12 +3994,13 @@ const isMapItemAuthorized = (item, itemsToDelete, um) => {
  * @param {UndoManager} um
  * @param {Item} item
  * @param {IdSet | null} stackItemDeletes
+ * @param {StackItem | null} stackItem
  * @return {boolean}
  */
-const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
+const isMapHeadDeletedByUm = (um, item, stackItemDeletes, stackItem) => {
   const client = item._client
   const lastClock = item._clock + item.length - 1
-  return (stackItemDeletes !== null && stackItemDeletes.has(client, lastClock)) ||
+  return (stackItem !== null ? stackItemHasDelete(stackItem, client, lastClock) : (stackItemDeletes !== null && stackItemDeletes.has(client, lastClock))) ||
     isClockDeletedByUndoStack(um.undoStack, client, lastClock) ||
     isClockDeletedByUndoStack(um.redoStack, client, lastClock) ||
     um._evictedRedoDeletes.has(client, lastClock)
@@ -3018,11 +4012,12 @@ const isMapHeadDeletedByUm = (um, item, stackItemDeletes) => {
  * under a `.redone` hop on either the same parent or a restored parent `YNode`.
  *
  * @param {Item} item
- * @param {IdSet} itemsToDelete
+ * @param {IdSet | null} itemsToDelete
+ * @param {StackItem | null} stackItem
  * @param {UndoManager} um
  * @return {boolean}
  */
-const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
+const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, stackItem, um) => {
   if (!um._conflictedMapHeads.isEmpty() && um._conflictedMapHeads.has(item._client, item._clock)) {
     return true
   }
@@ -3033,13 +4028,13 @@ const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
   while (cur !== null) {
     if (hasOrigin && cur._client === originClient && cur._clock <= originClock && originClock < cur._clock + cur.length) {
       for (let c = originClock + 1, end = cur._clock + cur.length; c < end; c++) {
-        if (!isClockAuthorized(cur._client, c, itemsToDelete, um)) {
+        if (!isClockAuthorized(cur._client, c, itemsToDelete, stackItem, um)) {
           return true
         }
       }
       return false
     }
-    if (!isMapItemAuthorized(cur, itemsToDelete, um)) {
+    if (!isMapItemAuthorized(cur, itemsToDelete, stackItem, um)) {
       return true
     }
     cur = cur.left
@@ -3057,20 +4052,21 @@ const hasUnauthorizedConcurrentSibling = (item, itemsToDelete, um) => {
  *
  * @param {Transaction} transaction
  * @param {Item} cand
- * @param {IdSet} itemsToDelete
+ * @param {IdSet | null} itemsToDelete
+ * @param {StackItem | null} stackItem
  * @param {UndoManager} um
  * @return {Item | null}
  */
-const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
+const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, stackItem, um) => {
   /** @type {Item | null} */
   let target = cand
-  let inItemsToDelete = isMapItemCoveredByIdSet(itemsToDelete, cand)
+  let inItemsToDelete = isMapItemCoveredByIdSet(itemsToDelete, stackItem, cand)
   while (target !== null && target.redone !== null) {
-    if (!inItemsToDelete && isMapItemCoveredByIdSet(itemsToDelete, target)) {
+    if (!inItemsToDelete && isMapItemCoveredByIdSet(itemsToDelete, stackItem, target)) {
       inItemsToDelete = true
     }
     target = getRedoneItem(transaction, target.redone)
-    if (target === null || hasUnauthorizedConcurrentSibling(target, itemsToDelete, um)) {
+    if (target === null || hasUnauthorizedConcurrentSibling(target, itemsToDelete, stackItem, um)) {
       return null
     }
   }
@@ -3078,7 +4074,7 @@ const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
     return null
   }
   if (!inItemsToDelete) {
-    if (!isMapItemAuthorized(target, itemsToDelete, um)) {
+    if (!isMapItemAuthorized(target, itemsToDelete, stackItem, um)) {
       return null
     }
   } else if (target !== cand && target.length > 1) {
@@ -3087,9 +4083,12 @@ const resolveAuthorizedMapTarget = (transaction, cand, itemsToDelete, um) => {
     const client = target._client
     const tailStart = target._clock + 1
     const tailLen = target.length - 1
-    if (!itemsToDelete.covers(client, tailStart, tailLen)) {
+    const tailCovered = stackItem !== null
+      ? stackItemCoversInsert(stackItem, client, tailStart, tailLen)
+      : (itemsToDelete !== null && itemsToDelete.covers(client, tailStart, tailLen))
+    if (!tailCovered) {
       for (let c = tailStart, end = tailStart + tailLen; c < end; c++) {
-        if (!isClockAuthorized(client, c, itemsToDelete, um)) {
+        if (!isClockAuthorized(client, c, itemsToDelete, stackItem, um)) {
           return null
         }
       }
@@ -3174,17 +4173,18 @@ const traceRedoneNeighborToParent = (transaction, startItem, parentItem, fromEnd
  * @param {Transaction} transaction The Yjs instance.
  * @param {Item} item
  * @param {Set<Item>} redoitems
- * @param {IdSet} itemsToDelete
+ * @param {IdSet | null} itemsToDelete
  * @param {boolean} ignoreRemoteAttributeChanges
  * @param {import('../utils/UndoManager.js').UndoManager} um
  * @param {IdSet | null} [stackItemDeletes]
  * @param {{ set: Set<Item>|null } | null} [filteredDeleteItems]
+ * @param {StackItem | null} [stackItem]
  *
  * @return {Item|null}
  *
  * @private
  */
-export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes = null, filteredDeleteItems = null) => {
+export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes = null, filteredDeleteItems = null, stackItem = null) => {
   const doc = transaction.doc
   const store = doc.store
   const ownClientID = doc.clientID
@@ -3218,7 +4218,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
     }
     if (parentItem.deleted === true) {
       // try to undo parent if it will be undone anyway
-      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes, filteredDeleteItems) === null) {
+      if (!redoitems.has(parentItem) || redoItem(transaction, parentItem, redoitems, itemsToDelete, ignoreRemoteAttributeChanges, um, stackItemDeletes, filteredDeleteItems, stackItem) === null) {
         return null
       }
       while (parentItem.redone !== null) {
@@ -3270,7 +4270,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
       // `itemsToDelete` or `um`'s stacks (never jumping blindly over a remote item solely
       // because `redone !== null`).
       while (left !== null && left.right !== null) {
-        const target = resolveAuthorizedMapTarget(transaction, left.right, itemsToDelete, um)
+        const target = resolveAuthorizedMapTarget(transaction, left.right, itemsToDelete, stackItem, um)
         if (target === null) {
           // It is not possible to redo this item because it conflicts with a
           // change from another client
@@ -3283,7 +4283,7 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
       }
       // If we stepped past an overwritten item whose winning head was already deleted by an
       // untracked/remote `deleteAttr`, do not resurrect `item` over the remote deletion.
-      if (left !== item && left.deleted && !isMapHeadDeletedByUm(um, left, stackItemDeletes)) {
+      if (left !== item && left.deleted && !isMapHeadDeletedByUm(um, left, stackItemDeletes, stackItem)) {
         return null
       }
       // If `left` still lives on an old deleted parent (`parentType !== item.parent`), verify
@@ -3298,12 +4298,12 @@ export const redoItem = (transaction, item, redoitems, itemsToDelete, ignoreRemo
             cur = cur.left
           }
           while (cur !== null) {
-            if (resolveAuthorizedMapTarget(transaction, cur, itemsToDelete, um) === null) {
+            if (resolveAuthorizedMapTarget(transaction, cur, itemsToDelete, stackItem, um) === null) {
               return null
             }
             cur = cur.right
           }
-          if (head.deleted && !isMapHeadDeletedByUm(um, head, stackItemDeletes)) {
+          if (head.deleted && !isMapHeadDeletedByUm(um, head, stackItemDeletes, stackItem)) {
             return null
           }
         }

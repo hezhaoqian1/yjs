@@ -1447,7 +1447,7 @@ const markPosition = (searchMarker, p, index, formats = null) => {
  * @param {number} index
  */
 export const findMarker = (yarray, index) => {
-  let searchMarker = yarray._searchMarker
+  const searchMarker = yarray._searchMarker
   if (yarray._start === null || index <= 0 || searchMarker === null) {
     return null
   }
@@ -1507,14 +1507,7 @@ export const findMarker = (yarray, index) => {
           const b = Math.floor(pindex / stride)
           if (b > lastBreadcrumbBucket) {
             lastBreadcrumbBucket = b
-            if (searchMarker === EMPTY_SEARCH_MARKERS) {
-              const bm = new ArraySearchMarker(p, pindex, null)
-              searchMarker = [bm]
-              yarray._searchMarker = searchMarker
-              marker = bm
-            } else {
-              marker = markPosition(searchMarker, p, pindex, null)
-            }
+            marker = markPosition(searchMarker, p, pindex, null)
           }
         }
         pindex += p.length
@@ -1540,14 +1533,7 @@ export const findMarker = (yarray, index) => {
             if (b > lastBreadcrumbBucket) {
               lastBreadcrumbBucket = b
               const bFormats = (formats !== null && formats.size > 0) ? map.copy(formats) : null
-              if (searchMarker === EMPTY_SEARCH_MARKERS) {
-                const bm = new ArraySearchMarker(p, pindex, bFormats)
-                searchMarker = [bm]
-                yarray._searchMarker = searchMarker
-                marker = bm
-              } else {
-                marker = markPosition(searchMarker, p, pindex, bFormats)
-              }
+              marker = markPosition(searchMarker, p, pindex, bFormats)
             }
           }
           pindex += p.length
@@ -1808,7 +1794,7 @@ const _copyMarkerFmt = (v, k) => {
 /**
  * Zero-closure `Map#forEach` callback counting direct live list child `YNode`s of `_cmcTarget`
  * that are in `modified` and NOT already covered by `_cmcRenderSet` (so they will emit `d.modify`),
- * and capturing up to 32 of their `Item`s in `_cmcItems` for marker fast-start.
+ * and capturing up to 256 of their `Item`s in `_cmcItems` for marker fast-start.
  *
  * @param {Set<string | null>} _subs
  * @param {YNode<any>} mnode
@@ -1830,7 +1816,7 @@ const _collectModifiedChild = (_subs, mnode) => {
 
 /**
  * Count direct live list child `YNode`s of `node` in `modified` that are disjoint from
- * `itemsToRender` (i.e. will be emitted via `d.modify`), populating `_cmcItems` (up to 32)
+ * `itemsToRender` (i.e. will be emitted via `d.modify`), populating `_cmcItems` (up to 256)
  * for `findChangeRenderStart`. Caller MUST clear `_cmcItems.length = 0` before any recursive
  * `toDelta` call.
  *

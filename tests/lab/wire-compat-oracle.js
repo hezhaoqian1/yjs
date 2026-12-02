@@ -25172,26 +25172,41 @@ const runInteractive12Oracle = () => {
         '9bk.2: _deepModified/_deepModifiedParents were not cleared after observer cleanup!'
       )
 
-      // Mid-observer mutation invalidates _deepModified cache via doc._txSeq bump
+      // Mid-observer mutation on a >16-node batch invalidates _deepModified cache via doc._txSeq bump
       const rMut = dFast.get('mut')
-      const mChild = new Y.Node('c')
-      rMut.push([mChild])
-      mChild.insert(0, 'init')
+      /** @type {Array<Y.Node<any>>} */
+      const mutNodes = []
+      dFast.transact(() => {
+        for (let i = 0; i < 24; i++) {
+          const c = new Y.Node('c')
+          c.insert(0, `n${i}`)
+          mutNodes.push(c)
+        }
+        rMut.push(mutNodes)
+      })
       /** @type {Array<any>} */
-      const mutSeen = []
+      const mutSeen1 = []
+      /** @type {Array<any>} */
+      const mutSeen2 = []
       let mutated = false
       rMut.observeDeep(ev => {
-        mutSeen.push(ev.getDelta({ deep: true }))
+        mutSeen1.push(ev.getDelta({ deep: true }))
         if (!mutated) {
           mutated = true
-          mChild.insert(mChild.length, '_nested')
+          mutNodes[20].insert(mutNodes[20].length, '_nested')
         }
       })
       rMut.observeDeep(ev => {
-        mutSeen.push(ev.getDelta({ deep: true }))
+        mutSeen2.push(ev.getDelta({ deep: true }))
       })
-      mChild.insert(0, 'A')
-      assertInvariant(mutSeen.length >= 2, '9bk.2: expected mid-observer deltas')
+      dFast.transact(() => {
+        for (let i = 0; i < 20; i++) mutNodes[i].insert(0, 'X')
+      })
+      assertInvariant(mutSeen1.length === 2 && mutSeen2.length === 2, `9bk.2: expected 2 outer+nested deep deltas, got ${mutSeen1.length}/${mutSeen2.length}`)
+      assertInvariant(mutSeen1[1].equals(mutSeen2[1]), '9bk.2: nested mid-observer delta diverged between listeners')
+      // Outer listener 2 ran AFTER mutNodes[20] was mutated inside listener 1 (txSeq bumped, cache invalidated)
+      assertInvariant(mutSeen1[0].toJSON().children.length === 20, `9bk.2: expected 20 outer modified children in listener 1, got ${mutSeen1[0].toJSON().children.length}`)
+      assertInvariant(mutSeen2[0].toJSON().children.length === 20, `9bk.2: expected 20 outer modified children in listener 2, got ${mutSeen2[0].toJSON().children.length}`)
       verifyDocInvariants(dFast, { expectNoPending: true, label: '9bk.2:dFast' })
     } finally {
       dFast.destroy()
@@ -25385,6 +25400,505 @@ const runInteractive12Oracle = () => {
 }
 
 /**
+ * Suite 9bl (`INTERACTIVE-13`): Verify bidirectional `resolveOffsetFromMarkers`, unformatted
+ * tombstone-cluster marker seeding, `evictParentSearchMarkersForFormat` early-stop bounds,
+ * `flushDeferredRedoneFormatMarkers` (2-item fast path + multi-key + intervening remote barrier),
+ * inline `StackItem#deletes` (`_delClient`/`_delClock`/`_delLen`) backward/forward coalescing,
+ * `_observersSkipped` lazy `changedParentTypes` materialization for doc after-tx listeners,
+ * zero-materialization `recordConcurrentMapConflicts`, `popStackItem` fast paths + AUDIT-07
+ * split promotion, and dual-`UndoManager` `rekeepOverlappingUndoManagers` coverage.
+ */
+const runInteractive13Oracle = () => {
+  /**
+   * Verify every `ArraySearchMarker` on `node` matches ground-truth walk from `node._start`.
+   * @param {Y.Node<any>} node
+   * @param {string} label
+   */
+  const assertMarkersExact = (node, label) => {
+    const sm = node._searchMarker
+    if (sm === null) return
+    /** @type {Map<Y.Item, { idx: number, fmts: Map<string, any> }>} */
+    const truth = new Map()
+    const curFmts = new Map()
+    let curIdx = 0
+    for (let it = node._start; it !== null; it = it.right) {
+      if (!it.deleted) {
+        if (it.countable) {
+          if (it.marker) {
+            truth.set(it, { idx: curIdx, fmts: new Map(curFmts) })
+          }
+          curIdx += it.length
+        } else if (typeof it._content !== 'string' && it._content.constructor === Y.ContentFormat) {
+          const cf = /** @type {Y.ContentFormat} */ (it._content)
+          if (cf.value === null) curFmts.delete(cf.key)
+          else curFmts.set(cf.key, cf.value)
+        }
+      } else {
+        assertInvariant(!it.marker, `${label}: deleted item had marker=true`)
+      }
+    }
+    assertInvariant(curIdx === node._length, `${label}: node._length mismatch (${curIdx} vs ${node._length})`)
+    assertInvariant(truth.size === sm.length, `${label}: marker bijection mismatch (${truth.size} vs ${sm.length})`)
+    for (let i = 0; i < sm.length; i++) {
+      const m = sm[i]
+      const rec = truth.get(m.p)
+      if (rec === undefined || rec.idx !== m.index) {
+        throw new Error(`${label}: marker[${i}] index mismatch (${m.index} vs ${rec ? rec.idx : 'missing'})`)
+      }
+      if ((node._flags & 16) !== 0) {
+        const mFmts = m.formats ?? new Map()
+        assertInvariant(mFmts.size === rec.fmts.size, `${label}: marker[${i}] formats size mismatch (${mFmts.size} vs ${rec.fmts.size})`)
+        for (const [k, v] of rec.fmts) {
+          assertInvariant(mFmts.get(k) === v, `${label}: marker[${i}] format ${k} mismatch`)
+        }
+      }
+    }
+  }
+
+  // 9bl.1: Bidirectional resolveOffsetFromMarkers (left/right/EOF/start), tombstone-cluster
+  // unformatted marker seeding, and evictParentSearchMarkersForFormat boundary early-stop!
+  {
+    // (a) Unformatted 40k text, 250 Backspaces -> 250 undo -> 250 redo -> 250 undo + EOF remote edit
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 901
+    d2.clientID = 902
+    try {
+      const t1 = d1.get('t')
+      t1.insert(0, 'abcdefghij'.repeat(4000))
+      const um = new Y.UndoManager(t1, { captureTimeout: 0 })
+      const orig = t1.toString()
+      for (let i = 0; i < 250; i++) t1.delete(20000 - i, 1)
+      assertMarkersExact(t1, '9bl.1(a):after-bs')
+      for (let i = 0; i < 250; i++) um.undo()
+      assertInvariant(t1.toString() === orig, '9bl.1(a): undo1 diverged')
+      assertMarkersExact(t1, '9bl.1(a):after-undo1')
+      for (let i = 0; i < 250; i++) um.redo()
+      assertMarkersExact(t1, '9bl.1(a):after-redo1')
+      for (let i = 0; i < 250; i++) um.undo()
+      assertInvariant(t1.toString() === orig, '9bl.1(a): undo2 diverged')
+      assertMarkersExact(t1, '9bl.1(a):after-undo2')
+      // Remote EOF insert & delete hitting r === null branch of resolveOffsetFromMarkers
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const t2 = d2.get('t')
+      const sv1 = Y.encodeStateVector(d1)
+      t2.insert(t2.length, 'TAIL!')
+      t2.delete(t2.length - 2, 2)
+      t2.insert(0, 'HEAD!')
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2, sv1), 'remote')
+      assertInvariant(t1.toString() === t2.toString(), '9bl.1(a): remote EOF/start sync diverged')
+      assertMarkersExact(t1, '9bl.1(a):after-remote-eof')
+      um.destroy()
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.1(a):d1' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+
+    // (b) evictParentSearchMarkersForFormat exact boundary: cfIndex > maxMarkerIdx AND
+    // cfIndex + spanLen === maxMarkerIdx (must preserve marker AT maxMarkerIdx!)
+    const d3 = new Y.Doc({ gc: false })
+    const d4 = new Y.Doc({ gc: false })
+    d3.clientID = 903
+    d4.clientID = 904
+    try {
+      const t3 = d3.get('t')
+      t3.insert(0, 'x'.repeat(2000), { bold: true })
+      Y.applyUpdate(d4, Y.encodeStateAsUpdate(d3))
+      const t4 = d4.get('t')
+      // Seed marker around index 1000 via find/get on t3
+      t3.format(500, 10, { italic: true })
+      t3.insert(1000, 'M')
+      assertMarkersExact(t3, '9bl.1(b):seeded')
+      const smBefore = t3._searchMarker
+      const maxIdx = smBefore !== null && smBefore.length > 0 ? Math.max(...smBefore.map(m => m.index)) : -1
+      assertInvariant(maxIdx >= 500, `9bl.1(b): expected marker >= 500, got ${maxIdx}`)
+      // Remote format strictly AFTER maxMarkerIdx (cfIndex > maxMarkerIdx)
+      const sv3a = Y.encodeStateVector(d3)
+      t4.format(maxIdx + 50, 20, { underline: true })
+      Y.applyUpdate(d3, Y.encodeStateAsUpdate(d4, sv3a), 'remote')
+      assertMarkersExact(t3, '9bl.1(b):after-remote-past-max')
+      // Remote format ending EXACTLY AT maxIdx (cfIndex + spanLen === maxMarkerIdx): marker at maxIdx stays valid!
+      const sv3b = Y.encodeStateVector(d3)
+      t4.format(maxIdx - 20, 20, { strike: true })
+      Y.applyUpdate(d3, Y.encodeStateAsUpdate(d4, sv3b), 'remote')
+      assertMarkersExact(t3, '9bl.1(b):after-remote-exact-boundary')
+      Y.applyUpdate(d4, Y.encodeStateAsUpdate(d3, Y.encodeStateVector(d4)))
+      assertInvariant(t3.toDelta().equals(t4.toDelta()), '9bl.1(b): delta parity failed')
+      verifyDocInvariants(d3, { expectNoPending: true, label: '9bl.1(b):d3' })
+    } finally {
+      d3.destroy()
+      d4.destroy()
+    }
+  }
+
+  // 9bl.2: flushDeferredRedoneFormatMarkers (2-item fast path, multi-key general path,
+  // adversarial intervening remote format barrier, and multi-span same-key captureTimeout)
+  {
+    // (a) Single-key format -> undo -> redo preserves markers outside [opener, closer)
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 911
+    d2.clientID = 912
+    try {
+      const t1 = d1.get('t')
+      d1.transact(() => {
+        for (let i = 0; i < 600; i++) {
+          t1.insert(t1.length, `w${String(i).padStart(3, '0')} `, i % 2 === 0 ? { bold: true } : undefined)
+        }
+      })
+      const um = new Y.UndoManager(t1, { captureTimeout: 0 })
+      for (let i = 0; i < 40; i++) t1.format(200 + i * 50, 12, { underline: true })
+      const deltaAfterFmt = t1.toDelta()
+      const markersBefore = t1._searchMarker !== null ? t1._searchMarker.length : 0
+      for (let i = 0; i < 40; i++) um.undo()
+      assertMarkersExact(t1, '9bl.2(a):after-undo')
+      for (let i = 0; i < 40; i++) um.redo()
+      assertMarkersExact(t1, '9bl.2(a):after-redo')
+      const markersAfter = t1._searchMarker !== null ? t1._searchMarker.length : 0
+      assertInvariant(markersBefore >= 20 && markersAfter >= 20, `9bl.2(a): expected markers preserved across redo (${markersBefore} -> ${markersAfter})`)
+      assertInvariant(t1.toDelta().equals(deltaAfterFmt), '9bl.2(a): redo delta diverged')
+
+      // (b) Multi-key format -> undo -> redo (exercises general Map path in flushDeferredRedoneFormatMarkers)
+      t1.format(600, 30, { italic: true, strike: true, color: '#f00' })
+      const deltaMulti = t1.toDelta()
+      um.undo()
+      assertMarkersExact(t1, '9bl.2(b):after-undo')
+      um.redo()
+      assertMarkersExact(t1, '9bl.2(b):after-redo')
+      assertInvariant(t1.toDelta().equals(deltaMulti), '9bl.2(b): multi-key redo delta diverged')
+
+      // (c) Adversarial intervening remote format between opener & closer before local redo:
+      // must NOT skip closer eviction when remote peer changed the same key inside the span!
+      t1.format(900, 40, { color: 'blue' })
+      um.undo()
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const t2 = d2.get('t')
+      const sv = Y.encodeStateVector(d1)
+      t2.format(910, 20, { color: 'green' })
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2, sv), 'remote')
+      assertMarkersExact(t1, '9bl.2(c):after-remote')
+      um.redo()
+      assertMarkersExact(t1, '9bl.2(c):after-intervening-redo')
+      // Confirm subsequent edits past index 940 inherit exact color (no stale marker!)
+      const dRef = new Y.Doc({ gc: false })
+      Y.applyUpdate(dRef, Y.encodeStateAsUpdate(d1))
+      assertInvariant(t1.toDelta().equals(dRef.get('t').toDelta()), '9bl.2(c): delta diverged from fresh decode')
+      t1.insert(1500, 'Z')
+      dRef.get('t').insert(1500, 'Z')
+      assertInvariant(t1.toDelta().equals(dRef.get('t').toDelta()), '9bl.2(c): post-redo insert inherited stale format!')
+      dRef.destroy()
+      um.destroy()
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.2:d1' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+
+    // (d) Audit R48 P0 regression: opener O already redone (struct.redone !== null) via
+    // Y.undoContentIds before um.redo() integrates closer C -> closer MUST evict stale markers!
+    const dP0 = new Y.Doc({ gc: false })
+    dP0.clientID = 915
+    try {
+      const tP0 = dP0.get('t')
+      tP0.insert(0, 'a'.repeat(500))
+      const umP0 = new Y.UndoManager(tP0, { captureTimeout: 0 })
+      const clockBeforeFmt = dP0.store.getClock(915)
+      tP0.format(100, 50, { bold: true })
+      umP0.undo()
+      // Selectively restore opener O only (clockBeforeFmt), leaving closer C deleted
+      const opDel = Y.createIdSet()
+      opDel.add(915, clockBeforeFmt, 1)
+      Y.undoContentIds(dP0, { inserts: Y.createIdSet(), deletes: opDel })
+      // Seed marker past index 150 (inherits bold:true from O')
+      tP0.get(300)
+      assertMarkersExact(tP0, '9bl.2(d):pre-redo')
+      // Now umP0.redo() integrates C' (bold:null at 150) while O already has O.redone !== null!
+      umP0.redo()
+      assertMarkersExact(tP0, '9bl.2(d):post-redo')
+      const dCheck = new Y.Doc({ gc: false })
+      Y.applyUpdate(dCheck, Y.encodeStateAsUpdate(dP0))
+      tP0.insert(200, 'HELLO')
+      dCheck.get('t').insert(200, 'HELLO')
+      assertInvariant(tP0.toDelta().equals(dCheck.get('t').toDelta()), '9bl.2(d): P0 stale marker corrupted post-redo insert!')
+      dCheck.destroy()
+      umP0.destroy()
+    } finally {
+      dP0.destroy()
+    }
+
+    // (e) Audit R48 P1 regression: same-transaction non-deferred ContentFormat inserted left of
+    // opener before um.redo() inside nested transact must NOT trick skipCloser via prevVal!
+    const dP1 = new Y.Doc({ gc: false })
+    dP1.clientID = 916
+    try {
+      const tP1 = dP1.get('t')
+      tP1.insert(0, 'b'.repeat(500))
+      const umP1 = new Y.UndoManager(tP1, { captureTimeout: 0 })
+      tP1.format(200, 30, { bold: true })
+      umP1.undo()
+      tP1.format(0, 400, { bold: 'outer' })
+      tP1.get(350) // marker at >= 230 holds bold='outer'
+      assertMarkersExact(tP1, '9bl.2(e):pre-nested-redo')
+      dP1.transact(() => {
+        // Insert a same-transaction non-deferred bold:null left of opener (at 100) before umP1.redo()
+        tP1.format(100, 10, { bold: null })
+        umP1.redo()
+      })
+      assertMarkersExact(tP1, '9bl.2(e):post-nested-redo')
+      const dCheck1 = new Y.Doc({ gc: false })
+      Y.applyUpdate(dCheck1, Y.encodeStateAsUpdate(dP1))
+      tP1.insert(300, 'WORLD')
+      dCheck1.get('t').insert(300, 'WORLD')
+      assertInvariant(tP1.toDelta().equals(dCheck1.get('t').toDelta()), '9bl.2(e): P1 stale marker corrupted post-redo insert!')
+      dCheck1.destroy()
+      umP1.destroy()
+    } finally {
+      dP1.destroy()
+    }
+  }
+
+  // 9bl.3: Inline StackItem#deletes backward/forward coalescing, lazy materialization isolation,
+  // stack-item-added/updated observer non-aliasing, and BIT9 boundary preservation under gc:true
+  {
+    const d1 = new Y.Doc({ gc: true })
+    d1.clientID = 921
+    try {
+      const t1 = d1.get('t')
+      t1.insert(0, '0123456789abcdefghijklmnopqrstuvwxyz')
+      const um = new Y.UndoManager(t1, { captureTimeout: 60000, maxStackSize: 5 })
+      // Backward Backspace coalescing (inline _deletes stays null)
+      for (let i = 0; i < 5; i++) t1.delete(20 - i, 1)
+      assertInvariant(um.undoStack.length === 1, '9bl.3: expected 1 coalesced stack item')
+      assertInvariant(um.undoStack[0]._deletes === null && um.undoStack[0]._delLen === 5, '9bl.3: expected inline backward coalesced delete')
+      // Forward Delete coalescing immediately contiguous at right edge
+      t1.delete(16, 1)
+      assertInvariant(um.undoStack[0]._deletes === null && um.undoStack[0]._delLen === 6, '9bl.3: expected inline forward coalesced delete')
+      // External read of .deletes materializes IdSet; subsequent delete must NOT mutate old snapshot!
+      const snap = um.undoStack[0].deletes
+      assertInvariant(snap.has(921, 16) && !snap.has(921, 5), '9bl.3: materialized .deletes mismatch')
+      t1.delete(5, 1) // non-contiguous -> merges into fresh IdSet
+      assertInvariant(!snap.has(921, 5), '9bl.3: external .deletes reference was mutated in place!')
+      assertInvariant(um.undoStack[0].deletes.has(921, 5), '9bl.3: updated .deletes missing new clock')
+      um.undo()
+      assertInvariant(t1.toString() === '0123456789abcdefghijklmnopqrstuvwxyz', `9bl.3: undo mismatch: ${t1.toString()}`)
+
+      // With stack-item-added/updated observers: verify non-aliasing AND changedParentTypes materialization
+      /** @type {Array<{ delSnap: Y.IdSet, cptSize: number }>} */
+      const obsLog = []
+      um.on('stack-item-added', ev => {
+        obsLog.push({ delSnap: ev.stackItem.deletes, cptSize: ev.changedParentTypes.size })
+      })
+      um.on('stack-item-updated', ev => {
+        obsLog.push({ delSnap: ev.stackItem.deletes, cptSize: ev.changedParentTypes.size })
+      })
+      um.stopCapturing()
+      t1.delete(10, 1)
+      t1.delete(9, 1)
+      assertInvariant(obsLog.length === 2, `9bl.3: expected 2 stack observer events, got ${obsLog.length}`)
+      assertInvariant(obsLog[0].cptSize === 1 && obsLog[1].cptSize === 1, '9bl.3: changedParentTypes not materialized for stack observer!')
+      assertInvariant(obsLog[0].delSnap !== obsLog[1].delSnap, '9bl.3: stack-item-updated aliased previous deletes IdSet!')
+      assertInvariant(!obsLog[0].delSnap.has(921, 9) && obsLog[1].delSnap.has(921, 9), '9bl.3: stack-item-added deletes snapshot mutated!')
+
+      // Bounded maxStackSize + gc:true BIT9 boundary check across separate StackItems
+      for (let k = 0; k < 8; k++) {
+        um.stopCapturing()
+        t1.delete(0, 1)
+      }
+      assertInvariant(um.undoStack.length === 5, `9bl.3: expected maxStackSize=5, got ${um.undoStack.length}`)
+      for (let k = 0; k < 5; k++) um.undo()
+      assertInvariant(t1.length === 31, `9bl.3: expected 5 restored chars under gc:true bounded stack, got len=${t1.length}`)
+      um.destroy()
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.3:d1' })
+    } finally {
+      d1.destroy()
+    }
+  }
+
+  // 9bl.4: Transaction._observersSkipped lazy changedParentTypes materialization for
+  // afterTransaction/afterTransactionCleanup/afterAllTransactions + zero-materialization
+  // recordConcurrentMapConflicts (list skip + single-attr remote LWW conflict parity!)
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 931
+    d2.clientID = 932
+    try {
+      const m1 = d1.get('m')
+      const t1 = d1.get('t')
+      /** @type {Array<{ phase: string, size: number, keys: Array<string | null> }>} */
+      const seen = []
+      d1.on('afterTransaction', tr => {
+        const cpt = tr.changedParentTypes
+        const evs = cpt.get(m1) || cpt.get(t1) || []
+        seen.push({ phase: 'afterTx', size: cpt.size, keys: evs.length > 0 ? Array.from(evs[0].keysChanged) : [] })
+      })
+      d1.on('afterTransactionCleanup', tr => {
+        seen.push({ phase: 'afterCleanup', size: tr.changedParentTypes.size, keys: [] })
+      })
+      d1.on('afterAllTransactions', (_doc, trs) => {
+        seen.push({ phase: 'afterAll', size: trs[0].changedParentTypes.size, keys: [] })
+      })
+      // Single-type list edit (ZERO observe/observeDeep/delta listeners!)
+      t1.insert(0, 'hello')
+      // Single-type map attr edit
+      m1.setAttr('a', 1)
+      // Multi-type edit
+      d1.transact(() => {
+        t1.insert(5, '!')
+        m1.setAttr('b', 2)
+      })
+      assertInvariant(seen.length === 9, `9bl.4: expected 9 doc after-tx callbacks, got ${seen.length}`)
+      assertInvariant(seen[0].size === 1 && seen[1].size === 1 && seen[2].size === 1, '9bl.4: single-type list changedParentTypes mismatch')
+      assertInvariant(seen[3].size === 1 && seen[3].keys[0] === 'a' && seen[4].size === 1 && seen[5].size === 1, '9bl.4: single-type map changedParentTypes mismatch')
+      assertInvariant(seen[6].size === 2 && seen[7].size === 2 && seen[8].size === 2, '9bl.4: multi-type changedParentTypes mismatch')
+
+      // Also verify reading tr.changed BEFORE tr.changedParentTypes under _observersSkipped
+      let chBeforeCptSize = -1
+      d1.once('afterTransaction', tr => {
+        const chSize = tr.changed.size
+        const cptSize = tr.changedParentTypes.size
+        if (chSize === 1 && cptSize === 1) chBeforeCptSize = cptSize
+      })
+      m1.setAttr('c', 3)
+      assertInvariant(chBeforeCptSize === 1, '9bl.4: reading tr.changed before tr.changedParentTypes broke lazy cpt!')
+
+      // Single-attr remote LWW conflict detection under recordConcurrentMapConflicts fast path
+      const um = new Y.UndoManager(m1, { captureTimeout: 0, ignoreRemoteAttributeChanges: false })
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      const m2 = d2.get('m')
+      // Higher clientID (932) vs lower clientID (931): let d2 win LWW on 'a' concurrently,
+      // and let d1 win LWW against a lower-clientID remote peer d3 (clientID 900) so head is d1!
+      const d3 = new Y.Doc({ gc: false })
+      d3.clientID = 900
+      try {
+        Y.applyUpdate(d3, Y.encodeStateAsUpdate(d1))
+        const sv1 = Y.encodeStateVector(d1)
+        const sv3 = Y.encodeStateVector(d3)
+        // Concurrent: d1 sets 'a' = 'localWin' (client 931), d3 sets 'a' = 'remoteLose' (client 900)
+        m1.setAttr('a', 'localWin')
+        d3.get('m').setAttr('a', 'remoteLose')
+        // Untracked pure text edit while UM has non-empty stack (must not interfere)
+        d1.transact(() => { t1.insert(0, 'R') }, 'remote')
+        // Now deliver d3's losing concurrent map attr update to d1 (triggers recordConcurrentMapConflictForSub!)
+        Y.applyUpdate(d1, Y.encodeStateAsUpdate(d3, sv1), 'remote')
+        assertInvariant(m1.getAttr('a') === 'localWin', '9bl.4: expected localWin as LWW head')
+        // Because d3 wrote 'a' concurrently, um.undo() MUST NOT overwrite/delete 'localWin' back to 1!
+        um.undo()
+        assertInvariant(m1.getAttr('a') === 'localWin', `9bl.4: recordConcurrentMapConflicts missed single-attr LWW conflict! got ${String(m1.getAttr('a'))}`)
+        // Subsequent uncontested local write MUST still undo cleanly
+        m1.setAttr('a', 'laterClean')
+        assertInvariant(m1.getAttr('a') === 'laterClean', '9bl.4: expected laterClean')
+        um.undo()
+        assertInvariant(m1.getAttr('a') === 'localWin', `9bl.4: uncontested later write failed to undo, got ${String(m1.getAttr('a'))}`)
+        Y.applyUpdate(d3, Y.encodeStateAsUpdate(d1, sv3))
+        assertInvariant(d3.get('m').getAttr('a') === m1.getAttr('a'), '9bl.4: convergence failed')
+      } finally {
+        d3.destroy()
+      }
+      assertInvariant(m2.getAttr('a') === 1, '9bl.4: d2 baseline sanity')
+      um.destroy()
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.4:d1' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9bl.5: Dual overlapping UndoManagers (rekeepOverlappingUndoManagers exact-coverage &
+  // partial-overlap under gc:true) + popStackItem singleDeleteItem/singleRedoItem + deleteFilter throw
+  {
+    const d1 = new Y.Doc({ gc: true })
+    d1.clientID = 941
+    try {
+      const t1 = d1.get('t')
+      t1.insert(0, 'abcdefghijklmnopqrstuvwxyz0123456789')
+      const um1 = new Y.UndoManager(t1, { captureTimeout: 0, maxStackSize: 5 })
+      const um2 = new Y.UndoManager(t1, { captureTimeout: 0, maxStackSize: 10 })
+      for (let i = 0; i < 12; i++) {
+        t1.delete(20 - i, 1)
+      }
+      assertInvariant(um1.undoStack.length === 5 && um2.undoStack.length === 10, '9bl.5: unexpected stack lengths')
+      // Undo 10 times on um2: items 0..4 evicted by um1 must STILL have been kept via um2!
+      const beforeUndoLen = t1.length
+      for (let i = 0; i < 10; i++) um2.undo()
+      assertInvariant(t1.length === beforeUndoLen + 10, `9bl.5: dual-UM rekeep lost kept item! expected ${beforeUndoLen + 10}, got ${t1.length}`)
+      // Verify evicted items 0..1 (outside both um1 and um2) were actually GC'd into ContentDeleted with keep=false
+      const structs = d1.store.clients.get(941) || []
+      let hasGc = false
+      for (let i = 0; i < structs.length; i++) {
+        const st = structs[i]
+        if (!(st instanceof Y.Item) || (st._content instanceof Y.ContentDeleted && !st.keep)) { hasGc = true; break }
+      }
+      assertInvariant(hasGc, '9bl.5: expected evicted doubly-unowned deleted items to be GCd')
+      um1.destroy()
+      um2.destroy()
+
+      // deleteFilter throw inside single-item map popStackItem must leave _pendingTxOpsCount/_savedTxStateCount = 0
+      const m1 = d1.get('m')
+      let shouldThrow = false
+      const um3 = new Y.UndoManager(m1, {
+        captureTimeout: 0,
+        deleteFilter: () => {
+          if (shouldThrow) throw new Error('boom-9bl5')
+          return true
+        }
+      })
+      m1.setAttr('k', 'v1')
+      m1.setAttr('k', 'v2')
+      shouldThrow = true
+      let threw = false
+      try {
+        um3.undo()
+      } catch (e) {
+        threw = String(e).includes('boom-9bl5')
+      }
+      assertInvariant(threw, '9bl.5: expected deleteFilter throw')
+      assertInvariant(/** @type {any} */ (um3)._pendingTxOpsCount === 0 && /** @type {any} */ (um3)._savedTxStateCount === 0, '9bl.5: leaked _pendingTxOpsCount or _savedTxStateCount after throw!')
+      assertInvariant(!um3.undoing && !um3.redoing && um3.currStackItem === null, '9bl.5: leaked UM flags after throw!')
+      shouldThrow = false
+      m1.setAttr('k', 'v3')
+      um3.undo()
+      assertInvariant(m1.getAttr('k') === 'v2', `9bl.5: post-throw undo failed, got ${String(m1.getAttr('k'))}`)
+      um3.destroy()
+
+      // Explicit AUDIT-07 split-promotion check: redoItem splits a queued singleDeleteItem
+      const dSp = new Y.Doc({ gc: false })
+      dSp.clientID = 945
+      try {
+        const tSp = dSp.get('t')
+        tSp.insert(0, 'ABCD')
+        const umSp = new Y.UndoManager(tSp, { captureTimeout: 60000 })
+        // Within one StackItem: delete 'BC' (1..3) and insert contiguous 'XY' at pos 1
+        tSp.delete(1, 2)
+        tSp.insert(1, 'X')
+        tSp.insert(2, 'Y')
+        assertInvariant(tSp.toString() === 'AXYD', `9bl.5(audit07): setup mismatch ${tSp.toString()}`)
+        // Force a split on 'XY' during redoItem by inserting a remote anchor between X and Y
+        const dPeer = new Y.Doc({ gc: false })
+        dPeer.clientID = 946
+        Y.applyUpdate(dPeer, Y.encodeStateAsUpdate(dSp))
+        const svSp = Y.encodeStateVector(dSp)
+        dPeer.get('t').insert(2, '!')
+        Y.applyUpdate(dSp, Y.encodeStateAsUpdate(dPeer, svSp), 'remote')
+        assertInvariant(tSp.toString() === 'AX!YD', `9bl.5(audit07): remote split setup mismatch ${tSp.toString()}`)
+        umSp.undo()
+        assertInvariant(tSp.toString() === 'AB!CD' || tSp.toString() === 'A!BCD' || tSp.toString() === 'ABC!D', `9bl.5(audit07): singleDeleteItem split leaked char! got ${tSp.toString()}`)
+        assertInvariant(!tSp.toString().includes('X') && !tSp.toString().includes('Y'), `9bl.5(audit07): leaked X or Y after split undo: ${tSp.toString()}`)
+        dPeer.destroy()
+        umSp.destroy()
+      } finally {
+        dSp.destroy()
+      }
+
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.5:d1' })
+    } finally {
+      d1.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -25486,7 +26000,8 @@ if (isMain) {
     { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) },
     { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() },
     { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() },
-    { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() }
+    { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() },
+    { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

@@ -100,8 +100,9 @@ const _itemsBeforeOrigin = new Set()
  * retain search-marker acceleration.
  *
  * @param {YNode<any>} parent
+ * @private
  */
-const clearParentSearchMarkers = parent => {
+export const clearParentSearchMarkers = parent => {
   const searchMarker = parent._searchMarker
   if (searchMarker !== null && searchMarker.length > 0) {
     for (let i = 0; i < searchMarker.length; i++) {
@@ -111,53 +112,99 @@ const clearParentSearchMarkers = parent => {
   }
 }
 
+let _lastResolveSteps = 0
+
 /**
- * Resolve the exact 0-based countable offset at an item by walking left from `startLeft` at most
- * 2048 items until hitting either a live marked `Item` in `sm` or `null` (list start). Returns `-1`
- * if neither is reached within 2048 steps (signaling a safe `clearParentSearchMarkers` fallback).
+ * Resolve the exact 0-based countable offset at an item by walking left from `startLeft` and
+ * right from `startRight` in lockstep (at most 2048 steps per side) until hitting either a live
+ * marked `Item` in `sm` (on either side) or `startLeft === null` (list start). Returns `-1` if
+ * neither is reached within 2048 steps (signaling a safe `clearParentSearchMarkers` fallback).
  *
  * @param {Array<import('../ynode.js').ArraySearchMarker>} sm
  * @param {Item | null} startLeft
+ * @param {Item | null} startRight
+ * @param {number} selfLiveLenForRight Countable length by which markers right of target include target
  * @return {number}
  */
-const resolveOffsetFromLeftMarkers = (sm, startLeft) => {
-  let p = startLeft
-  let delta = 0
+const resolveOffsetFromMarkers = (sm, startLeft, startRight, selfLiveLenForRight) => {
+  let l = startLeft
+  let r = startRight
+  let leftDelta = 0
+  let rightDelta = 0
   let steps = 0
-  while (p !== null && steps < 2048) {
-    if ((p.info & 6) === 2) {
-      delta += p.length
+  while (l !== null && steps < 2048) {
+    if ((l.info & 6) === 2) {
+      leftDelta += l.length
     }
-    if (p.marker) {
+    if (l.marker) {
       for (let i = 0; i < sm.length; i++) {
         const m = sm[i]
-        if (m.p === p) {
-          return (m.p.info & 6) === 2 ? m.index + delta : -1
+        if (m.p === l) {
+          _lastResolveSteps = steps
+          return (m.p.info & 6) === 2 ? m.index + leftDelta : -1
         }
       }
       return -1
     }
-    p = p.left
+    l = l.left
+    if (r !== null) {
+      if (r.marker) {
+        for (let i = 0; i < sm.length; i++) {
+          const m = sm[i]
+          if (m.p === r) {
+            _lastResolveSteps = steps
+            return (m.p.info & 6) === 2 ? m.index - rightDelta - selfLiveLenForRight : -1
+          }
+        }
+        return -1
+      }
+      if ((r.info & 6) === 2) {
+        rightDelta += r.length
+      }
+      r = r.right
+    }
     steps++
   }
-  return p === null ? delta : -1
+  if (l === null) {
+    _lastResolveSteps = steps
+    return leftDelta
+  }
+  return -1
 }
 
 /**
  * Evict only `ArraySearchMarker`s whose `m.formats` can be affected by inserting or deleting
  * live `ContentFormat` `item`. Walks right up to 512 items for the next surviving same-key
- * `ContentFormat`: if found at `endIndex = cfIndex + spanLen`, markers with `m.index >= endIndex`
- * are shielded by that override and preserved alongside all markers strictly to the left
- * (`m.index < cfIndex`).
+ * `ContentFormat` (short-circuiting early when no marker lies at `>= cfIndex` or all markers
+ * `>= cfIndex` are already inside `[cfIndex, cfIndex + spanLen)`): if found at
+ * `endIndex = cfIndex + spanLen`, markers with `m.index >= endIndex` are shielded by that
+ * override and preserved alongside all markers strictly to the left (`m.index < cfIndex`).
  *
  * @param {YNode<any>} parent
  * @param {Array<import('../ynode.js').ArraySearchMarker>} sm
  * @param {Item} item
+ * @private
  */
-const evictParentSearchMarkersForFormat = (parent, sm, item) => {
-  const cfIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+export const evictParentSearchMarkersForFormat = (parent, sm, item) => {
+  if (sm.length === 0) {
+    return
+  }
+  const cfIndex = resolveOffsetFromMarkers(sm, item.left, item.right, 0)
   if (cfIndex < 0) {
     clearParentSearchMarkers(parent)
+    return
+  }
+  let maxMarkerIdx = -1
+  for (let i = sm.length - 1; i >= 0; i--) {
+    const m = sm[i]
+    if ((m.p.info & 6) !== 2) {
+      m.p.marker = false
+      sm.splice(i, 1)
+    } else if (m.index > maxMarkerIdx) {
+      maxMarkerIdx = m.index
+    }
+  }
+  if (sm.length === 0 || cfIndex > maxMarkerIdx) {
     return
   }
   const key = /** @type {ContentFormat} */ (item._content).key
@@ -169,6 +216,9 @@ const evictParentSearchMarkersForFormat = (parent, sm, item) => {
     if ((q.info & 4) === 0) {
       if ((q.info & 2) !== 0) {
         spanLen += q.length
+        if (cfIndex + spanLen > maxMarkerIdx) {
+          break
+        }
       } else {
         const qc = q._content
         if (typeof qc !== 'string' && qc.constructor === ContentFormat && /** @type {ContentFormat} */ (qc).key === key) {
@@ -184,7 +234,7 @@ const evictParentSearchMarkersForFormat = (parent, sm, item) => {
     const endIndex = cfIndex + spanLen
     for (let i = sm.length - 1; i >= 0; i--) {
       const m = sm[i]
-      if ((m.p.info & 6) !== 2 || (m.index >= cfIndex && m.index < endIndex)) {
+      if (m.index >= cfIndex && m.index < endIndex) {
         m.p.marker = false
         sm.splice(i, 1)
       }
@@ -192,7 +242,7 @@ const evictParentSearchMarkersForFormat = (parent, sm, item) => {
   } else {
     for (let i = sm.length - 1; i >= 0; i--) {
       const m = sm[i]
-      if ((m.p.info & 6) !== 2 || m.index >= cfIndex) {
+      if (m.index >= cfIndex) {
         m.p.marker = false
         sm.splice(i, 1)
       }
@@ -203,11 +253,12 @@ const evictParentSearchMarkersForFormat = (parent, sm, item) => {
 /**
  * Incrementally maintain `parent._searchMarker` when `item` is integrated outside a local
  * `_updatingMarkers` edit (remote updates, `UndoManager#redoItem`, raw `Item#integrate`):
- * - Live countable item: shift markers with `m.index >= insIndex` by `+item.length`.
+ * - Live countable item: shift markers with `m.index >= insIndex` by `+item.length` (and seed
+ *   an unformatted marker when resolution walked >= 64 hops across tombstones/items).
  * - Live `ContentFormat`: evict only markers in `[cfIndex, nextSameKeyOverride)` (or `[cfIndex, ∞)`
  *   if no override lies within 512 items), preserving markers strictly to the left (`m.index < cfIndex`).
  * - Non-countable non-`ContentFormat` (e.g. `ContentDeleted`): no-op.
- * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 left steps.
+ * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 steps.
  *
  * @param {YNode<any>} parent
  * @param {Item} item
@@ -223,7 +274,7 @@ const updateParentSearchMarkersOnInsert = (parent, item, transaction) => {
     return
   }
   if ((item.info & 6) === 2) {
-    const insIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+    const insIndex = resolveOffsetFromMarkers(sm, item.left, item.right, 0)
     if (insIndex < 0) {
       clearParentSearchMarkers(parent)
       return
@@ -232,6 +283,9 @@ const updateParentSearchMarkersOnInsert = (parent, item, transaction) => {
       if (sm[i].index >= insIndex) {
         sm[i].index += item.length
       }
+    }
+    if ((parent._flags & 16) === 0 && _lastResolveSteps >= 64) {
+      parent._seedSearchMarker(item, insIndex)
     }
   } else if ((item.info & 4) === 0 && typeof item._content !== 'string' && item._content.constructor === ContentFormat) {
     evictParentSearchMarkersForFormat(parent, sm, item)
@@ -247,7 +301,7 @@ const updateParentSearchMarkersOnInsert = (parent, item, transaction) => {
  *   then shift markers with `m.index > delIndex` by `-item.length`.
  * - Live `ContentFormat`: evict only markers in `[cfIndex, nextSameKeyOverride)` (or `[cfIndex, ∞)`).
  * - Live non-countable non-`ContentFormat`: no-op.
- * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 left steps.
+ * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 steps.
  *
  * @param {YNode<any>} parent
  * @param {Item} item
@@ -301,7 +355,7 @@ const updateParentSearchMarkersOnDelete = (parent, item, transaction) => {
       }
       return
     }
-    const delIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+    const delIndex = resolveOffsetFromMarkers(sm, item.left, item.right, item.length)
     if (delIndex < 0) {
       clearParentSearchMarkers(parent)
       return

@@ -207,9 +207,9 @@ export class Transaction {
     this._clientIdCollision = false
     /**
      * Set when `cleanupTransactions` skips eager `YNode._callObserver` dispatch because no node
-     * observer or `afterTransaction*` listener was registered; lets `get changedParentTypes()`
-     * lazily populate the ancestor-closed event map if later read inside `'update'`, `'updateV2'`,
-     * or `'subdocs'` listeners.
+     * observer, deep observer, delta listener, or live delta cache was registered; lets
+     * `get changedParentTypes()` lazily populate the ancestor-closed event map if later read
+     * inside `'afterTransaction*'`, `'update'`, `'updateV2'`, or `'subdocs'` listeners.
      *
      * @type {boolean}
      */
@@ -819,20 +819,6 @@ const hasNodeOrAncestorObservers = type => {
 }
 
 /**
- * Whether `doc` has any listener that may inspect `transaction.changedParentTypes` after
- * type observers run.
- *
- * @param {Doc} doc
- * @return {boolean}
- */
-const hasDocAfterListeners = doc =>
-  doc._observers.size > 0 && (
-    doc._observers.has('afterTransaction') ||
-    doc._observers.has('afterTransactionCleanup') ||
-    doc._observers.has('afterAllTransactions')
-  )
-
-/**
  * Prepare a pre-merge tail-string hint on `transaction` for a single contiguous inserted range
  * `[rClock, rClock + rLen)` about to merge onto the end of a non-deleted, non-high-surrogate-ending
  * string `Item` at `structs[firstChangePos - 1]`. Returns `true` iff candidate fields were stored
@@ -993,12 +979,13 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
           const ch = transaction._changed
           const singleType = ch === null ? transaction._changedType : null
           if (singleType !== null) {
-            const anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc) || hasNodeOrAncestorObservers(singleType)
+            const anyObserved = transaction._changedParentTypes !== null || hasNodeOrAncestorObservers(singleType)
             if (!anyObserved) {
-              // No observer, deep observer, delta listener, live delta cache, or doc after-tx
-              // listener can observe any changed type's YEvent eagerly; mark skipped so any later
-              // 'update'/'updateV2'/'subdocs' listener reading `tr.changedParentTypes` materializes
-              // it on demand, and run only the two non-observer side effects of YNode._callObserver.
+              // No observer, deep observer, delta listener, or live delta cache can observe any
+              // changed type's YEvent eagerly; mark skipped so any later 'afterTransaction'/
+              // 'afterTransactionCleanup'/'afterAllTransactions'/'update'/'updateV2'/'subdocs'
+              // listener reading `tr.changedParentTypes` materializes it on demand, and run only
+              // the non-observer formatting-cleanup flag of YNode._callObserver.
               transaction._observersSkipped = true
               if (!transaction.local && (singleType._flags & 16) !== 0) {
                 transaction._needFormattingCleanup = true
@@ -1014,7 +1001,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               }
             }
           } else if (ch !== null && ch.size > 0) {
-            let anyObserved = transaction._changedParentTypes !== null || hasDocAfterListeners(doc)
+            let anyObserved = transaction._changedParentTypes !== null
             if (!anyObserved) {
               for (const itemtype of ch.keys()) {
                 if (hasNodeOrAncestorObservers(itemtype)) {
