@@ -402,4 +402,38 @@ Records all architectural, prioritization, and engineering decisions from human 
      - `S5` (`perf112p` fmt mixed+backspace `V1`+`UM`): **`35.6 → 26.2 μs` (`1.36×`)**, alloc **`9.62 → 5.19 KB/op` (`-46.1%`)**.
      - `S6` (`perf112p` random cursor jumps `V2`+`UM`): **`67.1 → 58.7 μs` (`1.14×`)**, alloc **`15.25 → 11.43 KB/op` (`-25.0%`)**.
   6. **Verification Gates (`029d319`)**: Native `353/353`, `wire-compat-oracle` `56/56` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadRetainedHeap = 8.82/8.83 MB` `-44.7%/-45.1%`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
-- **Status**: Committed locally at `029d319` + docs (no push); ready to cut `TYPING-2` (pooled small-tx `UpdateEncoderV2`/`V1` + single-type `changedParentTypes` skip).
+- **Status**: Committed locally at `029d319` + docs (no push); followed immediately by `TYPING-2`.
+
+
+## D-037 (2026-12-02 08:40 +08:00) — `TYPING-2` (`415869c`) Landed, Red-Team Audit R33 APPROVE (0/0/0), 202 Commits
+- **User Directive**: Continue picking the next user-perceivable large-document hotspot after `TYPING-1`.
+- **Outcome**:
+  1. **Landed `TYPING-2` (`415869c`)**:
+     - `src/utils/UpdateEncoder.js`: Added internal 1-slot re-entrancy-safe small-tx encoder pool (`acquireTxUpdateEncoderV1`/`releaseTxUpdateEncoderV1`, `acquireTxUpdateEncoderV2`/`releaseTxUpdateEncoderV2`, `TX_POOL_MAX_BUF = 16384`, `resetRawEncoder`, `resetUpdateEncoderV1`, `resetFastUpdateEncoderV2` resetting all 14 sub-encoder fields incl. `infoEncoder.s = null`, `parentInfoEncoder.s = null`, `dsCurrVal = 0`, `keyClock = 0`, `keyMap.clear()`, `_strBytes`). Not exported from `src/index.js`.
+     - `src/utils/Transaction.js`: Wired pooled V1/V2 encoders in `cleanupTransactions` (always released in `finally` strictly before `doc.emit`); extracted `dispatchDeepAndDeltaForType` and added zero-`Map` single-event ancestor walk when `_changedParentTypes === null && _singleCptEvent !== null` (preserving lazy `tr.changedParentTypes` materialization and mid-walk `.delete(ancestor)` semantics).
+     - `src/ynode.js`: Removed redundant `!hasAncestorDeepOrDelta(type)` guard in `callTypeObservers` so single-type changes stay deferred in `_singleCptEvent`; added `findListItemIndex(node, targetItem)` and `YNode#_toDeltaSingleInsertNested(leaf, client, clock, len)` for zero-`IdSet`/zero-`Map` ancestor deep delta computation.
+     - `src/utils/YEvent.js`: Wired `this.target._toDeltaSingleInsertNested(...)` in `YEvent#getDelta` when `deep === true && tr._changedType !== this.target`.
+     - Added Suite `9aw` (`9aw.1`–`9aw.3`: 3-deep V1/V2 re-entrancy, buffer mutation isolation, `parentInfo=0`/`dsCurrVal`/`keyClock`/lone-surrogate non-fusion, `> 16 KiB` discard, throwing listener recovery, zero-`Map` dispatch & lazy/deleted `changedParentTypes`, 1-level & 3-level formatted/unformatted `_toDeltaSingleInsertNested` parity + fallbacks) in `tests/lab/wire-compat-oracle.js` (`57/57 PASS`, `10/10` SHA-256).
+  2. **Red-Team Audit R33 (Reused `Sync V2 Encode Reviewer` `7e26739f`, retained per `SUBAGENT_POLICY.md`)**:
+     - First-round clean **`VERDICT: APPROVE`** (**0 P0 / 0 P1 / 0 P2**).
+  3. **Verified 3-Round Interleaved Incremental A/B (`029d319` → `415869c`, `ALL_HASH_MATCH=true`)**:
+     - `S8` (`doc2` 45k nested `on('delta')`+`UM`+`V2`): **`71.8 → 25.5 μs` (`2.82×`)**, p50 `52.3 → 21.7 μs`, max `1.10 → 0.38 ms`, alloc **`14.03 → 3.69 KB/op` (`-73.7%`)**.
+     - `S7` (`doc2` 45k nested `observeDeep`+`UM`+`V2`): **`65.6 → 27.0 μs` (`2.43×`)**, p50 `39.3 → 20.6 μs`, p99 **`610.8 → 106.0 μs` (`5.76×`)**, alloc **`14.62 → 3.97 KB/op` (`-72.8%`)**.
+     - `S2` (`perf112p` fmt `observe`+`V2`): **`29.0 → 16.0 μs` (`1.82×`)**, p50 `21.7 → 10.2 μs`, p99 **`181.0 → 63.9 μs` (`2.83×`)**, alloc **`6.47 → 2.50 KB/op` (`-61.4%`)**.
+     - `S4` (`perf112p` fmt `on('delta')`+`UM`+`V2`): **`33.8 → 21.6 μs` (`1.56×`)**, p50 `22.3 → 12.0 μs`, max `3.60 → 0.67 ms`, alloc **`7.67 → 3.10 KB/op` (`-59.5%`)**.
+     - `S5` (`perf112p` fmt mixed+backspace `V1`+`UM`): **`39.5 → 25.4 μs` (`1.55×`)**, p50 `18.2 → 14.0 μs`, p99 `211.5 → 138.1 μs` (`1.53×`), alloc `5.30 → 4.81 KB/op` (`-9.2%`).
+     - `S1` (`doc1` 84.5k fmt chapter `observe`+`UM`+`V2`): **`24.5 → 16.0 μs` (`1.53×`)**, p50 `16.1 → 8.9 μs`, p99 `132.5 → 85.1 μs` (`1.56×`), alloc **`7.17 → 3.06 KB/op` (`-57.3%`)**.
+     - `S6` (`perf112p` cursor jumps `V2`+`UM`): **`67.8 → 49.2 μs` (`1.38×`)**, p50 `29.6 → 17.3 μs`, alloc **`11.40 → 7.59 KB/op` (`-33.4%`)**.
+     - `S3` (`perf112p` fmt `observe`+`UM`+`V1`): mean `20.9 → 22.5 μs` (1 OS spike), p50 `16.2 → 12.3 μs` (**`1.32×`**), alloc `3.46 → 3.09 KB/op` (`-10.8%`).
+     - `S9` (bare floor): `4.1 → 4.2 μs` (`0.98×`), alloc `1.28 → 1.24 KB/op` (`-2.8%`).
+  4. **Verified 3-Round Interleaved Cumulative A/B (`8c6fd37` → `415869c`, `ALL_HASH_MATCH=true`)**:
+     - `S7` (`doc2` 45k nested `observeDeep`+`UM`+`V2`): **`6,756.8 → 24.8 μs` (`271.95×`)**, p50 `6,710.3 → 21.7 μs`, p99 **`9,802.8 → 135.7 μs` (`72.24×`)**, max **`15.27 → 0.33 ms`**, alloc **`15.41 → 3.71 KB/op` (`-75.9%`)**.
+     - `S8` (`doc2` 45k nested `on('delta')`+`UM`+`V2`): **`5,474.6 → 30.4 μs` (`180.02×`)**, p50 `5,617.8 → 22.7 μs`, p99 **`8,327.4 → 136.7 μs` (`60.92×`)**, max **`11.73 → 0.47 ms`**, alloc **`15.89 → 4.19 KB/op` (`-73.7%`)**.
+     - `S1` (`doc1` 84.5k fmt chapter `observe`+`UM`+`V2`): **`32.8 → 13.5 μs` (`2.44×`)**, p50 `19.8 → 9.1 μs`, p99 **`204.9 → 73.3 μs` (`2.80×`)**, alloc **`12.85 → 3.10 KB/op` (`-75.9%`)**.
+     - `S2` (`perf112p` fmt `observe`+`V2`): **`31.9 → 15.0 μs` (`2.12×`)**, p50 `27.3 → 13.1 μs`, p99 **`151.6 → 73.6 μs` (`2.06×`)**, alloc **`9.65 → 2.45 KB/op` (`-74.6%`)**.
+     - `S4` (`perf112p` fmt `on('delta')`+`UM`+`V2`): **`40.5 → 21.4 μs` (`1.89×`)**, p50 `31.7 → 13.0 μs`, p99 `183.7 → 134.3 μs` (`1.37×`), alloc **`13.62 → 3.05 KB/op` (`-77.6%`)**.
+     - `S3` (`perf112p` fmt `observe`+`UM`+`V1`): **`26.6 → 17.6 μs` (`1.51×`)**, p50 `20.5 → 14.3 μs`, max `2.10 → 0.33 ms`, alloc **`8.95 → 3.20 KB/op` (`-64.3%`)**.
+     - `S6` (`perf112p` cursor jumps `V2`+`UM`): **`62.7 → 46.2 μs` (`1.36×`)**, p50 `34.2 → 16.4 μs`, alloc **`15.25 → 7.52 KB/op` (`-50.7%`)**.
+     - `S5` (`perf112p` fmt mixed+backspace `V1`+`UM`): **`35.4 → 29.1 μs` (`1.22×`)**, p50 `25.8 → 17.5 μs`, max `1.64 → 0.83 ms`, alloc **`9.55 → 4.85 KB/op` (`-49.3%`)**.
+  5. **Verification Gates (`415869c`)**: Native `353/353`, `wire-compat-oracle` `57/57` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.encodeCpuMs = 15.63/19.50 ms` `-63.7%/-63.1%`, `v1/v2.coldLoadCpuMs = 250/266 ms` `-30.6%/-29.1%`, `v1/v2.coldLoadAlloc = 16.01/15.96 MB` `-72.2%/-69.3%`, `v1/v2.coldLoadRetainedHeap = 8.82/8.82 MB` `-44.7%/-45.1%`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
+- **Status**: Committed locally at `415869c` + docs (no push); profiling next user-perceivable interactive large-doc hotspots (Undo/Redo + formatted `recordStackItemFormatMeta` O(N) scan, live remote sync burst + `RelativePosition` cursors, bulk paste / `format()` / `toDelta()`).
