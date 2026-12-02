@@ -1331,6 +1331,92 @@ const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
 }
 
 /**
+ * Return the exact 0-based countable child-list index of live countable `targetItem` in `node`
+ * (or `-1` if not found), using `node._searchMarker` in O(1) when marked or within 512 left
+ * steps and seeding a search marker after walking `>= 64` items from `node._start`.
+ *
+ * @param {YNode<any>} node
+ * @param {Item} targetItem
+ * @return {number}
+ */
+const findListItemIndex = (node, targetItem) => {
+  const searchMarker = node._searchMarker
+  const canUseMarkers = searchMarker !== null && !node._updatingMarkers
+  if (canUseMarkers && searchMarker.length > 0) {
+    if (targetItem.marker) {
+      for (let i = 0; i < searchMarker.length; i++) {
+        const m = searchMarker[i]
+        if (m.p === targetItem) {
+          refreshMarkerTimestamp(m)
+          return m.index
+        }
+      }
+    }
+    let p = targetItem.left
+    let deltaIdx = 0
+    let steps = 0
+    while (p !== null && steps < 512) {
+      if (!p.deleted && p.countable) {
+        deltaIdx += p.length
+      }
+      if (p.marker) {
+        for (let i = 0; i < searchMarker.length; i++) {
+          const m = searchMarker[i]
+          if (m.p === p) {
+            if (!m.p.deleted && m.p.countable) {
+              refreshMarkerTimestamp(m)
+              const idx = m.index + deltaIdx
+              if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+                seedSearchMarkerInternal(node, targetItem, idx, null)
+              }
+              return idx
+            }
+            break
+          }
+        }
+        break
+      }
+      p = p.left
+      steps++
+    }
+    if (p === null) {
+      if (steps >= 64 && (node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+        seedSearchMarkerInternal(node, targetItem, deltaIdx, null)
+      }
+      return deltaIdx
+    }
+  }
+  const hasFormatting = (node._flags & YNODE_FLAG_HAS_FORMATTING) !== 0
+  /** @type {delta.Formats | null} */
+  let currentFormats = null
+  let idx = 0
+  let steps = 0
+  for (let p = node._start; p !== null; p = p.right) {
+    if (p === targetItem) {
+      if (canUseMarkers && steps >= 64) {
+        seedSearchMarkerInternal(node, targetItem, idx, currentFormats)
+      }
+      return idx
+    }
+    if (!p.deleted) {
+      if (p.countable) {
+        idx += p.length
+      } else if (hasFormatting && typeof p._content !== 'string' && p._content.constructor === ContentFormat) {
+        const { key, value } = /** @type {ContentFormat} */ (p._content)
+        if (value == null) {
+          if (currentFormats !== null) delete currentFormats[key]
+        } else {
+          if (currentFormats === null) currentFormats = {}
+          setOwnProp(currentFormats, key, value)
+        }
+      }
+    }
+    steps++
+  }
+  return -1
+}
+
+/**
  * Scratch output slots for `findChangeRenderStart` (non-reentrant: callers read both immediately
  * before any recursive `toDelta` call), eliminating a per-call result object allocation.
  * @type {ArraySearchMarker | null}
@@ -3088,32 +3174,6 @@ const maybeReleaseYNodeAux = node => {
 }
 
 /**
- * Whether `type` or any ancestor has an active `observeDeep`, `'delta'` channel listener,
- * or live `YNode.delta` cache. Used by `callTypeObservers` to keep `transaction.changedParentTypes`
- * deferred into `transaction._singleCptEvent` when no deep/delta consumer needs the ancestor map
- * eagerly (any `afterTransaction*` listener reading `transaction.changedParentTypes` materializes
- * it transparently via the lazy getter).
- *
- * @param {YNode<any>} type
- * @return {boolean}
- */
-const hasAncestorDeepOrDelta = type => {
-  /** @type {YNode<any> | null} */
-  let curr = type
-  while (curr !== null) {
-    const aux = curr._aux
-    if (
-      (aux !== null && ((aux.dEH !== null && aux.dEH.l.length > 0) || aux.delta !== null)) ||
-      (curr._observers.size > 0 && curr._observers.has('delta'))
-    ) {
-      return true
-    }
-    curr = curr._item !== null ? /** @type {YNode<any>} */ (curr._item.parent) : null
-  }
-  return false
-}
-
-/**
  * Call event listeners with an event. This will also add an event to all
  * parents (for `.observeDeep` handlers).
  *
@@ -3127,8 +3187,7 @@ export const callTypeObservers = (type, transaction, event) => {
     transaction._changedParentTypes === null &&
     transaction._singleCptEvent === null &&
     transaction._changed === null &&
-    transaction._changedType === type &&
-    !hasAncestorDeepOrDelta(type)
+    transaction._changedType === type
   ) {
     transaction._singleCptEvent = event
   } else {
@@ -4086,6 +4145,84 @@ export class YNode extends ObservableV2 {
       walkedSteps++
     }
     return /** @type {any} */ (d.done(false))
+  }
+
+  /**
+   * Zero-`IdSet`, zero-`Map` ancestor fast path for `YEvent#getDelta({ renderer: null, deep: true })`
+   * when a transaction only inserted a single contiguous range `[clock, clock + len)` into a
+   * descendant `YNode` `leaf` with no deletes and no `ContentFormat` changes, and every ancestor
+   * hop from `leaf` up to `this` is a live, pre-existing list child (`parentSub === null`).
+   * Returns `null` if any hop requires fallback to full `toDelta`.
+   *
+   * @param {YNode<any>} leaf
+   * @param {number} client
+   * @param {number} clock
+   * @param {number} len
+   * @return {delta.Delta<any> | null}
+   */
+  _toDeltaSingleInsertNested (leaf, client, clock, len) {
+    const singleEnd = clock + len
+    if (this._item !== null && this._item._client === client && this._item._clock >= clock && this._item._clock < singleEnd) {
+      return null
+    }
+    const leafItem = leaf._item
+    if (
+      leafItem === null ||
+      leafItem.deleted ||
+      leafItem.parentSub !== null ||
+      (leafItem._client === client && leafItem._clock >= clock && leafItem._clock < singleEnd)
+    ) {
+      return null
+    }
+    if (leafItem.parent === this) {
+      const idx = findListItemIndex(this, leafItem)
+      if (idx < 0) return null
+      const childDelta = leaf._toDeltaSingleInsert(client, clock, len, true)
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(this.name))
+      if (idx > 0) d.retain(idx)
+      d.modify(childDelta)
+      return /** @type {any} */ (d.done(false))
+    }
+    /** @type {Array<Item>} */
+    const chain = [leafItem]
+    let curParent = leafItem.parent
+    while (curParent !== this) {
+      if (!(curParent instanceof YNode) || chain.length >= 16) {
+        return null
+      }
+      const it = curParent._item
+      if (
+        it === null ||
+        it.deleted ||
+        it.parentSub !== null ||
+        (it._client === client && it._clock >= clock && it._clock < singleEnd)
+      ) {
+        return null
+      }
+      chain.push(it)
+      curParent = it.parent
+    }
+    /** @type {Array<number>} */
+    const indices = new Array(chain.length)
+    for (let i = 0; i < chain.length; i++) {
+      const hopItem = chain[i]
+      const anc = /** @type {YNode<any>} */ (hopItem.parent)
+      const idx = findListItemIndex(anc, hopItem)
+      if (idx < 0) return null
+      indices[i] = idx
+    }
+    let childDelta = leaf._toDeltaSingleInsert(client, clock, len, true)
+    for (let i = 0; i < chain.length; i++) {
+      const anc = /** @type {YNode<any>} */ (chain[i].parent)
+      /** @type {delta.DeltaBuilderAny} */
+      const d = /** @type {any} */ (delta.create(anc.name))
+      const idx = indices[i]
+      if (idx > 0) d.retain(idx)
+      d.modify(childDelta)
+      childDelta = /** @type {any} */ (d.done(false))
+    }
+    return childDelta
   }
 
   /**

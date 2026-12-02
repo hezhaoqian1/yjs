@@ -122,11 +122,19 @@ export class YEvent {
       tr._insertSet === null &&
       tr._insClient !== -1 &&
       tr._changed === null &&
-      tr._changedType === this.target &&
+      tr._changedType !== null &&
       tr._changedSub === null &&
       !tr._hasFormatChange
     ) {
-      return /** @type {any} */ (this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep)))
+      if (tr._changedType === this.target) {
+        return /** @type {any} */ (this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep)))
+      }
+      if (deep) {
+        const nested = this.target._toDeltaSingleInsertNested(tr._changedType, tr._insClient, tr._insClock, tr._insLen)
+        if (nested !== null) {
+          return /** @type {any} */ (nested)
+        }
+      }
     }
     const insertSet = tr.insertSet
     // content that was both inserted AND deleted by this transaction is normally invisible — but a

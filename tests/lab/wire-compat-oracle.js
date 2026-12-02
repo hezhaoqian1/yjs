@@ -17701,6 +17701,367 @@ export const runTyping1Oracle = seed => {
 }
 
 /**
+ * Suite 9aw (`TYPING-2`): Pooled small-transaction V1/V2 update encoders (re-entrancy, `RleEncoder`
+ * `s = null` reset on info=0/parentInfo=0, `dsCurrVal`/`keyClock`/surrogate boundary reset,
+ * `> 16 KiB` non-pinning discard, listener throw safety), zero-`Map` single-event `observeDeep`/
+ * `'delta'` dispatch, and `_toDeltaSingleInsertNested` ancestor fast-path parity.
+ */
+export const runTyping2Oracle = () => {
+  // 9aw.1 Pooled V1 & V2 tx encoders: re-entrancy (depth 3), info=0/parentInfo=0, surrogates,
+  // DeleteSet dsCurrVal reset, ContentFormat keyClock reset, >16 KiB payload discard, throwing listener
+  {
+    const src = new Y.Doc({ gc: true })
+    const dstV1 = new Y.Doc({ gc: true })
+    const dstV2 = new Y.Doc({ gc: true })
+    src.clientID = 85001
+    dstV1.clientID = 85002
+    dstV2.clientID = 85003
+    try {
+      /** @type {Array<Uint8Array>} */
+      const v1Updates = []
+      /** @type {Array<Uint8Array>} */
+      const v2Updates = []
+      let reenterBudget = 3
+      let shouldThrowOnce = false
+      const text = src.get('text')
+      const root = src.get('root')
+
+      src.on('update', u => {
+        // Clone guard check: mutating received bytes must NEVER corrupt pooled encoder buffer
+        const copy = u.slice()
+        v1Updates.push(copy)
+        u.fill(0xff)
+        if (reenterBudget > 0) {
+          reenterBudget--
+          src.transact(() => { text.insert(text.length, `r1_${reenterBudget}`) })
+        }
+        if (shouldThrowOnce) {
+          shouldThrowOnce = false
+          throw new Error('9aw.1 intentional update listener throw')
+        }
+      })
+      src.on('updateV2', u => {
+        const copy = u.slice()
+        v2Updates.push(copy)
+        u.fill(0xee)
+        if (v2Updates.length === 2) {
+          src.transact(() => {
+            const nested = new Y.Node('p')
+            nested.insert(0, 'nested_reentrant')
+            root.insert(root.length, [nested])
+          })
+        }
+      })
+
+      // (a) Trigger 3-deep re-entrant update + nested child YNode (parentInfo=0)
+      src.transact(() => { text.insert(0, 'start') })
+      // (b) Multi-byte Unicode / emoji surrogate pair across consecutive pooled tx
+      src.transact(() => { text.insert(text.length, '中文😀') })
+      src.transact(() => { text.insert(text.length, '🚀end') })
+      // (c) Delete + GC (exercises DeleteSet dsCurrVal + GC info=0 in subsequent tx)
+      src.transact(() => { text.delete(0, 3) })
+      // (d) ContentFormat tx followed by another ContentFormat tx (exercises keyClock reset)
+      src.transact(() => { text.insert(text.length, 'boldA', { bold: true }) })
+      src.transact(() => { text.insert(text.length, 'italB', { italic: true, link: { href: 'https://a' } }) })
+      // (e) Oversized >16 KiB string + binary tx (must discard oversized encoder, never corrupt next small tx)
+      src.transact(() => { text.insert(text.length, 'L'.repeat(24000)) })
+      src.transact(() => {
+        const bin = new Uint8Array(20000)
+        for (let i = 0; i < bin.length; i++) bin[i] = i & 0xff
+        root.setAttr('blob', bin)
+      })
+      // (f) Small tx right after oversized tx + listener throw safety
+      src.transact(() => { text.insert(text.length, 'after_big') })
+      shouldThrowOnce = true
+      let caught = false
+      try {
+        src.transact(() => { text.insert(text.length, 'during_throw') })
+      } catch (err) {
+        caught = String(err).includes('intentional update listener throw')
+      }
+      assertInvariant(caught, '9aw.1: expected update listener throw to propagate')
+      // Next tx after throw must encode cleanly via pool
+      src.transact(() => { text.insert(text.length, 'post_throw') })
+      // Nested child edit (parentInfo=0 on first struct of tx)
+      src.transact(() => { root.get(0).insert(0, 'child_head_') })
+
+      for (let i = 0; i < v1Updates.length; i++) Y.applyUpdate(dstV1, v1Updates[i])
+      for (let i = 0; i < v2Updates.length; i++) Y.applyUpdateV2(dstV2, v2Updates[i])
+
+      assertInvariant(
+        JSON.stringify(src.get('text').toDeltaDeep().toJSON()) === JSON.stringify(dstV1.get('text').toDeltaDeep().toJSON()),
+        '9aw.1: V1 pooled incremental updates diverged on text'
+      )
+      assertInvariant(
+        JSON.stringify(src.get('text').toDeltaDeep().toJSON()) === JSON.stringify(dstV2.get('text').toDeltaDeep().toJSON()),
+        '9aw.1: V2 pooled incremental updates diverged on text'
+      )
+      assertInvariant(
+        JSON.stringify(src.get('root').toDeltaDeep().toJSON()) === JSON.stringify(dstV1.get('root').toDeltaDeep().toJSON()),
+        '9aw.1: V1 pooled incremental updates diverged on root'
+      )
+      assertInvariant(
+        JSON.stringify(src.get('root').toDeltaDeep().toJSON()) === JSON.stringify(dstV2.get('root').toDeltaDeep().toJSON()),
+        '9aw.1: V2 pooled incremental updates diverged on root'
+      )
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(src), Y.encodeStateAsUpdate(dstV1)), '9aw.1: V1 state wire bytes diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(src), Y.encodeStateAsUpdateV2(dstV2)), '9aw.1: V2 state wire bytes diverged')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dstV1), Y.encodeStateAsUpdate(dstV2)), '9aw.1: V1 vs V2 state wire bytes diverged')
+      verifyDocInvariants(src, { label: '9aw.1(src)' })
+      verifyDocInvariants(dstV1, { label: '9aw.1(dstV1)' })
+      verifyDocInvariants(dstV2, { label: '9aw.1(dstV2)' })
+
+      // (g) Lone surrogate boundary reset across consecutive pooled tx (must emit U+FFFD + U+FFFD, never fuse)
+      const sSrc = new Y.Doc({ gc: true })
+      const sV1 = new Y.Doc({ gc: true })
+      const sV2 = new Y.Doc({ gc: true })
+      sSrc.clientID = 85011
+      try {
+        /** @type {Array<Uint8Array>} */
+        const su1 = []
+        /** @type {Array<Uint8Array>} */
+        const su2 = []
+        sSrc.on('update', u => { su1.push(u.slice()) })
+        sSrc.on('updateV2', u => { su2.push(u.slice()) })
+        const st = sSrc.get('t')
+        sSrc.transact(() => { st.insert(0, '\uD800') })
+        sSrc.transact(() => { st.insert(1, '\uDC00') })
+        for (let i = 0; i < su1.length; i++) Y.applyUpdate(sV1, su1[i])
+        for (let i = 0; i < su2.length; i++) Y.applyUpdateV2(sV2, su2[i])
+        assertInvariant(sV1.get('t').toString() === '\uFFFD\uFFFD' && sV2.get('t').toString() === '\uFFFD\uFFFD', '9aw.1(g): lone surrogates must not fuse across pooled tx')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(sV1), Y.encodeStateAsUpdate(sV2)), '9aw.1(g): V1 vs V2 lone surrogate parity mismatch')
+      } finally {
+        sSrc.destroy()
+        sV1.destroy()
+        sV2.destroy()
+      }
+    } finally {
+      src.destroy()
+      dstV1.destroy()
+      dstV2.destroy()
+    }
+  }
+
+  // 9aw.2 Zero-Map single-event observeDeep / on('delta') dispatch + lazy tr.changedParentTypes
+  {
+    const doc = new Y.Doc({ gc: true })
+    doc.clientID = 85101
+    try {
+      const root = doc.get('root')
+      const mid = new Y.Node('sec')
+      const leaf = new Y.Node('p')
+      doc.transact(() => {
+        root.insert(0, [mid])
+        mid.insert(0, [leaf])
+        leaf.insert(0, 'hello')
+      })
+
+      let cptNullInDelta = false
+      let cptNullInDeep = false
+      let leafDeepFired = 0
+      let rootDeepFired = 0
+      let rootDeltaFired = 0
+      const onLeafDeep = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+        leafDeepFired++
+        cptNullInDeep = tr._changedParentTypes === null
+      }
+      const onRootDeep = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+        rootDeepFired++
+        cptNullInDeep = cptNullInDeep && tr._changedParentTypes === null
+      }
+      const onRootDelta = () => {
+        rootDeltaFired++
+      }
+      leaf.observeDeep(onLeafDeep)
+      root.observeDeep(onRootDeep)
+      root.on('delta', onRootDelta)
+      doc.on('afterTransaction', tr => {
+        cptNullInDelta = tr._changedParentTypes === null
+      })
+
+      doc.transact(() => { leaf.insert(5, '!') })
+      assertInvariant(leafDeepFired === 1 && rootDeepFired === 1 && rootDeltaFired === 1, '9aw.2: expected deep+delta listeners to fire')
+      assertInvariant(cptNullInDeep && cptNullInDelta, '9aw.2: expected zero changedParentTypes Map allocation on single-change deep/delta dispatch')
+
+      // Reading tr.changedParentTypes inside child observeDeep must lazily materialize exact ancestor map
+      let sawAllThree = false
+      const readCptObs = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+        const cpt = tr.changedParentTypes
+        sawAllThree = cpt.has(leaf) && cpt.has(mid) && cpt.has(root) && cpt.size === 3
+      }
+      leaf.observeDeep(readCptObs)
+      doc.transact(() => { leaf.insert(6, '?') })
+      leaf.unobserveDeep(readCptObs)
+      assertInvariant(sawAllThree, '9aw.2: lazy changedParentTypes materialization inside observeDeep incomplete')
+
+      // Deleting parent from tr.changedParentTypes during child observeDeep skips parent dispatch
+      rootDeepFired = 0
+      const deleteRootObs = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+        tr.changedParentTypes.delete(root)
+      }
+      leaf.observeDeep(deleteRootObs)
+      doc.transact(() => { leaf.insert(7, '.') })
+      leaf.unobserveDeep(deleteRootObs)
+      assertInvariant(rootDeepFired === 0, '9aw.2: deleting parent from changedParentTypes inside child observeDeep must skip parent')
+
+      leaf.unobserveDeep(onLeafDeep)
+      root.unobserveDeep(onRootDeep)
+      root.off('delta', onRootDelta)
+      verifyDocInvariants(doc, { label: '9aw.2' })
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9aw.3 _toDeltaSingleInsertNested: 1-level & 3-level nested single-insert parity (unformatted +
+  // formatted containers, non-empty _map attrs, index 0, index > 64 marker seeding, left-walk <= 512,
+  // zero tr._insertSet/tr._changed/tr._changedParentTypes materialization, and all fallback cases)
+  for (const formattedContainer of [false, true]) {
+    const docF = new Y.Doc({ gc: true })
+    const docR = new Y.Doc({ gc: true })
+    docF.clientID = 85201
+    docR.clientID = 85201
+    try {
+      const rootF = docF.get('root')
+      const rootR = docR.get('root')
+      rootR._searchMarker = null
+
+      /** @param {Y.Doc} d */
+      const populate = d => {
+        const r = d.get('root')
+        d.transact(() => {
+          r.setAttr('docId', 'd-1')
+          const list = []
+          for (let i = 0; i < 160; i++) {
+            const p = new Y.Node('p')
+            p.setAttr('pid', i)
+            p.insert(0, `row_${i}_`)
+            list.push(p)
+          }
+          r.insert(0, list)
+          if (formattedContainer) {
+            r.format(10, 50, { sec: 'A' })
+            r.format(100, 40, { sec: 'B' })
+          }
+          // Make paragraph #120 formatted and add a 3-level deep span inside it
+          const p120 = r.get(120)
+          p120.insert(p120.length, 'boldPart', { bold: true })
+          const mid = new Y.Node('mid')
+          const span = new Y.Node('span')
+          p120.insert(p120.length, [mid])
+          mid.insert(0, [span])
+          span.insert(0, 'leaf_text')
+          // Map child (parentSub !== null -> must fall back to full toDelta cleanly)
+          const mapChild = new Y.Node('meta')
+          r.setAttr('meta', mapChild)
+          mapChild.insert(0, 'm0')
+        })
+      }
+      populate(docF)
+      populate(docR)
+      if (rootF._searchMarker && rootF._searchMarker.length > 0) {
+        rootF._searchMarker.forEach(m => { m.p.marker = false })
+        rootF._searchMarker.length = 0
+      }
+
+      const liveF = rootF.delta
+      const liveR = rootR.delta
+
+      const lastF = { deep: '', delta: '', insNull: false, chNull: false, cptNull: false }
+      const lastR = { deep: '', delta: '' }
+      rootF.observeDeep((e, tr) => {
+        lastF.deep = JSON.stringify(e.deltaDeep.toJSON())
+        lastF.insNull = tr._insertSet === null
+        lastF.chNull = tr._changed === null
+        lastF.cptNull = tr._changedParentTypes === null
+      })
+      rootF.on('delta', d => { lastF.delta = JSON.stringify(d.toJSON()) })
+      rootR.observeDeep(e => { lastR.deep = JSON.stringify(e.deltaDeep.toJSON()) })
+      rootR.on('delta', d => { lastR.delta = JSON.stringify(d.toJSON()) })
+
+      /**
+       * @param {string} label
+       * @param {boolean} expectZeroMat
+       * @param {(r: Y.Node<any>, d: Y.Doc) => void} fn
+       */
+      const checkBoth = (label, expectZeroMat, fn) => {
+        lastF.deep = ''
+        lastF.delta = ''
+        lastR.deep = ''
+        lastR.delta = ''
+        fn(rootF, docF)
+        fn(rootR, docR)
+        assertInvariant(lastF.deep === lastR.deep, `9aw.3(fmt=${formattedContainer},${label}): deltaDeep mismatch\nF=${lastF.deep}\nR=${lastR.deep}`)
+        assertInvariant(lastF.delta === lastR.delta, `9aw.3(fmt=${formattedContainer},${label}): on('delta') mismatch\nF=${lastF.delta}\nR=${lastR.delta}`)
+        if (expectZeroMat) {
+          assertInvariant(lastF.insNull && lastF.chNull && lastF.cptNull, `9aw.3(fmt=${formattedContainer},${label}): expected zero tr materialization (ins=${lastF.insNull},ch=${lastF.chNull},cpt=${lastF.cptNull})`)
+        }
+        assertInvariant(
+          JSON.stringify(liveF.toJSON()) === JSON.stringify(rootF.toDeltaDeep().toJSON()) &&
+          JSON.stringify(liveF.toJSON()) === JSON.stringify(liveR.toJSON()),
+          `9aw.3(fmt=${formattedContainer},${label}): live delta cache diverged`
+        )
+      }
+
+      // (a) 1-level insert at index 0
+      checkBoth('idx-0', true, (r, d) => { d.transact(() => { r.get(0).insert(2, 'H') }) })
+      // (b) 1-level insert at index 120 (seeds marker on #120), then 2nd insert hits marker O(1)
+      checkBoth('idx-120-first', true, (r, d) => { d.transact(() => { r.get(120).insert(2, 'A') }) })
+      assertInvariant(rootF._searchMarker !== null && rootF._searchMarker.length > 0, `9aw.3(fmt=${formattedContainer}): expected marker seeded on rootF`)
+      checkBoth('idx-120-second', true, (r, d) => { d.transact(() => { r.get(120).insert(3, 'B') }) })
+      // (c) 1-level insert at index 125 (left-walk hits marker at #120 within 5 steps!)
+      checkBoth('idx-125-left-walk', true, (r, d) => { d.transact(() => { r.get(125).insert(2, 'C') }) })
+      // (d) 1-level insert inside bold region of formatted child #120 with matching format
+      checkBoth('idx-120-same-bold', true, (r, d) => {
+        const p = r.get(120)
+        d.transact(() => { p.insert(11, 'X', { bold: true }) })
+      })
+      // (e) 3-level nested insert (root -> p120 -> mid -> span)
+      checkBoth('3-level-span', true, (r, d) => {
+        const p = r.get(120)
+        const mid = p.get(p.length - 1)
+        const span = mid.get(0)
+        d.transact(() => { span.insert(4, '_3L_') })
+      })
+      // (f) Fallback: map child edit (parentSub !== null)
+      checkBoth('map-child-fallback', false, (r, d) => { d.transact(() => { r.getAttr('meta').insert(1, 'Z') }) })
+      // (g) Fallback: unrelated target event (not ancestor of changed leaf)
+      {
+        let unrelatedDeltaF = ''
+        let unrelatedDeltaR = ''
+        const p10F = rootF.get(10)
+        const p10R = rootR.get(10)
+        const obs1 = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+          unrelatedDeltaF = JSON.stringify(new Y.YEvent(p10F, tr, null).getDelta({ deep: true }).done().toJSON())
+        }
+        const obs2 = (/** @type {Y.YEvent<any>} */ _e, /** @type {Y.Transaction} */ tr) => {
+          unrelatedDeltaR = JSON.stringify(new Y.YEvent(p10R, tr, null).getDelta({ deep: true }).done().toJSON())
+        }
+        rootF.observeDeep(obs1)
+        rootR.observeDeep(obs2)
+        docF.transact(() => { rootF.get(120).insert(2, 'U') })
+        docR.transact(() => { rootR.get(120).insert(2, 'U') })
+        rootF.unobserveDeep(obs1)
+        rootR.unobserveDeep(obs2)
+        assertInvariant(unrelatedDeltaF === unrelatedDeltaR, `9aw.3(unrelated): mismatch ${unrelatedDeltaF} vs ${unrelatedDeltaR}`)
+      }
+      // (h) Fallback: deleted child modified in same tx
+      checkBoth('deleted-child-fallback', false, (r, d) => {
+        const p = r.get(30)
+        d.transact(() => { r.delete(30, 1) })
+        d.transact(() => { p.insert(0, 'ghost') })
+      })
+
+      verifyDocInvariants(docF, { label: `9aw.3(fmt=${formattedContainer},F)` })
+      verifyDocInvariants(docR, { label: `9aw.3(fmt=${formattedContainer},R)` })
+    } finally {
+      docF.destroy()
+      docR.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -17787,7 +18148,8 @@ if (isMain) {
     { name: 'diff-stream-1-zero-item-v1-v2-streaming-oracle', fn: () => runDiffStream1Oracle(args.seed) },
     { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) },
     { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) },
-    { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) }
+    { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) },
+    { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

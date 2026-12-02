@@ -1489,6 +1489,165 @@ export const createFastUpdateEncoderV2 = (largeHint = false) => {
   return enc
 }
 
+const TX_POOL_MAX_BUF = 16384
+
+/**
+ * Reset a `lib0/encoding.Encoder` in place for pooled reuse. Returns `false` if its current
+ * backing buffer grew beyond `TX_POOL_MAX_BUF` (caller discards the encoder so large transactions
+ * never pin memory).
+ *
+ * @param {encoding.Encoder} enc
+ * @return {boolean}
+ */
+const resetRawEncoder = enc => {
+  if (enc.cbuf.length > TX_POOL_MAX_BUF) {
+    return false
+  }
+  enc.cpos = 0
+  enc.bufs.length = 0
+  return true
+}
+
+/**
+ * Reset an internal `UpdateEncoderV1` for small-transaction pooling.
+ *
+ * @param {UpdateEncoderV1} enc
+ * @return {boolean}
+ */
+const resetUpdateEncoderV1 = enc => resetRawEncoder(enc.restEncoder)
+
+/**
+ * Reset an internal fast `UpdateEncoderV2` (`_strBytes !== null`) for small-transaction pooling,
+ * verifying every sub-encoder buffer and UTF-8 slab stays within `TX_POOL_MAX_BUF`.
+ *
+ * @param {UpdateEncoderV2} enc
+ * @return {boolean}
+ */
+const resetFastUpdateEncoderV2 = enc => {
+  const strBytes = enc._strBytes
+  if (
+    strBytes === null ||
+    strBytes.cbuf.length > TX_POOL_MAX_BUF ||
+    !resetRawEncoder(enc.restEncoder) ||
+    !resetRawEncoder(enc.keyClockEncoder.encoder) ||
+    !resetRawEncoder(enc.clientEncoder.encoder) ||
+    !resetRawEncoder(enc.leftClockEncoder.encoder) ||
+    !resetRawEncoder(enc.rightClockEncoder.encoder) ||
+    !resetRawEncoder(enc.infoEncoder) ||
+    !resetRawEncoder(enc.parentInfoEncoder) ||
+    !resetRawEncoder(enc.stringEncoder.lensE.encoder) ||
+    !resetRawEncoder(enc.typeRefEncoder.encoder) ||
+    !resetRawEncoder(enc.lenEncoder.encoder)
+  ) {
+    return false
+  }
+  enc.dsCurrVal = 0
+  if (enc.keyMap.size > 0) enc.keyMap.clear()
+  enc.keyClock = 0
+
+  enc.keyClockEncoder.s = 0
+  enc.keyClockEncoder.count = 0
+  enc.keyClockEncoder.diff = 0
+
+  enc.clientEncoder.s = 0
+  enc.clientEncoder.count = 0
+
+  enc.leftClockEncoder.s = 0
+  enc.leftClockEncoder.count = 0
+  enc.leftClockEncoder.diff = 0
+
+  enc.rightClockEncoder.s = 0
+  enc.rightClockEncoder.count = 0
+  enc.rightClockEncoder.diff = 0
+
+  // `lib0` RleEncoder initializes `s = null` (NOT 0!) so the first written byte (even 0) is emitted
+  enc.infoEncoder.s = null
+  enc.infoEncoder.count = 0
+
+  enc.parentInfoEncoder.s = null
+  enc.parentInfoEncoder.count = 0
+
+  enc.stringEncoder.sarr.length = 0
+  enc.stringEncoder.s = ''
+  enc.stringEncoder.lensE.s = 0
+  enc.stringEncoder.lensE.count = 0
+
+  enc.typeRefEncoder.s = 0
+  enc.typeRefEncoder.count = 0
+
+  enc.lenEncoder.s = 0
+  enc.lenEncoder.count = 0
+
+  strBytes.cpos = 0
+  strBytes.bufs.length = 0
+  return true
+}
+
+/** @type {UpdateEncoderV1 | null} */
+let _txPoolEncV1 = null
+/** @type {UpdateEncoderV2 | null} */
+let _txPoolEncV2 = null
+
+/**
+ * Acquire a re-entrancy-safe 1-slot pooled `UpdateEncoderV1` for internal transaction update
+ * emission. Caller MUST pair with `releaseTxUpdateEncoderV1` in a `finally` block strictly BEFORE
+ * emitting user events.
+ *
+ * @return {UpdateEncoderV1}
+ * @private
+ */
+export const acquireTxUpdateEncoderV1 = () => {
+  const enc = _txPoolEncV1
+  if (enc !== null) {
+    _txPoolEncV1 = null
+    return enc
+  }
+  return new UpdateEncoderV1()
+}
+
+/**
+ * Reset and return a small-transaction `UpdateEncoderV1` to the 1-slot pool (discarding if the
+ * buffer grew beyond `TX_POOL_MAX_BUF` or if the pool slot is already occupied).
+ *
+ * @param {UpdateEncoderV1} enc
+ * @private
+ */
+export const releaseTxUpdateEncoderV1 = enc => {
+  if (_txPoolEncV1 === null && resetUpdateEncoderV1(enc)) {
+    _txPoolEncV1 = enc
+  }
+}
+
+/**
+ * Acquire a re-entrancy-safe 1-slot pooled fast `UpdateEncoderV2` for internal transaction update
+ * emission. Caller MUST pair with `releaseTxUpdateEncoderV2` in a `finally` block strictly BEFORE
+ * emitting user events.
+ *
+ * @return {UpdateEncoderV2}
+ * @private
+ */
+export const acquireTxUpdateEncoderV2 = () => {
+  const enc = _txPoolEncV2
+  if (enc !== null) {
+    _txPoolEncV2 = null
+    return enc
+  }
+  return createFastUpdateEncoderV2(false)
+}
+
+/**
+ * Reset and return a small-transaction fast `UpdateEncoderV2` to the 1-slot pool (discarding if
+ * any sub-buffer grew beyond `TX_POOL_MAX_BUF` or if the pool slot is already occupied).
+ *
+ * @param {UpdateEncoderV2} enc
+ * @private
+ */
+export const releaseTxUpdateEncoderV2 = enc => {
+  if (_txPoolEncV2 === null && resetFastUpdateEncoderV2(enc)) {
+    _txPoolEncV2 = enc
+  }
+}
+
 /**
  * Check whether `encoder` is a stock `UpdateEncoderV1` with unmodified `write*` methods
  * and a stock `lib0/encoding.Encoder` `restEncoder`.

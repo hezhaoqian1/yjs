@@ -9,7 +9,7 @@ import { callEventHandlerListeners } from './EventHandler.js'
 import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
-import { UpdateEncoderV1, createFastUpdateEncoderV2 } from './UpdateEncoder.js'
+import { acquireTxUpdateEncoderV1, releaseTxUpdateEncoderV1, acquireTxUpdateEncoderV2, releaseTxUpdateEncoderV2 } from './UpdateEncoder.js'
 import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, flushGcMergeRanges, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
@@ -747,6 +747,66 @@ const prepareTailMergeHint = (transaction, structs, firstChangePos, rClock, rLen
 }
 
 /**
+ * Dispatch `observeDeep`, live `YNode#delta` cache maintenance, and `'delta'` channel listeners
+ * for a single node `type`, accepting either materialized `changedParentTypes` `events` or a
+ * direct `singleEvent` from the zero-`Map` single-change ancestor walk.
+ *
+ * @param {YNode<any>} type
+ * @param {Array<YEvent<any>> | null} events
+ * @param {YEvent<any> | null} directEvent
+ * @param {Transaction} transaction
+ * @param {Doc} doc
+ */
+const dispatchDeepAndDeltaForType = (type, events, directEvent, transaction, doc) => {
+  // We need to think about the possibility that the user transforms the Y.Doc in the event.
+  // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire
+  // only while something still renders them — i.e. they have a renderer attached.
+  const aux = type._aux
+  if (type._item !== null && type._item.deleted && (aux === null || aux.renderer === null)) return
+  const hasDeep = aux !== null && aux.dEH !== null && aux.dEH.l.length > 0
+  const hasDeltaListeners = type._observers.size > 0 && type._observers.has('delta')
+  const maintaining = aux !== null && aux.delta !== null && transaction._seq > aux.deltaSeq
+  if (!hasDeep && !hasDeltaListeners && !maintaining) return
+  /** @type {YEvent<any> | null} */
+  let deepEventHandler = directEvent
+  if (deepEventHandler === null && events !== null) {
+    for (let ei = 0; ei < events.length; ei++) {
+      if (events[ei].target === type) {
+        deepEventHandler = events[ei]
+        break
+      }
+    }
+  }
+  if (deepEventHandler === null) {
+    deepEventHandler = new YEvent(type, transaction, null)
+  }
+  if (hasDeep) {
+    callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (/** @type {any} */ (aux).dEH), deepEventHandler, transaction)
+  }
+  if (type._aux !== null && type._aux.delta !== null && type._aux.deltaSeq < 0) {
+    type._syncDeltaCache(doc._txSeq)
+  }
+  const curAux = type._aux
+  const needDeltaApply = curAux !== null && curAux.delta !== null && transaction._seq > curAux.deltaSeq
+  if (hasDeltaListeners || needDeltaApply) {
+    // the type-rooted deep delta of this transaction (a nested `modify` chain for ancestors)
+    const change = /** @type {any} */ (deepEventHandler.getDelta({ renderer: curAux !== null ? curAux.renderer : null, deep: true }).done())
+    // a base-renderer type doesn't render deleted content, so a change that happened
+    // entirely inside a deleted subtree renders to an empty delta — don't emit those no-ops
+    const postAux = type._aux
+    if (!change.isEmpty()) {
+      if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
+        postAux.delta.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
+        postAux.deltaSeq = transaction._seq
+      }
+      if (hasDeltaListeners) type.emit('delta', [change, transaction.origin])
+    } else if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
+      postAux.deltaSeq = transaction._seq
+    }
+  }
+}
+
+/**
  * @param {Array<Transaction>} transactionCleanups
  * @param {number} startIndex
  */
@@ -856,61 +916,33 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
         // deep observe events + the RDT `'delta'` channel. `changedParentTypes` holds the changed
         // type AND all of its ancestors, so both `observeDeep` and `'delta'` bubble identically.
-        const cpt = transaction._changedParentTypes ?? (
-          transaction._singleCptEvent !== null && hasAncestorDeepOrDelta(transaction._singleCptEvent.target)
-            ? transaction.changedParentTypes
-            : null
-        )
+        // For single-type changes (`_changedParentTypes === null && _singleCptEvent !== null`),
+        // walk the ancestor chain directly without materializing a `Map` or `[event]` wrappers
+        // (keeping `_singleCptEvent` intact so any callback reading `tr.changedParentTypes` still
+        // materializes the exact same map lazily).
+        const cpt = transaction._changedParentTypes
         if (cpt !== null) {
           try {
             for (const [type, events] of cpt) {
-              // We need to think about the possibility that the user transforms the
-              // Y.Doc in the event.
-              // Deleted types are tracked (so changes inside them bubble to live ancestors) but fire
-              // only while something still renders them — i.e. they have a renderer attached.
-              const aux = type._aux
-              if (type._item !== null && type._item.deleted && (aux === null || aux.renderer === null)) continue
-              const hasDeep = aux !== null && aux.dEH !== null && aux.dEH.l.length > 0
-              const hasDeltaListeners = type._observers.size > 0 && type._observers.has('delta')
-              const maintaining = aux !== null && aux.delta !== null && transaction._seq > aux.deltaSeq
-              if (!hasDeep && !hasDeltaListeners && !maintaining) continue
-              /**
-               * @type {YEvent<any> | null}
-               */
-              let deepEventHandler = null
-              for (let ei = 0; ei < events.length; ei++) {
-                if (events[ei].target === type) {
-                  deepEventHandler = events[ei]
-                  break
-                }
+              dispatchDeepAndDeltaForType(type, events, null, transaction, doc)
+            }
+          } catch (err) {
+            obsErr = err
+            hasObsErr = true
+          }
+        } else if (transaction._singleCptEvent !== null && hasAncestorDeepOrDelta(transaction._singleCptEvent.target)) {
+          try {
+            const singleEvent = transaction._singleCptEvent
+            /** @type {YNode<any> | null} */
+            let curr = singleEvent.target
+            while (curr !== null) {
+              /** @type {YNode<any> | null} */
+              const nextParent = curr._item !== null ? /** @type {YNode<any>} */ (curr._item.parent) : null
+              const curCpt = transaction._changedParentTypes
+              if (curCpt === null || curCpt.has(curr)) {
+                dispatchDeepAndDeltaForType(curr, null, curr === singleEvent.target ? singleEvent : null, transaction, doc)
               }
-              if (deepEventHandler === null) {
-                deepEventHandler = new YEvent(type, transaction, null)
-              }
-              if (hasDeep) {
-                callEventHandlerListeners(/** @type {import('./EventHandler.js').EventHandler<any, any>} */ (/** @type {any} */ (aux).dEH), deepEventHandler, transaction)
-              }
-              if (type._aux !== null && type._aux.delta !== null && type._aux.deltaSeq < 0) {
-                type._syncDeltaCache(doc._txSeq)
-              }
-              const curAux = type._aux
-              const needDeltaApply = curAux !== null && curAux.delta !== null && transaction._seq > curAux.deltaSeq
-              if (hasDeltaListeners || needDeltaApply) {
-                // the type-rooted deep delta of this transaction (a nested `modify` chain for ancestors)
-                const change = /** @type {any} */ (deepEventHandler.getDelta({ renderer: curAux !== null ? curAux.renderer : null, deep: true }).done())
-                // a base-renderer type doesn't render deleted content, so a change that happened
-                // entirely inside a deleted subtree renders to an empty delta — don't emit those no-ops
-                const postAux = type._aux
-                if (!change.isEmpty()) {
-                  if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
-                    postAux.delta.apply(change) // keep the cache current (incl. ancestors and diff-renderer attributions) — builder API only, see the YNode._delta fingerprint-memo invariant
-                    postAux.deltaSeq = transaction._seq
-                  }
-                  if (hasDeltaListeners) type.emit('delta', [change, transaction.origin])
-                } else if (postAux !== null && postAux.delta !== null && transaction._seq > postAux.deltaSeq) {
-                  postAux.deltaSeq = transaction._seq
-                }
-              }
+              curr = nextParent
             }
           } catch (err) {
             obsErr = err
@@ -1086,10 +1118,18 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
         if (doc._observers.has('update')) {
           try {
-            const encoder = new UpdateEncoderV1()
-            const hasContent = writeUpdateMessageFromTransaction(encoder, transaction)
-            if (hasContent) {
-              doc.emit('update', [encoder.toUint8Array(), transaction.origin, doc, transaction])
+            const encoder = acquireTxUpdateEncoderV1()
+            /** @type {Uint8Array<ArrayBuffer> | null} */
+            let updateBytes = null
+            try {
+              if (writeUpdateMessageFromTransaction(encoder, transaction)) {
+                updateBytes = encoder.toUint8Array()
+              }
+            } finally {
+              releaseTxUpdateEncoderV1(encoder)
+            }
+            if (updateBytes !== null) {
+              doc.emit('update', [updateBytes, transaction.origin, doc, transaction])
             }
           } catch (err) {
             if (!hasErr) {
@@ -1100,10 +1140,18 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
         if (doc._observers.has('updateV2')) {
           try {
-            const encoder = createFastUpdateEncoderV2(false)
-            const hasContent = writeUpdateMessageFromTransaction(encoder, transaction)
-            if (hasContent) {
-              doc.emit('updateV2', [encoder.toUint8Array(), transaction.origin, doc, transaction])
+            const encoder = acquireTxUpdateEncoderV2()
+            /** @type {Uint8Array<ArrayBuffer> | null} */
+            let updateBytes = null
+            try {
+              if (writeUpdateMessageFromTransaction(encoder, transaction)) {
+                updateBytes = encoder.toUint8Array()
+              }
+            } finally {
+              releaseTxUpdateEncoderV2(encoder)
+            }
+            if (updateBytes !== null) {
+              doc.emit('updateV2', [updateBytes, transaction.origin, doc, transaction])
             }
           } catch (err) {
             if (!hasErr) {
