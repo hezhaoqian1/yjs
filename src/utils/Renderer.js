@@ -4,7 +4,7 @@ import * as binary from 'lib0/binary'
 import * as math from 'lib0/math'
 
 import { equalFormats, findIndexSS, getItemCleanStartRaw } from './transaction-helpers.js'
-import { diffIdSet, createInsertSetFromStructStore, createDeleteSetFromStructStore, diffDeleteSetsFromStores, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet, getSingleIdSetCoverage, getSingleIdMapAttrs } from './ids.js'
+import { diffIdSet, diffInsertSetsFromStores, diffIdSetWithStructStoreInserts, createDeleteSetFromStructStore, diffDeleteSetsFromStores, insertIntoIdSet, mergeIdSets, intersectSets, createIdSet, createIdSetFromIdMap, writeIdSet, createIdMapFromIdSet, insertIntoIdMap, diffIdMap, mergeIdMaps, intersectMaps, createMaybeAttrRange, iterateStructsByIdSet, getSingleIdSetCoverage, getSingleIdMapAttrs } from './ids.js'
 import { GC } from '../structs/GC.js'
 import { ContentDeleted, ContentFormat, ContentString, ContentType, Item, createContentDeleted, createItemRaw, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock, splitStringLeft, splitStringRight } from '../structs/Item.js'
 import { writeStructsFromIdSet } from './encoding-helpers.js'
@@ -1978,12 +1978,10 @@ export class DiffRenderer extends ObservableV2 {
    */
   constructor (prevDoc, nextDoc, { attributions = null } = {}) {
     super()
-    const _nextDocInserts = createInsertSetFromStructStore(nextDoc.store, false) // unmaintained
-    const _prevDocInserts = createInsertSetFromStructStore(prevDoc.store, false) // unmaintained
     /** @type {IdSet | null} */
     let prevDocDeletes = null
     const getPrevDocDeletes = () => prevDocDeletes ?? (prevDocDeletes = createDeleteSetFromStructStore(prevDoc.store))
-    const insertDiff = diffIdSet(_nextDocInserts, _prevDocInserts)
+    const insertDiff = diffInsertSetsFromStores(nextDoc.store, prevDoc.store)
     const deleteDiff = diffDeleteSetsFromStores(nextDoc.store, prevDoc.store)
     this.inserts = extractAttributions(attributions?.inserts, insertDiff)
     this.deletes = extractAttributions(attributions?.deletes, deleteDiff)
@@ -2014,7 +2012,7 @@ export class DiffRenderer extends ObservableV2 {
     this._nextBOH = nextDoc.on('beforeObserverCalls', tr => {
       // update inserts
       if (tr.insertSet.clients.size > 0) {
-        const diffInserts = diffIdSet(tr.insertSet, _prevDocInserts)
+        const diffInserts = diffIdSetWithStructStoreInserts(tr.insertSet, prevDoc.store)
         if (diffInserts.clients.size > 0) {
           insertIntoIdMap(this.inserts, extractAttributions(attributions?.inserts, diffInserts))
           insertIntoIdSet(this.attributed, diffInserts)
@@ -2047,7 +2045,6 @@ export class DiffRenderer extends ObservableV2 {
       // @todo fire update ranges on `diffInserts` and `diffDeletes`
     })
     this._prevBOH = prevDoc.on('beforeObserverCalls', tr => {
-      insertIntoIdSet(_prevDocInserts, tr.insertSet)
       if (prevDocDeletes !== null) {
         insertIntoIdSet(prevDocDeletes, tr.deleteSet)
       }
@@ -2382,7 +2379,21 @@ export class DiffRenderer extends ObservableV2 {
    * @param {0|1|2|3} shouldRender - whether this should render or just result in a `retain` operation (see AbstractRenderer#readContent)
    */
   readContent (contents, client, clock, deleted, _content, shouldRender) {
-    const slice = (deleted ? this.deletes : this.inserts).slice(client, clock, _content.getLength())
+    const map = deleted ? this.deletes : this.inserts
+    const len = _content.getLength()
+    const singleAttrs = getSingleIdMapAttrs(map, client, clock, len, ATTR_STRADDLE)
+    if (singleAttrs !== ATTR_STRADDLE) {
+      if (!(_content instanceof ContentDeleted)) {
+        if (!deleted || singleAttrs !== null || (shouldRender !== 0 && shouldRender !== 3)) {
+          contents.push(new AttributedContent(_content, clock, deleted, /** @type {Array<import('./ids.js').ContentAttribute<any>> | null} */ (singleAttrs), shouldRender))
+        }
+        return
+      }
+      if (singleAttrs === null && shouldRender !== 2) {
+        return
+      }
+    }
+    const slice = map.slice(client, clock, len)
     /**
      * @type {AbstractContent?}
      */

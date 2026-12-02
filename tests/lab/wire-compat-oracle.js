@@ -42,7 +42,8 @@ import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { StackItem } from '../../src/utils/UndoManager.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeIdMap, readIdMap, createIdMapFromIdSet, createIdSetFromIdMap, diffIdMap, filterIdMap, createDeleteSetFromStructStore, createInsertSetFromStructStore, _createInsertSliceFromStructs, diffDeleteSetsFromStores, diffInsertSetsFromStores, diffIdSetWithStructStoreInserts, diffIdSet, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet, createMaybeAttrRange } from '../../src/utils/ids.js'
+import { AttributedContent } from '../../src/utils/renderer-helpers.js'
 import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -23617,6 +23618,539 @@ const runInteractive8Oracle = () => {
 }
 
 /**
+ * Suite 9bh (INTERACTIVE-9): Adversarial oracle for:
+ * - `diffDeleteSetsFromStores` aligned-shift probe (`shift` positive/negative/GC/Skip/leading gaps + fuzz),
+ * - `diffInsertSetsFromStores` & `diffIdSetWithStructStoreInserts` (Skip/gap/disjoint/two-sided overlap & live `DiffRenderer`),
+ * - `intersectSets` / `intersectMaps` / `diffIdMap` / `insertIntoIdMap` (asymmetric sizes, attr order,
+ *   lazy interning, `sorted === true`, immutable `AttrRange` reuse, `IdRanges` inside `IdMap`),
+ * - `DiffRenderer#readContent` single-range fast path & `diffDocsToDelta` `modeZeroCovZero` parity.
+ *
+ * @param {number} seed
+ */
+const runInteractive9Oracle = seed => {
+  // 9bh.1 diffDeleteSetsFromStores aligned-shift probe: positive shifts, negative shifts,
+  // GC-merged tombstones, Skip structs, leading gaps, missing/empty clients, and randomized fuzz
+  {
+    const refDiffDel = (/** @type {StructStore} */ nextStore, /** @type {StructStore} */ prevStore) =>
+      diffIdSet(createDeleteSetFromStructStore(nextStore), createDeleteSetFromStructStore(prevStore))
+
+    // (a) Positive shift (splits in nextDoc) and negative shift (splits in prevDoc + GC merge in nextDoc)
+    const dPrev = new Y.Doc({ gc: false })
+    const dNext = new Y.Doc({ gc: false })
+    const dNextGc = new Y.Doc({ gc: true })
+    dPrev.clientID = 901
+    dNext.clientID = 902
+    dNextGc.clientID = 903
+    try {
+      const tp = dPrev.get('t')
+      for (let i = 0; i < 40; i++) {
+        tp.insert(tp.length, `seg${i}_abcdefgh`)
+      }
+      // Pre-delete some ranges in prevDoc
+      for (let i = 2; i < 38; i += 4) {
+        tp.delete(i * 4, 3)
+      }
+      const baseUpd = Y.encodeStateAsUpdate(dPrev)
+      Y.applyUpdate(dNext, baseUpd)
+      Y.applyUpdate(dNextGc, baseUpd)
+
+      // Positive shift in dNext: split items across multiple positions & delete additional ranges
+      const tn = dNext.get('t')
+      for (let i = 0; i < 15; i++) {
+        const pos = Math.min(tn.length, i * 11 + 2)
+        tn.insert(pos, `S${i}`)
+        if (pos + 4 < tn.length) tn.delete(pos + 3, 2)
+      }
+      // Negative shift in dPrev relative to dNextGc: split more items in dPrev while dNextGc GC-merges
+      for (let i = 0; i < 12; i++) {
+        const pos = Math.min(tp.length, i * 13 + 1)
+        tp.insert(pos, `P${i}`)
+        if (pos + 3 < tp.length) tp.delete(pos + 1, 2)
+      }
+      const tng = dNextGc.get('t')
+      tng.delete(5, 40)
+      tng.delete(60, 30)
+
+      for (const [label, a, b] of /** @type {Array<[string, StructStore, StructStore]>} */ ([
+        ['pos-shift', dNext.store, dPrev.store],
+        ['neg-shift-gc', dNextGc.store, dPrev.store],
+        ['rev-pos-shift', dPrev.store, dNext.store],
+        ['rev-neg-shift-gc', dPrev.store, dNextGc.store]
+      ])) {
+        const got = diffDeleteSetsFromStores(a, b)
+        const ref = refDiffDel(a, b)
+        assertInvariant(
+          Y.equalIdSets(got, ref),
+          `9bh.1(${label}): diffDeleteSetsFromStores diverged from reference!`
+        )
+      }
+    } finally {
+      dPrev.destroy()
+      dNext.destroy()
+      dNextGc.destroy()
+    }
+
+    // (b) Synthetic StructStore fuzz with mixed GC, Item, Skip, leading gaps, and random splits
+    const gen = prng.create(seed ^ 0x9b119b11)
+    /**
+     * Build a valid StructStore client array of contiguous GC / Item(alive|deleted) / Skip structs
+     * starting at `startClock`.
+     * @param {number} client
+     * @param {number} startClock
+     * @param {number} count
+     * @param {prng.PRNG} r
+     * @return {{ structs: Array<Y.GC | Y.Item | Y.Skip>, skips: Array<IdRange> }}
+     */
+    const buildClientStructs = (client, startClock, count, r) => {
+      /** @type {Array<Y.GC | Y.Item | Y.Skip>} */
+      const structs = []
+      /** @type {Array<IdRange>} */
+      const skips = []
+      let clock = startClock
+      for (let i = 0; i < count; i++) {
+        const len = prng.uint32(r, 1, 7)
+        const kind = prng.uint32(r, 0, 9)
+        if (kind < 3) {
+          structs.push(new Y.GC(Y.createID(client, clock), len))
+        } else if (kind < 5) {
+          structs.push(new Y.Skip(Y.createID(client, clock), len))
+          skips.push(new IdRange(clock, len))
+        } else {
+          const it = new Y.Item(Y.createID(client, clock), null, null, null, null, null, null, createContentDeleted(len))
+          if (kind >= 7) it.info |= 4
+          structs.push(it)
+        }
+        clock += len
+      }
+      return { structs, skips }
+    }
+
+    for (let trial = 0; trial < 25; trial++) {
+      const nextStore = new StructStore()
+      const prevStore = new StructStore()
+      for (let c = 1; c <= 6; c++) {
+        const hasNext = prng.uint32(gen, 0, 9) > 1
+        const hasPrev = prng.uint32(gen, 0, 9) > 1
+        if (hasNext) {
+          const startN = prng.uint32(gen, 0, 5)
+          const builtN = buildClientStructs(c, startN, prng.uint32(gen, 0, 35), gen)
+          nextStore.clients.set(c, builtN.structs)
+          for (const sk of builtN.skips) nextStore.skips.add(c, sk.clock, sk.len)
+        }
+        if (hasPrev) {
+          const startP = prng.uint32(gen, 0, 5)
+          const builtP = buildClientStructs(c, startP, prng.uint32(gen, 0, 35), gen)
+          prevStore.clients.set(c, builtP.structs)
+          for (const sk of builtP.skips) prevStore.skips.add(c, sk.clock, sk.len)
+        }
+      }
+      const gotDel = diffDeleteSetsFromStores(nextStore, prevStore)
+      const refDel = refDiffDel(nextStore, prevStore)
+      assertInvariant(
+        Y.equalIdSets(gotDel, refDel),
+        `9bh.1(fuzz-${trial}): diffDeleteSetsFromStores mismatch`
+      )
+
+      // Also fuzz diffInsertSetsFromStores & diffIdSetWithStructStoreInserts on the EXACT same skip-rich stores!
+      const gotIns = diffInsertSetsFromStores(nextStore, prevStore)
+      const refIns = diffIdSet(
+        createInsertSetFromStructStore(nextStore, false),
+        createInsertSetFromStructStore(prevStore, false)
+      )
+      assertInvariant(
+        Y.equalIdSets(gotIns, refIns),
+        `9bh.2(fuzz-${trial}): diffInsertSetsFromStores mismatch`
+      )
+
+      const probeSet = Y.createIdSet()
+      for (let c = 1; c <= 7; c++) {
+        const nRanges = prng.uint32(gen, 0, 5)
+        for (let k = 0; k < nRanges; k++) {
+          probeSet.add(c, prng.uint32(gen, 0, 120), prng.uint32(gen, 1, 15))
+        }
+      }
+      const gotWithStore = diffIdSetWithStructStoreInserts(probeSet, prevStore)
+      const refWithStore = diffIdSet(probeSet, createInsertSetFromStructStore(prevStore, false))
+      assertInvariant(
+        Y.equalIdSets(gotWithStore, refWithStore),
+        `9bh.2(fuzz-${trial}): diffIdSetWithStructStoreInserts mismatch`
+      )
+    }
+  }
+
+  // 9bh.2 Explicit two-sided overlap / Skip edge cases + live DiffRenderer lifecycle with GC'd prevDoc
+  {
+    const nextStore = new StructStore()
+    const prevStore = new StructStore()
+    // Client 1: two-sided overlap next=[0, 100), prev=[20, 50) -> [[0, 20), [50, 100)]
+    nextStore.clients.set(1, [new Y.GC(Y.createID(1, 0), 100)])
+    prevStore.clients.set(1, [new Y.GC(Y.createID(1, 20), 30)])
+    // Client 2: disjoint prev before next next=[50, 80), prev=[0, 20)
+    nextStore.clients.set(2, [new Y.GC(Y.createID(2, 50), 30)])
+    prevStore.clients.set(2, [new Y.GC(Y.createID(2, 0), 20)])
+    // Client 3: unchanged next=[10, 40), prev=[0, 50) -> empty
+    nextStore.clients.set(3, [new Y.GC(Y.createID(3, 10), 30)])
+    prevStore.clients.set(3, [new Y.GC(Y.createID(3, 0), 50)])
+    // Client 4: prev skipped [10, 20), next has [0, 30) -> [10, 20) survives!
+    nextStore.clients.set(4, [new Y.GC(Y.createID(4, 0), 30)])
+    prevStore.clients.set(4, [
+      new Y.GC(Y.createID(4, 0), 10),
+      new Y.Skip(Y.createID(4, 10), 10),
+      new Y.GC(Y.createID(4, 20), 10)
+    ])
+    prevStore.skips.add(4, 10, 10)
+    // Client 5: next is 100% Skip -> empty!
+    nextStore.clients.set(5, [new Y.Skip(Y.createID(5, 0), 15)])
+    nextStore.skips.add(5, 0, 15)
+
+    const got = diffInsertSetsFromStores(nextStore, prevStore)
+    const ref = diffIdSet(
+      createInsertSetFromStructStore(nextStore, false),
+      createInsertSetFromStructStore(prevStore, false)
+    )
+    assertInvariant(Y.equalIdSets(got, ref), '9bh.2(explicit): diffInsertSetsFromStores edge-case mismatch')
+    assertInvariant(!got.clients.has(3) && !got.clients.has(5), '9bh.2(explicit): empty clients must be omitted')
+    const c1Ids = /** @type {IdRanges} */ (got.clients.get(1)).getIds()
+    assertInvariant(
+      c1Ids.length === 2 && c1Ids[0].clock === 0 && c1Ids[0].len === 20 && c1Ids[1].clock === 50 && c1Ids[1].len === 50,
+      '9bh.2(explicit): two-sided overlap split mismatch'
+    )
+
+    // Live DiffRenderer lifecycle with GC'd prevDoc (verifies removing _prevDocInserts stays exact)
+    const prevDoc = new Y.Doc({ gc: true })
+    const nextDoc = new Y.Doc({ gc: false })
+    prevDoc.clientID = 910
+    nextDoc.clientID = 911
+    try {
+      prevDoc.get('t').insert(0, 'hello world')
+      Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+      const dr = new Y.DiffRenderer(prevDoc, nextDoc)
+      try {
+        // Edit nextDoc (suggestion), edit prevDoc (mirrored & deleted/GC'd), accept & reject
+        nextDoc.get('t').insert(5, ' suggested')
+        prevDoc.get('t').insert(0, 'BASE_')
+        prevDoc.get('t').delete(0, 5) // deleted & GC'd in prevDoc!
+        nextDoc.get('t').delete(0, 2)
+        const freshDr = new Y.DiffRenderer(prevDoc, nextDoc)
+        try {
+          assertInvariant(
+            nextDoc.get('t').toDelta({ renderer: dr }).equals(nextDoc.get('t').toDelta({ renderer: freshDr })),
+            '9bh.2(live-dr): live DiffRenderer diverged from fresh DiffRenderer after GCd prevDoc edits!'
+          )
+          assertInvariant(
+            Y.equalIdSets(dr.attributed, freshDr.attributed),
+            '9bh.2(live-dr): live DiffRenderer.attributed diverged!'
+          )
+        } finally {
+          freshDr.destroy()
+        }
+        dr.acceptAllChanges()
+        assertInvariant(
+          prevDoc.get('t').toString() === nextDoc.get('t').toString(),
+          '9bh.2(live-dr): acceptAllChanges diverged!'
+        )
+      } finally {
+        dr.destroy()
+      }
+    } finally {
+      prevDoc.destroy()
+      nextDoc.destroy()
+    }
+  }
+
+  // 9bh.3 intersectSets / intersectMaps / diffIdMap / insertIntoIdMap edge cases
+  {
+    const a1 = Y.createContentAttribute('insert', 'alice')
+    const a1Dup = Y.createContentAttribute('insert', 'alice') // distinct object, same hash!
+    const a2 = Y.createContentAttribute('insert', 'bob')
+    const b1 = Y.createContentAttribute('format', 'bold')
+
+    // (a) Asymmetric smaller-side iteration (|A| >> |B| and |A| << |B|) for IdSet & IdMap
+    const bigSet = Y.createIdSet()
+    const smallSet = Y.createIdSet()
+    const bigMap = Y.createIdMap()
+    const smallMap = Y.createIdMap()
+    for (let c = 1; c <= 400; c++) {
+      bigSet.add(c, 0, 20)
+      bigSet.add(c, 30, 10)
+      bigMap.add(c, 0, 20, [a1])
+      bigMap.add(c, 20, 10, [a2])
+    }
+    smallSet.add(5, 10, 25)
+    smallSet.add(200, 0, 5)
+    smallSet.add(399, 25, 10)
+    smallMap.add(5, 10, 25, [b1])
+    smallMap.add(200, 0, 5, [a1Dup]) // same hash as a1!
+    smallMap.add(399, 25, 10, [b1])
+
+    assertInvariant(
+      Y.equalIdSets(Y.intersectSets(bigSet, smallSet), Y.intersectSets(smallSet, bigSet)),
+      '9bh.3(a): asymmetric intersectSets commutativity failed'
+    )
+    assertInvariant(
+      Y.equalIdSets(Y.intersectSets(bigSet, smallMap), Y.intersectSets(bigSet, Y.createIdSetFromIdMap(smallMap))),
+      '9bh.3(a): IdSet ∩ IdMap mismatch'
+    )
+    const mapAB = Y.intersectMaps(bigMap, smallMap)
+    const mapBA = Y.intersectMaps(smallMap, bigMap)
+    assertInvariant(mapAB.clients.size === 3 && mapBA.clients.size === 3, '9bh.3(a): asymmetric map client count mismatch')
+    mapAB.clients.forEach(ar => {
+      assertInvariant(ar.sorted === true, '9bh.3(a): intersectMaps must set sorted=true')
+    })
+    // Verify aAttrs precede bAttrs on client 5 [10, 20)
+    const c5AB = /** @type {AttrRanges<any>} */ (mapAB.clients.get(5)).getIds()
+    const c5BA = /** @type {AttrRanges<any>} */ (mapBA.clients.get(5)).getIds()
+    assertInvariant(
+      c5AB.length === 2 &&
+      c5AB[0].clock === 10 && c5AB[0].len === 10 && c5AB[0].attrs[0].val === 'alice' && c5AB[0].attrs[1].val === 'bold' &&
+      c5AB[1].clock === 20 && c5AB[1].len === 10 && c5AB[1].attrs[0].val === 'bob' && c5AB[1].attrs[1].val === 'bold',
+      '9bh.3(a): intersectMaps(big, small) attr order/ranges mismatch'
+    )
+    assertInvariant(
+      c5BA.length === 2 &&
+      c5BA[0].attrs[0].val === 'bold' && c5BA[0].attrs[1].val === 'alice',
+      '9bh.3(a): intersectMaps(small, big) attr order mismatch'
+    )
+    // Verify deduplication when a1 & a1Dup share hash on client 200 [0, 5)
+    const c200AB = /** @type {AttrRanges<any>} */ (mapAB.clients.get(200)).getIds()
+    assertInvariant(
+      c200AB.length === 1 && c200AB[0].attrs.length === 1 && c200AB[0].attrs[0].val === 'alice',
+      '9bh.3(a): intersectMaps failed to deduplicate equal-hash attrs'
+    )
+    // Verify adjacent equal-attr coalescing in intersectMaps
+    const coalA = Y.createIdMap()
+    const coalB = Y.createIdMap()
+    coalA.add(1, 0, 5, [a1])
+    coalA.add(1, 5, 5, [a1, b1])
+    coalB.add(1, 0, 5, [b1])
+    coalB.add(1, 5, 5, [a1Dup])
+    const coalRes = Y.intersectMaps(coalA, coalB)
+    const coalAr = /** @type {AttrRanges<any>} */ (coalRes.clients.get(1))
+    assertInvariant(coalAr.sorted === true && coalAr.getIds().length === 1 && coalAr.getIds()[0].clock === 0 && coalAr.getIds()[0].len === 10,
+      '9bh.3(a): intersectMaps failed to coalesce adjacent equal-attr segments')
+
+    // (b) diffIdMap: sorted=true, lazy interning (excluded-only attrs must NOT leak!), IdRanges-inside-IdMap
+    const diffSrc = Y.createIdMap()
+    const onlyExcludedAttr = Y.createContentAttribute('insert', 'never-survives')
+    const survivingAttr = Y.createContentAttribute('insert', 'survives')
+    diffSrc.add(1, 0, 10, [onlyExcludedAttr])
+    diffSrc.add(1, 10, 10, [survivingAttr])
+    diffSrc.add(2, 0, 15, [survivingAttr])
+    const diffEx = Y.createIdSet()
+    diffEx.add(1, 0, 15) // completely excludes [0, 10), trims [10, 20) -> [15, 20)
+    const diffRes = diffIdMap(diffSrc, diffEx)
+    diffRes.clients.forEach(ar => {
+      assertInvariant(ar.sorted === true, '9bh.3(b): diffIdMap must set sorted=true')
+    })
+    assertInvariant(
+      !diffRes.attrs.has(onlyExcludedAttr) && diffRes.attrs.size === 1 && diffRes.attrs.has(survivingAttr),
+      '9bh.3(b): diffIdMap leaked excluded-only attr into res.attrs!'
+    )
+    const d1Ranges = /** @type {AttrRanges<any>} */ (diffRes.clients.get(1)).getIds()
+    assertInvariant(d1Ranges.length === 1 && d1Ranges[0].clock === 15 && d1Ranges[0].len === 5, '9bh.3(b): diffIdMap trim mismatch')
+
+    // (c) insertIntoIdMap: IdSet into IdMap (IdRanges-backed client), strictly-appending sorted=true + coalescing,
+    // out-of-order merge, and un-interned duplicate attrs
+    const destMap = Y.createIdMap()
+    const initSet = Y.createIdSet()
+    initSet.add(1, 0, 5)
+    Y.insertIntoIdMap(destMap, initSet) // client 1 holds IdRanges inside destMap
+    const srcMap1 = Y.createIdMap()
+    srcMap1.add(1, 5, 5, [a1])
+    srcMap1.add(2, 0, 5, [a1])
+    Y.insertIntoIdMap(destMap, srcMap1)
+    const srcMap2 = Y.createIdMap()
+    srcMap2.add(2, 5, 5, [a1Dup]) // strictly contiguous with same hash -> should coalesce & stay sorted=true!
+    Y.insertIntoIdMap(destMap, srcMap2)
+    const c2Ar = /** @type {AttrRanges<any>} */ (destMap.clients.get(2))
+    assertInvariant(c2Ar.sorted === true && c2Ar.getIds().length === 1 && c2Ar.getIds()[0].len === 10,
+      '9bh.3(c): insertIntoIdMap strictly-appending coalescing / sorted=true failed')
+    // Out-of-order overlap into destMap
+    const srcMap3 = Y.createIdMap()
+    srcMap3.add(2, 3, 4, [b1])
+    Y.insertIntoIdMap(destMap, srcMap3)
+    const c2After = c2Ar.getIds()
+    assertInvariant(
+      c2After.length === 3 &&
+      c2After[0].clock === 0 && c2After[0].len === 3 && c2After[0].attrs.length === 1 &&
+      c2After[1].clock === 3 && c2After[1].len === 4 && c2After[1].attrs.length === 2 &&
+      c2After[2].clock === 7 && c2After[2].len === 3 && c2After[2].attrs.length === 1,
+      '9bh.3(c): insertIntoIdMap out-of-order merge mismatch'
+    )
+    // diffIdMap on a map containing an IdRanges-backed client (client 1)
+    const diffOnHybrid = diffIdMap(destMap, initSet)
+    const hc1 = /** @type {AttrRanges<any>} */ (diffOnHybrid.clients.get(1)).getIds()
+    assertInvariant(hc1.length === 1 && hc1[0].clock === 5 && hc1[0].len === 5 && hc1[0].attrs[0].val === 'alice',
+      '9bh.3(c): diffIdMap on IdRanges-backed IdMap client mismatch')
+    // intersectMaps with an IdRanges-backed IdMap client
+    const interHybrid = Y.intersectMaps(destMap, srcMap1)
+    const ihc1 = /** @type {AttrRanges<any>} */ (interHybrid.clients.get(1)).getIds()
+    assertInvariant(ihc1.length === 1 && ihc1[0].clock === 5 && ihc1[0].len === 5 && ihc1[0].attrs[0].val === 'alice',
+      '9bh.3(c): intersectMaps on IdRanges-backed IdMap client mismatch')
+  }
+
+  // 9bh.4 DiffRenderer#readContent single-range fast path parity & diffDocsToDelta modeZeroCovZero parity
+  {
+    /**
+     * Pre-INTERACTIVE-9 reference DiffRenderer#readContent (always slices via map.slice).
+     */
+    class RefDiffRenderer extends Y.DiffRenderer {
+      /**
+       * @param {Array<AttributedContent<any>>} contents
+       * @param {number} client
+       * @param {number} clock
+       * @param {boolean} deleted
+       * @param {any} _content
+       * @param {0|1|2|3} shouldRender
+       */
+      readContent (contents, client, clock, deleted, _content, shouldRender) {
+        const slice = (deleted ? this.deletes : this.inserts).slice(client, clock, _content.getLength())
+        let content = slice.length === 1 ? _content : _content.copy()
+        for (let i = 0; i < slice.length; i++) {
+          const s = slice[i]
+          if (content == null || content instanceof Y.ContentDeleted) {
+            if (s.attrs == null && shouldRender !== 2) {
+              content = null
+              continue
+            }
+            if (this.inserts.has(client, s.clock)) {
+              const insLen = this.inserts.slice(client, s.clock, s.len)[0].len
+              if (insLen > 0 && insLen < s.len) {
+                slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + insLen, s.len - insLen, s.attrs))
+              }
+              content = null
+              continue
+            }
+            if (s.clock >= this._prevDocStore.getClock(client)) {
+              content = null
+              continue
+            }
+            if (this._prevDocStore.skips.has(client, s.clock)) {
+              const skipLen = this._prevDocStore.skips.slice(client, s.clock, s.len)[0].len
+              if (skipLen > 0 && skipLen < s.len) {
+                slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + skipLen, s.len - skipLen, s.attrs))
+              }
+              content = null
+              continue
+            }
+            const prevItem = this._prevDocStore.getRaw(client, s.clock)
+            if (!(prevItem instanceof Y.Item) || (typeof prevItem._content !== 'string' && prevItem._content instanceof Y.ContentDeleted)) {
+              const skipLen = prevItem._clock + prevItem.length - s.clock
+              if (skipLen > 0 && skipLen < s.len) {
+                slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + skipLen, s.len - skipLen, s.attrs))
+              }
+              content = null
+              continue
+            }
+            const pc = prevItem._content
+            const diffStart = s.clock - prevItem._clock
+            if (typeof pc === 'string') {
+              content = new ContentString(diffStart > 0 ? pc.slice(diffStart) : pc)
+            } else {
+              content = prevItem.length > 1 ? pc.copy() : pc
+              if (diffStart > 0) content = content.splice(diffStart)
+            }
+          }
+          const c = content
+          const clen = c.getLength()
+          let slen = s.len
+          if (clen < slen) {
+            slice.splice(i + 1, 0, createMaybeAttrRange(s.clock + clen, slen - clen, s.attrs))
+            slen = clen
+          }
+          content = slen < clen ? c.splice(slen) : null
+          if (!deleted || s.attrs != null || (shouldRender !== 0 && shouldRender !== 3)) {
+            contents.push(new AttributedContent(c, s.clock, deleted, s.attrs, shouldRender))
+          }
+        }
+      }
+    }
+
+    const v1 = new Y.Doc({ gc: false })
+    const v2 = new Y.Doc({ gc: true })
+    v1.clientID = 921
+    v2.clientID = 922
+    try {
+      const root1 = v1.get('root')
+      for (let i = 0; i < 30; i++) {
+        const p = new Y.Node('p')
+        p.insert(0, `para_${i}_abcdef`, i % 3 === 0 ? { bold: true } : undefined)
+        root1.push([p])
+      }
+      const baseUpd = Y.encodeStateAsUpdate(v1)
+      Y.applyUpdate(v2, baseUpd)
+      const root2 = v2.get('root')
+      // Multi-client edits + churn (insert & delete in v2) + GC'd deletes + format edits + nested child edits
+      const p0 = /** @type {Y.Node<any>} */ (root2.get(0))
+      const p15 = /** @type {Y.Node<any>} */ (root2.get(15))
+      const p29 = /** @type {Y.Node<any>} */ (root2.get(29))
+      p0.insert(0, 'INS_', { italic: true })
+      p0.delete(6, 5)
+      p15.insert(3, 'CHURN')
+      p15.delete(3, 5) // churn: inserted & deleted between v1 and v2
+      p15.format(0, 6, { bold: true })
+      p29.delete(0, p29.length) // GC'd tombstone in v2!
+      root2.insert(5, [new Y.Node('newp')])
+
+      const fastDr = new Y.DiffRenderer(v1, v2)
+      const refDr = new RefDiffRenderer(v1, v2)
+      try {
+        // Full render parity
+        assertInvariant(
+          root2.toDeltaDeep({ renderer: fastDr }).equals(root2.toDeltaDeep({ renderer: refDr })),
+          '9bh.4: DiffRenderer#readContent full toDeltaDeep diverged from RefDiffRenderer!'
+        )
+        // diffDocsToDelta parity: default one-shot DiffRenderer (uses modeZeroCovZero!) vs custom RefDiffRenderer
+        const dFast = Y.diffDocsToDelta(v1, v2)
+        const dRef = Y.diffDocsToDelta(v1, v2, { renderer: refDr })
+        assertInvariant(
+          dFast.equals(dRef),
+          `9bh.4: diffDocsToDelta diverged from RefDiffRenderer!\nfast=${JSON.stringify(dFast.toJSON())}\nref =${JSON.stringify(dRef.toJSON())}`
+        )
+        // Direct readContent probe across all 4 shouldRender modes (0/1/2/3), alive & deleted,
+        // single-range, unattributed, straddling, and ContentDeleted
+        /** @type {Array<[number, number, boolean, any]>} */
+        const probes = [
+          [921, 0, false, new ContentString('abcd')],
+          [921, 0, true, new ContentString('abcd')],
+          [922, 0, false, new ContentString('INS_')],
+          [922, 0, true, createContentDeleted(4)],
+          [921, 5, true, createContentDeleted(8)],
+          [921, 0, true, createContentDeleted(12)]
+        ]
+        for (const [cl, ck, del, content] of probes) {
+          for (const sr of /** @type {Array<0|1|2|3>} */ ([0, 1, 2, 3])) {
+            /** @type {Array<AttributedContent<any>>} */
+            const outF = []
+            /** @type {Array<AttributedContent<any>>} */
+            const outR = []
+            fastDr.readContent(outF, cl, ck, del, content.copy(), sr)
+            refDr.readContent(outR, cl, ck, del, content.copy(), sr)
+            assertInvariant(
+              outF.length === outR.length && outF.every((x, idx) =>
+                x.clock === outR[idx].clock &&
+                x.deleted === outR[idx].deleted &&
+                x.render === outR[idx].render &&
+                x.fresh === outR[idx].fresh &&
+                x.content.getLength() === outR[idx].content.getLength() &&
+                (x.attrs === null) === (outR[idx].attrs === null)
+              ),
+              `9bh.4: direct readContent mismatch for (${cl},${ck},del=${del},sr=${sr})`
+            )
+          }
+        }
+      } finally {
+        fastDr.destroy()
+        refDr.destroy()
+      }
+    } finally {
+      v1.destroy()
+      v2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -23714,7 +24248,8 @@ if (isMain) {
     { name: 'interactive-5-diffrenderer-sync-and-read-oracle', fn: () => runInteractive5Oracle(args.seed) },
     { name: 'interactive-6-attr-fastpath-tojson-and-contentids-oracle', fn: () => runInteractive6Oracle(args.seed) },
     { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) },
-    { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() }
+    { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() },
+    { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

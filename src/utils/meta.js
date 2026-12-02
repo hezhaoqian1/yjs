@@ -13,6 +13,7 @@ import {
   createInsertSetFromStructStore,
   createVisibleAndDeletedSetsFromStructStore,
   diffDeleteSetsFromStores,
+  diffInsertSetsFromStores,
   diffIdMap,
   mergeIdMaps,
   createIdSet,
@@ -92,7 +93,7 @@ export const createContentIdsFromSnapshot = (snapshot, insertsContainDeletes) =>
  * @param {import('./Doc.js').Doc} ydocNext
  */
 export const createContentIdsFromDocDiff = (ydocPrev, ydocNext) => createContentIds(
-  diffIdSet(createInsertSetFromStructStore(ydocNext.store, false), createInsertSetFromStructStore(ydocPrev.store, false)),
+  diffInsertSetsFromStores(ydocNext.store, ydocPrev.store),
   diffDeleteSetsFromStores(ydocNext.store, ydocPrev.store)
 )
 

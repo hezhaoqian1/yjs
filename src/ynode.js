@@ -5568,6 +5568,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   }
   let walkedSteps = 0
   let exactIndexValid = (canEarlyExit || usePlainRendererExit) && extraStartRetain === 0
+  const modeZeroCovZero = plainRendererFast && _itemsSubsetOfAttributed
   for (let item = /** @type {Item | null} */ (startItem); item !== null; item = item.right) {
     const itemLiveIdx = visitedLiveCountable
     if ((item.info & 6) === 2) {
@@ -5632,6 +5633,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     if (mode === 2) continue
     if (
       mode === 0 &&
+      !modeZeroCovZero &&
       renderer !== null &&
       renderer._rehydratesDeleted === true &&
       item.deleted &&
@@ -5651,7 +5653,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
       const rawContent = item._content
       if (typeof rawContent === 'string') {
         if (item.deleted) {
-          if (itemsToRender !== null) {
+          if (itemsToRender !== null && !modeZeroCovZero) {
             const cov = itemCoverage(item._client, item._clock, item.length)
             if (cov === 1) {
               exactIndexValid = false
@@ -5687,7 +5689,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             d.insert(rawContent)
           }
         } else {
-          const cov = itemCoverage(item._client, item._clock, item.length)
+          const cov = modeZeroCovZero ? 0 : itemCoverage(item._client, item._clock, item.length)
           if (cov === 0) {
             if (changedFormatsCount === 0 && d.usedAttribution == null) {
               if (exactIndexValid && (walkedSteps & 511) === 64) {
@@ -5855,7 +5857,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         } else {
           // format markers under a renderer flow through the shared attribution state machine;
           // fast-path unrendered unattributed markers whose key is not under an open attributed range.
-          const isRend = itemsToRender == null ? true : (itemCoverage(item._client, item._clock, 1) !== 0)
+          const isRend = itemsToRender == null ? true : (!modeZeroCovZero && itemCoverage(item._client, item._clock, 1) !== 0)
           const cf = /** @type {ContentFormat} */ (rawContent)
           if (!isRend && !object.hasProperty(previousUnattributedFormats, cf.key)) {
             if (!item.deleted) {
@@ -5892,7 +5894,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         // change emit `delete` ops — position-only, the content itself is not needed unless the
         // tombstone was GC'd and merged across non-countable `ContentFormat` markers (resolved
         // via `_prevStore` when provided by `diffDocsToDelta`).
-        if (itemsToRender !== null) {
+        if (itemsToRender !== null && !modeZeroCovZero) {
           const cov = itemCoverage(item._client, item._clock, item.length)
           if (cov !== 0 && _prevStore !== null && rawContent.constructor === ContentDeleted) {
             exactIndexValid = false
@@ -6008,7 +6010,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         // change render on alive plain content: inserted ranges become inserts, everything
         // else retains (position-only). `retainInserts` (attribution-heal renders) retains
         // previously inserted content while clearing its former attribution.
-        const cov = itemCoverage(item._client, item._clock, item.length)
+        const cov = modeZeroCovZero ? 0 : itemCoverage(item._client, item._clock, item.length)
         if (cov === 0) {
           if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
             if (exactIndexValid) {

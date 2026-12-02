@@ -1,5 +1,5 @@
 import * as delta from 'lib0/delta'
-import { createInsertSetFromStructStore, diffDeleteSetsFromStores, diffIdSet, mergeIdSets } from './ids.js'
+import { diffDeleteSetsFromStores, diffInsertSetsFromStores, diffIdSet, mergeIdSets } from './ids.js'
 import { createOneShotDiffRenderer } from './Renderer.js'
 import { computeModifiedFromItems } from '../ynode.js'
 
@@ -10,7 +10,7 @@ import { computeModifiedFromItems } from '../ynode.js'
  * @return {delta.DeltaBuilderAny}
  */
 export const diffDocsToDelta = (v1, v2, opts) => {
-  const insertDiff = diffIdSet(createInsertSetFromStructStore(v2.store, false), createInsertSetFromStructStore(v1.store, false))
+  const insertDiff = diffInsertSetsFromStores(v2.store, v1.store)
   const deleteDiff = diffDeleteSetsFromStores(v2.store, v1.store)
   // churn — inserted *and* deleted between the docs — is left out on both sides: v1 never held it,
   // so neither an insert nor a delete of it belongs in the change (as `YEvent.getDelta` does)

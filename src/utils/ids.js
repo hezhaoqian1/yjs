@@ -1511,6 +1511,50 @@ const _insertIntoIdSet = (dest, src) => {
 export const insertIntoIdSet = _insertIntoIdSet
 
 /**
+ * Return true iff `raw` and `mapped` have identical length and element-by-element `===` identity.
+ * When true, an immutable `AttrRange` from a source map already carries canonical attributes for
+ * the destination map and can be reused without allocating a duplicate `AttrRange`.
+ *
+ * @param {Array<ContentAttribute<any>>} raw
+ * @param {Array<ContentAttribute<any>>} mapped
+ * @return {boolean}
+ */
+const sameAttrElements = (raw, mapped) => {
+  const len = raw.length
+  if (len !== mapped.length) return false
+  if (len === 0) return true
+  if (len === 1) return raw[0] === mapped[0]
+  if (len === 2) return raw[0] === mapped[0] && raw[1] === mapped[1]
+  for (let i = 0; i < len; i++) {
+    if (raw[i] !== mapped[i]) return false
+  }
+  return true
+}
+
+/**
+ * Append `[clock, len, attrs]` to sorted `res`, coalescing with the trailing range when contiguous
+ * with equal attributes; otherwise reuse immutable `orig` when non-null.
+ *
+ * @template Attrs
+ * @param {Array<AttrRange<Attrs>>} res
+ * @param {number} clock
+ * @param {number} len
+ * @param {Array<ContentAttribute<Attrs>>} attrs
+ * @param {AttrRange<Attrs> | null} orig
+ */
+const pushAttrSegOrReuse = (res, clock, len, attrs, orig) => {
+  const rLen = res.length
+  if (rLen > 0) {
+    const last = res[rLen - 1]
+    if (last.clock + last.len === clock && idmapAttrsEqual(last.attrs, attrs)) {
+      res[rLen - 1] = new AttrRange(last.clock, last.len + len, last.attrs)
+      return
+    }
+  }
+  res.push(orig !== null ? orig : new AttrRange(clock, len, attrs))
+}
+
+/**
  * Note that `src` may be an `IdSet`, in which case `dest` may hold `IdRanges` - which carry
  * no attributes ({@link IdRange#attrs} is `[]`). This is by design; {@link $idMap} tolerates it.
  * When attributed ranges are later inserted for the same client, `IdRanges._hasAttrs` is set so
@@ -1521,7 +1565,7 @@ export const insertIntoIdSet = _insertIntoIdSet
  */
 export const insertIntoIdMap = (dest, src) => {
   if (src instanceof IdSet) {
-    src.clients.forEach((srcRanges, client) => {
+    for (const [client, srcRanges] of src.clients) {
       const targetRanges = /** @type {AttrRanges<any> | IdRanges | undefined} */ (/** @type {unknown} */ (dest.clients.get(client)))
       if (targetRanges != null) {
         const srcIds = srcRanges.getIds()
@@ -1530,44 +1574,482 @@ export const insertIntoIdMap = (dest, src) => {
           targetRanges.sorted = false
         } else {
           const targetIds = targetRanges.getIds()
-          for (let i = 0; i < srcIds.length; i++) {
-            const r = srcIds[i]
-            targetIds.push(new AttrRange(r.clock, r.len, []))
+          const sLen = srcIds.length
+          if (sLen > 0) {
+            const tLen = targetIds.length
+            const keepSorted = tLen === 0 || srcIds[0].clock >= targetIds[tLen - 1].clock + targetIds[tLen - 1].len
+            if (keepSorted) {
+              for (let i = 0; i < sLen; i++) {
+                const r = srcIds[i]
+                if (r.len > 0) pushAttrSeg(targetIds, r.clock, r.len, EMPTY_ATTRS)
+              }
+            } else {
+              for (let i = 0; i < sLen; i++) {
+                const r = srcIds[i]
+                targetIds.push(new AttrRange(r.clock, r.len, EMPTY_ATTRS))
+              }
+              targetRanges.sorted = false
+            }
           }
-          targetRanges.sorted = false
         }
       } else {
         // order first
         srcRanges.getIds()
         dest.clients.set(client, /** @type {any} */ (srcRanges.copy()))
       }
-    })
+    }
     return
   }
   /**
    * @type {Map<ContentAttribute<any>, ContentAttribute<any>>}
    */
   const attrMapper = new Map()
-  src.clients.forEach((srcRanges, client) => {
+  /**
+   * @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>>}
+   */
+  const singleAttrArrCache = new Map()
+  /** @type {ContentAttribute<any> | null} */
+  let lastSingleRaw = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSingleArr = null
+  let lastSingleSame = false
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSrcAttrs = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastMappedAttrs = null
+  let lastSrcSame = false
+  for (const [client, srcRanges] of src.clients) {
     const srcIds = srcRanges.getIds()
-    /**
-     * @type {Array<AttrRange<any>>}
-     */
-    const mapped = new Array(srcIds.length)
-    for (let i = 0; i < srcIds.length; i++) {
-      const r = srcIds[i]
-      mapped[i] = new AttrRange(r.clock, r.len, mapAttrsWithCache(dest, attrMapper, r.attrs))
-    }
+    const sLen = srcIds.length
+    const _srcRanges = /** @type {AttrRanges<any> | IdRanges} */ (/** @type {unknown} */ (srcRanges))
+    const srcIsAttrRanges = !(_srcRanges instanceof IdRanges)
+    const srcHasAttrs = srcIsAttrRanges || _srcRanges._hasAttrs
     const targetRanges = /** @type {AttrRanges<any> | IdRanges | undefined} */ (/** @type {unknown} */ (dest.clients.get(client)))
     if (targetRanges == null) {
-      dest.clients.set(client, new AttrRanges(mapped))
+      /** @type {Array<AttrRange<any>>} */
+      const mapped = []
+      for (let i = 0; i < sLen; i++) {
+        const r = srcIds[i]
+        if (r.len <= 0) continue
+        /** @type {Array<ContentAttribute<any>>} */
+        let mAttrs
+        let canReuse = false
+        if (!srcHasAttrs) {
+          mAttrs = EMPTY_ATTRS
+        } else {
+          const rAttrs = r.attrs
+          const aLen = rAttrs.length
+          if (aLen === 0) {
+            mAttrs = EMPTY_ATTRS
+            canReuse = srcIsAttrRanges
+          } else if (aLen === 1) {
+            const raw0 = rAttrs[0]
+            if (raw0 === lastSingleRaw && lastSingleArr !== null) {
+              mAttrs = lastSingleArr
+              canReuse = srcIsAttrRanges && lastSingleSame
+            } else {
+              mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+              lastSingleRaw = raw0
+              lastSingleArr = mAttrs
+              lastSingleSame = mAttrs[0] === raw0
+              canReuse = srcIsAttrRanges && lastSingleSame
+            }
+          } else if (rAttrs === lastSrcAttrs && lastMappedAttrs !== null) {
+            mAttrs = lastMappedAttrs
+            canReuse = srcIsAttrRanges && lastSrcSame
+          } else {
+            mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+            lastSrcAttrs = rAttrs
+            lastMappedAttrs = mAttrs
+            lastSrcSame = sameAttrElements(rAttrs, mAttrs)
+            canReuse = srcIsAttrRanges && lastSrcSame
+          }
+        }
+        pushAttrSegOrReuse(mapped, r.clock, r.len, mAttrs, canReuse ? /** @type {AttrRange<any>} */ (r) : null)
+      }
+      const ar = new AttrRanges(mapped)
+      ar.sorted = true
+      dest.clients.set(client, ar)
     } else if (targetRanges instanceof IdRanges) {
+      /** @type {Array<AttrRange<any>>} */
+      const mapped = []
+      for (let i = 0; i < sLen; i++) {
+        const r = srcIds[i]
+        if (r.len <= 0) continue
+        /** @type {Array<ContentAttribute<any>>} */
+        let mAttrs
+        let canReuse = false
+        if (!srcHasAttrs) {
+          mAttrs = EMPTY_ATTRS
+        } else {
+          const rAttrs = r.attrs
+          const aLen = rAttrs.length
+          if (aLen === 0) {
+            mAttrs = EMPTY_ATTRS
+            canReuse = srcIsAttrRanges
+          } else if (aLen === 1) {
+            const raw0 = rAttrs[0]
+            if (raw0 === lastSingleRaw && lastSingleArr !== null) {
+              mAttrs = lastSingleArr
+              canReuse = srcIsAttrRanges && lastSingleSame
+            } else {
+              mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+              lastSingleRaw = raw0
+              lastSingleArr = mAttrs
+              lastSingleSame = mAttrs[0] === raw0
+              canReuse = srcIsAttrRanges && lastSingleSame
+            }
+          } else if (rAttrs === lastSrcAttrs && lastMappedAttrs !== null) {
+            mAttrs = lastMappedAttrs
+            canReuse = srcIsAttrRanges && lastSrcSame
+          } else {
+            mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+            lastSrcAttrs = rAttrs
+            lastMappedAttrs = mAttrs
+            lastSrcSame = sameAttrElements(rAttrs, mAttrs)
+            canReuse = srcIsAttrRanges && lastSrcSame
+          }
+        }
+        mapped.push(canReuse ? /** @type {AttrRange<any>} */ (r) : new AttrRange(r.clock, r.len, mAttrs))
+      }
       targetRanges.appendAttrRanges(mapped)
-    } else {
-      array.appendTo(targetRanges.getIds(), mapped)
-      targetRanges.sorted = false
+    } else if (sLen > 0) {
+      const targetIds = targetRanges.getIds()
+      const tLen = targetIds.length
+      const keepSorted = tLen === 0 || srcIds[0].clock >= targetIds[tLen - 1].clock + targetIds[tLen - 1].len
+      for (let i = 0; i < sLen; i++) {
+        const r = srcIds[i]
+        if (r.len <= 0) continue
+        /** @type {Array<ContentAttribute<any>>} */
+        let mAttrs
+        let canReuse = false
+        if (!srcHasAttrs) {
+          mAttrs = EMPTY_ATTRS
+        } else {
+          const rAttrs = r.attrs
+          const aLen = rAttrs.length
+          if (aLen === 0) {
+            mAttrs = EMPTY_ATTRS
+            canReuse = srcIsAttrRanges
+          } else if (aLen === 1) {
+            const raw0 = rAttrs[0]
+            if (raw0 === lastSingleRaw && lastSingleArr !== null) {
+              mAttrs = lastSingleArr
+              canReuse = srcIsAttrRanges && lastSingleSame
+            } else {
+              mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+              lastSingleRaw = raw0
+              lastSingleArr = mAttrs
+              lastSingleSame = mAttrs[0] === raw0
+              canReuse = srcIsAttrRanges && lastSingleSame
+            }
+          } else if (rAttrs === lastSrcAttrs && lastMappedAttrs !== null) {
+            mAttrs = lastMappedAttrs
+            canReuse = srcIsAttrRanges && lastSrcSame
+          } else {
+            mAttrs = resolveMappedAttrs(dest, attrMapper, singleAttrArrCache, rAttrs)
+            lastSrcAttrs = rAttrs
+            lastMappedAttrs = mAttrs
+            lastSrcSame = sameAttrElements(rAttrs, mAttrs)
+            canReuse = srcIsAttrRanges && lastSrcSame
+          }
+        }
+        if (keepSorted) {
+          pushAttrSegOrReuse(targetIds, r.clock, r.len, mAttrs, canReuse ? /** @type {AttrRange<any>} */ (r) : null)
+        } else {
+          targetIds.push(canReuse ? /** @type {AttrRange<any>} */ (r) : new AttrRange(r.clock, r.len, mAttrs))
+        }
+      }
+      if (!keepSorted) {
+        targetRanges.sorted = false
+      }
     }
-  })
+  }
+}
+
+/**
+ * Subtract sorted non-overlapping `excludedRanges` from sorted non-overlapping pure `IdRange`
+ * array `setRanges`. Returns a freshly-allocated strictly sorted, maximally merged `Array<IdRange>`.
+ *
+ * @param {Array<IdRange>} setRanges
+ * @param {Array<IdRange | AttrRange<any>>} excludedRanges
+ * @return {Array<IdRange>}
+ */
+const diffSortedIdRanges = (setRanges, excludedRanges) => {
+  const setLen = setRanges.length
+  const exLen = excludedRanges.length
+  if (setLen === 0) return []
+  if (exLen === 0) return setRanges.slice()
+  /** @type {Array<IdRange>} */
+  const resRanges = []
+  let i = 0
+  let j = 0
+  const firstR = setRanges[0]
+  /** @type {IdRange | null} */
+  let orig = firstR
+  let currClock = firstR.clock
+  let currLen = firstR.len
+  while (i < setLen && j < exLen) {
+    const e = excludedRanges[j]
+    const eLen = e.len
+    if (eLen <= 0) {
+      j++
+      continue
+    }
+    const eClock = e.clock
+    const eEnd = eClock + eLen
+    const currEnd = currClock + currLen
+    if (currEnd <= eClock) {
+      if (currLen > 0) {
+        resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
+      }
+      i++
+      if (i < setLen) {
+        orig = setRanges[i]
+        currClock = orig.clock
+        currLen = orig.len
+      }
+    } else if (eEnd <= currClock) {
+      j++
+    } else if (eClock <= currClock) {
+      const newLen = currEnd - eEnd
+      if (newLen > 0) {
+        currClock = eEnd
+        currLen = newLen
+        orig = null
+        j++
+      } else {
+        i++
+        if (i < setLen) {
+          orig = setRanges[i]
+          currClock = orig.clock
+          currLen = orig.len
+        }
+      }
+    } else {
+      // currClock < eClock: emit left prefix, keep remaining right tail (if any) in scalars
+      resRanges.push(new IdRange(currClock, eClock - currClock))
+      const remLen = currEnd - eEnd
+      if (remLen > 0) {
+        currClock = eEnd
+        currLen = remLen
+        orig = null
+        j++
+      } else {
+        i++
+        if (i < setLen) {
+          orig = setRanges[i]
+          currClock = orig.clock
+          currLen = orig.len
+        }
+      }
+    }
+  }
+  if (i < setLen) {
+    if (currLen > 0) {
+      resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
+    }
+    i++
+    while (i < setLen) {
+      resRanges.push(setRanges[i++])
+    }
+  }
+  return resRanges
+}
+
+/**
+ * Subtract a single interval `[exStart, exEnd)` from sorted non-overlapping pure `IdRange`
+ * array `setRanges`. Returns a strictly sorted, maximally merged `Array<IdRange>`.
+ *
+ * @param {Array<IdRange>} setRanges
+ * @param {number} exStart
+ * @param {number} exEnd
+ * @return {Array<IdRange>}
+ */
+const diffSortedIdRangesByInterval = (setRanges, exStart, exEnd) => {
+  const setLen = setRanges.length
+  if (setLen === 0 || exEnd <= exStart) return setRanges.slice()
+  const firstR = setRanges[0]
+  const lastR = setRanges[setLen - 1]
+  if (exEnd <= firstR.clock || exStart >= lastR.clock + lastR.len) {
+    return setRanges.slice()
+  }
+  if (exStart <= firstR.clock && exEnd >= lastR.clock + lastR.len) {
+    return []
+  }
+  /** @type {Array<IdRange>} */
+  const res = []
+  for (let i = 0; i < setLen; i++) {
+    const r = setRanges[i]
+    const rClock = r.clock
+    const rEnd = rClock + r.len
+    if (rEnd <= exStart || rClock >= exEnd) {
+      res.push(r)
+    } else {
+      if (rClock < exStart) {
+        res.push(new IdRange(rClock, exStart - rClock))
+      }
+      if (rEnd > exEnd) {
+        res.push(new IdRange(exEnd, rEnd - exEnd))
+      }
+    }
+  }
+  return res
+}
+
+/**
+ * Subtract sorted non-overlapping `excludedRanges` (or `null`) from `IdMap` client ranges
+ * `setRanges`, lazily interning surviving attributes into `resMap` via `attrMapper` &
+ * `singleAttrArrCache`, coalescing via `pushAttrSegOrReuse` (reusing immutable `AttrRange`
+ * instances when untouched and already canonical) so the returned array has `sorted = true`.
+ *
+ * @template Attrs
+ * @param {Array<IdRange | AttrRange<any>>} setRanges
+ * @param {boolean} srcIsAttrRanges
+ * @param {boolean} srcHasAttrs
+ * @param {Array<IdRange | AttrRange<any>> | null} excludedRanges
+ * @param {IdMap<Attrs>} resMap
+ * @param {Map<ContentAttribute<any>, ContentAttribute<Attrs>>} attrMapper
+ * @param {Map<ContentAttribute<Attrs>, Array<ContentAttribute<Attrs>>>} singleAttrArrCache
+ * @return {Array<AttrRange<Attrs>>}
+ */
+const diffAttrRangesMapped = (setRanges, srcIsAttrRanges, srcHasAttrs, excludedRanges, resMap, attrMapper, singleAttrArrCache) => {
+  const setLen = setRanges.length
+  /** @type {Array<AttrRange<Attrs>>} */
+  const resRanges = []
+  if (setLen === 0) return resRanges
+  /** @type {ContentAttribute<any> | null} */
+  let lastSingleRaw = null
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastSingleArr = null
+  let lastSingleSame = false
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSrc = null
+  /** @type {Array<ContentAttribute<Attrs>> | null} */
+  let lastMapped = null
+  let lastSrcSame = false
+  /**
+   * @param {IdRange | AttrRange<any>} r
+   * @param {number} clock
+   * @param {number} len
+   * @param {boolean} unsplit
+   */
+  const emitRange = (r, clock, len, unsplit) => {
+    /** @type {Array<ContentAttribute<Attrs>>} */
+    let mAttrs
+    let canReuse = false
+    if (!srcHasAttrs) {
+      mAttrs = EMPTY_ATTRS
+    } else {
+      const rAttrs = r.attrs
+      const aLen = rAttrs.length
+      if (aLen === 0) {
+        mAttrs = EMPTY_ATTRS
+        canReuse = unsplit && srcIsAttrRanges
+      } else if (aLen === 1) {
+        const raw0 = rAttrs[0]
+        if (raw0 === lastSingleRaw && lastSingleArr !== null) {
+          mAttrs = lastSingleArr
+          canReuse = unsplit && srcIsAttrRanges && lastSingleSame
+        } else {
+          mAttrs = resolveMappedAttrs(resMap, attrMapper, singleAttrArrCache, rAttrs)
+          lastSingleRaw = raw0
+          lastSingleArr = mAttrs
+          lastSingleSame = mAttrs[0] === raw0
+          canReuse = unsplit && srcIsAttrRanges && lastSingleSame
+        }
+      } else if (rAttrs === lastSrc && lastMapped !== null) {
+        mAttrs = lastMapped
+        canReuse = unsplit && srcIsAttrRanges && lastSrcSame
+      } else {
+        mAttrs = resolveMappedAttrs(resMap, attrMapper, singleAttrArrCache, rAttrs)
+        lastSrc = rAttrs
+        lastMapped = mAttrs
+        lastSrcSame = sameAttrElements(rAttrs, mAttrs)
+        canReuse = unsplit && srcIsAttrRanges && lastSrcSame
+      }
+    }
+    pushAttrSegOrReuse(resRanges, clock, len, mAttrs, canReuse ? /** @type {AttrRange<Attrs>} */ (r) : null)
+  }
+  if (excludedRanges === null || excludedRanges.length === 0) {
+    for (let i = 0; i < setLen; i++) {
+      const r = setRanges[i]
+      if (r.len > 0) emitRange(r, r.clock, r.len, true)
+    }
+    return resRanges
+  }
+  const exLen = excludedRanges.length
+  let i = 0
+  let j = 0
+  let currRange = setRanges[0]
+  let currClock = currRange.clock
+  let currLen = currRange.len
+  let currUnsplit = true
+  while (i < setLen && j < exLen) {
+    const e = excludedRanges[j]
+    const eLen = e.len
+    if (eLen <= 0) {
+      j++
+      continue
+    }
+    const eClock = e.clock
+    const eEnd = eClock + eLen
+    const currEnd = currClock + currLen
+    if (currEnd <= eClock) {
+      if (currLen > 0) emitRange(currRange, currClock, currLen, currUnsplit)
+      i++
+      if (i < setLen) {
+        currRange = setRanges[i]
+        currClock = currRange.clock
+        currLen = currRange.len
+        currUnsplit = true
+      }
+    } else if (eEnd <= currClock) {
+      j++
+    } else if (eClock <= currClock) {
+      const newLen = currEnd - eEnd
+      if (newLen > 0) {
+        currClock = eEnd
+        currLen = newLen
+        currUnsplit = false
+        j++
+      } else {
+        i++
+        if (i < setLen) {
+          currRange = setRanges[i]
+          currClock = currRange.clock
+          currLen = currRange.len
+          currUnsplit = true
+        }
+      }
+    } else {
+      emitRange(currRange, currClock, eClock - currClock, false)
+      const remLen = currEnd - eEnd
+      if (remLen > 0) {
+        currClock = eEnd
+        currLen = remLen
+        currUnsplit = false
+        j++
+      } else {
+        i++
+        if (i < setLen) {
+          currRange = setRanges[i]
+          currClock = currRange.clock
+          currLen = currRange.len
+          currUnsplit = true
+        }
+      }
+    }
+  }
+  if (i < setLen) {
+    if (currLen > 0) emitRange(currRange, currClock, currLen, currUnsplit)
+    i++
+    for (; i < setLen; i++) {
+      const r = setRanges[i]
+      if (r.len > 0) emitRange(r, r.clock, r.len, true)
+    }
+  }
+  return resRanges
 }
 
 /**
@@ -1603,13 +2085,37 @@ export const _diffSet = (set, exclude) => {
   const res = /** @type {any} */ (isSet ? new IdSet() : new IdMap())
   const resSet = isSet ? /** @type {IdSet} */ (res) : null
   const resMap = isSet ? null : /** @type {IdMap<any>} */ (res)
+  /** @type {Map<ContentAttribute<any>, ContentAttribute<any>> | null} */
+  const attrMapper = isSet ? null : new Map()
+  /** @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>> | null} */
+  const singleAttrArrCache = isSet ? null : new Map()
   for (const [client, _setRanges] of set.clients) {
     const _excludedRanges = exclude.clients.get(client)
     /** @type {Array<IdRange | AttrRange<any>>} */
     const setRanges = _setRanges.getIds()
     const setLen = setRanges.length
     if (setLen === 0) continue
-    const isPureSet = isSet && _setRanges instanceof IdRanges && !_setRanges._hasAttrs
+    if (resMap !== null) {
+      const srcIsAttrRanges = !(_setRanges instanceof IdRanges)
+      const srcHasAttrs = srcIsAttrRanges || _setRanges._hasAttrs
+      const excludedRanges = _excludedRanges != null ? _excludedRanges.getIds() : null
+      const attrRanges = diffAttrRangesMapped(
+        setRanges,
+        srcIsAttrRanges,
+        srcHasAttrs,
+        excludedRanges,
+        resMap,
+        /** @type {Map<ContentAttribute<any>, ContentAttribute<any>>} */ (attrMapper),
+        /** @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>>} */ (singleAttrArrCache)
+      )
+      if (attrRanges.length > 0) {
+        const ar = new AttrRanges(attrRanges)
+        ar.sorted = true
+        resMap.clients.set(client, ar)
+      }
+      continue
+    }
+    const isPureSet = _setRanges instanceof IdRanges && !_setRanges._hasAttrs
     if (_excludedRanges == null) {
       if (resSet !== null) {
         const ranges = new IdRanges(/** @type {Array<IdRange>} */ (setRanges.slice()))
@@ -1618,84 +2124,13 @@ export const _diffSet = (set, exclude) => {
           ranges.sorted = true
         }
         resSet.clients.set(client, ranges)
-      } else if (resMap !== null) {
-        const attrRanges = setRanges.map(r => r instanceof AttrRange ? r : new AttrRange(r.clock, r.len, r.attrs))
-        resMap.clients.set(client, new AttrRanges(attrRanges))
       }
       continue
     }
     const excludedRanges = _excludedRanges.getIds()
     const exLen = excludedRanges.length
     if (isPureSet) {
-      /** @type {Array<IdRange>} */
-      const resRanges = []
-      let i = 0
-      let j = 0
-      const firstR = /** @type {IdRange} */ (setRanges[0])
-      /** @type {IdRange | null} */
-      let orig = firstR
-      let currClock = firstR.clock
-      let currLen = firstR.len
-      while (i < setLen && j < exLen) {
-        const e = excludedRanges[j]
-        const eClock = e.clock
-        const eEnd = eClock + e.len
-        const currEnd = currClock + currLen
-        if (currEnd <= eClock) {
-          if (currLen > 0) {
-            resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
-          }
-          i++
-          if (i < setLen) {
-            orig = setRanges[i]
-            currClock = orig.clock
-            currLen = orig.len
-          }
-        } else if (eEnd <= currClock) {
-          j++
-        } else if (eClock <= currClock) {
-          const newLen = currEnd - eEnd
-          if (newLen > 0) {
-            currClock = eEnd
-            currLen = newLen
-            orig = null
-            j++
-          } else {
-            i++
-            if (i < setLen) {
-              orig = setRanges[i]
-              currClock = orig.clock
-              currLen = orig.len
-            }
-          }
-        } else {
-          // currClock < eClock: emit left prefix, keep remaining right tail (if any) in scalars
-          resRanges.push(new IdRange(currClock, eClock - currClock))
-          const remLen = currEnd - eEnd
-          if (remLen > 0) {
-            currClock = eEnd
-            currLen = remLen
-            orig = null
-            j++
-          } else {
-            i++
-            if (i < setLen) {
-              orig = setRanges[i]
-              currClock = orig.clock
-              currLen = orig.len
-            }
-          }
-        }
-      }
-      if (i < setLen) {
-        if (currLen > 0) {
-          resRanges.push(orig !== null ? orig : new IdRange(currClock, currLen))
-        }
-        i++
-        while (i < setLen) {
-          resRanges.push(setRanges[i++])
-        }
-      }
+      const resRanges = diffSortedIdRanges(/** @type {Array<IdRange>} */ (setRanges), excludedRanges)
       if (resRanges.length > 0 && resSet !== null) {
         const ranges = new IdRanges(resRanges)
         ranges.sorted = true
@@ -1747,15 +2182,10 @@ export const _diffSet = (set, exclude) => {
       while (i < setLen) {
         resRanges.push(setRanges[i++])
       }
-      if (resRanges.length > 0) {
-        if (resSet !== null) {
-          const ranges = new IdRanges(/** @type {Array<IdRange>} */ (resRanges))
-          ranges._lastIsUsed = true
-          resSet.clients.set(client, ranges)
-        } else if (resMap !== null) {
-          const attrRanges = resRanges.map(r => r instanceof AttrRange ? r : new AttrRange(r.clock, r.len, r.attrs))
-          resMap.clients.set(client, new AttrRanges(attrRanges))
-        }
+      if (resRanges.length > 0 && resSet !== null) {
+        const ranges = new IdRanges(/** @type {Array<IdRange>} */ (resRanges))
+        ranges._lastIsUsed = true
+        resSet.clients.set(client, ranges)
       }
     }
   }
@@ -1786,13 +2216,47 @@ export const _intersectSets = (setA, setB) => {
    * @type {IdMap<any> | IdSet}
    */
   const res = isSet ? new IdSet() : new IdMap()
+  if (setA.clients.size === 0 || setB.clients.size === 0) {
+    return /** @type {any} */ (res)
+  }
   /**
    * @type {Map<ContentAttribute<any>, ContentAttribute<any>> | null}
    */
   const attrMapper = isSet ? null : new Map()
-  for (const [client, _aRanges] of setA.clients) {
-    const _bRanges = setB.clients.get(client)
-    if (_bRanges == null) continue
+  /**
+   * @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>> | null}
+   */
+  const singleAttrArrCache = isSet ? null : new Map()
+  const iterateB = setA.clients.size > setB.clients.size
+  const outerClients = iterateB ? setB.clients : setA.clients
+  const innerClients = iterateB ? setA.clients : setB.clients
+  /** @type {ContentAttribute<any> | null} */
+  let lastSingleRawA = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSingleArrA = null
+  /** @type {ContentAttribute<any> | null} */
+  let lastSingleRawB = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastSingleArrB = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastRawA = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastMappedA = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastRawB = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastMappedB = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastJoinA = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastJoinB = null
+  /** @type {Array<ContentAttribute<any>> | null} */
+  let lastJoinRes = null
+  for (const [client, outerRanges] of outerClients) {
+    const innerRanges = innerClients.get(client)
+    if (innerRanges == null) continue
+    const _aRanges = iterateB ? innerRanges : outerRanges
+    const _bRanges = iterateB ? outerRanges : innerRanges
     const aRanges = _aRanges.getIds()
     const bRanges = _bRanges.getIds()
     const aLen = aRanges.length
@@ -1825,7 +2289,10 @@ export const _intersectSets = (setA, setB) => {
         }
         if (aEnd < bEnd) {
           a++
+        } else if (bEnd < aEnd) {
+          b++
         } else {
+          a++
           b++
         }
       }
@@ -1841,6 +2308,9 @@ export const _intersectSets = (setA, setB) => {
     } else {
       const resMap = /** @type {IdMap<any>} */ (res)
       const mapper = /** @type {Map<ContentAttribute<any>, ContentAttribute<any>>} */ (attrMapper)
+      const singleCache = /** @type {Map<ContentAttribute<any>, Array<ContentAttribute<any>>>} */ (singleAttrArrCache)
+      const aHasAttrs = !(_aRanges instanceof IdRanges) || _aRanges._hasAttrs
+      const bHasAttrs = !(_bRanges instanceof IdRanges) || _bRanges._hasAttrs
       /** @type {Array<AttrRange<any>>} */
       const resRanges = []
       let a = 0
@@ -1855,21 +2325,87 @@ export const _intersectSets = (setA, setB) => {
         const clock = aClock > bClock ? aClock : bClock
         const end = aEnd < bEnd ? aEnd : bEnd
         if (end > clock) {
-          const aAttrs = aRange.attrs
-          const bAttrs = bRange.attrs
-          const joined = (aAttrs.length === 0 && bAttrs.length === 0)
-            ? []
-            : mapAttrsWithCache(resMap, mapper, bAttrs.length === 0 ? aAttrs : (aAttrs.length === 0 ? bAttrs : aAttrs.concat(bAttrs)))
-          resRanges.push(new AttrRange(clock, end - clock, joined))
+          /** @type {Array<ContentAttribute<any>>} */
+          let mA
+          if (!aHasAttrs) {
+            mA = EMPTY_ATTRS
+          } else {
+            const aAttrs = aRange.attrs
+            const aaLen = aAttrs.length
+            if (aaLen === 0) {
+              mA = EMPTY_ATTRS
+            } else if (aaLen === 1) {
+              const raw0 = aAttrs[0]
+              if (raw0 === lastSingleRawA && lastSingleArrA !== null) {
+                mA = lastSingleArrA
+              } else {
+                mA = resolveMappedAttrs(resMap, mapper, singleCache, aAttrs)
+                lastSingleRawA = raw0
+                lastSingleArrA = mA
+              }
+            } else if (aAttrs === lastRawA && lastMappedA !== null) {
+              mA = lastMappedA
+            } else {
+              mA = resolveMappedAttrs(resMap, mapper, singleCache, aAttrs)
+              lastRawA = aAttrs
+              lastMappedA = mA
+            }
+          }
+          /** @type {Array<ContentAttribute<any>>} */
+          let mB
+          if (!bHasAttrs) {
+            mB = EMPTY_ATTRS
+          } else {
+            const bAttrs = bRange.attrs
+            const baLen = bAttrs.length
+            if (baLen === 0) {
+              mB = EMPTY_ATTRS
+            } else if (baLen === 1) {
+              const raw0 = bAttrs[0]
+              if (raw0 === lastSingleRawB && lastSingleArrB !== null) {
+                mB = lastSingleArrB
+              } else {
+                mB = resolveMappedAttrs(resMap, mapper, singleCache, bAttrs)
+                lastSingleRawB = raw0
+                lastSingleArrB = mB
+              }
+            } else if (bAttrs === lastRawB && lastMappedB !== null) {
+              mB = lastMappedB
+            } else {
+              mB = resolveMappedAttrs(resMap, mapper, singleCache, bAttrs)
+              lastRawB = bAttrs
+              lastMappedB = mB
+            }
+          }
+          /** @type {Array<ContentAttribute<any>>} */
+          let joined
+          if (mA.length === 0) {
+            joined = mB
+          } else if (mB.length === 0 || mA === mB) {
+            joined = mA
+          } else if (mA === lastJoinA && mB === lastJoinB && lastJoinRes !== null) {
+            joined = lastJoinRes
+          } else {
+            joined = idmapAttrRangeJoin(mA, mB)
+            lastJoinA = mA
+            lastJoinB = mB
+            lastJoinRes = joined
+          }
+          pushAttrSeg(resRanges, clock, end - clock, joined)
         }
         if (aEnd < bEnd) {
           a++
+        } else if (bEnd < aEnd) {
+          b++
         } else {
+          a++
           b++
         }
       }
       if (resRanges.length > 0) {
-        resMap.clients.set(client, new AttrRanges(resRanges))
+        const ar = new AttrRanges(resRanges)
+        ar.sorted = true
+        resMap.clients.set(client, ar)
       }
     }
   }
@@ -2074,6 +2610,134 @@ export const _createInsertSliceFromStructs = (structs, filterDeleted) => {
 }
 
 /**
+ * Compute deleted clock ranges in `nextStructs` that are not deleted in `prevStructs`.
+ * Extracted to a compact top-level function so V8 optimizes the hot inner loop cleanly.
+ * Tracks `shift = i - pi` for O(1) lockstep alignment across struct splits/merges.
+ *
+ * @param {Array<GC | Item | Skip>} nextStructs
+ * @param {Array<GC | Item | Skip>} prevStructs
+ * @return {Array<IdRange> | null}
+ */
+const diffClientDeleteSets = (nextStructs, prevStructs) => {
+  const nLen = nextStructs.length
+  const pLen = prevStructs.length
+  /** @type {Array<IdRange> | null} */
+  let out = null
+  let pi = 0
+  let shift = 0
+  for (let i = 0; i < nLen; i++) {
+    const s = nextStructs[i]
+    if (!(s.isItem === true ? (/** @type {Item} */ (s).info & 4) !== 0 : s.deleted)) continue
+    const sClock = s._clock
+    const sEnd = sClock + s.length
+    let fastLiveHit = false
+    const cand = i - shift
+    if (cand >= pi && cand < pLen) {
+      const cps = prevStructs[cand]
+      const cpsClock = cps._clock
+      const cpsEnd = cpsClock + cps.length
+      if (cpsClock <= sClock && cpsEnd >= sEnd) {
+        if (cps.isItem === true ? (/** @type {Item} */ (cps).info & 4) !== 0 : cps.deleted) {
+          pi = cpsEnd === sEnd ? cand + 1 : cand
+          continue
+        }
+        pi = cand
+        fastLiveHit = true
+      } else if (cpsEnd <= sClock) {
+        pi = cand + 1
+      }
+    }
+    if (!fastLiveHit && pi < pLen) {
+      let ps = prevStructs[pi]
+      let psEnd = ps._clock + ps.length
+      if (psEnd <= sClock) {
+        // Advance pi to the first struct with psEnd > sClock (linear for short hops, gallop for long)
+        let step = 1
+        while (pi + step < pLen && prevStructs[pi + step]._clock + prevStructs[pi + step].length <= sClock) {
+          pi += step
+          step *= 2
+        }
+        let hi = pi + step < pLen ? pi + step : pLen - 1
+        let lo = pi
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1
+          if (prevStructs[mid]._clock + prevStructs[mid].length <= sClock) {
+            lo = mid + 1
+          } else {
+            hi = mid - 1
+          }
+        }
+        pi = lo
+        if (pi < pLen) {
+          ps = prevStructs[pi]
+          psEnd = ps._clock + ps.length
+        }
+      }
+      if (pi < pLen) {
+        shift = i - pi
+        if (ps._clock <= sClock && psEnd >= sEnd && (ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted)) {
+          if (psEnd === sEnd) pi++
+          continue
+        }
+      }
+    }
+    // Merge contiguous deleted run in nextStructs before subtracting prevStructs
+    let runEnd = sEnd
+    while (i + 1 < nLen) {
+      const next = nextStructs[i + 1]
+      if (!(next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted)) break
+      runEnd += next.length
+      i++
+    }
+    let pos = sClock
+    while (pos < runEnd && pi < pLen) {
+      const ps = prevStructs[pi]
+      const psStart = ps._clock
+      if (psStart >= runEnd) break
+      if (psStart > pos) {
+        const gapEnd = psStart < runEnd ? psStart : runEnd
+        if (out === null) {
+          out = [new IdRange(pos, gapEnd - pos)]
+        } else {
+          const last = out[out.length - 1]
+          if (last.clock + last.len === pos) last.len += gapEnd - pos
+          else out.push(new IdRange(pos, gapEnd - pos))
+        }
+        pos = gapEnd
+        if (pos >= runEnd) break
+      }
+      const psEnd = psStart + ps.length
+      const ovEnd = runEnd < psEnd ? runEnd : psEnd
+      const pDel = ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted
+      if (!pDel && ovEnd > pos) {
+        if (out === null) {
+          out = [new IdRange(pos, ovEnd - pos)]
+        } else {
+          const last = out[out.length - 1]
+          if (last.clock + last.len === pos) last.len += ovEnd - pos
+          else out.push(new IdRange(pos, ovEnd - pos))
+        }
+      }
+      pos = ovEnd
+      if (psEnd <= runEnd) pi++
+    }
+    if (pos < runEnd) {
+      if (out === null) {
+        out = [new IdRange(pos, runEnd - pos)]
+      } else {
+        const last = out[out.length - 1]
+        if (last.clock + last.len === pos) last.len += runEnd - pos
+        else out.push(new IdRange(pos, runEnd - pos))
+      }
+    }
+    if (pi < pLen) {
+      shift = i + 1 - pi
+    }
+  }
+  return out
+}
+
+/**
  * Directly compute `diffIdSet(createDeleteSetFromStructStore(nextStore), createDeleteSetFromStructStore(prevStore))`
  * in a single lockstep two-pointer sweep per client, skipping identical pre-existing tombstones
  * without allocating full intermediate DeleteSets.
@@ -2085,9 +2749,9 @@ export const _createInsertSliceFromStructs = (structs, filterDeleted) => {
 export const diffDeleteSetsFromStores = (nextStore, prevStore) => {
   const ds = createIdSet()
   const prevClients = prevStore.clients
-  nextStore.clients.forEach((nextStructs, client) => {
+  for (const [client, nextStructs] of nextStore.clients) {
     const nLen = nextStructs.length
-    if (nLen === 0) return
+    if (nLen === 0) continue
     const prevStructs = prevClients.get(client)
     /** @type {Array<IdRange> | null} */
     let out = null
@@ -2108,103 +2772,164 @@ export const diffDeleteSetsFromStores = (nextStore, prevStore) => {
         }
       }
     } else {
-      const pLen = prevStructs.length
-      let pi = 0
-      for (let i = 0; i < nLen; i++) {
-        const s = nextStructs[i]
-        if (!(s.isItem === true ? (/** @type {Item} */ (s).info & 4) !== 0 : s.deleted)) continue
-        const sClock = s._clock
-        const sEnd = sClock + s.length
-        // Fast lockstep advance & skip when prevStructs[pi] covers this deleted struct and is also deleted
-        if (pi < pLen) {
-          let ps = prevStructs[pi]
-          let psEnd = ps._clock + ps.length
-          if (psEnd <= sClock) {
-            // Advance pi to the first struct with psEnd > sClock (linear for short hops, gallop for long)
-            let step = 1
-            while (pi + step < pLen && prevStructs[pi + step]._clock + prevStructs[pi + step].length <= sClock) {
-              pi += step
-              step *= 2
-            }
-            let hi = pi + step < pLen ? pi + step : pLen - 1
-            let lo = pi
-            while (lo <= hi) {
-              const mid = (lo + hi) >>> 1
-              if (prevStructs[mid]._clock + prevStructs[mid].length <= sClock) {
-                lo = mid + 1
-              } else {
-                hi = mid - 1
-              }
-            }
-            pi = lo
-            if (pi < pLen) {
-              ps = prevStructs[pi]
-              psEnd = ps._clock + ps.length
-            }
-          }
-          if (pi < pLen && ps._clock <= sClock && psEnd >= sEnd && (ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted)) {
-            if (psEnd === sEnd) pi++
-            continue
-          }
-        }
-        // Merge contiguous deleted run in nextStructs before subtracting prevStructs
-        let runEnd = sEnd
-        while (i + 1 < nLen) {
-          const next = nextStructs[i + 1]
-          if (!(next.isItem === true ? (/** @type {Item} */ (next).info & 4) !== 0 : next.deleted)) break
-          runEnd += next.length
-          i++
-        }
-        let pos = sClock
-        while (pos < runEnd && pi < pLen) {
-          const ps = prevStructs[pi]
-          const psStart = ps._clock
-          if (psStart >= runEnd) break
-          if (psStart > pos) {
-            const gapEnd = psStart < runEnd ? psStart : runEnd
-            if (out === null) {
-              out = [new IdRange(pos, gapEnd - pos)]
-            } else {
-              const last = out[out.length - 1]
-              if (last.clock + last.len === pos) last.len += gapEnd - pos
-              else out.push(new IdRange(pos, gapEnd - pos))
-            }
-            pos = gapEnd
-            if (pos >= runEnd) break
-          }
-          const psEnd = psStart + ps.length
-          const ovEnd = runEnd < psEnd ? runEnd : psEnd
-          const pDel = ps.isItem === true ? (/** @type {Item} */ (ps).info & 4) !== 0 : ps.deleted
-          if (!pDel && ovEnd > pos) {
-            if (out === null) {
-              out = [new IdRange(pos, ovEnd - pos)]
-            } else {
-              const last = out[out.length - 1]
-              if (last.clock + last.len === pos) last.len += ovEnd - pos
-              else out.push(new IdRange(pos, ovEnd - pos))
-            }
-          }
-          pos = ovEnd
-          if (psEnd <= runEnd) pi++
-        }
-        if (pos < runEnd) {
-          if (out === null) {
-            out = [new IdRange(pos, runEnd - pos)]
-          } else {
-            const last = out[out.length - 1]
-            if (last.clock + last.len === pos) last.len += runEnd - pos
-            else out.push(new IdRange(pos, runEnd - pos))
-          }
-        }
-      }
+      out = diffClientDeleteSets(nextStructs, prevStructs)
     }
     if (out !== null && out.length > 0) {
       const ranges = new IdRanges(out)
       ranges.sorted = true
       ds.clients.set(client, ranges)
     }
-  })
+  }
   return ds
+}
+
+/**
+ * Directly compute `diffIdSet(createInsertSetFromStructStore(nextStore, false), createInsertSetFromStructStore(prevStore, false))`
+ * without allocating full intermediate insert sets for unchanged clients. Preserves exact `Skip`
+ * subtraction semantics on both stores.
+ *
+ * @param {StructStore} nextStore
+ * @param {StructStore} prevStore
+ * @return {IdSet}
+ *
+ * @private
+ */
+export const diffInsertSetsFromStores = (nextStore, prevStore) => {
+  const res = new IdSet()
+  const prevClients = prevStore.clients
+  const nextSkips = nextStore.skips.clients
+  const prevSkips = prevStore.skips.clients
+  const hasNextSkips = nextSkips.size > 0
+  const hasPrevSkips = prevSkips.size > 0
+  for (const [client, nextStructs] of nextStore.clients) {
+    const nLen = nextStructs.length
+    if (nLen === 0) continue
+    const nFirst = nextStructs[0]._clock
+    const nLast = nextStructs[nLen - 1]
+    const nEnd = nLast._clock + nLast.length
+    const prevStructs = prevClients.get(client)
+    const nSkipDr = hasNextSkips ? nextSkips.get(client) : undefined
+    const pSkipDr = hasPrevSkips ? prevSkips.get(client) : undefined
+    const nSkipIds = nSkipDr !== undefined ? nSkipDr.getIds() : null
+    const pSkipIds = pSkipDr !== undefined ? pSkipDr.getIds() : null
+    const hasNSkip = nSkipIds !== null && nSkipIds.length > 0
+    const hasPSkip = pSkipIds !== null && pSkipIds.length > 0
+    if (!hasNSkip && !hasPSkip) {
+      if (prevStructs === undefined || prevStructs.length === 0) {
+        const ranges = new IdRanges([new IdRange(nFirst, nEnd - nFirst)])
+        ranges.sorted = true
+        ranges._lastIsUsed = true
+        res.clients.set(client, ranges)
+        continue
+      }
+      const pFirst = prevStructs[0]._clock
+      const pLast = prevStructs[prevStructs.length - 1]
+      const pEnd = pLast._clock + pLast.length
+      if (pFirst <= nFirst && pEnd >= nEnd) {
+        continue
+      }
+      /** @type {Array<IdRange>} */
+      let out
+      if (pEnd <= nFirst || pFirst >= nEnd) {
+        out = [new IdRange(nFirst, nEnd - nFirst)]
+      } else {
+        out = []
+        if (nFirst < pFirst) {
+          out.push(new IdRange(nFirst, pFirst - nFirst))
+        }
+        if (pEnd < nEnd) {
+          out.push(new IdRange(pEnd, nEnd - pEnd))
+        }
+      }
+      if (out.length > 0) {
+        const ranges = new IdRanges(out)
+        ranges.sorted = true
+        ranges._lastIsUsed = true
+        res.clients.set(client, ranges)
+      }
+      continue
+    }
+    /** @type {Array<IdRange>} */
+    let nextRanges = [new IdRange(nFirst, nEnd - nFirst)]
+    if (hasNSkip) {
+      nextRanges = diffSortedIdRanges(nextRanges, /** @type {Array<IdRange>} */ (nSkipIds))
+    }
+    if (nextRanges.length === 0) continue
+    if (prevStructs !== undefined && prevStructs.length > 0) {
+      const pFirst = prevStructs[0]._clock
+      const pLast = prevStructs[prevStructs.length - 1]
+      /** @type {Array<IdRange>} */
+      let prevRanges = [new IdRange(pFirst, pLast._clock + pLast.length - pFirst)]
+      if (hasPSkip) {
+        prevRanges = diffSortedIdRanges(prevRanges, /** @type {Array<IdRange>} */ (pSkipIds))
+      }
+      if (prevRanges.length > 0) {
+        nextRanges = diffSortedIdRanges(nextRanges, prevRanges)
+      }
+    }
+    if (nextRanges.length > 0) {
+      const ranges = new IdRanges(nextRanges)
+      ranges.sorted = true
+      ranges._lastIsUsed = true
+      res.clients.set(client, ranges)
+    }
+  }
+  return res
+}
+
+/**
+ * Directly compute `diffIdSet(idSet, createInsertSetFromStructStore(store, false))` without
+ * allocating a full `IdSet` for `store`. Preserves exact `Skip` semantics.
+ *
+ * @param {IdSet} idSet
+ * @param {StructStore} store
+ * @return {IdSet}
+ *
+ * @private
+ */
+export const diffIdSetWithStructStoreInserts = (idSet, store) => {
+  const res = new IdSet()
+  if (idSet.clients.size === 0) return res
+  const storeClients = store.clients
+  const storeSkips = store.skips.clients
+  const hasAnySkips = storeSkips.size > 0
+  for (const [client, _setRanges] of idSet.clients) {
+    const setRanges = _setRanges.getIds()
+    const setLen = setRanges.length
+    if (setLen === 0) continue
+    const isPureSet = _setRanges instanceof IdRanges && !_setRanges._hasAttrs
+    const pureSet = isPureSet ? /** @type {Array<IdRange>} */ (setRanges) : collapseToPureIdRanges(setRanges)
+    const structs = storeClients.get(client)
+    if (structs === undefined || structs.length === 0) {
+      if (pureSet.length > 0) {
+        const ranges = new IdRanges(isPureSet ? pureSet.slice() : pureSet)
+        ranges.sorted = true
+        ranges._lastIsUsed = true
+        res.clients.set(client, ranges)
+      }
+      continue
+    }
+    const sFirst = structs[0]._clock
+    const sLast = structs[structs.length - 1]
+    const sEnd = sLast._clock + sLast.length
+    const skipDr = hasAnySkips ? storeSkips.get(client) : undefined
+    const skipIds = skipDr !== undefined ? skipDr.getIds() : null
+    /** @type {Array<IdRange>} */
+    let out
+    if (skipIds === null || skipIds.length === 0) {
+      out = diffSortedIdRangesByInterval(pureSet, sFirst, sEnd)
+    } else {
+      const storeRanges = diffSortedIdRanges([new IdRange(sFirst, sEnd - sFirst)], skipIds)
+      out = storeRanges.length > 0 ? diffSortedIdRanges(pureSet, storeRanges) : (isPureSet ? pureSet.slice() : pureSet)
+    }
+    if (out.length > 0) {
+      const ranges = new IdRanges(out)
+      ranges.sorted = true
+      ranges._lastIsUsed = true
+      res.clients.set(client, ranges)
+    }
+  }
+  return res
 }
 
 /**
@@ -4143,36 +4868,7 @@ export const createIdMap = () => new IdMap()
  * @param {IdSet | IdMap<any>} exclude
  * @return {ISet}
  */
-export const diffIdMap = (set, exclude) => {
-  const diffed = _diffSet(set, exclude)
-  /**
-   * @type {Map<ContentAttribute<any>, ContentAttribute<any>>}
-   */
-  const attrMapper = new Map()
-  /** @type {Array<ContentAttribute<any>> | null} */
-  let lastSrc = null
-  /** @type {Array<ContentAttribute<any>> | null} */
-  let lastMapped = null
-  diffed.clients.forEach(ranges => {
-    const ids = ranges.getIds()
-    for (let i = 0; i < ids.length; i++) {
-      const r = ids[i]
-      const rAttrs = r.attrs
-      if (rAttrs.length > 0) {
-        let mapped
-        if (rAttrs === lastSrc && lastMapped !== null) {
-          mapped = lastMapped
-        } else {
-          mapped = mapAttrsWithCache(diffed, attrMapper, rAttrs)
-          lastSrc = rAttrs
-          lastMapped = mapped
-        }
-        ids[i] = new AttrRange(r.clock, r.len, mapped)
-      }
-    }
-  })
-  return diffed
-}
+export const diffIdMap = (set, exclude) => _diffSet(set, exclude)
 
 export const intersectMaps = _intersectSets
 
