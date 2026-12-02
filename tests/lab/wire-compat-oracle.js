@@ -21156,6 +21156,394 @@ const runInteractive3Oracle = seed => {
 }
 
 /**
+ * Suite 9bc (`INTERACTIVE-4`): Marker-accelerated `RelativePosition` & `position-helpers`
+ * (plain & `_plainUnattributed` `DiffRenderer`/`AttributionsRenderer(null)` including active
+ * suggested deletes, `M_del + M_live` coexistence, GC'd `ContentDeleted`, `>128` range bailout,
+ * past-the-end `assoc=-1/0`, multi-target batch jumps) and marker-accelerated `YNode#slice`.
+ *
+ * @param {number} seed
+ */
+const runInteractive4Oracle = seed => {
+  class RefDiffRenderer extends Y.DiffRenderer {}
+  class RefAttrRenderer extends Y.AttributionsRenderer {}
+
+  // 9bc.1(a): RelativePosition <-> AbsolutePosition under DiffRenderer (gc:false & gc:true)
+  for (const gc of [false, true]) {
+    const base = new Y.Doc({ gc: false })
+    base.transact(() => {
+      const t = base.get('t')
+      for (let i = 0; i < 120; i++) {
+        base.clientID = 98000 + (i % 3)
+        t.insert(t.length, `seg${i}_`, i % 11 === 0 ? { bold: true } : undefined)
+      }
+    })
+    const u = Y.encodeStateAsUpdateV2(base)
+    base.destroy()
+    const pF = new Y.Doc({ gc }); const nF = new Y.Doc({ gc })
+    const pR = new Y.Doc({ gc }); const nR = new Y.Doc({ gc })
+    Y.applyUpdateV2(pF, u); Y.applyUpdateV2(nF, u)
+    Y.applyUpdateV2(pR, u); Y.applyUpdateV2(nR, u)
+    nF.clientID = 98010; nR.clientID = 98010
+    const drF = Y.createDiffRenderer(pF, nF)
+    const drR = new RefDiffRenderer(pR, nR)
+    try {
+      const tF = nF.get('t')
+      const tR = nR.get('t')
+      tF.useRenderer(drF)
+      tR.useRenderer(drR)
+
+      const verifyCursors = (/** @type {string} */ label, /** @type {Array<number>} */ indices) => {
+        for (const assoc of [0, -1]) {
+          for (const idx of indices) {
+            const rpF = Y.createRelativePositionFromTypeIndex(tF, idx, assoc, drF)
+            const rpR = Y.createRelativePositionFromTypeIndex(tR, idx, assoc, drR)
+            assertInvariant(
+              JSON.stringify(Y.relativePositionToJSON(rpF)) === JSON.stringify(Y.relativePositionToJSON(rpR)),
+              `9bc.1(a,gc=${gc},${label},idx=${idx},assoc=${assoc}): createRelativePosition diverged`
+            )
+            const apF = Y.createAbsolutePositionFromRelativePosition(rpF, nF, true, drF)
+            const apR = Y.createAbsolutePositionFromRelativePosition(rpR, nR, true, drR)
+            assertInvariant(
+              apF !== null && apR !== null && apF.index === apR.index && apF.assoc === apR.assoc,
+              `9bc.1(a,gc=${gc},${label},idx=${idx},assoc=${assoc}): createAbsolutePosition diverged (${apF?.index} vs ${apR?.index})`
+            )
+          }
+          // Also check end-of-type RelativePosition (item === null)
+          const endRpF = new Y.RelativePosition(null, 't', null, assoc)
+          const endRpR = new Y.RelativePosition(null, 't', null, assoc)
+          const endApF = Y.createAbsolutePositionFromRelativePosition(endRpF, nF, true, drF)
+          const endApR = Y.createAbsolutePositionFromRelativePosition(endRpR, nR, true, drR)
+          assertInvariant(
+            endApF !== null && endApR !== null && endApF.index === endApR.index,
+            `9bc.1(a,gc=${gc},${label},EOF,assoc=${assoc}): EOF absPos diverged (${endApF?.index} vs ${endApR?.index})`
+          )
+        }
+        // Batch position-helpers parity on the same indices
+        /** @type {Array<{ path: Array<string | number>, assoc: 1 | -1 }>} */
+        const dposs = indices.flatMap(idx => [
+          { path: [idx], assoc: /** @type {1 | -1} */ (1) },
+          { path: [idx], assoc: /** @type {1 | -1} */ (-1) }
+        ])
+        const bF = Y.createRelativePositionsFromDeltaPositions(tF, dposs)
+        const bR = Y.createRelativePositionsFromDeltaPositions(tR, dposs)
+        assertInvariant(
+          JSON.stringify(bF.map(r => r ? Y.relativePositionToJSON(r) : null)) ===
+          JSON.stringify(bR.map(r => r ? Y.relativePositionToJSON(r) : null)),
+          `9bc.1(a,gc=${gc},${label}): createRelativePositionsFromDeltaPositions diverged`
+        )
+        const backF = Y.createDeltaPositionsFromRelativePositions(tF, bF)
+        const backR = Y.createDeltaPositionsFromRelativePositions(tR, bR)
+        assertInvariant(
+          JSON.stringify(backF) === JSON.stringify(backR),
+          `9bc.1(a,gc=${gc},${label}): createDeltaPositionsFromRelativePositions diverged`
+        )
+      }
+
+      // 1. 0 deletes (cold markers + warm markers + suggested inserts)
+      tF.insert(250, 'SUGG_INS_')
+      tR.insert(250, 'SUGG_INS_')
+      const len0 = tF.length
+      if (tF._searchMarker && tF._searchMarker.length > 0) {
+        tF._searchMarker.forEach(m => { m.p.marker = false })
+        tF._searchMarker.length = 0
+      }
+      verifyCursors('0del-cold', [0, 1, 150, 250, 255, len0 - 1, len0, len0 + 30])
+      for (let p = 30; p < len0 - 30; p += 55) tF.get(p)
+      verifyCursors('0del-warm', [0, 30, 140, 250, 254, 400, len0 - 1, len0, len0 + 50])
+
+      // 2. Active suggested deletes (incl. 4-char contiguous chain -> resolved Map cache + GC ContentDeleted under gc:true!)
+      tF.delete(15, 6); tR.delete(15, 6)
+      tF.delete(90, 1); tR.delete(90, 1)
+      tF.delete(91, 1); tR.delete(91, 1)
+      tF.delete(92, 1); tR.delete(92, 1)
+      tF.delete(93, 1); tR.delete(93, 1)
+      tF.delete(200, 12); tR.delete(200, 12)
+      tF.delete(390, 8); tR.delete(390, 8)
+      const rLen = tF.toDelta().childCnt
+      verifyCursors('active-dels', [0, 10, 15, 18, 25, 90, 92, 95, 199, 205, 250, 389, 393, 450, rLen - 1, rLen, rLen + 40])
+      assertSearchMarkersExact(tF, `9bc.1(a,gc=${gc}):post-active-dels`)
+    } finally {
+      drF.destroy(); drR.destroy()
+      pF.destroy(); nF.destroy(); pR.destroy(); nR.destroy()
+    }
+  }
+
+  // 9bc.1(a.2): Coexisting M_del + M_live at index=6 with deleted-rendered 'yyy' strictly between them
+  // (verifies createRelativePositionFromTypeIndex, createAbsolutePositionFromRelativePosition,
+  // and createRelativePositionsFromDeltaPositions across EVERY index 0..22 & assoc 0/-1!)
+  {
+    const buildMDel = (/** @type {boolean} */ useRef) => {
+      const d1 = new Y.Doc({ gc: false })
+      const d2 = new Y.Doc({ gc: false })
+      d1.clientID = 98101; d2.clientID = 98102
+      const t1 = d1.get('t'); const t2 = d2.get('t')
+      t1.insert(0, 'aaaaaa'); t1.insert(6, 'xxx')
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      t2.insert(9, 'yyy'); Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      t1.insert(12, 'b'); Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      t2.insert(13, 'c'); Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      t1.insert(14, 'dddddddddd'); t1.delete(6, 3)
+      const prev = new Y.Doc({ gc: false })
+      prev.clientID = 98103
+      Y.applyUpdate(prev, Y.encodeStateAsUpdate(d1))
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      t1.delete(6, 3)
+      if (t1._searchMarker && t1._searchMarker.length > 0) {
+        t1._searchMarker.forEach(m => { m.p.marker = false })
+        t1._searchMarker.length = 0
+      }
+      t1.get(6); t1.get(7)
+      t2.delete(10, 1)
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      const sm = t1._searchMarker
+      assertInvariant(
+        sm !== null && sm.some(m => m.index === 6 && m.p.deleted) && sm.some(m => m.index === 6 && !m.p.deleted && m.p.countable),
+        '9bc.1(a.2): expected coexisting M_del and M_live at index=6'
+      )
+      const dr = useRef ? new RefDiffRenderer(prev, d1) : Y.createDiffRenderer(prev, d1)
+      t1.useRenderer(dr)
+      return { d1, d2, prev, t1, dr }
+    }
+    const fast = buildMDel(false)
+    const ref = buildMDel(true)
+    try {
+      const allIdxs = Array.from({ length: 24 }, (_, i) => i)
+      for (const assoc of [0, -1]) {
+        for (const idx of allIdxs) {
+          const rpF = Y.createRelativePositionFromTypeIndex(fast.t1, idx, assoc, fast.dr)
+          const rpR = Y.createRelativePositionFromTypeIndex(ref.t1, idx, assoc, ref.dr)
+          assertInvariant(
+            JSON.stringify(Y.relativePositionToJSON(rpF)) === JSON.stringify(Y.relativePositionToJSON(rpR)),
+            `9bc.1(a.2,M_del,idx=${idx},assoc=${assoc}): relPos diverged`
+          )
+          const apF = Y.createAbsolutePositionFromRelativePosition(rpF, fast.d1, true, fast.dr)
+          const apR = Y.createAbsolutePositionFromRelativePosition(rpR, ref.d1, true, ref.dr)
+          assertInvariant(
+            apF !== null && apR !== null && apF.index === apR.index,
+            `9bc.1(a.2,M_del,idx=${idx},assoc=${assoc}): absPos diverged (${apF?.index} vs ${apR?.index})`
+          )
+        }
+      }
+      /** @type {Array<{ path: Array<string | number>, assoc: 1 | -1 }>} */
+      const dposs = allIdxs.flatMap(idx => [
+        { path: [idx], assoc: /** @type {1 | -1} */ (1) },
+        { path: [idx], assoc: /** @type {1 | -1} */ (-1) }
+      ])
+      const bF = Y.createRelativePositionsFromDeltaPositions(fast.t1, dposs)
+      const bR = Y.createRelativePositionsFromDeltaPositions(ref.t1, dposs)
+      assertInvariant(
+        JSON.stringify(bF.map(r => r ? Y.relativePositionToJSON(r) : null)) ===
+        JSON.stringify(bR.map(r => r ? Y.relativePositionToJSON(r) : null)),
+        '9bc.1(a.2,M_del): batch deltaPos->relPos diverged'
+      )
+    } finally {
+      fast.dr.destroy(); fast.d1.destroy(); fast.d2.destroy(); fast.prev.destroy()
+      ref.dr.destroy(); ref.d1.destroy(); ref.d2.destroy(); ref.prev.destroy()
+    }
+  }
+
+  // 9bc.1(a.3): > 128 disjoint deleted ranges bailout in preparePlainRendererCursorContext
+  {
+    const pF = new Y.Doc({ gc: false }); const nF = new Y.Doc({ gc: false })
+    const pR = new Y.Doc({ gc: false }); const nR = new Y.Doc({ gc: false })
+    const base = new Y.Doc({ gc: false })
+    base.clientID = 98150
+    base.get('t').insert(0, 'ab'.repeat(300))
+    const u = Y.encodeStateAsUpdateV2(base); base.destroy()
+    Y.applyUpdateV2(pF, u); Y.applyUpdateV2(nF, u)
+    Y.applyUpdateV2(pR, u); Y.applyUpdateV2(nR, u)
+    nF.clientID = 98151; nR.clientID = 98151
+    const drF = Y.createDiffRenderer(pF, nF)
+    const drR = new RefDiffRenderer(pR, nR)
+    try {
+      const tF = nF.get('t'); const tR = nR.get('t')
+      tF.useRenderer(drF); tR.useRenderer(drR)
+      for (let i = 0; i < 135; i++) { tF.delete(i * 4, 1); tR.delete(i * 4, 1) }
+      for (const idx of [0, 120, 350, 599, 600, 650]) {
+        for (const assoc of [0, -1]) {
+          const rpF = Y.createRelativePositionFromTypeIndex(tF, idx, assoc, drF)
+          const rpR = Y.createRelativePositionFromTypeIndex(tR, idx, assoc, drR)
+          assertInvariant(JSON.stringify(Y.relativePositionToJSON(rpF)) === JSON.stringify(Y.relativePositionToJSON(rpR)), `9bc.1(a.3,over128,idx=${idx},assoc=${assoc}): relPos diverged`)
+          const apF = Y.createAbsolutePositionFromRelativePosition(rpF, nF, true, drF)
+          const apR = Y.createAbsolutePositionFromRelativePosition(rpR, nR, true, drR)
+          assertInvariant(apF !== null && apR !== null && apF.index === apR.index, `9bc.1(a.3,over128,idx=${idx},assoc=${assoc}): absPos diverged`)
+        }
+      }
+    } finally {
+      drF.destroy(); drR.destroy()
+      pF.destroy(); nF.destroy(); pR.destroy(); nR.destroy()
+    }
+  }
+
+  // 9bc.1(b): AttributionsRenderer(null) (incl. deleted item attributed via inserts!) & custom renderedContent
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      doc.transact(() => {
+        for (let i = 0; i < 60; i++) {
+          doc.clientID = 98200 + (i & 1)
+          t.insert(t.length, `k${i}_`, i % 8 === 0 ? { bold: true } : undefined)
+        }
+        t.delete(20, 5)
+        t.delete(80, 6)
+      })
+      for (let p = 15; p < t.length - 15; p += 25) t.get(p)
+      /** @type {Array<Y.Item>} */
+      const dels = []
+      for (let it = t._start; it !== null; it = it.right) {
+        if (it.deleted && typeof it._content === 'string') dels.push(it)
+      }
+      const insMap = Y.createIdMap(); const delMap = Y.createIdMap()
+      insMap.add(dels[0]._client, dels[0]._clock, dels[0].length, [Y.createContentAttribute('insert', 'a')])
+      delMap.add(dels[1]._client, dels[1]._clock, dels[1].length, [Y.createContentAttribute('delete', 'b')])
+      const arF = Y.createAttributionsRenderer({ inserts: insMap, deletes: delMap })
+      const arR = new RefAttrRenderer({ inserts: insMap, deletes: delMap })
+      const rLen = t.toDelta({ renderer: arF }).childCnt
+      for (const idx of [0, 19, 20, 22, 26, 79, 83, 120, rLen - 1, rLen, rLen + 10]) {
+        for (const assoc of [0, -1]) {
+          const rpF = Y.createRelativePositionFromTypeIndex(t, idx, assoc, arF)
+          const rpR = Y.createRelativePositionFromTypeIndex(t, idx, assoc, arR)
+          assertInvariant(JSON.stringify(Y.relativePositionToJSON(rpF)) === JSON.stringify(Y.relativePositionToJSON(rpR)), `9bc.1(b,idx=${idx},assoc=${assoc}): relPos diverged`)
+          const apF = Y.createAbsolutePositionFromRelativePosition(rpF, doc, true, arF)
+          const apR = Y.createAbsolutePositionFromRelativePosition(rpR, doc, true, arR)
+          assertInvariant(apF !== null && apR !== null && apF.index === apR.index, `9bc.1(b,idx=${idx},assoc=${assoc}): absPos diverged`)
+        }
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bc.1(c): createRelativePositionsFromDeltaPositions plain (renderer:null) nested tree with markers vs no-marker ref
+  {
+    const dM = new Y.Doc({ gc: false })
+    const dN = new Y.Doc({ gc: false })
+    try {
+      const initTree = (/** @type {Y.Doc} */ d, /** @type {boolean} */ noMarkers) => {
+        d.clientID = 98300
+        const root = d.get('root')
+        if (noMarkers) root._searchMarker = null
+        const paras = []
+        for (let i = 0; i < 260; i++) {
+          const p = new Y.Node('p')
+          p.insert(0, `paragraph_${i}_content`)
+          if (i === 180) p.setAttr('id', 'p180')
+          paras.push(p)
+        }
+        root.insert(0, paras)
+        if (!noMarkers) {
+          for (let idx = 10; idx < root.length; idx += 25) root.get(idx)
+        }
+        return root
+      }
+      const rM = initTree(dM, false)
+      const rN = initTree(dN, true)
+      /** @type {Array<{ path: Array<string | number>, assoc: 1 | -1 }>} */
+      const queries = [
+        { path: [250, 3], assoc: 1 },
+        { path: [0, 0], assoc: -1 },
+        { path: [5, 2], assoc: 1 },
+        { path: [180, 'id'], assoc: 1 },
+        { path: [180, 7], assoc: -1 },
+        { path: [180, 7], assoc: 1 },
+        { path: [259, 0], assoc: 1 },
+        { path: [260], assoc: 1 },
+        { path: [260], assoc: -1 },
+        { path: [400], assoc: -1 },
+        { path: [400], assoc: 1 },
+        { path: [10, 50], assoc: -1 }
+      ]
+      const resM = Y.createRelativePositionsFromDeltaPositions(rM, queries)
+      const resN = Y.createRelativePositionsFromDeltaPositions(rN, queries)
+      assertInvariant(
+        JSON.stringify(resM.map(r => r ? Y.relativePositionToJSON(r) : null)) ===
+        JSON.stringify(resN.map(r => r ? Y.relativePositionToJSON(r) : null)),
+        '9bc.1(c): nested createRelativePositionsFromDeltaPositions diverged from no-marker ref'
+      )
+      // Doc-rooted queries
+      /** @type {Array<{ path: Array<string | number>, assoc: 1 | -1 }>} */
+      const docQueries = queries.map(q => ({ path: ['root', ...q.path], assoc: q.assoc }))
+      const dResM = Y.createRelativePositionsFromDeltaPositions(dM, docQueries)
+      const dResN = Y.createRelativePositionsFromDeltaPositions(dN, docQueries)
+      assertInvariant(
+        JSON.stringify(dResM.map(r => r ? Y.relativePositionToJSON(r) : null)) ===
+        JSON.stringify(dResN.map(r => r ? Y.relativePositionToJSON(r) : null)),
+        '9bc.1(c): doc-rooted createRelativePositionsFromDeltaPositions diverged'
+      )
+    } finally {
+      dM.destroy(); dN.destroy()
+    }
+  }
+
+  // 9bc.1(d): YNode#slice (typeListSlice) marker fast path vs no-marker reference
+  {
+    const dM = new Y.Doc({ gc: false })
+    const dN = new Y.Doc({ gc: false })
+    try {
+      const buildSliceDoc = (/** @type {Y.Doc} */ d, /** @type {boolean} */ noMarkers) => {
+        const tf = d.get('tf')
+        const arr = d.get('arr')
+        if (noMarkers) { tf._searchMarker = null; arr._searchMarker = null }
+        d.transact(() => {
+          for (let i = 0; i < 120; i++) {
+            d.clientID = 98400 + (i & 1)
+            tf.insert(tf.length, `x${i}_`, i % 7 === 0 ? { bold: true } : undefined)
+            const n = new Y.Node('el'); n.insert(0, `e${i}`)
+            arr.insert(arr.length, i % 3 === 0 ? [n] : [i, `s${i}`])
+          }
+          tf.delete(40, 15)
+          arr.delete(30, 5)
+        })
+        if (!noMarkers) {
+          for (let i = 20; i < tf.length - 20; i += 35) tf.get(i)
+          for (let i = 15; i < arr.length - 15; i += 25) arr.get(i)
+        }
+        return { tf, arr }
+      }
+      const m = buildSliceDoc(dM, false)
+      const n = buildSliceDoc(dN, true)
+      const windows = [
+        [0, 0], [0, 10], [1, 25], [50, 80], [120, 125], [m.tf.length - 5, m.tf.length],
+        [m.tf.length, m.tf.length + 10], [80, 40], [-15, -3], [-9999, 5], [50, 9999]
+      ]
+      for (const [s, e] of windows) {
+        assertInvariant(
+          JSON.stringify(m.tf.slice(s, e)) === JSON.stringify(n.tf.slice(s, e)),
+          `9bc.1(d,tf,${s},${e}): slice diverged`
+        )
+      }
+      const arrWindows = [
+        [0, 0], [0, 8], [25, 45], [80, 100], [m.arr.length - 4, m.arr.length],
+        [m.arr.length, m.arr.length + 5], [50, 20], [-10, -2], [-9999, 4], [40, 9999]
+      ]
+      for (const [s, e] of arrWindows) {
+        const ser = (/** @type {Array<any>} */ xs) => xs.map(x => x instanceof Y.Node ? x.toString() : x)
+        assertInvariant(
+          JSON.stringify(ser(m.arr.slice(s, e))) === JSON.stringify(ser(n.arr.slice(s, e))),
+          `9bc.1(d,arr,${s},${e}): slice diverged`
+        )
+      }
+      // Also verify M_del landing inside typeListSlice on unformatted node
+      const uM = dM.get('uM')
+      const uN = dN.get('uN')
+      uN._searchMarker = null
+      uM.insert(0, 'abcdef'); uM.insert(6, 'xxx'); uM.insert(9, 'ghijkl'); uM.delete(6, 3)
+      uN.insert(0, 'abcdef'); uN.insert(6, 'xxx'); uN.insert(9, 'ghijkl'); uN.delete(6, 3)
+      if (uM._searchMarker && uM._searchMarker.length > 0) { uM._searchMarker.forEach(mk => { mk.p.marker = false }); uM._searchMarker.length = 0 }
+      uM.get(6) // places M_del at index=6
+      assertInvariant(JSON.stringify(uM.slice(6, 10)) === JSON.stringify(uN.slice(6, 10)), '9bc.1(d,M_del): slice diverged')
+      // Detached YNode slice returns []
+      const detached = new Y.Node('d')
+      assertInvariant(detached.slice(0, 5).length === 0, '9bc.1(d,detached): expected []')
+    } finally {
+      dM.destroy(); dN.destroy()
+    }
+  }
+  assertInvariant(typeof seed === 'number', '9bc: seed check')
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -21248,7 +21636,8 @@ if (isMain) {
     { name: 'reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle', fn: () => runReconnect2Oracle(args.seed) },
     { name: 'interactive-1-incremental-searchMarker-and-bounded-undo-format-oracle', fn: () => runInteractive1Oracle(args.seed) },
     { name: 'interactive-2-format-meta-diffdocs-and-full-todelta-oracle', fn: () => runInteractive2Oracle(args.seed) },
-    { name: 'interactive-3-plain-renderer-applydelta-and-full-todelta-oracle', fn: () => runInteractive3Oracle(args.seed) }
+    { name: 'interactive-3-plain-renderer-applydelta-and-full-todelta-oracle', fn: () => runInteractive3Oracle(args.seed) },
+    { name: 'interactive-4-cursor-selection-and-slice-oracle', fn: () => runInteractive4Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

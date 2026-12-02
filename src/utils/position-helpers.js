@@ -1,7 +1,7 @@
 import * as dpos from 'lib0/delta/position'
 import * as map from 'lib0/map'
 
-import { createRelativePosition, createAbsolutePositionFromRelativePosition, resolveRenderedItemClock } from './RelativePosition.js'
+import { createRelativePosition, createAbsolutePositionFromRelativePosition, resolveRenderedItemClock, preparePlainRendererCursorContext, findBestPlainRendererMarker } from './RelativePosition.js'
 import { rendererContentLength, rendererMode } from './renderer-helpers.js'
 import { getPathTo } from './YEvent.js'
 import { isParentOf } from './isParentOf.js'
@@ -50,7 +50,7 @@ const resolveRenderer = (root, opts) => opts.renderer !== undefined ? opts.rende
  * @param {Item} item
  * @return {YNode<any>|null}
  */
-const contentTypeChild = item => item.content.constructor === ContentType ? /** @type {ContentType} */ (item.content).type : null
+const contentTypeChild = item => typeof item._content !== 'string' && item._content.constructor === ContentType ? /** @type {ContentType} */ (item._content).type : null
 
 /**
  * The current map entry for `key`, unless it is absent or deleted without being rendered
@@ -151,21 +151,121 @@ export const createRelativePositionsFromDeltaPositions = (root, positions, opts 
         }
       }
       if (walkTargets.length > 0) {
-        // one walk over the item list resolves all targets of this node
+        // one walk over the item list resolves all targets of this node (marker-accelerated when
+        // `renderer === null` or `renderer._plainUnattributed === true`)
         walkTargets.sort((a, b) => a.eff - b.eff)
+        const searchMarker = (!node._updatingMarkers && node._searchMarker !== null) ? node._searchMarker : null
+        const plainCtx = (renderer !== null && renderer._plainUnattributed && !node._updatingMarkers)
+          ? preparePlainRendererCursorContext(node, renderer)
+          : null
+        const liveOnly = (renderer === null && !node._updatingMarkers) || (plainCtx !== null && plainCtx.delCount === 0)
+        const usePlainBuckets = !liveOnly && plainCtx !== null && plainCtx.delBuckets !== null
         let item = node._start
-        let itemLen = item === null ? 0 : rendererContentLength(renderer, item)
+        let itemLen = item === null ? 0 : (liveOnly ? ((item.info & 6) === 2 ? item.length : 0) : rendererContentLength(renderer, item))
         let cum = 0
+        let initialized = false
         /**
          * @type {Item|null}
          */
         let last = null
         for (const { eff, isLast, task } of walkTargets) {
+          if (liveOnly && eff >= node._length) {
+            if (isLast) {
+              const yassoc = task.pos.assoc === -1 ? -1 : 0
+              if (yassoc >= 0) {
+                results[task.posIdx] = createRelativePosition(node, null, yassoc)
+              } else {
+                // left-associated past-the-end position needs the final item's `lastId`
+                if (item !== null) {
+                  if (searchMarker !== null && searchMarker.length > 0) {
+                    /** @type {import('../ynode.js').ArraySearchMarker | null} */
+                    let rightmost = null
+                    const minIdx = initialized ? cum : -1
+                    for (let i = 0; i < searchMarker.length; i++) {
+                      const m = searchMarker[i]
+                      if ((m.p.info & 6) === 2 && m.index > minIdx && (rightmost === null || m.index > rightmost.index)) {
+                        rightmost = m
+                      }
+                    }
+                    if (rightmost !== null) {
+                      node._refreshMarker(rightmost)
+                      item = rightmost.p
+                    }
+                  }
+                  while (item.right !== null) {
+                    item = item.right
+                  }
+                  last = item
+                  item = null
+                  itemLen = 0
+                  initialized = true
+                }
+                results[task.posIdx] = createRelativePosition(node, last !== null ? last.lastId : null, yassoc)
+              }
+            }
+            continue
+          }
+          if (usePlainBuckets && eff >= node._length + plainCtx.totalDelLen && isLast && task.pos.assoc !== -1) {
+            results[task.posIdx] = createRelativePosition(node, null, 0)
+            continue
+          }
+          if (item !== null && (!initialized || eff - cum >= 128)) {
+            if (liveOnly && searchMarker !== null) {
+              let bestDist = initialized ? (eff - cum) : eff
+              /** @type {import('../ynode.js').ArraySearchMarker | null} */
+              let best = null
+              for (let i = 0; i < searchMarker.length; i++) {
+                const m = searchMarker[i]
+                if ((m.p.info & 6) !== 2) continue
+                const dist = eff >= m.index ? eff - m.index : m.index - eff
+                if (dist < bestDist) {
+                  bestDist = dist
+                  best = m
+                }
+              }
+              if (best !== null) {
+                node._refreshMarker(best)
+                item = best.p
+                cum = best.index
+                last = item.left
+              }
+              if (eff >= 128 && bestDist >= 128 && bestDist >= node._length / 80 && eff < node._length) {
+                const m = node._findMarker(eff)
+                if (m !== null && (m.p.info & 6) === 2 && m.index <= eff) {
+                  item = m.p
+                  cum = m.index
+                  last = item.left
+                }
+              }
+              if (cum > eff) {
+                while (item.left !== null && cum > eff) {
+                  item = item.left
+                  if ((item.info & 6) === 2) {
+                    cum -= item.length
+                  }
+                }
+                last = item.left
+              }
+              itemLen = (item.info & 6) === 2 ? item.length : 0
+              initialized = true
+            } else if (usePlainBuckets) {
+              const bestHit = findBestPlainRendererMarker(node, plainCtx, eff, initialized ? cum : -1)
+              if (bestHit !== null) {
+                node._refreshMarker(bestHit.marker)
+                item = bestHit.marker.p
+                cum = bestHit.rIdx
+                last = item.left
+                itemLen = rendererContentLength(renderer, item)
+                initialized = true
+              }
+            }
+          }
+          initialized = true
           while (item !== null && cum + itemLen <= eff) {
             cum += itemLen
             last = item
             item = item.right
-            itemLen = item === null ? 0 : rendererContentLength(renderer, item)
+            itemLen = item === null ? 0 : (liveOnly ? ((item.info & 6) === 2 ? item.length : 0) : rendererContentLength(renderer, item))
           }
           if (item !== null) {
             const offset = eff - cum

@@ -7023,15 +7023,25 @@ export const typeListSlice = (type, start, end) => {
     end = type._length + end
   }
   let len = end - start
+  if (len <= 0 || start >= type._length) {
+    return []
+  }
   const cs = []
   let n = type._start
+  if (start > 0 && type._searchMarker !== null && !type._updatingMarkers) {
+    const marker = findMarker(type, start)
+    if (marker !== null && marker.index <= start) {
+      n = marker.p
+      start -= marker.index
+    }
+  }
   while (n !== null && len > 0) {
     if (n.countable && !n.deleted) {
-      const raw = n._content
-      const c = typeof raw === 'string' ? raw : raw.getContent()
-      if (c.length <= start) {
-        start -= c.length
+      if (n.length <= start) {
+        start -= n.length
       } else {
+        const raw = n._content
+        const c = typeof raw === 'string' ? raw : raw.getContent()
         for (let i = start; i < c.length && len > 0; i++) {
           cs.push(c[i])
           len--
