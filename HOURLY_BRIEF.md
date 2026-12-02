@@ -1,35 +1,35 @@
-# Yjs Hardening Lab — Milestone Brief (220 Commits | Audits R1–R42 CLEAN | `INTERACTIVE-7` Landed)
+# Yjs Hardening Lab — Milestone Brief (222 Commits | Audits R1–R43 CLEAN | `INTERACTIVE-8` Landed)
 
-- **Updated**: 2026-12-02 21:12 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`220` commits through `c185d58`; `github` at `4b28c49` — `181` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Updated**: 2026-12-02 23:01 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`222` commits through `60d0985`; `github` at `4b28c49` — `183` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
 - **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..037` (`TYPING-1+2`, R32–R33) | `D-038..039` (`RECONNECT-1+2`, R34–R35) | `D-040..045` (`INTERACTIVE-1..6`, R36–R41) | **`D-046` (`INTERACTIVE-7` `c185d58`: Zero-`Item` V1/V2 Streaming `intersectUpdateWithContentIds` & `IdMap`/`ContentMap` Acceleration, Suite `9bf`, R42 APPROVE)**
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..037` (`TYPING-1+2`, R32–R33) | `D-038..039` (`RECONNECT-1+2`, R34–R35) | `D-040..046` (`INTERACTIVE-1..7`, R36–R42) | **`D-047` (`INTERACTIVE-8` `60d0985`: `AttributionsRenderer` Full-State Render, Direct-Prelim `YNode#clone()`, & O(1) OOB `typeListGet`, Suite `9bg`, R43 APPROVE)**
 
 ---
 
-## 1. Latest Cut: `INTERACTIVE-7` (`c185d58`, Audit R42 APPROVE) — Streaming Snapshot Intersect & `IdMap`/`ContentMap`
+## 1. Latest Cut: `INTERACTIVE-8` (`60d0985`, Audit R43 APPROVE) — `AttributionsRenderer`, `clone()`, & `typeListGet`
 
-*Strict same-machine 3-round interleaved A/B (`c801916` → `c185d58`, median-of-3, Node v24.19.0 win32-x64). **`ALL_EXACT=true`** (100% bit-exact V1/V2 wire & `ContentMap`/`IdSet` SHA-256 across all 8 scenarios).*
+*Strict same-machine 3-round interleaved A/B (`2f44ca4` → `60d0985`, median-of-3, Node v24.19.0 win32-x64). **`ALL_EXACT=true`** (100% bit-exact Delta/JSON SHA-256 across all 7 scenarios).*
 
-| Scenario | Workload / Document Profile | p50 (`c801916` → `c185d58`) | p50 Speedup | Mean Speedup | p99 Before → After |
+| Scenario | Workload / Document Profile | p50 (`2f44ca4` → `60d0985`) | p50 Speedup | Mean Speedup | p99 Before → After |
 |---|---|---:|---:|---:|---:|
-| **IM3 `AttributionsRenderer` ctor** | 40k-range multi-author `ContentMap` (`mergeIdMaps`+`IdSet`) | `16.53 → 3.22 ms` | **`5.14×`** | **`4.70×`** | `21.3 → 5.8 ms` |
-| **IM2 `decodeContentMap`** | 40k-range multi-author `ContentMap` decode + `getIds()` | `3.90 → 1.51 ms` | **`2.59×`** | **`2.41×`** | `8.0 → 5.1 ms` |
-| **IX1 `doc1` V2 intersect (50%)** | `13.5 MB` V2 `intersectUpdateWithContentIdsV2` (50% straddle) | `173.37 → 76.14 ms` | **`2.28×`** | **`2.02×`** | `184.4 → 123.9 ms` |
-| **IX2 `doc1` V2 intersect (sparse)** | `13.5 MB` V2 selective client/range extraction | `119.33 → 52.39 ms` | **`2.28×`** | **`2.24×`** | `158.6 → 83.6 ms` |
-| **IX4 `doc2` V2 visible snapshot** | `13.3 MB` 45k-node V2 `inserts \ deletes` snapshot | `335.84 → 158.80 ms` | **`2.11×`** | **`1.98×`** | `423.0 → 212.4 ms` |
-| **IX3 `doc1` V1 intersect (50%)** | `17.6 MB` V1 `intersectUpdateWithContentIds` (50% straddle) | `162.01 → 84.05 ms` | **`1.93×`** | **`1.77×`** | `185.2 → 123.6 ms` |
-| **IM4 `ContentMap` ↔ `ContentIds`** | `doc2` visible `ContentIds` roundtrip conversion | `3.62 → 2.66 ms` | **`1.36×`** | **`1.12×`** | `15.2 → 13.9 ms` |
-| **IM1 `encodeContentMap`** | 40k-range multi-author `ContentMap` encode | `3.61 → 3.20 ms` | **`1.13×`** | **`1.12×`** | `7.5 → 6.4 ms` |
+| **AR4 `doc2` 45k blame deep** | Real 45k-node / 728k-item (`42.8k` fmt) `toDeltaDeep` | `20,008.50 → 817.32 ms` | **`24.48×`** | **`21.39×`** | `21,574 → 1,037 ms` |
+| **AR3 Rich-text time-travel+overlay** | 160k-char 6-author formatted `renderedContent` + blame | `19.27 → 6.86 ms` | **`2.81×`** | **`2.57×`** | `28.7 → 14.3 ms` |
+| **AR2 Rich-text time-travel** | 160k-char 6-author formatted historical snapshot view | `5.40 → 2.14 ms` | **`2.53×`** | **`2.56×`** | `6.5 → 2.7 ms` |
+| **CL1 Rich-text `clone()`** | 160k-char 12k-op formatted `YNode#clone()` | `1.53 → 0.62 ms` | **`2.45×`** | **`2.55×`** | `3.1 → 1.1 ms` |
+| **AR1 Rich-text blame** | 160k-char 6-author formatted blame overlay `toDelta` | `20.12 → 9.45 ms` | **`2.13×`** | **`2.07×`** | `29.7 → 15.0 ms` |
+| **CL2 `doc2` 45k root `clone()`** | Real 45k-node nested `YNode#clone()` | `212.50 → 204.15 ms` | **`1.04×`** | **`1.00×`** | `217.2 → 228.2 ms` |
+| **GT1 `doc2` 5k random `get()`** | 5k random + OOB `YNode#get()` on 45k children | `72.36 → 72.58 ms` | **`1.00×`** | **`1.02×`** | `95.0 → 85.3 ms` |
 
-- **`INTERACTIVE-7` Mechanics (`c185d58`)**: (a) `src/utils/updates.js`: TurboFan-split zero-`Item` V1/V2 streaming intersection (`skipClientStructsV1/V2`, `intersectClientV1/V2` reading `strLenDec` ahead on the 85%+ `(info & 192) !== 0 && ref === 4` fast path, out-of-line `intersectGeneralStructV1/V2`, `streamFixedItemV2ToV2`, `copyV2StringLenToV2`, `copyV2SavedStringToV2`, `emitStructIntersections`, `_rawStrMode`/`_rawStrAscii`, `enableV2KeyDiscard`, `validateRemainingRawUtf8`, exact V2 RLE DoS budget, & custom-subclass fallback); (b) `src/utils/ids.js`: O(|a|+|b|) linear two-pointer `mergeSortedAttrRangesMapped` + `singleAttrArrCache` in `mergeIdMaps` (eliminating O(N²) `Array#splice` in `AttributionsRenderer` construction), `Set`-backed `>16`-attr DoS guards in `idmapAttrsEqual` & `idmapAttrRangeJoin`, frozen `EMPTY_ATTRS`, linear contiguous-collapse `createIdSetFromIdMap`, V2-inline `writeIdMap`/`readIdMap` (monotonic `sorted = true` detection & `dsCurrVal` sync), & cached `diffIdMap`/`filterIdMap`.
-- **Audit R42 (`Sync V2 Encode Reviewer` `7e26739f`, retained)**: Round 1 cleared **all of `src/utils/updates.js` (0 P0 / 0 P1 / 0 P2)** and caught 2 P1s (`>16`-attr `Set` DoS guard in `idmapAttrsEqual`/`idmapAttrRangeJoin`, `Object.freeze(EMPTY_ATTRS)`) + 2 P2s (`>=256B` `_rawStrMode`/`validateRemainingRawUtf8` & `>=4096B` `largeHint` non-vacuity in Suite `9bf`, `PACKED_ELEMENTS` arrays). All fixed & re-verified → Round 2 **`VERDICT: APPROVE` (0/0/0)**.
+- **`INTERACTIVE-8` Mechanics (`60d0985`)**: (a) `src/utils/ids.js` + `src/utils/Renderer.js` + `src/utils/renderer-helpers.js`: Internal single-range lookup helpers (`lookupIdSetCoverageInRanges`, `getSingleIdSetCoverage`, `lookupIdMapAttrsInRanges`, `getSingleIdMapAttrs`), `_isPlainAttributions` capability flag (`this.constructor === AttributionsRenderer`; `false` on `DiffRenderer` / `createOneShotDiffRenderer`), & allocation-free single-range `AttributionsRenderer#readContent`; (b) `src/ynode.js`: `extractIdSetMeta(idSet, needTotal = false)` O(1) `>16`-client bounds (eliminating a 20s O(N × |attributed|) cliff), dedicated full-state (`!retainInserts && !retainDeletes`) `toDeltaFullAttributions` pipeline (`AttributionsRenderCtx` 2-entry MRU + recursion-safe `mapPool`/`afPool`, zero-dict inline 0/1-key format tracking, lazy `FullAttrFmtState`, string & `<=4096` child coalescing, out-of-line `renderAttrMapFull` & `emitAttrItemFallback`), loop-based `createAttributionFromAttributionItems`, direct-prelim `YNode#clone()` via `buildDeltaFullPlain`, split bitmask `findMarker`, & O(1) OOB zero-wrapper `typeListGet`.
+- **Audit R43 (`Sync V2 Encode Reviewer` `7e26739f`, retained)**: Round 1 caught 1 real P0 (missing `!retainDeletes` guard in `YNode#toDelta`, fixed + Suite `9bg.1(e)`), 1 P2 (typed JSDoc cast in `AttributionsRenderCtx` + `_isPlainAttributions = false` on `createOneShotDiffRenderer`), and 1 empirically disproved P0 (confirmed `createAttributionFromAttributionItems` returns `undefined` iff `attrs == null` + locked down all 4 empty-list cases in `9bg.1(f)`). Round 2 **`VERDICT: APPROVE` (0/0/0)**.
 
 ---
 
-## 2. Prior Cuts Summary (`ENCODE-V2-FAST` → `INTERACTIVE-6`)
+## 2. Prior Cuts Summary (`ENCODE-V2-FAST` → `INTERACTIVE-7`)
 
 | Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Memory / Alloc Delta |
 |---|---|---:|---:|---:|
+| **`INTERACTIVE-7`** `c185d58` (R42) | `AttributionsRenderer` ctor / `decodeContentMap` / `doc1/doc2` intersect | `16.5→3.2` / `3.9→1.5` / `336→159 ms` | **`1.13×–5.14×`** | `v1/v2.alloc 13.39 MB` |
 | **`INTERACTIVE-6`** `50cffd7` (R41) | `setAttr`/`deleteAttr` / `ContentIds` / `doc2` `toJSON` | `23.0→10.7 μs`; `1,838→880 μs`; `77.2→73.4 ms` | **`1.05×–2.15×`** | `v1/v2.encode 9.88 ms` |
 | **`INTERACTIVE-5`** `99f3160` (R40) | `DR1/DR2` accept/rejectAll / `DR4` / `N2` fmt `toArray` / `N4..5` | `42.97→0.43` / `32.79→0.45 ms`; `6.46→2.76 ms` | **`1.27×–100.68×`** | `v1/v2.alloc 13.33 MB` |
 | **`INTERACTIVE-4`** `40bbd51` (R39) | `P2` `doc2` slice / `P8` EOF / `P1` deltaPos / `P3..P7` cursors | `2,709→3.6` / `2,124→3.6` / `2,331→4.4 μs` | **`16.8×–752.5×`** | `v1/v2.heap 8.77 MB` |
@@ -46,16 +46,16 @@
 
 ---
 
-## 3. Quiet `perf-gate.js` & Quality Gates (`c185d58`)
+## 3. Quiet `perf-gate.js` & Quality Gates (`60d0985`)
 
-| Metric | Upstream (`15b0a62`) | `50cffd7` (`INTERACTIVE-6`) | **`c185d58` (`INTERACTIVE-7`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `c185d58` (`INTERACTIVE-7`) | **`60d0985` (`INTERACTIVE-8`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`13/13`) | **exact (`13/13`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `9.88 / 9.88 ms` | **`9.75 / 11.63 ms`** | **`-77.3% / -78.0%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360 / 375 ms` | `141 / 204 ms` | **`156 / 219 ms`** | **`-56.7% / -41.6%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.66 / 13.46 MB` | **`13.39 / 13.54 MB`** | **`-76.7% / -73.9%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.81 MB` | **`8.82 / 8.82 MB`** | **`-44.8% / -45.1%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `9.75 / 11.63 ms` | **`9.75 / 9.88 ms`** | **`-77.3% / -81.3%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360 / 375 ms` | `156 / 219 ms` | **`156 / 218 ms`** | **`-56.7% / -41.9%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.39 / 13.54 MB` | **`13.44 / 13.42 MB`** | **`-76.6% / -74.2%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.82 MB` | **`8.81 / 8.82 MB`** | **`-44.8% / -45.1%`** | PASS |
 
-- **All Verification Gates 100% GREEN (`c185d58`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **66 / 66** (Suite `9bf` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R42 **CLEAN** ✅.
-- **Next Cut Active (`INTERACTIVE-8`)**: `AttributionsRenderer` blame/time-travel rendering acceleration (zero-alloc single-range `IdMap`/`IdSet` lookups, attribution object memoization, consecutive same-format/attribution string coalescing), single-pass `YNode#clone()` (eliminating double deep-delta copy), and zero-wrapper `typeListGet` (`YNode#get`).
+- **All Verification Gates 100% GREEN (`60d0985`)**: Native **353 / 353** ✅ | `wire-compat-oracle` **67 / 67** (Suite `9bg` added, `10/10` SHA-256) ✅ | `perf-gate` **13 / 13** (`3/3` SHA-256) ✅ | `bug-reproducers` **92 / 93** (ONLY deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R43 **CLEAN** ✅.
+- **Next Cut Active (`INTERACTIVE-9`)**: Direct `diffInsertSetsFromStores` (accelerating `new DiffRenderer`, `diffDocsToDelta`, & `createContentIdsFromDocDiff`), V1/V2 inline `writeIdSet`/`readIdSet` (`encodeContentIds`/`decodeContentIds`/update DS), smaller-side `intersectSets` + sorted/coalesced `intersectMaps`/`diffIdMap`/`insertIntoIdMap`, and single-range `DiffRenderer#readContent`.
 - **Open User Decisions**: (1) 3 upstream wire/API trade-offs (`Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`); (2) Windows GCM re-auth before pushing `github`.
