@@ -737,58 +737,201 @@ export const tryMerge = (ds, store, capKeptMerge = false, skipCoveredByTx = null
     }
     const firstStartClock = math.max(deleteItems[0].clock, firstClock)
     if (firstStartClock >= nextClock) continue
-    if (deleteItems.length >= 64) {
-      const lastDi = deleteItems[deleteItems.length - 1]
-      const lastEndClock = math.min(lastDi.clock + lastDi.len, nextClock)
-      if (firstStartClock < lastEndClock) {
-        const firstIdx = findIndexSS(structs, firstStartClock)
-        const endIdx = math.min(oldLen - 1, 1 + findIndexSS(structs, lastEndClock - 1))
-        if (mergeStructsFrom(structs, firstIdx, capKeptMerge, endIdx)) {
+    // Targeted in-place gap compaction: merge only within `[startIdx - 1 .. endPos + 1]`
+    // around each delete range, marking absorbed slots `null` and running a single linear
+    // compaction pass at the end if any struct merged. Avoids both O(D * N) `structs.splice`
+    // storms and O(N) `mergeStructsFrom` scans across hundreds of thousands of untouched structs.
+    /** @type {Array<GC | Item | null>} */
+    const arr = structs
+    let firstHole = -1
+    let lastCheckedIdx = -1
+    let lastLiveIdx = -1
+    let lastLiveEnd = -1
+    try {
+      for (let di = 0; di < deleteItems.length; di++) {
+        const deleteItem = deleteItems[di]
+        const startClock = deleteItem.clock > firstClock ? deleteItem.clock : firstClock
+        const rawEnd = deleteItem.clock + deleteItem.len
+        const endClock = rawEnd < nextClock ? rawEnd : nextClock
+        if (startClock >= endClock) continue
+        let lo = 0
+        let hi = 0
+        if (lastLiveIdx >= 0 && startClock < lastLiveEnd) {
+          lo = lastCheckedIdx
+          if (endClock <= lastLiveEnd) {
+            hi = lastCheckedIdx + 1 < oldLen ? lastCheckedIdx + 1 : oldLen - 1
+          } else {
+            const endPos = findIndexSSFrom(structs, endClock - 1, lastCheckedIdx + 1)
+            hi = endPos + 1 < oldLen ? endPos + 1 : oldLen - 1
+          }
+        } else {
+          const searchFrom = lastCheckedIdx + 1 < oldLen ? lastCheckedIdx + 1 : oldLen - 1
+          const startIdx = findIndexSSFrom(structs, startClock, searchFrom)
+          const sStart = structs[startIdx]
+          const endPos = endClock <= sStart._clock + sStart.length
+            ? startIdx
+            : findIndexSSFrom(structs, endClock - 1, startIdx)
+          lo = startIdx > 0 ? startIdx - 1 : 0
+          hi = endPos + 1 < oldLen ? endPos + 1 : oldLen - 1
+        }
+        let leftIdx
+        let readIdx
+        if (lo <= lastCheckedIdx) {
+          leftIdx = lastLiveIdx
+          readIdx = lastCheckedIdx + 1
+        } else {
+          leftIdx = lo
+          readIdx = lo + 1
+        }
+        let left = structs[leftIdx]
+        for (; readIdx <= hi; readIdx++) {
+          const right = structs[readIdx]
+          if (
+            left.deleted === right.deleted &&
+            left.constructor === right.constructor &&
+            left._clock + left.length === right._clock &&
+            (left.isItem ? /** @type {Item} */ (left).mergeWith(/** @type {Item} */ (right), capKeptMerge) : /** @type {GC} */ (left).mergeWith(right))
+          ) {
+            if (right.isItem && (/** @type {Item} */ (right).info & binary.BIT10) !== 0) {
+              const ps = /** @type {string} */ (/** @type {Item} */ (right).parentSub)
+              const pMap = /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map
+              if (pMap.get(ps) === right) {
+                pMap.set(ps, /** @type {Item} */ (left))
+              }
+            }
+            arr[readIdx] = null
+            if (firstHole === -1) {
+              firstHole = readIdx
+            }
+          } else {
+            leftIdx = readIdx
+            left = right
+          }
+        }
+        if (hi > lastCheckedIdx) {
+          lastCheckedIdx = hi
+        }
+        lastLiveIdx = leftIdx
+        lastLiveEnd = left._clock + left.length
+      }
+    } finally {
+      if (firstHole !== -1) {
+        let w = firstHole
+        for (let r = firstHole + 1; r < oldLen; r++) {
+          const s = arr[r]
+          if (s !== null) {
+            structs[w++] = s
+          }
+        }
+        structs.length = w
+        if (oldLen >= 64 && w <= oldLen * 0.75) {
           store.clients.set(client, structs.slice())
         }
       }
-      continue
-    }
-    let cursor = oldLen - 1
-    let shiftWork = 0
-    const shiftBudget = oldLen > 256 ? oldLen : 256
-    let switchedToBulk = false
-    for (let di = deleteItems.length - 1; di >= 0; di--) {
-      const deleteItem = deleteItems[di]
-      const startClock = math.max(deleteItem.clock, firstClock)
-      const endClock = math.min(deleteItem.clock + deleteItem.len, nextClock)
-      if (startClock >= endClock) continue
-      if (cursor >= structs.length) {
-        cursor = structs.length - 1
-      }
-      // start with merging the item next to the last deleted item
-      const endPos = findIndexSSBackward(structs, endClock - 1, cursor)
-      const mostRightIndexToCheck = math.min(structs.length - 1, 1 + endPos)
-      for (
-        let si = mostRightIndexToCheck, struct = structs[si];
-        si > 0 && struct._clock >= startClock;
-        struct = structs[si]
-      ) {
-        const merged = tryToMergeWithLefts(structs, si, capKeptMerge)
-        if (merged > 0) {
-          shiftWork += structs.length - (si + 1 - merged)
-        }
-        si -= 1 + merged
-        if (shiftWork > shiftBudget && (di > 0 || (si > 0 && structs[si]._clock >= startClock))) {
-          const firstIdx = findIndexSS(structs, firstStartClock)
-          const limitIdx = si >= 0 ? math.min(structs.length - 1, si + 1) : 0
-          mergeStructsFrom(structs, firstIdx, capKeptMerge, limitIdx)
-          switchedToBulk = true
-          break
-        }
-      }
-      if (switchedToBulk) break
-      cursor = endPos < structs.length ? endPos : structs.length - 1
-    }
-    if (oldLen >= 64 && structs.length <= oldLen * 0.75) {
-      store.clients.set(client, structs.slice())
     }
   }
+}
+
+/**
+ * Targeted in-place gap compaction for a sorted ascending list of split `clocks` on a single
+ * client's `structs` array, merging only adjacent structs touching `[pos - 1 .. pos + 1]` for
+ * clocks in `[firstClock, min(firstInserted, nextClock))`.
+ *
+ * @param {Array<GC | Item | Skip>} structs
+ * @param {Array<number>} clocks Sorted ascending clock values
+ * @param {number} firstInserted Exclusive upper bound already covered by `mergeStructsFrom`
+ * @param {boolean} capKeptMerge
+ * @return {boolean} True when `structs` shrank enough (`oldLen >= 64 && newLen <= oldLen * 0.75`) that caller should shrink via `structs.slice()`.
+ */
+export const tryMergeClocks = (structs, clocks, firstInserted, capKeptMerge) => {
+  const oldLen = structs.length
+  if (oldLen <= 1 || clocks.length === 0) return false
+  const firstClock = structs[0]._clock
+  const lastStruct = structs[oldLen - 1]
+  const nextClock = lastStruct._clock + lastStruct.length
+  const upperClock = firstInserted < nextClock ? firstInserted : nextClock
+  if (clocks[0] >= upperClock) return false
+  /** @type {Array<GC | Item | Skip | null>} */
+  const arr = structs
+  let firstHole = -1
+  let lastCheckedIdx = -1
+  let lastLiveIdx = -1
+  let lastLiveEnd = -1
+  let prevClock = -1
+  try {
+    for (let i = 0; i < clocks.length; i++) {
+      const c = clocks[i]
+      if (c >= upperClock) break
+      if (c === prevClock || c < firstClock) continue
+      prevClock = c
+      let lo = 0
+      let hi = 0
+      if (lastLiveIdx >= 0 && c < lastLiveEnd) {
+        lo = lastCheckedIdx
+        hi = lastCheckedIdx + 1 < oldLen ? lastCheckedIdx + 1 : oldLen - 1
+      } else {
+        const searchFrom = lastCheckedIdx + 1 < oldLen ? lastCheckedIdx + 1 : oldLen - 1
+        const pos = findIndexSSFrom(structs, c, searchFrom)
+        lo = pos > 0 ? pos - 1 : 0
+        hi = pos + 1 < oldLen ? pos + 1 : oldLen - 1
+      }
+      let leftIdx
+      let readIdx
+      if (lo <= lastCheckedIdx) {
+        leftIdx = lastLiveIdx
+        readIdx = lastCheckedIdx + 1
+      } else {
+        leftIdx = lo
+        readIdx = lo + 1
+      }
+      let left = structs[leftIdx]
+      for (; readIdx <= hi; readIdx++) {
+        const right = structs[readIdx]
+        if (
+          left.deleted === right.deleted &&
+          left.constructor === right.constructor &&
+          left._clock + left.length === right._clock &&
+          (left.isItem
+            ? /** @type {Item} */ (left).mergeWith(/** @type {Item} */ (right), capKeptMerge)
+            : left.constructor === GC
+              ? /** @type {GC} */ (left).mergeWith(right)
+              : /** @type {Skip} */ (left).mergeWith(/** @type {Skip} */ (right)))
+        ) {
+          if (right.isItem && (/** @type {Item} */ (right).info & binary.BIT10) !== 0) {
+            const ps = /** @type {string} */ (/** @type {Item} */ (right).parentSub)
+            const pMap = /** @type {YNode} */ (/** @type {Item} */ (right).parent)._map
+            if (pMap.get(ps) === right) {
+              pMap.set(ps, /** @type {Item} */ (left))
+            }
+          }
+          arr[readIdx] = null
+          if (firstHole === -1) {
+            firstHole = readIdx
+          }
+        } else {
+          leftIdx = readIdx
+          left = right
+        }
+      }
+      if (hi > lastCheckedIdx) {
+        lastCheckedIdx = hi
+      }
+      lastLiveIdx = leftIdx
+      lastLiveEnd = left._clock + left.length
+    }
+  } finally {
+    if (firstHole !== -1) {
+      let w = firstHole
+      for (let r = firstHole + 1; r < oldLen; r++) {
+        const s = arr[r]
+        if (s !== null) {
+          structs[w++] = s
+        }
+      }
+      structs.length = w
+    }
+  }
+  return firstHole !== -1 && oldLen >= 64 && structs.length <= oldLen * 0.75
 }
 
 /**

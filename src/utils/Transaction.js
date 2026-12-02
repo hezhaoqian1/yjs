@@ -10,7 +10,7 @@ import { createIdSet, iterateStructsByIdSet } from './ids.js'
 import { YEvent } from './YEvent.js'
 import { writeUpdateMessageFromTransaction } from './encoding-helpers.js'
 import { acquireTxUpdateEncoderV1, releaseTxUpdateEncoderV1, acquireTxUpdateEncoderV2, releaseTxUpdateEncoderV2 } from './UpdateEncoder.js'
-import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, updateCurrentFormats, cleanupFormattingGap, tryGcDeleteSet, tryMerge, flushGcMergeRanges, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
+import { NULL_SUB_SET, findIndexSS, getTxFirstInsertedClock, cleanupFormattingGap, tryGcDeleteSet, tryMerge, tryMergeClocks, flushGcMergeRanges, tryToMergeWithLefts, mergeStructsFrom, cleanupContextlessFormattingGap } from './transaction-helpers.js'
 import * as random from 'lib0/random'
 
 export const generateNewClientId = random.uint53
@@ -596,31 +596,136 @@ export const cleanupYTextFormatting = type => {
   transact(/** @type {Doc} */ (type.doc), transaction => {
     let start = /** @type {Item} */ (type._start)
     let end = type._start
+    if (end === null) return
+    // Fast path: when no live non-ContentFormat non-countable list item has ever been integrated
+    // into `type` (`(type._flags & 32) === 0`), once `start` reaches the first live countable item
+    // every subsequent gap begins at a live countable `start` where `cleanupFormattingGap` executes
+    // 0 iterations and returns 0. Only the leading gap `[type._start .. firstLiveCountable]` can
+    // ever clean formats.
+    if ((type._flags & 32) === 0) {
+      if ((start.info & 6) === 2) {
+        return
+      }
+      /** @type {Map<string, any> | null} */
+      let currentFormats = null
+      while (end !== null) {
+        if ((end.info & binary.BIT3) === 0) {
+          const c = end._content
+          if (typeof c !== 'string' && c.constructor === ContentFormat) {
+            const cf = /** @type {ContentFormat} */ (c)
+            if (currentFormats === null) {
+              currentFormats = map.create()
+            }
+            if (cf.value === null) {
+              currentFormats.delete(cf.key)
+            } else {
+              currentFormats.set(cf.key, cf.value)
+            }
+          } else {
+            if (currentFormats !== null) {
+              res += cleanupFormattingGap(transaction, start, end, map.create(), currentFormats, null)
+            }
+            return
+          }
+        }
+        end = end.right
+      }
+      return
+    }
+    /** @type {Map<string, any>} */
     const startFormats = map.create()
+    /** @type {Map<string, any>} */
     const currentFormats = map.create()
     /** @type {Map<string, Item>} */
     const scratchEndFormats = map.create()
-    /**
-     * @param {any} val
-     * @param {string} key
-     */
-    const copyFormatEntry = (val, key) => {
-      startFormats.set(key, val)
-    }
+    /** @type {string | null} */
+    let dirtyKey1 = null
+    /** @type {string | null} */
+    let dirtyKey2 = null
+    /** @type {Array<string> | null} */
+    let dirtyKeys = null
     let formatDirty = false
+    let startFormatsStale = false
+    const syncDirtyToStart = () => {
+      if (dirtyKeys !== null) {
+        for (let k = 0; k < dirtyKeys.length; k++) {
+          const key = dirtyKeys[k]
+          startFormats.set(key, currentFormats.get(key) ?? null)
+        }
+        dirtyKeys.length = 0
+      } else {
+        if (dirtyKey1 !== null) {
+          startFormats.set(dirtyKey1, currentFormats.get(dirtyKey1) ?? null)
+        }
+        if (dirtyKey2 !== null) {
+          startFormats.set(dirtyKey2, currentFormats.get(dirtyKey2) ?? null)
+        }
+      }
+      dirtyKey1 = null
+      dirtyKey2 = null
+      startFormatsStale = false
+    }
+    const syncAllToStart = () => {
+      startFormats.forEach((_v, key) => {
+        startFormats.set(key, currentFormats.get(key) ?? null)
+      })
+      currentFormats.forEach((val, key) => {
+        startFormats.set(key, val)
+      })
+      dirtyKey1 = null
+      dirtyKey2 = null
+      if (dirtyKeys !== null) dirtyKeys.length = 0
+      startFormatsStale = false
+    }
     while (end) {
-      if (end.deleted === false) {
-        if (typeof end._content !== 'string' && end._content.constructor === ContentFormat) {
-          updateCurrentFormats(currentFormats, /** @type {ContentFormat} */ (end._content))
+      if ((end.info & binary.BIT3) === 0) {
+        const c = end._content
+        if (typeof c !== 'string' && c.constructor === ContentFormat) {
+          const cf = /** @type {ContentFormat} */ (c)
+          const k = cf.key
+          // Store `null` in-place instead of `.delete(k)` to avoid V8 OrderedHashMap shrink/realloc
+          // storms across tens of thousands of format toggles; `cleanupFormattingGap` treats `null`
+          // and `undefined` identically via `?? null`.
+          currentFormats.set(k, cf.value)
           formatDirty = true
-        } else {
-          if (formatDirty || !end.countable) {
-            res += cleanupFormattingGap(transaction, start, end, startFormats, currentFormats, scratchEndFormats)
-            if (startFormats.size > 0) {
-              startFormats.clear()
+          if (!startFormatsStale) {
+            if (dirtyKeys !== null) {
+              dirtyKeys.push(k)
+            } else if (dirtyKey1 === null || dirtyKey1 === k) {
+              dirtyKey1 = k
+            } else if (dirtyKey2 === null || dirtyKey2 === k) {
+              dirtyKey2 = k
+            } else {
+              dirtyKeys = [dirtyKey1, dirtyKey2, k]
             }
-            if (currentFormats.size > 0) {
-              currentFormats.forEach(copyFormatEntry)
+          }
+        } else {
+          // `cleanupFormattingGap` begins with `while (end && (!end.countable || end.deleted))`.
+          // When `!start.deleted && start.countable` (`(start.info & 6) === 2`), it executes 0
+          // iterations and returns 0 with zero side effects.
+          if ((start.info & 6) !== 2) {
+            if (formatDirty || (end.info & binary.BIT2) === 0) {
+              const cleaned = cleanupFormattingGap(transaction, start, end, startFormats, currentFormats, scratchEndFormats)
+              res += cleaned
+              if (cleaned > 0) {
+                syncAllToStart()
+              } else {
+                syncDirtyToStart()
+              }
+              formatDirty = false
+            }
+          } else {
+            if ((end.info & binary.BIT2) === 0) {
+              if (startFormatsStale) {
+                syncAllToStart()
+              } else if (formatDirty) {
+                syncDirtyToStart()
+              }
+            } else if (formatDirty) {
+              startFormatsStale = true
+              dirtyKey1 = null
+              dirtyKey2 = null
+              if (dirtyKeys !== null) dirtyKeys.length = 0
             }
             formatDirty = false
           }
@@ -1072,23 +1177,27 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               }
             }
           } else {
-            /** @type {Map<number, number>} */
-            const minClockByClient = new Map()
+            /** @type {Map<number, Array<number>>} */
+            const clocksByClient = new Map()
             for (let j = 0; j < mergeStructs.length; j++) {
               const ms = mergeStructs[j]
-              const prev = minClockByClient.get(ms._client)
-              if (prev === undefined || ms._clock < prev) {
-                minClockByClient.set(ms._client, ms._clock)
+              const c = ms._client
+              let arr = clocksByClient.get(c)
+              if (arr === undefined) {
+                arr = [ms._clock]
+                clocksByClient.set(c, arr)
+              } else {
+                arr.push(ms._clock)
               }
             }
-            for (const [client, minClock] of minClockByClient) {
-              if (getTxFirstInsertedClock(transaction, client) <= minClock) {
-                continue
-              }
+            for (const [client, clocks] of clocksByClient) {
               const structs = store.clients.get(client)
               if (structs == null || structs.length <= 1) continue
-              const firstPos = findIndexSS(structs, minClock)
-              if (mergeStructsFrom(structs, firstPos, capKeptMerge)) {
+              const firstInserted = getTxFirstInsertedClock(transaction, client)
+              if (clocks.length > 1) {
+                clocks.sort((a, b) => a - b)
+              }
+              if (tryMergeClocks(structs, clocks, firstInserted, capKeptMerge)) {
                 store.clients.set(client, structs.slice())
               }
             }

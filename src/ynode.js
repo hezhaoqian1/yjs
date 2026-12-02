@@ -3093,6 +3093,7 @@ export const getNodeChildren = t => {
  * - bits 0..2 (`YNODE_FLAG_TYPE_REF_MASK = 7`): `_legacyTypeRef` (`0..6`)
  * - bit 3 (`YNODE_FLAG_UPDATING_MARKERS = 8`): `_updatingMarkers`
  * - bit 4 (`YNODE_FLAG_HAS_FORMATTING = 16`): `_hasFormatting`
+ * - bit 5 (`YNODE_FLAG_HAS_NONCOUNTABLE = 32`): live non-ContentFormat non-countable list child integrated
  */
 const YNODE_FLAG_TYPE_REF_MASK = 7
 const YNODE_FLAG_UPDATING_MARKERS = 8

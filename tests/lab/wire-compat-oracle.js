@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
-import { mergeStructsFrom, cleanupFormattingGap, cleanupContextlessFormattingGap } from '../../src/utils/transaction-helpers.js'
+import { mergeStructsFrom, tryMergeClocks, cleanupFormattingGap, cleanupContextlessFormattingGap } from '../../src/utils/transaction-helpers.js'
 import {
   createContentDeleted,
   EMPTY_YMAP,
@@ -41,7 +41,7 @@ import {
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair } from '../../src/utils/StructStore.js'
-import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet } from '../../src/utils/ids.js'
+import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
 import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
@@ -18062,6 +18062,443 @@ export const runTyping2Oracle = () => {
 }
 
 /**
+ * Suite 9ax (RECONNECT-1): Verify deferred-split `applyDeleteSet` (multi-split same struct,
+ * cross-struct tail span, Skip/GC/unappliedDS, in-place splice vs exact-sized packed copy-merge),
+ * targeted in-place gap compaction in `tryMerge` & `tryMergeClocks` (overlapping windows,
+ * cascading GC merge, `BIT10` map pointer update, `capKeptMerge`, shrink-to-fit), and
+ * `cleanupYTextFormatting` bit-32 (`YNODE_FLAG_HAS_NONCOUNTABLE`) O(1) fast path + fallback.
+ *
+ * @param {number} seed
+ */
+const runReconnect1Oracle = seed => {
+  // 9ax.1: applyDeleteSet multi-split on single Item, cross-struct tail span, Skip holes,
+  // unappliedDS, and large-client packed copy-merge path vs sequential single-delete reference.
+  {
+    const dPacked = new Y.Doc({ gc: true })
+    const dRef = new Y.Doc({ gc: true })
+    const dSkip = new Y.Doc({ gc: true })
+    try {
+      // Build 500 disjoint 10-char Items for client 101 so deleting inside early items forces
+      // estShift > origLen (packed copy-merge path), plus a 40-char Item split 6 times.
+      const src = new Y.Doc({ gc: true })
+      src.clientID = 101
+      const tSrc = src.get('t')
+      for (let i = 0; i < 400; i++) {
+        // Interleave with client 102 so client 101 structs don't merge into 1 giant Item
+        src.clientID = 101
+        tSrc.insert(tSrc.length, 'abcdefghij')
+        src.clientID = 102
+        tSrc.insert(tSrc.length, '|')
+      }
+      src.clientID = 101
+      tSrc.insert(0, '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcd') // 40 chars at end of client 101 clock
+      const baseV2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdateV2(dPacked, baseV2)
+      Y.applyUpdateV2(dRef, baseV2)
+
+      // Construct a DeleteSet with:
+      // - 6 disjoint + adjacent ranges splitting the single 40-char Item (clock 4000..4040)
+      // - cross-struct range starting inside a tail split and crossing 3 subsequent Items
+      // - 45 scattered splits across client 101 structs[0..350] (forces packed copy-merge)
+      // - partial past-state range + wholly past-state range (unappliedDS)
+      const ds = Y.createIdSet()
+      // 45 scattered 2-char deletes inside early 10-char Items of client 101
+      for (let i = 0; i < 45; i++) {
+        const baseClock = i * 10 * 5 // every 5th struct
+        ds.add(101, baseClock + 2, 2)
+        ds.add(101, baseClock + 6, 2)
+      }
+      // Cross-struct span starting inside struct 250 (clock 2500..2510): first split [2501..2503),
+      // then start inside tail [2505..2534) spanning structs 250, 251, 252, 253!
+      ds.add(101, 2501, 2)
+      ds.add(101, 2505, 29)
+      // Multi-split single 40-char Item at clocks 4000..4040 (6 ranges including adjacent [4008..4010)+[4010..4012))
+      ds.add(101, 4002, 3)
+      ds.add(101, 4008, 2)
+      ds.add(101, 4010, 2) // merges with previous in IdRanges -> [4008..4012)
+      ds.add(101, 4015, 4)
+      ds.add(101, 4022, 1)
+      ds.add(101, 4025, 5)
+      ds.add(101, 4035, 5) // exact end of Item (clock 4040)
+      // Partial & full unappliedDS ranges beyond state (clock 4040)
+      ds.add(101, 4038, 10) // overlaps [4035..4040) + unapplied [4040..4048)
+      ds.add(101, 5000, 5)
+      ds.add(999, 0, 7)
+
+      // Apply full DS in one shot on dPacked
+      const dsState = { unappliedPacked: /** @type {Uint8Array<ArrayBuffer> | null} */ (null) }
+      dPacked.transact(tr => {
+        dsState.unappliedPacked = applyDeleteSet(ds, tr, dPacked.store)
+      }, 'bulk-ds', false)
+
+      // Apply range-by-range on dRef (in-place single-range reference)
+      for (const [cl, idr] of ds.clients) {
+        const ids = idr.getIds()
+        for (let k = 0; k < ids.length; k++) {
+          const one = Y.createIdSet()
+          one.add(cl, ids[k].clock, ids[k].len)
+          dRef.transact(tr => {
+            applyDeleteSet(one, tr, dRef.store)
+          }, 'ref-ds', false)
+        }
+      }
+
+      assertInvariant(dsState.unappliedPacked !== null, '9ax.1: expected non-null unappliedDS for past-state ranges')
+      const decUnapplied = Y.decodeUpdateV2(/** @type {Uint8Array} */ (dsState.unappliedPacked))
+      assertInvariant(decUnapplied.ds.has(101, 4040) && decUnapplied.ds.has(101, 4047) && !decUnapplied.ds.has(101, 4039), '9ax.1: partial past-state unappliedDS boundary mismatch')
+      assertInvariant(decUnapplied.ds.has(101, 5000) && decUnapplied.ds.has(999, 0), '9ax.1: missing past-state/unknown-client unappliedDS')
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dPacked), Y.encodeStateAsUpdateV2(dRef)),
+        '9ax.1: packed copy-merge applyDeleteSet diverged from sequential reference (V2)'
+      )
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdate(dPacked), Y.encodeStateAsUpdate(dRef)),
+        '9ax.1: packed copy-merge applyDeleteSet diverged from sequential reference (V1)'
+      )
+      verifyDocInvariants(dPacked, { label: '9ax.1(packed)' })
+      verifyDocInvariants(dRef, { label: '9ax.1(ref)' })
+
+      // Verify Skip hole overlap in applyDeleteSet (`struct.ref === 10` branch) -> deferred
+      // pendingDs applied when hole fills. Use a separate root `t2` for `Z` so `Z` has
+      // `origin = null, rightOrigin = null` (integrates immediately while `Y` is a `Skip`!).
+      const p2 = new Y.Doc({ gc: true })
+      p2.clientID = 202
+      p2.get('t').insert(0, 'XXXXX') // clocks 0..5
+      const u2a = Y.encodeStateAsUpdateV2(p2)
+      const sv2a = Y.encodeStateVector(p2)
+      p2.get('t').insert(5, 'YYYYY') // clocks 5..10 (withheld -> becomes Skip in dSkip2)
+      const u2b = Y.encodeStateAsUpdateV2(p2, sv2a)
+      const sv2b = Y.encodeStateVector(p2)
+      p2.get('t2').insert(0, 'ZZZZZ') // clocks 10..15 (zero origin deps on Y!)
+      const u2c = Y.encodeStateAsUpdateV2(p2, sv2b)
+      const sv2c = Y.encodeStateVector(p2)
+      p2.get('t').delete(2, 8) // deletes X[2..5) + Y[5..10)
+      p2.get('t2').delete(0, 3) // deletes Z[10..13) -> single contiguous DS range [2..13) spanning X, Skip(Y), Z!
+      const u2d = Y.encodeStateAsUpdateV2(p2, sv2c)
+      Y.applyUpdateV2(dSkip, Y.encodeStateAsUpdateV2(p2))
+      const dSkip2 = new Y.Doc({ gc: true })
+      Y.applyUpdateV2(dSkip2, u2a) // X [0..5)
+      Y.applyUpdateV2(dSkip2, u2c) // creates Skip [5..10) + Z [10..15)
+      const skipStructs = /** @type {Array<Y.Item | Y.GC | Y.Skip>} */ (dSkip2.store.clients.get(202))
+      assertInvariant(skipStructs.some(s => s instanceof Y.Skip), '9ax.1: expected real Skip struct in store before applyDeleteSet')
+      Y.applyUpdateV2(dSkip2, u2d) // deletes [2..13): hits X suffix, Skip [5..10) -> pendingDs, and Z prefix
+      assertInvariant(dSkip2.store.pendingDs !== null, '9ax.1: expected non-null pendingDs for Skip-hole overlap')
+      Y.applyUpdateV2(dSkip2, u2b) // fill Y [5..10) -> flushes pendingDs!
+      assertInvariant(dSkip2.store.pendingDs === null, '9ax.1: pendingDs must flush once Skip hole fills')
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(dSkip2), Y.encodeStateAsUpdateV2(dSkip)),
+        '9ax.1: Skip-hole pendingDs convergence mismatch'
+      )
+      verifyDocInvariants(dSkip2, { label: '9ax.1(skip)' })
+      src.destroy()
+      p2.destroy()
+      dSkip2.destroy()
+    } finally {
+      dPacked.destroy()
+      dRef.destroy()
+      dSkip.destroy()
+    }
+  }
+
+  // 9ax.2: tryMerge & tryMergeClocks targeted gap compaction (overlapping windows, cascading GC,
+  // BIT10 map pointer updates, capKeptMerge 4096-unit cap, shrink-to-fit, >8 mergeStructs).
+  {
+    const docA = new Y.Doc({ gc: true })
+    const docB = new Y.Doc({ gc: true })
+    try {
+      // Build 120 map writes + 120 text chunks for client 301, then delete 90% in overlapping/adjacent
+      // windows to trigger cascading GC merge, BIT10 map updates, and >=25% shrink-to-fit.
+      docA.clientID = 301
+      const mA = docA.get('m')
+      const tA = docA.get('t')
+      for (let i = 0; i < 120; i++) {
+        mA.setAttr(`k${i % 15}`, `v${i}`)
+        tA.insert(tA.length, `chunk${i}_`)
+      }
+      const initV2 = Y.encodeStateAsUpdateV2(docA)
+      Y.applyUpdateV2(docB, initV2)
+
+      // Delete 90% via UndoManager-off bulk deletes + verify shrink & bit-exact parity
+      const delSet = Y.createIdSet()
+      for (let i = 0; i < 100; i++) {
+        delSet.add(301, i * 8, 6)
+      }
+      // Also test kept-item 4096-unit cap under gc:true (2500 + 2500 = 5000 > 4096 must NOT merge,
+      // while 2000 + 2000 = 4000 <= 4096 MUST merge!)
+      for (const chunkLen of [2500, 2000]) {
+        const keptDoc = new Y.Doc({ gc: true })
+        keptDoc.clientID = 305
+        const kt = keptDoc.get('t')
+        const bigChunk = 'x'.repeat(chunkLen)
+        keptDoc.transact(() => { kt.insert(0, bigChunk) })
+        const kStructs0 = /** @type {Array<Y.Item | Y.GC>} */ (keptDoc.store.clients.get(305))
+        // Set keep=true on item0 BEFORE inserting item1 so mismatched keep blocks live merge
+        ;/** @type {Y.Item} */ (kStructs0[0]).keep = true
+        keptDoc.transact(() => { kt.insert(chunkLen, bigChunk) })
+        const kStructs = /** @type {Array<Y.Item | Y.GC>} */ (keptDoc.store.clients.get(305))
+        assertInvariant(kStructs.length === 2, `9ax.2(cap=${chunkLen}): expected 2 unmerged items before delete, got ${kStructs.length}`)
+        ;/** @type {Y.Item} */ (kStructs[1]).keep = true
+        const kDs = Y.createIdSet()
+        kDs.add(305, 0, chunkLen * 2)
+        keptDoc.transact(tr => {
+          applyDeleteSet(kDs, tr, keptDoc.store)
+        }, 'keep-cap', false)
+        const afterKept = /** @type {Array<Y.Item | Y.GC>} */ (keptDoc.store.clients.get(305))
+        const expectedLen = chunkLen * 2 > 4096 ? 2 : 1
+        assertInvariant(
+          afterKept.length === expectedLen,
+          `9ax.2(cap=${chunkLen}): expected ${expectedLen} kept structs after tryMerge, got ${afterKept.length}`
+        )
+        verifyDocInvariants(keptDoc, { label: `9ax.2(keptCap=${chunkLen})` })
+        keptDoc.destroy()
+      }
+
+      // Test tryMergeClocks directly with >20 split clocks (duplicates, out-of-range, firstInserted cutoff)
+      const splitDoc = new Y.Doc({ gc: false })
+      splitDoc.clientID = 310
+      const st = splitDoc.get('t')
+      st.insert(0, 'a'.repeat(100))
+      // Split into 25 4-char items inside a transaction, then let cleanupTransactions run mergeStructs > 8!
+      splitDoc.transact(tr => {
+        for (let c = 4; c < 100; c += 4) {
+          Y.getItemCleanStart(tr, Y.createID(310, c))
+        }
+        assertInvariant(tr._mergeStructs.length > 8, '9ax.2: expected > 8 mergeStructs')
+      })
+      const postSplit = /** @type {Array<Y.Item | Y.GC | Y.Skip>} */ (splitDoc.store.clients.get(310))
+      assertInvariant(postSplit.length === 1 && postSplit[0].length === 100, `9ax.2: tryMergeClocks failed to re-merge all 25 splits (got len=${postSplit.length})`)
+      // Also test tryMergeClocks with firstInserted cutoff + duplicates + shrink return value
+      const st2 = splitDoc.get('t2')
+      st2.insert(0, 'b'.repeat(200))
+      const arr2 = /** @type {Array<Y.Item | Y.GC | Y.Skip>} */ (splitDoc.store.clients.get(310))
+      splitDoc.transact(tr => {
+        // Split 80 pieces of t2 (clocks 100..300) without merging via mergeStructs by manually calling tryMergeClocks
+        for (let c = 102; c < 300; c += 2) {
+          Y.getItemCleanStart(tr, Y.createID(310, c))
+        }
+        tr._mergeStructsArr = null // defer to direct tryMergeClocks check below
+      })
+      const clocks = []
+      for (let c = 102; c < 260; c += 2) {
+        clocks.push(c, c) // intentional duplicates
+      }
+      clocks.push(290, 999) // past firstInserted & past nextClock
+      const shrank = tryMergeClocks(arr2, clocks, 260, false)
+      assertInvariant(shrank === true, '9ax.2: tryMergeClocks must report shrink when >=25% compacted on >=64-elem array')
+      verifyDocInvariants(splitDoc, { label: '9ax.2(tryMergeClocks)' })
+      splitDoc.destroy()
+
+      // Apply bulk delSet on docA vs single-step on docB
+      docA.transact(tr => { applyDeleteSet(delSet, tr, docA.store) }, 'bulk', false)
+      for (const r of /** @type {import('../../src/utils/ids.js').IdRanges} */ (delSet.clients.get(301)).getIds()) {
+        const one = Y.createIdSet()
+        one.add(301, r.clock, r.len)
+        docB.transact(tr => { applyDeleteSet(one, tr, docB.store) }, 'one', false)
+      }
+      assertInvariant(
+        equalBytes(Y.encodeStateAsUpdateV2(docA), Y.encodeStateAsUpdateV2(docB)),
+        '9ax.2: targeted tryMerge diverged from single-range reference'
+      )
+      verifyDocInvariants(docA, { label: '9ax.2(docA)' })
+      verifyDocInvariants(docB, { label: '9ax.2(docB)' })
+    } finally {
+      docA.destroy()
+      docB.destroy()
+    }
+  }
+
+  // 9ax.3: cleanupYTextFormatting bit-32 fast path, ContentDeleted non-poisoning, direct tx events,
+  // custom non-countable AbstractContent fallback, and 4-peer offline reconnect convergence.
+  {
+    const dFast = new Y.Doc({ gc: false })
+    const dLead = new Y.Doc({ gc: false })
+    try {
+      // (a) ContentDeleted integration must NOT set bit 32 on parent._flags
+      const p1 = new Y.Doc({ gc: false })
+      p1.clientID = 401
+      const t1 = p1.get('t')
+      t1.insert(0, 'hello world formatted')
+      t1.format(0, 11, { bold: true })
+      t1.delete(0, 5) // creates ContentDeleted at start when encoded with gc:false
+      Y.applyUpdateV2(dFast, Y.encodeStateAsUpdateV2(p1))
+      const tf = dFast.get('t')
+      assertInvariant((tf._flags & 32) === 0, `9ax.3(a): ContentDeleted must not set YNODE_FLAG_HAS_NONCOUNTABLE bit 32 (flags=${tf._flags})`)
+      // Direct cleanupYTextFormatting on live-countable head still emits before/afterTransaction
+      const dLive = new Y.Doc({ gc: false })
+      dLive.clientID = 402
+      const tl = dLive.get('t')
+      tl.insert(0, 'live head text')
+      let beforeTx = 0
+      let afterTx = 0
+      dLive.on('beforeTransaction', () => { beforeTx++ })
+      dLive.on('afterTransaction', () => { afterTx++ })
+      const c0 = Y.cleanupYTextFormatting(tl)
+      assertInvariant(c0 === 0 && beforeTx === 1 && afterTx === 1, `9ax.3(a): direct cleanupYTextFormatting fast path must still emit tx events (c0=${c0}, before=${beforeTx}, after=${afterTx})`)
+      dLive.destroy()
+      p1.destroy()
+
+      // (b) Leading gap cleanup with bit 32 === 0 cleans stacked/cancelled leading formats identically
+      dLead.cleanupFormatting = false
+      const a = new Y.Doc({ gc: false })
+      const b = new Y.Doc({ gc: false })
+      a.cleanupFormatting = false
+      b.cleanupFormatting = false
+      a.clientID = 410
+      b.clientID = 411
+      a.get('t').insert(0, 'hello')
+      a.get('t').format(0, 5, { bold: true, italic: true })
+      Y.applyUpdateV2(b, Y.encodeStateAsUpdateV2(a))
+      a.get('t').format(0, 5, { bold: false, link: { href: 'https://x.test' } })
+      b.get('t').format(0, 5, { italic: null, link: { href: 'https://x.test' } })
+      Y.applyUpdateV2(dLead, Y.encodeStateAsUpdateV2(a))
+      Y.applyUpdateV2(dLead, Y.encodeStateAsUpdateV2(b))
+      assertInvariant((dLead.get('t')._flags & 32) === 0, '9ax.3(b): bit 32 must be 0')
+      dLead.cleanupFormatting = true
+      const cleaned = Y.cleanupYTextFormatting(dLead.get('t'))
+      assertInvariant(cleaned > 0, `9ax.3(b): leading gap cleanup expected > 0 cleaned, got ${cleaned}`)
+      assertInvariant(Y.cleanupYTextFormatting(dLead.get('t')) === 0, '9ax.3(b): second cleanup pass must be idempotent (0)')
+      a.destroy()
+      b.destroy()
+
+      // (c) Custom non-countable AbstractContent sets bit 32 and exercises the full fallback
+      // path (`startFormatsStale`, `syncDirtyToStart`, `syncAllToStart`, and actual cleanup
+      // of redundant/overwritten formats immediately following the non-countable item!)
+      const dCustom = new Y.Doc({ gc: false })
+      dCustom.cleanupFormatting = false
+      dCustom.clientID = 420
+      const tc = dCustom.get('t')
+      tc.insert(0, 'abc')
+      tc.format(0, 3, { bold: true, italic: true, underline: true })
+      tc.insert(3, 'def') // countable after formats -> sets startFormatsStale=true during fallback
+      tc.format(3, 3, { bold: null, color: '#123' })
+      class CustomNonCountable {
+        getLength () { return 1 }
+        getContent () { return [] }
+        isCountable () { return false }
+        copy () { return new CustomNonCountable() }
+        splice () { return new CustomNonCountable() }
+        mergeWith () { return false }
+        integrate () {}
+        delete () {}
+        gc () {}
+        write () {}
+        getRef () { return 99 }
+      }
+      // Integrate an open `color: '#123'` before CustomNonCountable, then place redundant/overwritten
+      // ContentFormats immediately after it followed by a countable string so cleanupFormattingGap
+      // MUST clean all 3 (proving `startFormatsStale` -> `syncAllToStart` synced both null & non-null keys!).
+      dCustom.transact(tr => {
+        let last = /** @type {Y.Item} */ (tc._start)
+        while (last.right !== null) last = last.right
+        const nextClock = dCustom.store.getClock(420)
+        const cfPre = new Y.Item(Y.createID(420, nextClock), last, last.lastId, null, null, tc, null, new Y.ContentFormat('color', '#123'))
+        cfPre.integrate(tr, 0)
+        const nc = new Y.Item(Y.createID(420, nextClock + 1), cfPre, cfPre.lastId, null, null, tc, null, /** @type {any} */ (new CustomNonCountable()))
+        nc.integrate(tr, 0)
+        // Redundant bold:null (synced null) + overwritten color #999 + redundant color #123 (synced non-null!)
+        const cf1 = new Y.Item(Y.createID(420, nextClock + 2), nc, nc.lastId, null, null, tc, null, Y.createContentFormat('bold', null))
+        cf1.integrate(tr, 0)
+        const cf2 = new Y.Item(Y.createID(420, nextClock + 3), cf1, cf1.lastId, null, null, tc, null, new Y.ContentFormat('color', '#999'))
+        cf2.integrate(tr, 0)
+        const cf3 = new Y.Item(Y.createID(420, nextClock + 4), cf2, cf2.lastId, null, null, tc, null, new Y.ContentFormat('color', '#123'))
+        cf3.integrate(tr, 0)
+        const tail = new Y.Item(Y.createID(420, nextClock + 5), cf3, cf3.lastId, null, null, tc, null, 'ghi')
+        tail.integrate(tr, 0)
+      })
+      assertInvariant((tc._flags & 32) !== 0, '9ax.3(c): custom non-countable live item must set bit 32')
+      dCustom.cleanupFormatting = true
+      const customCleaned = Y.cleanupYTextFormatting(tc)
+      // All 3 formats after CustomNonCountable are redundant/overwritten (bold already null, color #999 overwritten by #123, #123 already active!)
+      assertInvariant(customCleaned === 3, `9ax.3(c): fallback cleanupYTextFormatting expected 3 cleaned formats, got ${customCleaned}`)
+      assertInvariant(Y.cleanupYTextFormatting(tc) === 0, '9ax.3(c): second fallback cleanup pass must be idempotent (0)')
+      dCustom.destroy()
+
+      // (d) 4-peer offline reconnect convergence (gc:true & gc:false, V1 & V2, live observeDeep + UndoManager)
+      for (const gc of [true, false]) {
+        const rng = prng.create(seed ^ (gc ? 0x9a11 : 0x9a22))
+        const peers = [0, 1, 2, 3].map(i => {
+          const d = new Y.Doc({ gc })
+          d.clientID = 500 + i
+          return d
+        })
+        const um0 = new Y.UndoManager(peers[0].get('root'))
+        let obsCount = 0
+        peers[0].get('root').observeDeep(ev => { obsCount += ev.delta.children.len })
+        // Seed shared base
+        const baseRoot = peers[0].get('root')
+        for (let p = 0; p < 12; p++) {
+          const para = new Y.Node('p')
+          para.insert(0, `shared-paragraph-${p}-initial-content `)
+          para.format(0, 10, { bold: true })
+          baseRoot.insert(baseRoot.length, [para])
+        }
+        const sharedV2 = Y.encodeStateAsUpdateV2(peers[0])
+        for (let i = 1; i < 4; i++) Y.applyUpdateV2(peers[i], sharedV2)
+        const baseSV = Y.encodeStateVector(peers[0])
+        // Diverged offline edits on all 4 peers
+        for (let i = 0; i < 4; i++) {
+          const root = peers[i].get('root')
+          for (let op = 0; op < 60; op++) {
+            const para = /** @type {Y.Node<any>} */ (root.get(prng.uint32(rng, 0, root.length - 1)))
+            const r = prng.uint32(rng, 0, 99)
+            if (para.length < 4 || r < 50) {
+              para.insert(prng.uint32(rng, 0, para.length), `p${i}_`, r < 15 ? { italic: true } : undefined)
+            } else if (r < 80) {
+              const pos = prng.uint32(rng, 0, para.length - 2)
+              para.delete(pos, Math.min(3, para.length - pos))
+            } else {
+              const pos = prng.uint32(rng, 0, para.length - 2)
+              para.format(pos, Math.min(6, para.length - pos), { bold: op % 2 === 0 ? true : null })
+            }
+          }
+        }
+        // Full reconnect sync (2 rounds so local cleanupFormatting deletes also converge)
+        const deltasV2 = peers.map(p => Y.encodeStateAsUpdateV2(p, baseSV))
+        const deltasV1 = peers.map(p => Y.encodeStateAsUpdate(p, baseSV))
+        for (let i = 0; i < 4; i++) {
+          for (let j = 0; j < 4; j++) {
+            if (i === j) continue
+            if ((i + j) % 2 === 0) Y.applyUpdateV2(peers[i], deltasV2[j], 'remote')
+            else Y.applyUpdate(peers[i], deltasV1[j], 'remote')
+          }
+        }
+        for (let round = 0; round < 2; round++) {
+          const fulls = peers.map(p => Y.encodeStateAsUpdateV2(p))
+          for (let i = 0; i < 4; i++) {
+            for (let j = 0; j < 4; j++) {
+              if (i !== j) Y.applyUpdateV2(peers[i], fulls[j], 'remote')
+            }
+          }
+        }
+        // Note: peers[0] holds an active UndoManager (`item.keep = true` suppresses GC under gc:true
+        // and prevents `Item#mergeWith` across mismatched `keep` bits under gc:false per BUG-GC-KEEP),
+        // so compare V1/V2 wire bytes bit-for-bit across peers[1..3] (identical GC/keep policy) and
+        // verify StateVector + toDelta() parity across ALL 4 peers.
+        const refV2 = Y.encodeStateAsUpdateV2(peers[1])
+        const refV1 = Y.encodeStateAsUpdate(peers[1])
+        const refSV = Y.encodeStateVector(peers[0])
+        const refDelta = peers[0].get('root').toDelta()
+        for (let i = 0; i < 4; i++) {
+          assertInvariant(equalBytes(Y.encodeStateVector(peers[i]), refSV), `9ax.3(d,gc=${gc}): peer ${i} SV diverged`)
+          assertInvariant(deepEqualValues(peers[i].get('root').toDelta(), refDelta).equal, `9ax.3(d,gc=${gc}): peer ${i} delta diverged`)
+          if (i >= 1) {
+            assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(peers[i]), refV2), `9ax.3(d,gc=${gc}): peer ${i} V2 diverged`)
+            assertInvariant(equalBytes(Y.encodeStateAsUpdate(peers[i]), refV1), `9ax.3(d,gc=${gc}): peer ${i} V1 diverged`)
+          }
+          verifyDocInvariants(peers[i], { label: `9ax.3(d,gc=${gc},p${i})` })
+        }
+        assertInvariant(obsCount > 0, `9ax.3(d,gc=${gc}): expected observeDeep notifications`)
+        um0.destroy()
+        for (const p of peers) p.destroy()
+      }
+    } finally {
+      dFast.destroy()
+      dLead.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -18149,7 +18586,8 @@ if (isMain) {
     { name: 'gc-merge-1-deferred-gc-and-idset-tournament-oracle', fn: () => runGcMerge1Oracle(args.seed) },
     { name: 'mem-item-1-compact-origins-and-implicit-neighbor-oracle', fn: () => runMemItem1Oracle(args.seed) },
     { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) },
-    { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() }
+    { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() },
+    { name: 'reconnect-1-deferred-apply-ds-targeted-merge-and-cleanup-oracle', fn: () => runReconnect1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

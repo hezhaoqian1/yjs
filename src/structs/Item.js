@@ -1108,7 +1108,7 @@ export class Item extends AbstractStruct {
       // adjust length of parent
       const parent = /** @type {YNode} */ (this.parent)
       if (parentSub === null) {
-        if (this.countable && !this.deleted) {
+        if ((this.info & 6) === 2) {
           parent._length += this.length
         }
         if ((parent._flags & 8) === 0) {
@@ -1119,6 +1119,9 @@ export class Item extends AbstractStruct {
       transaction.doc.store.add(this)
       if (typeof this._content !== 'string') {
         this._content.integrate(transaction, this)
+      }
+      if (parentSub === null && (this.info & 6) === 0 && (typeof this._content === 'string' || this._content.constructor !== ContentFormat)) {
+        parent._flags |= 32
       }
       // add parent to transaction.changed
       addChangedTypeToTransaction(transaction, parent, parentSub)
