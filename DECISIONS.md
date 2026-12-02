@@ -375,3 +375,31 @@ Records all architectural, prioritization, and engineering decisions from human 
   5. **Verification Gates (`3a205a8`)**: Native `353/353`, `wire-compat-oracle` `55/55` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadRetainedHeap = 8.83/8.77 MB` `-44.7%/-45.4%` vs upstream, `v1/v2.coldLoadAlloc = 15.88/15.95 MB`, `v1/v2.encodeCpuMs = 13.63/11.63 ms`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
   6. **Published Local Upstream PR Draft**: Created `UPSTREAM_PR_DRAFT.md` consolidating all 4 cuts (`6fec7af`, `43f9ee3`, `e455750`, `3a205a8`) with motivation, mechanics, benchmarks, and wire/API compatibility proof.
 - **Status**: Clean working tree at `3a205a8` + local lab docs & `UPSTREAM_PR_DRAFT.md` (no push); awaiting user feedback on PR draft and next priorities.
+
+
+## D-036 (2026-12-02 07:58 +08:00) — Split Upstream PR Drafts (`8c6fd37`) & `TYPING-1` (`029d319`) Landed, Red-Team Audit R32 APPROVE (200 Commits)
+- **User Directives**:
+  1. Split monolithic `UPSTREAM_PR_DRAFT.md` into 4 independent local PR drafts (`pr-drafts/01..04`) plus shared `pr-drafts/README.md` (local-only, no push).
+  2. Profile large-document frequent small edits (`Y.Text` continuous typing, `observe`/`on('delta')`, `transaction` commit) starting with a clean baseline, then cut verified high-impact hotspots with full 8-step validation, `<= 5%` `perf-gate`, and red-team review.
+- **Outcome**:
+  1. **Split PR Drafts (`8c6fd37`)**: Replaced `UPSTREAM_PR_DRAFT.md` with `pr-drafts/README.md` + `01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`.
+  2. **Clean Typing-Latency Baseline (`bench_typing_latency.mjs` on `8c6fd37`, un-instrumented Pass 1 + `includeObjectsCollectedByMinorGC` Pass 2)**:
+     - Exposed 3 major bottlenecks: (1) `92%–93%` CPU `O(N)` 45k-sibling walk in `renderUnformattedChildren` on nested `observeDeep`/`on('delta')` (`6.4–8.0 ms/keystroke`, `p99 11.3–18.1 ms` blowing 60fps); (2) `YEvent.js:127` `!_hasFormatting && _map.size === 0` causing a 4-stage domino failure on every formatted-doc keystroke (materializing `tr.insertSet` + `tr.changed`, falling into `renderFormattedChildren`, losing `writeSingleRangeStructs`, and kicking `UndoManager` into `mergeIdSets`); (3) per-keystroke `UpdateEncoderV2`/`V1` allocation storm (`~5–6 KB/op`, queued for `TYPING-2`).
+  3. **Landed `TYPING-1` (`029d319`)**:
+     - `src/ynode.js`: Replaced `hasModifiedChildNode` with `collectModifiedChildren` (`_cmcItems` cap 32, exact live disjoint direct list child count `remainingModifiedChildren`, `catch` cleanup) + extended `findChangeRenderStart` (leftmost marker across both `itemsToRender` and `_cmcItems` + exact `localIds` even without markers) + `seedSearchMarkerInternal` (`exactIndexValid && walkedSteps >= 64`) + early exit (`remainingRenderIds <= 0 && remainingModifiedChildren <= 0 [&& changedFormatsCount === 0]`) in both `renderUnformattedChildren` and `renderFormattedChildren`. Extended `_toDeltaSingleInsert` for formatted `YNode`s (`!tr._hasFormatChange`, initializing `currentFormats` from `sm.formats`, tracking `dHasFormats` independently from COW `usingCurrentFormats`).
+     - `src/utils/YEvent.js`: Relaxed `_toDeltaSingleInsert` fast-path gate to `!tr._hasFormatChange` (also covering nodes with unchanged `_map` attributes).
+     - `src/utils/UndoManager.js`: Extracted single-range `(singleInsClient, singleInsClock, singleInsLen)` even when `txInsSet !== null` (`ids.length === 1 && !r._hasAttrs`) to stay on scalar `StackItem` append when `!hasStackObs && lastOp._inserts === null`; added `stackItemHasInsert` and avoided materializing `StackItem`/`Transaction` sets in `recordStackItemFormatMeta` / `findRightmostRemoteDeletedCloserClock`.
+     - Added Suite `9av` (`typing-1-modified-child-early-exit-and-formatted-single-insert-oracle`, `9av.1–9av.4`) in `tests/lab/wire-compat-oracle.js` (`56/56 PASS`, `10/10` SHA-256).
+  4. **Red-Team Audit R32 (Reused `Sync V2 Encode Reviewer` `7e26739f`, retained per `SUBAGENT_POLICY.md`)**:
+     - Round 1 caught **1 real P0 bug** (`P0-1`: `_toDeltaSingleInsert` conflating COW `usingCurrentFormats` with `d.usedFormats !== null`, emitting formatted `d.retain` on multi-insert single-range transactions crossing an existing `ContentFormat` marker) + 2 P2s (`P2-1`: `_cmcItems` cleanup on throw; `P2-2`: Suite `9av` coverage for multi-insert cross-format, queued `cov === 2` cross-format, formatted container `root.format`+child-modify, and direct held `stackItem.inserts` immutability). All 3 fixed, re-validated through 8-step + quiet `perf-gate`, and re-verified → **`VERDICT: APPROVE`**.
+  5. **Verified 3-Round Interleaved A/B (`8c6fd37` → `TYPING-1`, `ALL_HASH_MATCH=true`)**:
+     - `S7` (`doc2` 45k nested `observeDeep`+`UM`+`V2`): **`6,479.6 → 53.2 μs` (`121.89×`)**, p99 **`10.91 ms → 0.16 ms` (`67.0×`)**, max **`15.54 → 0.52 ms`**.
+     - `S8` (`doc2` 45k nested `on('delta')`+`UM`+`V2`): **`5,719.3 → 45.7 μs` (`125.21×`)**, p99 **`11.36 ms → 0.23 ms` (`49.1×`)**, max **`15.70 → 0.83 ms`**.
+     - `S3` (`perf112p` fmt `observe`+`UM`+`V1`): **`32.8 → 16.5 μs` (`1.99×`)**, alloc **`8.97 → 3.41 KB/op` (`-62.0%`)**.
+     - `S1` (`doc1` 84.5k fmt chapter `observe`+`UM`+`V2`): **`29.7 → 17.9 μs` (`1.66×`)**, alloc **`12.68 → 6.98 KB/op` (`-45.0%`)**.
+     - `S4` (`perf112p` fmt `on('delta')`+`UM`+`V2`): **`43.9 → 27.5 μs` (`1.60×`)**, alloc **`13.54 → 7.60 KB/op` (`-43.9%`)**.
+     - `S2` (`perf112p` fmt `observe`+`V2`): **`26.1 → 17.1 μs` (`1.53×`)**, alloc **`9.80 → 6.50 KB/op` (`-33.7%`)**.
+     - `S5` (`perf112p` fmt mixed+backspace `V1`+`UM`): **`35.6 → 26.2 μs` (`1.36×`)**, alloc **`9.62 → 5.19 KB/op` (`-46.1%`)**.
+     - `S6` (`perf112p` random cursor jumps `V2`+`UM`): **`67.1 → 58.7 μs` (`1.14×`)**, alloc **`15.25 → 11.43 KB/op` (`-25.0%`)**.
+  6. **Verification Gates (`029d319`)**: Native `353/353`, `wire-compat-oracle` `56/56` (`10/10` SHA-256), `perf-gate` `13/13 PASS` (`v1/v2.coldLoadRetainedHeap = 8.82/8.83 MB` `-44.7%/-45.1%`, `3/3` SHA-256), `bug-reproducers` `92/93` (only `BUG-RT-2`), both fuzzers green, `standard`/`tsc`/`dpdm` 0 errors.
+- **Status**: Committed locally at `029d319` + docs (no push); ready to cut `TYPING-2` (pooled small-tx `UpdateEncoderV2`/`V1` + single-type `changedParentTypes` skip).

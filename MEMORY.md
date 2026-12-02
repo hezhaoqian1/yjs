@@ -2,10 +2,15 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`3a205a8` + docs（已完成今日四刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31，全部 `APPROVE`；上游 PR 草稿已拆为 4 份独立文件存于 `pr-drafts/`；领先上游 `198` 提交）。
+- **最新提交 `HEAD`**：`029d319` + docs（已完成五刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → **`TYPING-1` `029d319` R32**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `200` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R31 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R32 `CLEAN`）
+- **大文档打字延迟第一刀 `TYPING-1`（`029d319`，Suite `9av`，Audit R32 `APPROVE`，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-036`）**：
+  - `src/ynode.js`：`collectModifiedChildren`（`_cmcItems` 上限 32 + 精确统计直接存活 list 子节点数 `remainingModifiedChildren` + `catch` 清理）+ 扩展 `findChangeRenderStart`（联合 `itemsToRender` 与 `_cmcItems` 找最左 marker，无 marker 时仍算精确 `localIds`）+ `seedSearchMarkerInternal`（`exactIndexValid && walkedSteps >= 64` 自动种标）+ 双路径早退；扩展 `_toDeltaSingleInsert` 覆盖富文本无格式变更单次插入（独立 `dHasFormats` 与 COW `usingCurrentFormats` 分离，由 R32 捕获 P0-1 并彻底修复）。
+  - `src/utils/YEvent.js`：放宽单次插入快路径门控为 `!tr._hasFormatChange`（同时兼容有 `_map` 属性的节点，解除 4 级多米诺退化）。
+  - `src/utils/UndoManager.js`：即便 `txInsSet !== null` 仍提取单段非属性区间走标量拼接，并在 `recordStackItemFormatMeta`/`findRightmostRemoteDeletedCloserClock` 避免无谓物化 `StackItem`/`Transaction` 集合。
+  - **同机 3 轮交错 A/B（`8c6fd37` → `TYPING-1`，`ALL_HASH_MATCH=true`）**：`S7`（`doc2` 45k 段落嵌套 `observeDeep`+`UM`+`V2`）**`6,479.6→53.2 μs (121.89×)`**（p99 `10.91→0.16 ms`，max `15.54→0.52 ms`）；`S8`（`on('delta')`）**`5,719.3→45.7 μs (125.21×)`**；`S3` `32.8→16.5 μs (1.99×, -62.0% alloc)`、`S1` `29.7→17.9 μs (1.66×, -45.0% alloc)`、`S4` `43.9→27.5 μs (1.60×, -43.9% alloc)`、`S2` `26.1→17.1 μs (1.53×, -33.7% alloc)`、`S5` `35.6→26.2 μs (1.36×, -46.1% alloc)`、`S6` `67.1→58.7 μs (1.14×, -25.0% alloc)`；`perf-gate` `13/13 PASS`（`3/3` SHA-256）、Native `353/353`、`wire-compat-oracle` `56/56`。
 - **大文档常驻内存核心一刀 `MEM-ITEM-1`（`3a205a8`，Suite `9au`，Audit R31 `APPROVE`，详数见 `HOURLY_BRIEF.md`、`UPSTREAM_PR_DRAFT.md` 与 `DECISIONS.md` `D-035`）**：
   - 将 `Item` 从 12 槽（`120 B`）压到 9 槽（`96 B`，基线 `-20%`）：4 个 origin 槽收拢为 1 个 Tagged `_origins` 槽 + `Item#info` `BIT12–BIT15` 状态机（邻接隐式 `ORIGIN_IMPLICIT`/`RIGHT_IMPLICIT`、`11/19 bit` 无符号 Lamport 因果 Smi 打包、链表邻居不可变 `ID` 共享 `tryShareNeighborId`、`Tagged` 预热 `OriginPair` 回退）；全量覆盖 `integrate`/`split`（含链接 `split(null)`）/`mergeWith`（含 `BIT14` 机会重压缩）/`set id` 的按需物化。
   - **同机 3 轮交错 A/B（`a333cfd` → `3a205a8`，`ALL_SHA_MATCH=true`）**：`doc1` `109.8→95.8 MB`（`-13.9 MB` / `-12.7%`，`EffItem` `120→99.4 B`，V1/V2 编码反快 `1.05×`）；`doc2` `128.2→112.7 MB`（`-15.5 MB` / `-12.1%`，`EffItem` `120→99.2 B`）；`doc3` `86.4→81.5 MB`（`-5.0 MB`，`EffItem` `96.0 B`）；`uint53_20k` `HeapNumber` 数 `57,443→30,208`（`-47.4%`）；`perf-gate` `13/13 PASS`（常驻堆 `10.11→8.83/8.77 MB`，较上游 `-44.7%/-45.4%`；`v1/v2.encodeCpuMs` `13.63/11.63 ms`；`3/3` SHA-256）；Native `353/353`、`wire-compat-oracle` `55/55`。
@@ -35,12 +40,13 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R31，R31 抓出 `split(null)` P2 并签收 `APPROVE`）；15 分钟静默心跳守护任务（`task-1728`）仍在运行。
-2. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
-3. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
-4. **已缓存的大文档基准与二进制样本**：
+1. **工作区与子代理状态**：工作区干净；按更新后的 `D:\oss-labs\SUBAGENT_POLICY.md`（2026-12-02 补充：同角色多轮长期复用，不按时间换，仅在上下文吃紧 / 卡死 / 换赛道时换），**保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R32，R32 抓出 `_toDeltaSingleInsert` 跨格式多插入 P0-1 并签收 `APPROVE`）；15 分钟静默心跳守护任务（`task-2413`）正在运行。
+2. **下一刀已就绪（`TYPING-2`）**：小事务 `UpdateEncoderV2`/`V1` 可重入安全复用池（消除 `S1`/`S2`/`S4`/`S7`/`S8` 剩余 `~5–6 KB/op` 增量编码分配）+ `Transaction.js` 单节点 `observeDeep`/`'delta'` 零 `Map` 分发。
+3. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
+4. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
+5. **已缓存的大文档基准与二进制样本**：
    - 样本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\2b5b5edc-ca2d-462c-af59-1d3c418a876d\scratch\cold_fixtures\`（`doc1` / `doc2` / `doc3` + `manifest.json`）。
-   - 基准脚本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\`（`bench_cold_wave_ab.mjs`、`bench_sync_step12.mjs`、`bench_diff_stream.mjs`、`bench_sync_alloc.mjs`、`bench_gc_merge.mjs`、`bench_mem_item.mjs`、`profile_gc_ds_heap.mjs`）。
+   - 基准脚本目录：`C:\Users\hezha\.gemini\antigravity-cli\brain\532c3148-42d6-4f8e-bbc7-f25c7d317c85\scratch\`（`bench_cold_wave_ab.mjs`、`bench_sync_step12.mjs`、`bench_diff_stream.mjs`、`bench_sync_alloc.mjs`、`bench_gc_merge.mjs`、`bench_mem_item.mjs`、`bench_typing_latency.mjs`、`profile_gc_ds_heap.mjs`）。
 
 ## 踩过的坑（避免重踩）
 - **`NODE_ENV` 陷阱**：跑 `wire-compat-oracle.js`、`perf-gate.js` 和基准前必须清除 `Env:NODE_ENV`（`development` 会触发 `lib0/delta` `deepFreeze` 在 `Uint8Array` 上抛错）；**仅**在跑 `tests/index.js` 时设为 `development` 并在 `finally` 中清除。
