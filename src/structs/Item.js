@@ -112,6 +112,211 @@ const clearParentSearchMarkers = parent => {
 }
 
 /**
+ * Resolve the exact 0-based countable offset at an item by walking left from `startLeft` at most
+ * 2048 items until hitting either a live marked `Item` in `sm` or `null` (list start). Returns `-1`
+ * if neither is reached within 2048 steps (signaling a safe `clearParentSearchMarkers` fallback).
+ *
+ * @param {Array<import('../ynode.js').ArraySearchMarker>} sm
+ * @param {Item | null} startLeft
+ * @return {number}
+ */
+const resolveOffsetFromLeftMarkers = (sm, startLeft) => {
+  let p = startLeft
+  let delta = 0
+  let steps = 0
+  while (p !== null && steps < 2048) {
+    if ((p.info & 6) === 2) {
+      delta += p.length
+    }
+    if (p.marker) {
+      for (let i = 0; i < sm.length; i++) {
+        const m = sm[i]
+        if (m.p === p) {
+          return (m.p.info & 6) === 2 ? m.index + delta : -1
+        }
+      }
+      return -1
+    }
+    p = p.left
+    steps++
+  }
+  return p === null ? delta : -1
+}
+
+/**
+ * Evict only `ArraySearchMarker`s whose `m.formats` can be affected by inserting or deleting
+ * live `ContentFormat` `item`. Walks right up to 512 items for the next surviving same-key
+ * `ContentFormat`: if found at `endIndex = cfIndex + spanLen`, markers with `m.index >= endIndex`
+ * are shielded by that override and preserved alongside all markers strictly to the left
+ * (`m.index < cfIndex`).
+ *
+ * @param {YNode<any>} parent
+ * @param {Array<import('../ynode.js').ArraySearchMarker>} sm
+ * @param {Item} item
+ */
+const evictParentSearchMarkersForFormat = (parent, sm, item) => {
+  const cfIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+  if (cfIndex < 0) {
+    clearParentSearchMarkers(parent)
+    return
+  }
+  const key = /** @type {ContentFormat} */ (item._content).key
+  let q = item.right
+  let spanLen = 0
+  let steps = 0
+  let hasOverride = false
+  while (q !== null && steps < 512) {
+    if ((q.info & 4) === 0) {
+      if ((q.info & 2) !== 0) {
+        spanLen += q.length
+      } else {
+        const qc = q._content
+        if (typeof qc !== 'string' && qc.constructor === ContentFormat && /** @type {ContentFormat} */ (qc).key === key) {
+          hasOverride = true
+          break
+        }
+      }
+    }
+    q = q.right
+    steps++
+  }
+  if (hasOverride) {
+    const endIndex = cfIndex + spanLen
+    for (let i = sm.length - 1; i >= 0; i--) {
+      const m = sm[i]
+      if ((m.p.info & 6) !== 2 || (m.index >= cfIndex && m.index < endIndex)) {
+        m.p.marker = false
+        sm.splice(i, 1)
+      }
+    }
+  } else {
+    for (let i = sm.length - 1; i >= 0; i--) {
+      const m = sm[i]
+      if ((m.p.info & 6) !== 2 || m.index >= cfIndex) {
+        m.p.marker = false
+        sm.splice(i, 1)
+      }
+    }
+  }
+}
+
+/**
+ * Incrementally maintain `parent._searchMarker` when `item` is integrated outside a local
+ * `_updatingMarkers` edit (remote updates, `UndoManager#redoItem`, raw `Item#integrate`):
+ * - Live countable item: shift markers with `m.index >= insIndex` by `+item.length`.
+ * - Live `ContentFormat`: evict only markers in `[cfIndex, nextSameKeyOverride)` (or `[cfIndex, ∞)`
+ *   if no override lies within 512 items), preserving markers strictly to the left (`m.index < cfIndex`).
+ * - Non-countable non-`ContentFormat` (e.g. `ContentDeleted`): no-op.
+ * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 left steps.
+ *
+ * @param {YNode<any>} parent
+ * @param {Item} item
+ * @param {Transaction} transaction
+ */
+const updateParentSearchMarkersOnInsert = (parent, item, transaction) => {
+  const sm = parent._searchMarker
+  if (sm === null || sm.length === 0) {
+    return
+  }
+  if (++transaction._markerOps > 32) {
+    clearParentSearchMarkers(parent)
+    return
+  }
+  if ((item.info & 6) === 2) {
+    const insIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+    if (insIndex < 0) {
+      clearParentSearchMarkers(parent)
+      return
+    }
+    for (let i = 0; i < sm.length; i++) {
+      if (sm[i].index >= insIndex) {
+        sm[i].index += item.length
+      }
+    }
+  } else if ((item.info & 4) === 0 && typeof item._content !== 'string' && item._content.constructor === ContentFormat) {
+    evictParentSearchMarkersForFormat(parent, sm, item)
+  }
+}
+
+/**
+ * Incrementally maintain `parent._searchMarker` when live `item` is deleted outside a local
+ * `_updatingMarkers` edit (remote `applyDeleteSet`, `UndoManager#popStackItem`, formatting
+ * cleanup, raw `Item#delete`):
+ * - Live countable item: if `item.marker`, repair leftward onto the nearest live countable item
+ *   without crossing any live non-countable item (preserving exact `m.formats`!) or remove it,
+ *   then shift markers with `m.index > delIndex` by `-item.length`.
+ * - Live `ContentFormat`: evict only markers in `[cfIndex, nextSameKeyOverride)` (or `[cfIndex, ∞)`).
+ * - Live non-countable non-`ContentFormat`: no-op.
+ * Falls back to `clearParentSearchMarkers(parent)` if no marker/start is within 2048 left steps.
+ *
+ * @param {YNode<any>} parent
+ * @param {Item} item
+ * @param {Transaction} transaction
+ */
+const updateParentSearchMarkersOnDelete = (parent, item, transaction) => {
+  const sm = parent._searchMarker
+  if (sm === null || sm.length === 0) {
+    return
+  }
+  if (++transaction._markerOps > 32) {
+    clearParentSearchMarkers(parent)
+    return
+  }
+  if ((item.info & 2) !== 0) {
+    if (item.marker) {
+      let foundIdx = -1
+      for (let i = 0; i < sm.length; i++) {
+        if (sm[i].p === item) {
+          foundIdx = i
+          break
+        }
+      }
+      if (foundIdx < 0) {
+        clearParentSearchMarkers(parent)
+        return
+      }
+      const m = sm[foundIdx]
+      const delIndex = m.index
+      // Repair leftward over deleted items only (never crossing a live ContentFormat or other
+      // non-countable item so `m.formats` stays exact even on formatted nodes).
+      let prev = item.left
+      let rSteps = 0
+      while (prev !== null && (prev.info & 4) !== 0 && rSteps < 64) {
+        prev = prev.left
+        rSteps++
+      }
+      if (prev !== null && (prev.info & 6) === 2 && !prev.marker) {
+        item.marker = false
+        prev.marker = true
+        m.p = prev
+        m.index = delIndex - prev.length
+      } else {
+        item.marker = false
+        sm.splice(foundIdx, 1)
+      }
+      for (let i = 0; i < sm.length; i++) {
+        if (sm[i].index > delIndex) {
+          sm[i].index -= item.length
+        }
+      }
+      return
+    }
+    const delIndex = resolveOffsetFromLeftMarkers(sm, item.left)
+    if (delIndex < 0) {
+      clearParentSearchMarkers(parent)
+      return
+    }
+    for (let i = 0; i < sm.length; i++) {
+      if (sm[i].index > delIndex) {
+        sm[i].index -= item.length
+      }
+    }
+  } else if (typeof item._content !== 'string' && item._content.constructor === ContentFormat) {
+    evictParentSearchMarkersForFormat(parent, sm, item)
+  }
+}
+
+/**
  * @todo This should return several items
  *
  * @param {StructStore} store
@@ -1112,7 +1317,7 @@ export class Item extends AbstractStruct {
           parent._length += this.length
         }
         if ((parent._flags & 8) === 0) {
-          clearParentSearchMarkers(parent)
+          updateParentSearchMarkersOnInsert(parent, this, transaction)
         }
       }
       transaction._addInsert(this._client, this._clock, this.length)
@@ -1270,7 +1475,7 @@ export class Item extends AbstractStruct {
           parent._length -= this.length
         }
         if ((parent._flags & 8) === 0) {
-          clearParentSearchMarkers(parent)
+          updateParentSearchMarkersOnDelete(parent, this, transaction)
         }
       }
       this.markDeleted()
@@ -2296,7 +2501,7 @@ export class ContentFormat {
    */
   integrate (transaction, item) {
     const p = /** @type {import('../ynode.js').YNode<any>} */ (item.parent)
-    p._flags |= 16
+    p._flags |= this.value === undefined ? 80 : 16
     transaction._hasFormatChange = true
   }
 

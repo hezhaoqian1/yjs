@@ -265,6 +265,14 @@ export class Transaction {
      * @type {Set<YNode<any>> | null}
      */
     this._modifiedParents = null
+    /**
+     * Count of incremental non-`_updatingMarkers` SearchMarker updates performed during this
+     * transaction; capped at 32 so bulk offline reconnects fall back to `clearParentSearchMarkers`
+     * without paying O(ops * walk) overhead.
+     *
+     * @type {number}
+     */
+    this._markerOps = 0
   }
 
   /**
@@ -978,17 +986,8 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               // 'update'/'updateV2'/'subdocs' listener reading `tr.changedParentTypes` materializes
               // it on demand, and run only the two non-observer side effects of YNode._callObserver.
               transaction._observersSkipped = true
-              if (!transaction.local) {
-                const sm = singleType._searchMarker
-                if (sm !== null && sm.length > 0) {
-                  for (let k = 0; k < sm.length; k++) {
-                    sm[k].p.marker = false
-                  }
-                  sm.length = 0
-                }
-                if ((singleType._flags & 16) !== 0) {
-                  transaction._needFormattingCleanup = true
-                }
+              if (!transaction.local && (singleType._flags & 16) !== 0) {
+                transaction._needFormattingCleanup = true
               }
             } else {
               const sub = transaction._changedSub
@@ -1014,15 +1013,9 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               transaction._observersSkipped = true
               if (!transaction.local) {
                 for (const itemtype of ch.keys()) {
-                  const sm = itemtype._searchMarker
-                  if (sm !== null && sm.length > 0) {
-                    for (let k = 0; k < sm.length; k++) {
-                      sm[k].p.marker = false
-                    }
-                    sm.length = 0
-                  }
                   if ((itemtype._flags & 16) !== 0) {
                     transaction._needFormattingCleanup = true
+                    break
                   }
                 }
               }

@@ -13,7 +13,7 @@ import { createID } from './ID.js'
 import { isParentOf } from './isParentOf.js'
 import { findIndexSS, getItemCleanStartRaw, getItemCleanEndRaw, equalFormats } from './transaction-helpers.js'
 import { Doc } from './Doc.js'
-import { YNode, clearSearchMarkers } from '../ynode.js'
+import { YNode } from '../ynode.js'
 
 /**
  * Registry of active UndoManagers per Doc so clearing or destroying one stack/UndoManager
@@ -1671,9 +1671,10 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
  * @param {{ set: Set<Item>|null }} conflictedItems
  * @param {{ set: Set<Item>|null }} filteredDeleteItems
  * @param {{ set: Set<Item>|null }} approvedDeleteItems
+ * @param {{ set: Set<Item>|null }} redundantSingleClosers
  * @return {Set<Item>|null}
  */
-const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems) => {
+const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems, redundantSingleClosers) => {
   const meta = stackItemFormatMeta.get(stackItem)
   if (meta === undefined || meta.closers === null) {
     return null
@@ -1690,7 +1691,7 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
     return null
   }
   /**
-   * @typedef {{ deleteSet: Set<Item>, postVal: any }} FormatKeyState
+   * @typedef {{ deleteSet: Set<Item>, postVal: any, closerCount: number, singleCloser: Item | null }} FormatKeyState
    */
   /** @type {Map<YNode, Map<string, FormatKeyState>> | null} */
   let byParent = null
@@ -1713,10 +1714,14 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
       const key = /** @type {ContentFormat} */ (ic).key
       let st = byKey.get(key)
       if (st === undefined) {
-        st = { deleteSet: new Set(), postVal: null }
+        st = { deleteSet: new Set(), postVal: null, closerCount: 0, singleCloser: null }
         byKey.set(key, st)
       }
-      st.deleteSet.add(item)
+      if (!st.deleteSet.has(item)) {
+        st.deleteSet.add(item)
+        st.closerCount++
+        st.singleCloser = st.closerCount === 1 ? item : null
+      }
     }
   }
   if (byParent === null) {
@@ -1759,21 +1764,89 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
   /** @type {Set<Item>|null} */
   let protectedSet = null
   byParent.forEach((byKey, parent) => {
+    let hasMultiCloser = false
+    let totalClosers = 0
+    byKey.forEach(st => {
+      totalClosers += st.closerCount
+      if (st.closerCount > 1) {
+        hasMultiCloser = true
+      }
+    })
+    if (!hasMultiCloser) {
+      // Fast path (99.9% of format undos): each tracked key has a single closing marker, so
+      // `postVal` right before `closer` equals the nearest surviving same-key `ContentFormat`
+      // strictly to its left (or `m.formats` at a valid `ArraySearchMarker` once all other
+      // entries in `st.deleteSet` have been passed).
+      const sm = (!parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+        ? parent._searchMarker
+        : null
+      byKey.forEach((st, key) => {
+        const closer = /** @type {Item} */ (st.singleCloser)
+        let prevVal = null
+        let remainingToPass = st.deleteSet.size - 1
+        let p = closer.left
+        while (p !== null) {
+          if ((p.info & 4) === 0) {
+            const pc = p._content
+            if (typeof pc !== 'string' && pc.constructor === ContentFormat && /** @type {ContentFormat} */ (pc).key === key) {
+              if (st.deleteSet.has(p)) {
+                remainingToPass--
+              } else {
+                prevVal = /** @type {ContentFormat} */ (pc).value
+                break
+              }
+            } else if (remainingToPass === 0 && sm !== null && p.marker) {
+              /** @type {import('../ynode.js').ArraySearchMarker | null} */
+              let found = null
+              for (let mi = 0; mi < sm.length; mi++) {
+                if (sm[mi].p === p) {
+                  found = sm[mi]
+                  break
+                }
+              }
+              if (found !== null && (found.p.info & 6) === 2) {
+                prevVal = (found.formats !== null && found.formats.has(key)) ? found.formats.get(key) : null
+                break
+              }
+            }
+          }
+          p = p.left
+        }
+        if (!equalFormats(prevVal, /** @type {ContentFormat} */ (closer._content).value)) {
+          if (protectedSet === null) {
+            protectedSet = new Set()
+          }
+          protectedSet.add(closer)
+        } else {
+          // Single-closer key where active format to the left of `closer` already matches
+          // `closer.value` once all non-closer deletes in `st.deleteSet` run: deleting `closer`
+          // after those non-closer deletes leaves active formats to its right 100% unchanged.
+          if (redundantSingleClosers.set === null) {
+            redundantSingleClosers.set = new Set()
+          }
+          redundantSingleClosers.set.add(closer)
+        }
+      })
+      return
+    }
     let cur = parent._start
-    while (cur !== null) {
-      if (!cur.deleted) {
+    while (cur !== null && totalClosers > 0) {
+      if ((cur.info & 4) === 0) {
         const curContent = cur._content
         if (typeof curContent !== 'string' && curContent.constructor === ContentFormat) {
           const cf = /** @type {ContentFormat} */ (curContent)
           const st = byKey.get(cf.key)
           if (st !== undefined) {
             if (st.deleteSet.has(cur)) {
-              if (closingItems.has(cur) && !equalFormats(st.postVal, cf.value)) {
-                if (protectedSet === null) {
-                  protectedSet = new Set()
+              if (closingItems.has(cur)) {
+                totalClosers--
+                if (!equalFormats(st.postVal, cf.value)) {
+                  if (protectedSet === null) {
+                    protectedSet = new Set()
+                  }
+                  protectedSet.add(cur)
+                  st.postVal = cf.value
                 }
-                protectedSet.add(cur)
-                st.postVal = cf.value
               }
             } else {
               st.postVal = cf.value
@@ -2009,7 +2082,11 @@ const popStackItem = (undoManager, stack, eventType) => {
           }
           /** @type {{ set: Set<Item>|null }} */
           const approvedDeleteItems = { set: null }
-          const protectedFormatDeletes = collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems)
+          /** @type {{ set: Set<Item>|null }} */
+          const redundantSingleClosers = { set: null }
+          const protectedFormatDeletes = collectProtectedFormatDeletes(transaction, itemsToDelete, stackItem, undoManager, conflictedItems, filteredDeleteItems, approvedDeleteItems, redundantSingleClosers)
+          /** @type {Array<Item> | null} */
+          let deferredRedundantClosers = null
           // We want to delete in reverse order so that children are deleted before
           // parents, so we have more information available when items are filtered.
           for (let i = itemsToDelete.length - 1; i >= 0; i--) {
@@ -2021,8 +2098,35 @@ const popStackItem = (undoManager, stack, eventType) => {
               !(protectedFormatDeletes !== null && protectedFormatDeletes.has(item)) &&
               ((approvedDeleteItems.set !== null && approvedDeleteItems.set.has(item)) || undoManager.deleteFilter(item))
             ) {
-              item.delete(transaction)
-              performedChange = true
+              if (redundantSingleClosers.set !== null && redundantSingleClosers.set.has(item) && item.parentSub === null) {
+                // Defer verified net-zero single-closer ContentFormat deletion until after its
+                // paired opener(s) are deleted so the opener sees `closer` as a bounded right
+                // override for SearchMarker preservation, and deleting `closer` itself is a no-op
+                // on all markers to its right.
+                if (deferredRedundantClosers === null) {
+                  deferredRedundantClosers = []
+                }
+                deferredRedundantClosers.push(item)
+              } else {
+                item.delete(transaction)
+                performedChange = true
+              }
+            }
+          }
+          if (deferredRedundantClosers !== null) {
+            for (let i = 0; i < deferredRedundantClosers.length; i++) {
+              const closer = deferredRedundantClosers[i]
+              if (!closer.deleted) {
+                const parent = /** @type {YNode} */ (closer.parent)
+                const prevUpdating = (parent._flags & 8) !== 0
+                if (!prevUpdating) parent._flags |= 8
+                try {
+                  closer.delete(transaction)
+                } finally {
+                  if (!prevUpdating) parent._flags &= ~8
+                }
+                performedChange = true
+              }
             }
           }
           releaseStackItems(transaction, undoManager, [stackItem])
@@ -2060,12 +2164,6 @@ const popStackItem = (undoManager, stack, eventType) => {
           undoManager._evictedRedoDeletes = createIdSet()
         }
       }
-      transaction.changed.forEach((subProps, type) => {
-        // destroy search marker if necessary
-        if (subProps.has(null) && type._searchMarker) {
-          clearSearchMarkers(type._searchMarker)
-        }
-      })
     }, undoManager)
   } finally {
     undoManager.currStackItem = prevCurrStackItem

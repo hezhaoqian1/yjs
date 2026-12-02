@@ -1351,7 +1351,7 @@ const collectModifiedChildren = (node, modified, itemsToRender, singleClient, si
  */
 const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
   const searchMarker = node._searchMarker
-  if (node._updatingMarkers || searchMarker === null || item.deleted || !item.countable || item.marker) {
+  if (node._updatingMarkers || (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
     return
   }
   /** @type {Map<string, any> | null} */
@@ -1397,7 +1397,7 @@ const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
  */
 const seedSearchMarkerFromMap = (node, item, index, fmtMap) => {
   const searchMarker = node._searchMarker
-  if (node._updatingMarkers || searchMarker === null || (item.info & 4) !== 0 || !item.countable || item.marker) {
+  if (node._updatingMarkers || (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) !== 0 || searchMarker === null || (item.info & 4) !== 0 || !item.countable || item.marker) {
     return
   }
   const storeFormats = ((node._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 && fmtMap.size > 0)
@@ -1427,7 +1427,7 @@ const seedSearchMarkerFromMap = (node, item, index, fmtMap) => {
 
 /**
  * Return the exact 0-based countable child-list index of live countable `targetItem` in `node`
- * (or `-1` if not found), using `node._searchMarker` in O(1) when marked or within 512 left
+ * (or `-1` if not found), using `node._searchMarker` in O(1) when marked or within 2048 left
  * steps and seeding a search marker after walking `>= 64` items from `node._start`.
  *
  * @param {YNode<any>} node
@@ -1450,7 +1450,7 @@ const findListItemIndex = (node, targetItem) => {
     let p = targetItem.left
     let deltaIdx = 0
     let steps = 0
-    while (p !== null && steps < 512) {
+    while (p !== null && steps < 2048) {
       if (!p.deleted && p.countable) {
         deltaIdx += p.length
       }
@@ -1599,7 +1599,7 @@ const findChangeRenderStart = (node, itemsToRender, singleClient, singleRanges, 
               let p = it.marker ? it : it.left
               while (p !== null && !p.marker) {
                 p = p.left
-                if (++walkSteps > 512) {
+                if (++walkSteps > 2048) {
                   p = null
                   break
                 }
@@ -1639,7 +1639,7 @@ const findChangeRenderStart = (node, itemsToRender, singleClient, singleRanges, 
       let p = it.marker ? it : it.left
       while (p !== null && !p.marker) {
         p = p.left
-        if (++walkSteps > 512) {
+        if (++walkSteps > 2048) {
           p = null
           break
         }
@@ -1725,7 +1725,7 @@ const findChangeRenderStartSingle = (node, client, rClock, rLen) => {
         let p = it.marker ? it : it.left
         while (p !== null && !p.marker) {
           p = p.left
-          if (++walkSteps > 512) {
+          if (++walkSteps > 2048) {
             p = null
             break
           }
@@ -2968,6 +2968,9 @@ const renderFormattedPlainChange = (node, d, opts, optsAll, itemsToRender, split
     if (typeof rawContent === 'string') {
       if (cov === 0) {
         if (changedFormatsCount === 0) {
+          if (exactIndexValid && diffState === null && (walkedSteps & 511) === 64) {
+            seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
+          }
           pendingRetain += rawContent.length
         } else {
           exactIndexValid = false
@@ -2988,7 +2991,7 @@ const renderFormattedPlainChange = (node, d, opts, optsAll, itemsToRender, split
         }
       } else if (cov === 1) {
         if (exactIndexValid) {
-          if (walkedSteps >= 64 && changedFormatsCount === 0) {
+          if (walkedSteps >= 64 && diffState === null) {
             seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
           }
           exactIndexValid = false
@@ -3021,7 +3024,7 @@ const renderFormattedPlainChange = (node, d, opts, optsAll, itemsToRender, split
         }
       } else {
         if (exactIndexValid) {
-          if (walkedSteps >= 64 && changedFormatsCount === 0) {
+          if (walkedSteps >= 64 && diffState === null) {
             seedSearchMarkerFromMap(node, item, pendingRetain, fmtMap)
           }
           exactIndexValid = false
@@ -4183,10 +4186,12 @@ export const getNodeChildren = t => {
  * - bit 3 (`YNODE_FLAG_UPDATING_MARKERS = 8`): `_updatingMarkers`
  * - bit 4 (`YNODE_FLAG_HAS_FORMATTING = 16`): `_hasFormatting`
  * - bit 5 (`YNODE_FLAG_HAS_NONCOUNTABLE = 32`): live non-ContentFormat non-countable list child integrated
+ * - bit 6 (`YNODE_FLAG_HAS_UNDEF_FORMAT = 64`): synthetic `ContentFormat(key, undefined)` integrated
  */
 const YNODE_FLAG_TYPE_REF_MASK = 7
 const YNODE_FLAG_UPDATING_MARKERS = 8
 const YNODE_FLAG_HAS_FORMATTING = 16
+const YNODE_FLAG_HAS_UNDEF_FORMAT = 64
 
 /**
  * Shared read-only empty `Map` sentinel assigned to fresh/unobserved `YNode#_observers`
@@ -4925,9 +4930,9 @@ export class YNode extends ObservableV2 {
     // Note: the RDT `'delta'` channel (and the deep-delta cache) is driven in the transaction
     // cleanup's `changedParentTypes` loop (see Transaction.js) so it bubbles to ancestors like
     // `observeDeep`, not here where only the directly-changed type is visible.
-    if (!transaction.local && this._searchMarker) {
-      clearSearchMarkers(this._searchMarker)
-    }
+    // Note: `_searchMarker` is maintained incrementally by `Item#integrate` / `Item#delete` on
+    // remote changes (and by `updateMarkerChanges`/`evictMarkersInRange` on local edits), so
+    // live remote keystrokes and undo/redo preserve marker locality without wiping all markers.
     // If a remote change happened, we try to cleanup potential formatting duplicates.
     if (!transaction.local && (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0) {
       transaction._needFormattingCleanup = true
@@ -6339,11 +6344,22 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
   if (index > parent._length) {
     throw lengthExceeded()
   }
+  const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
   if (index === 0) {
-    if (parent._searchMarker) {
-      updateMarkerChanges(parent._searchMarker, index, content.length)
+    if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+    try {
+      if (parent._searchMarker) {
+        updateMarkerChanges(parent._searchMarker, index, content.length)
+      }
+      return typeListInsertGenericsAfter(transaction, parent, null, content)
+    } catch (err) {
+      if (parent._searchMarker) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+      throw err
+    } finally {
+      if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
     }
-    return typeListInsertGenericsAfter(transaction, parent, null, content)
   }
   const startIndex = index
   const marker = findMarker(parent, index)
@@ -6370,10 +6386,20 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
       index -= n.length
     }
   }
-  if (parent._searchMarker) {
-    updateMarkerChanges(parent._searchMarker, startIndex, content.length)
+  if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  try {
+    if (parent._searchMarker) {
+      updateMarkerChanges(parent._searchMarker, startIndex, content.length)
+    }
+    return typeListInsertGenericsAfter(transaction, parent, n, content)
+  } catch (err) {
+    if (parent._searchMarker) {
+      clearSearchMarkers(parent._searchMarker)
+    }
+    throw err
+  } finally {
+    if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
   }
-  return typeListInsertGenericsAfter(transaction, parent, n, content)
 }
 
 /**
@@ -6438,21 +6464,32 @@ export const typeListDelete = (transaction, parent, index, length) => {
     }
   }
   // delete all items until done
-  while (length > 0 && n !== null) {
-    if (!n.deleted) {
-      if (length < n.length) {
-        getItemCleanStartRaw(transaction, n._client, n._clock + length)
+  const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+  if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  try {
+    while (length > 0 && n !== null) {
+      if (!n.deleted) {
+        if (length < n.length) {
+          getItemCleanStartRaw(transaction, n._client, n._clock + length)
+        }
+        n.delete(transaction)
+        length -= n.length
       }
-      n.delete(transaction)
-      length -= n.length
+      n = n.right
     }
-    n = n.right
-  }
-  if (length > 0) {
-    throw lengthExceeded()
-  }
-  if (parent._searchMarker) {
-    updateMarkerChanges(parent._searchMarker, startIndex, -startLength + length /* in case we remove the above exception */)
+    if (length > 0) {
+      throw lengthExceeded()
+    }
+    if (parent._searchMarker) {
+      updateMarkerChanges(parent._searchMarker, startIndex, -startLength + length /* in case we remove the above exception */)
+    }
+  } catch (err) {
+    if (parent._searchMarker) {
+      clearSearchMarkers(parent._searchMarker)
+    }
+    throw err
+  } finally {
+    if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
   }
 }
 

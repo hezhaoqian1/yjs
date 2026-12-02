@@ -42,7 +42,7 @@ import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
 import { _originPair, StructStore } from '../../src/utils/StructStore.js'
 import { IdRange, IdRanges, AttrRange, readIdSet, writeIdSet, createDeleteSetFromStructStore, writeDeleteSetFromStructStore, gcIdSet, applyDeleteSet } from '../../src/utils/ids.js'
-import { readContentJSON, EMPTY_OBSERVERS_MAP } from '../../src/ynode.js'
+import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -8020,12 +8020,16 @@ const runRelativePositionSearchMarkerOracle = () => {
         return origFind(idx)
       }
 
-      // (A) Remote update clears markers; EOF absPos lookup (300 items from end) resolves via
-      // rightPtr === null and MUST NOT call _findMarker(23700) to scan from index 0
+      // (A) Small remote update maintains markers incrementally; clear markers to verify cold EOF
+      // absPos lookup (300 items from end) resolves via rightPtr === null without _findMarker(23700)
       const rEnd = Y.createRelativePositionFromTypeIndex(t, 23700)
       peer.get('fmtLarge').insert(24000, 'z')
       Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer, Y.encodeStateVector(doc)))
-      assertInvariant(t._searchMarker !== null && t._searchMarker.length === 0, '9ae.5(A): remote update should clear markers')
+      assertSearchMarkersExact(t, '9ae.5(A):incremental-remote')
+      if (t._searchMarker !== null) {
+        t._searchMarker.forEach(m => { m.p.marker = false })
+        t._searchMarker.length = 0
+      }
 
       findCalls = 0
       const absEnd = Y.createAbsolutePositionFromRelativePosition(rEnd, doc)
@@ -8527,10 +8531,19 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
       t1.insert(30, 'mid')
       assertInvariant(t1._searchMarker !== null && t1._searchMarker.length > 0, '9ah.1: expected populated markers')
       Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
-      // Remote formatted edit from d2 onto completely unobserved d1
+      // Remote formatted edit from d2 onto completely unobserved d1:
+      // small remote edit maintains exact markers incrementally without leaked Item.marker bits,
+      // and a bulk (>32 op) unobserved remote edit safely clears all markers + resets Item.marker.
       d2.get('t').insert(10, 'REM', { bold: true })
       Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2, Y.encodeStateVector(d1)))
-      assertInvariant(t1._searchMarker !== null && t1._searchMarker.length === 0, '9ah.1: remote update failed to clear search markers')
+      assertSearchMarkersExact(t1, '9ah.1:small-unobserved-remote')
+      d2.transact(() => {
+        for (let k = 0; k < 40; k++) {
+          d2.get('t').insert(k * 2, 'q')
+        }
+      })
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2, Y.encodeStateVector(d1)))
+      assertInvariant(t1._searchMarker !== null && t1._searchMarker.length === 0, '9ah.1: bulk unobserved remote update failed to clear search markers')
       for (let it = t1._start; it !== null; it = it.right) {
         assertInvariant(it.marker === false, '9ah.1: stale Item.marker=true after unobserved remote clear')
       }
@@ -8847,7 +8860,8 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
         `9ah.7(E): lazy changedParentTypes mismatch: ${JSON.stringify(lazyCptLog)}`
       )
 
-      // (F) Remote single-type unobserved tx clears _searchMarker & triggers _needFormattingCleanup
+      // (F) Remote single-type unobserved tx maintains _searchMarker incrementally on small edits,
+      // safely clears on bulk (>32 op) edits, and still triggers _needFormattingCleanup
       const dRemote = new Y.Doc({ gc: false })
       dRemote.clientID = 711
       try {
@@ -8860,7 +8874,17 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
         const sv = Y.encodeStateVector(dRemote)
         rt.insert(0, 'R')
         Y.applyUpdate(doc, Y.encodeStateAsUpdate(dRemote, sv))
-        assertInvariant(t._searchMarker !== null && t._searchMarker.length === 0, '9ah.7(F): remote single-type unobserved tx failed to clear _searchMarker')
+        assertSearchMarkersExact(t, '9ah.7(F):small-remote-unobserved')
+        const sv2 = Y.encodeStateVector(doc)
+        dRemote.transact(() => {
+          for (let k = 0; k < 40; k++) {
+            dRemote.clientID = 711 + (k & 1)
+            rt.insert(0, 'b')
+          }
+          dRemote.clientID = 711
+        })
+        Y.applyUpdate(doc, Y.encodeStateAsUpdate(dRemote, sv2))
+        assertInvariant(t._searchMarker !== null && t._searchMarker.length === 0, '9ah.7(F): bulk remote single-type unobserved tx failed to clear _searchMarker')
       } finally {
         dRemote.destroy()
       }
@@ -19185,10 +19209,855 @@ const runReconnect2Oracle = seed => {
           `9ay.2(c,n=${batch.length}): large-buffer fast mergeUpdatesV2 diverged bit-for-bit from stock UpdateEncoderV2`
         )
       }
+      verifyDocInvariants(d1, { label: '9ay.2(c,d1)' })
     } finally {
       d1.destroy()
       d2.destroy()
       d3.destroy()
+    }
+  }
+}
+
+/**
+ * Ground-truth SearchMarker oracle: verifies 1-to-1 bijection between `node._searchMarker` and
+ * `item.marker === true` bits across `node._start..null`, `!m.p.deleted && m.p.countable`, exact
+ * 0-based `m.index`, and exact `m.formats` map (including distinguishing `undefined` vs `null`).
+ *
+ * @param {Y.Node<any>} node
+ * @param {string} label
+ */
+const assertSearchMarkersExact = (node, label) => {
+  /** @type {Map<Y.Item, { index: number, formats: Map<string, any> }>} */
+  const expectedMarked = new Map()
+  /** @type {Map<string, any>} */
+  const activeFmt = new Map()
+  let idx = 0
+  for (let p = node._start; p !== null; p = p.right) {
+    if (p.marker) {
+      assertInvariant(!p.deleted && p.countable, `${label}: item.marker=true on deleted or non-countable item (del=${p.deleted}, cnt=${p.countable})`)
+      expectedMarked.set(p, { index: idx, formats: new Map(activeFmt) })
+    }
+    if (!p.deleted) {
+      if (p.countable) {
+        idx += p.length
+      } else {
+        const pc = p._content
+        if (typeof pc !== 'string' && pc.constructor === Y.ContentFormat) {
+          const cf = /** @type {Y.ContentFormat} */ (pc)
+          if (cf.value === null) {
+            activeFmt.delete(cf.key)
+          } else {
+            activeFmt.set(cf.key, cf.value)
+          }
+        }
+      }
+    }
+  }
+  const sm = node._searchMarker
+  if (sm === null) {
+    assertInvariant(expectedMarked.size === 0, `${label}: _searchMarker is null but ${expectedMarked.size} items have item.marker=true`)
+    return
+  }
+  assertInvariant(sm.length === expectedMarked.size, `${label}: _searchMarker.length (${sm.length}) !== marked items in list (${expectedMarked.size})`)
+  /** @type {Set<Y.Item>} */
+  const seen = new Set()
+  for (let i = 0; i < sm.length; i++) {
+    const m = sm[i]
+    assertInvariant(!seen.has(m.p), `${label}: duplicate marker entry for same Item`)
+    seen.add(m.p)
+    const exp = expectedMarked.get(m.p)
+    if (exp === undefined) {
+      throw new InvariantError(`${label}: marker[${i}] points to Item not marked in list`)
+    }
+    assertInvariant(m.index === exp.index, `${label}: marker[${i}] index mismatch (${m.index} vs expected ${exp.index})`)
+    const mFmt = m.formats
+    const expFmt = exp.formats
+    if (mFmt === null || mFmt.size === 0) {
+      assertInvariant(expFmt.size === 0, `${label}: marker[${i}] formats empty/null at idx=${m.index}, expected ${expFmt.size} keys`)
+    } else {
+      assertInvariant(mFmt.size === expFmt.size, `${label}: marker[${i}] formats size mismatch (${mFmt.size} vs ${expFmt.size}) at idx=${m.index}`)
+      mFmt.forEach((v, k) => {
+        assertInvariant(expFmt.has(k), `${label}: marker[${i}] unexpected format key "${k}" at idx=${m.index}`)
+        const ev = expFmt.get(k)
+        if (v === undefined || ev === undefined) {
+          assertInvariant(v === ev, `${label}: marker[${i}] undefined mismatch on key "${k}"`)
+        } else {
+          const cmp = deepEqualValues(v, ev)
+          assertInvariant(cmp.equal, `${label}: marker[${i}] format value mismatch on key "${k}": ${cmp.reason}`)
+        }
+      })
+    }
+  }
+}
+
+/**
+ * Suite 9az (`INTERACTIVE-1`): Verify incremental `ArraySearchMarker` maintenance on non-local
+ * `Item#integrate` / `Item#delete` (remote inserts/splits/deletes, leftward marker repair across
+ * deleted items without crossing live `ContentFormat`, bounded right-override format eviction,
+ * unformatted->formatted transition, `> 2048`-step and `> 32`-op/tx fallback clears), bounded
+ * single-closer `collectProtectedFormatDeletes` + `deferredRedundantClosers` + `deleteFilter`
+ * parity + synthetic `ContentFormat(k, undefined)` (`YNODE_FLAG_HAS_UNDEF_FORMAT` bit 64), and
+ * randomized 3-peer mixed local/remote/UndoManager fuzz under both `gc: true` and `gc: false`.
+ *
+ * @param {number} seed
+ */
+const runInteractive1Oracle = seed => {
+  // 9az.1(a): Remote inserts, splits, deletes, marker repair, bounded format eviction, and caps.
+  {
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    d1.clientID = 91001
+    d2.clientID = 91002
+    try {
+      const t1 = d1.get('t')
+      const t2 = d2.get('t')
+      // Build 80 disjoint 10-char segments (800 chars) separated by alternate client IDs so Items
+      // do not coalesce into one giant Item.
+      d1.transact(() => {
+        for (let i = 0; i < 80; i++) {
+          d1.clientID = (i & 1) === 0 ? 91001 : 91003
+          t1.insert(t1.length, `seg${String(i).padStart(2, '0')}____`)
+        }
+        d1.clientID = 91001
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1))
+      // Materialize maintained delta cache on d2 and populate search markers across the list
+      const live2 = t2.delta
+      for (let idx = 50; idx < 760; idx += 50) {
+        t2.get(idx)
+      }
+      assertInvariant(t2._searchMarker !== null && t2._searchMarker.length >= 10, '9az.1(a): expected >= 10 markers seeded on t2')
+      assertSearchMarkersExact(t2, '9az.1(a):init')
+
+      /**
+       * Apply an edit on d1, replicate V2 delta to d2, and assert exact markers & delta parity.
+       *
+       * @param {string} label
+       * @param {() => void} fn
+       * @param {boolean} expectSurvive
+       */
+      const syncStep = (label, fn, expectSurvive) => {
+        const sv = Y.encodeStateVector(d2)
+        fn()
+        Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(d1, sv))
+        assertSearchMarkersExact(t2, `9az.1(a):${label}`)
+        if (expectSurvive) {
+          assertInvariant(t2._searchMarker !== null && t2._searchMarker.length > 0, `9az.1(a):${label}: expected markers to survive`)
+        }
+        assertInvariant(
+          JSON.stringify(live2.toJSON()) === JSON.stringify(t2.toDeltaDeep().toJSON()),
+          `9az.1(a):${label}: live delta cache drifted`
+        )
+        assertInvariant(t1.toString() === t2.toString(), `9az.1(a):${label}: string mismatch`)
+      }
+
+      // 1. Remote inserts: head (item.left === null), mid-marker split, between markers, tail
+      syncStep('remote-head', () => { t1.insert(0, 'HEAD_') }, true)
+      const splitTarget = /** @type {Array<any>} */ (t2._searchMarker)[2]
+      const splitPos = splitTarget.index + 3
+      syncStep('remote-mid-marker-split', () => { t1.insert(splitPos, 'MID') }, true)
+      syncStep('remote-between', () => { t1.insert(237, 'BTW') }, true)
+      syncStep('remote-tail', () => { t1.insert(t1.length, '_TAIL') }, true)
+
+      // 2. Remote deletes:
+      // (i) unmarked item
+      syncStep('del-unmarked', () => { t1.delete(237, 3) }, true)
+
+      // (ii) marked m.p repaired onto live countable prev (verify prev.marker === true!)
+      {
+        const sm2 = /** @type {Array<any>} */ (t2._searchMarker)
+        const targetM = sm2.find(m => m.index > 30 && m.p.left !== null && !m.p.left.deleted && m.p.left.countable && !m.p.left.marker)
+        assertInvariant(targetM !== undefined, '9az.1(a): expected a marked item with unmarked live countable left neighbor')
+        const prevItem = targetM.p.left
+        const delIdx = targetM.index
+        const delLen = targetM.p.length
+        syncStep('del-marked-repair-prev', () => { t1.delete(delIdx, delLen) }, true)
+        assertInvariant(prevItem.marker === true, '9az.1(a): expected deleted marked item to repair onto prevItem')
+      }
+
+      // (iii) unformatted -> formatted transition: remote ContentFormat on unformatted node
+      // preserves strictly-left markers with m.formats === null!
+      assertInvariant((t2._flags & 16) === 0, '9az.1(a): expected t2 unformatted before format op')
+      const leftBeforeFmt = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 300).length
+      assertInvariant(leftBeforeFmt > 0, '9az.1(a): expected left markers before idx 300')
+      syncStep('unfmt-to-fmt', () => { t1.format(300, 100, { bold: true }) }, true)
+      assertInvariant((t2._flags & 16) !== 0, '9az.1(a): expected t2 formatted after remote format')
+      const leftAfterFmt = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 300)
+      assertInvariant(leftAfterFmt.length === leftBeforeFmt && leftAfterFmt.every(m => m.formats === null), '9az.1(a): left markers on unformatted->formatted must survive with formats===null')
+
+      // (iii.b) P1-1 regression: deleted unformatted marker M_del + live marker M_live across
+      // unformatted -> formatted remote format transition MUST prune M_del while keeping M_live!
+      {
+        const dm1 = new Y.Doc({ gc: false })
+        const dm2 = new Y.Doc({ gc: false })
+        try {
+          const tm1 = dm1.get('t')
+          const tm2 = dm2.get('t')
+          dm1.transact(() => {
+            const chunks = ['aaa', 'bbb', 'xxx', 'ccc', 'ddd', 'eee']
+            for (let i = 0; i < chunks.length; i++) {
+              dm1.clientID = 91200 + (i & 1)
+              tm1.insert(tm1.length, chunks[i])
+            }
+            dm1.clientID = 91200
+            tm1.delete(6, 3) // 'xxx' deleted
+          })
+          Y.applyUpdateV2(dm2, Y.encodeStateAsUpdateV2(dm1))
+          assertInvariant((tm2._flags & 16) === 0, '9az.1(a,iii.b): expected unformatted tm2')
+          tm2.get(6) // creates M_del pointing at deleted 'xxx' at index 6
+          tm2.get(9) // creates M_live pointing at live 'ddd' at index 9
+          const smPre = /** @type {Array<ArraySearchMarker>} */ (tm2._searchMarker)
+          const delMarker = smPre.find(m => m.p.deleted)
+          const liveMarker = smPre.find(m => !m.p.deleted && m.index === 9)
+          assertInvariant(delMarker !== undefined && liveMarker !== undefined, '9az.1(a,iii.b): expected both M_del and M_live before remote format')
+          const svM = Y.encodeStateVector(dm2)
+          tm1.format(12, 3, { bold: true })
+          Y.applyUpdateV2(dm2, Y.encodeStateAsUpdateV2(dm1, svM))
+          assertInvariant((tm2._flags & 16) !== 0, '9az.1(a,iii.b): expected tm2 formatted after remote format')
+          assertInvariant(/** @type {ArraySearchMarker} */ (delMarker).p.marker === false, '9az.1(a,iii.b): M_del must be pruned on format transition')
+          assertInvariant(/** @type {ArraySearchMarker} */ (liveMarker).p.marker === true, '9az.1(a,iii.b): M_live (< cfIndex) must survive')
+          assertSearchMarkersExact(tm2, '9az.1(a,iii.b):post-unfmt-to-fmt')
+        } finally {
+          dm1.destroy()
+          dm2.destroy()
+        }
+      }
+
+      // (iv) Remote ContentFormat insert & delete WITH same-key override < 512 items right:
+      // re-seed markers across [0..750] including right of idx 550, then format [250..310) with italic
+      for (let idx = 50; idx < 750; idx += 50) t2.get(idx)
+      assertSearchMarkersExact(t2, '9az.1(a):pre-bounded-fmt')
+      const rightMarkersBefore = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 450).length
+      assertInvariant(rightMarkersBefore >= 3, '9az.1(a): expected >= 3 markers right of 450')
+      // Insert italic:true at 250 + italic:null at 310 -> opener at 250 sees no override yet (evicts >= 250),
+      // so instead first plant a surviving right override at 420 (`color: '#111'`), re-seed markers at >= 450,
+      // then insert/delete a single `color: '#222'` at 250 (strictly < 512 items before the override at 420)!
+      syncStep('plant-right-override', () => { t1.format(420, 60, { color: '#111' }) }, true)
+      for (let idx = 50; idx < 750; idx += 50) t2.get(idx)
+      assertSearchMarkersExact(t2, '9az.1(a):pre-color-bounded')
+      const leftColorBefore = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 200).length
+      const rightColorBefore = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 450).length
+      assertInvariant(leftColorBefore >= 2 && rightColorBefore >= 3, '9az.1(a): need markers both left and right of color span')
+      // Integrate single remote ContentFormat('color', '#222') at idx 200 (between 200 and 420 override!)
+      const dRaw = new Y.Doc({ gc: false })
+      dRaw.clientID = 91099
+      Y.applyUpdateV2(dRaw, Y.encodeStateAsUpdateV2(d2))
+      const tRaw = dRaw.get('t')
+      const svBeforeColor = Y.encodeStateVector(d2)
+      /** @type {Y.Item | null} */
+      let rawCfItem = null
+      dRaw.transact(tr => {
+        let p = tRaw._start
+        let off = 0
+        while (p !== null && off < 200) {
+          if (!p.deleted && p.countable) off += p.length
+          if (off >= 200) break
+          p = p.right
+        }
+        if (p === null) throw new InvariantError('9az.1(a): anchor at 200 not found')
+        const cf = new Y.Item(Y.createID(91099, dRaw.store.getClock(91099)), p, p.lastId, p.right, p.right ? p.right.id : null, tRaw, null, Y.createContentFormat('color', '#222'))
+        cf.integrate(tr, 0)
+        rawCfItem = cf
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(dRaw, svBeforeColor))
+      assertSearchMarkersExact(t2, '9az.1(a):bounded-cf-insert')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 200).length === leftColorBefore, '9az.1(a): left markers should survive bounded CF insert')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 450).length === rightColorBefore, '9az.1(a): right markers >= endIndex should survive bounded CF insert')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 210 && m.index < 420).length === 0, '9az.1(a): markers inside [cfIndex, endIndex) must be evicted')
+
+      // Now delete that exact ContentFormat('color', '#222') remotely: right markers >= 450 MUST survive again!
+      const svBeforeColorDel = Y.encodeStateVector(d2)
+      dRaw.transact(tr => { /** @type {Y.Item} */ (rawCfItem).delete(tr) })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(dRaw, svBeforeColorDel))
+      assertSearchMarkersExact(t2, '9az.1(a):bounded-cf-delete')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 450).length === rightColorBefore, '9az.1(a): right markers >= endIndex should survive bounded CF delete')
+      // Delete the LAST color ContentFormat (`color: null` at 480) which has NO right override ->
+      // all markers >= 480 MUST be evicted while markers < 480 survive!
+      const left480Before = /** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 480).length
+      const svBeforeNoOv = Y.encodeStateVector(d2)
+      dRaw.transact(tr => {
+        /** @type {Y.Item | null} */
+        let lastColorCf = null
+        for (let p = tRaw._start; p !== null; p = p.right) {
+          if (!p.deleted && typeof p._content !== 'string' && p._content.constructor === Y.ContentFormat && /** @type {Y.ContentFormat} */ (p._content).key === 'color') {
+            lastColorCf = p
+          }
+        }
+        if (lastColorCf === null) throw new InvariantError('9az.1(a): expected surviving color CF')
+        lastColorCf.delete(tr)
+      })
+      Y.applyUpdateV2(d2, Y.encodeStateAsUpdateV2(dRaw, svBeforeNoOv))
+      assertSearchMarkersExact(t2, '9az.1(a):unbounded-cf-delete')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index < 480).length === left480Before, '9az.1(a): left markers must survive unbounded CF delete')
+      assertInvariant(/** @type {Array<any>} */ (t2._searchMarker).filter(m => m.index >= 480).length === 0, '9az.1(a): right markers without override must be evicted')
+      dRaw.destroy()
+
+      // (iv.b) P2-2: same-key override strictly > 512 items right hits steps<512 cap in
+      // evictParentSearchMarkersForFormat -> conservatively evicts markers >= endIndex while keeping < cfIndex!
+      {
+        const dFar = new Y.Doc({ gc: false })
+        try {
+          const tF = dFar.get('t')
+          // Build 620 distinct 1-char items so item 600 is > 512 items right of item 20
+          dFar.transact(() => {
+            for (let i = 0; i < 620; i++) {
+              dFar.clientID = 91300 + (i & 1)
+              tF.insert(tF.length, 'a')
+            }
+            dFar.clientID = 91300
+            tF.format(600, 10, { color: '#999' }) // surviving right override at index 600 (> 512 items right of 20!)
+          })
+          // Seed markers strictly left (< 20), inside [20, 600), and strictly right (>= 610)
+          tF.get(5); tF.get(150); tF.get(615)
+          const smFar = /** @type {Array<ArraySearchMarker>} */ (tF._searchMarker)
+          const leftFarBefore = smFar.filter(m => m.index < 20).length
+          const rightFarBefore = smFar.filter(m => m.index >= 610).length
+          assertInvariant(leftFarBefore >= 1 && rightFarBefore >= 1, '9az.1(a,iv.b): need markers both < 20 and >= 610')
+          // Integrate remote ContentFormat('color', '#111') at index 20 (580 items before override at 600)
+          dFar.clientID = 91399
+          dFar.transact(tr => {
+            let p = /** @type {Y.Item} */ (tF._start)
+            for (let k = 0; k < 19 && p.right !== null; k++) p = p.right
+            const cf = new Y.Item(Y.createID(91399, dFar.store.getClock(91399)), p, p.lastId, p.right, p.right ? p.right.id : null, tF, null, Y.createContentFormat('color', '#111'))
+            cf.integrate(tr, 0)
+          })
+          assertSearchMarkersExact(tF, '9az.1(a,iv.b):far-override-cap512')
+          assertInvariant(smFar.filter(m => m.index < 20).length === leftFarBefore, '9az.1(a,iv.b): markers < cfIndex must survive >512 cap')
+          assertInvariant(smFar.filter(m => m.index >= 610).length === 0, '9az.1(a,iv.b): >512 right override must conservatively evict markers >= endIndex')
+        } finally {
+          dFar.destroy()
+        }
+      }
+
+      // (v) Special delete-repair edge cases directly on a clean doc:
+      // - marked m.p repaired across deleted items (including deleted ContentFormat)
+      // - marked m.p immediately after LIVE ContentFormat (MUST NOT cross -> removed)
+      // - marked m.p whose prev.marker === true (no duplicate marker -> removed)
+      // - non-countable non-ContentFormat delete (no-op)
+      {
+        const dRep = new Y.Doc({ gc: false })
+        dRep.clientID = 91101
+        try {
+          const tR = dRep.get('t')
+          // Build: A("aaaa") [cfDel(bold,true) deleted] [delStr deleted] B("bbbb", marked) [cfLive(italic,true)] C("cccc", marked) D("dddd", marked)
+          dRep.transact(() => {
+            dRep.clientID = 91101; tR.insert(0, 'aaaa')
+            dRep.clientID = 91102; tR.insert(4, 'xxxx')
+            dRep.clientID = 91103; tR.insert(8, 'bbbb')
+            dRep.clientID = 91104; tR.insert(12, 'cccc')
+            dRep.clientID = 91105; tR.insert(16, 'dddd')
+            tR.format(4, 4, { bold: true })
+            tR.delete(4, 4) // leaves deleted ContentFormat + deleted 'xxxx' between 'aaaa' and 'bbbb'
+            tR.format(8, 8, { italic: true }) // live ContentFormat('italic', true) right before 'cccc'
+          })
+          // Manually locate A('aaaa'), B('bbbb'), C('cccc'), D('dddd') and install exact markers on B, C, D
+          /** @type {Array<Y.Item>} */
+          const liveItems = []
+          for (let p = tR._start; p !== null; p = p.right) {
+            if (!p.deleted && p.countable) liveItems.push(p)
+          }
+          assertInvariant(liveItems.length === 4, `9az.1(a,rep): expected 4 live countable items, got ${liveItems.length}`)
+          const [itA, itB, itC, itD] = liveItems
+          // Clear existing markers and seed exact markers on B (idx 4), C (idx 8), D (idx 12)
+          if (tR._searchMarker !== null) {
+            tR._searchMarker.forEach(m => { m.p.marker = false })
+            tR._searchMarker.length = 0
+          }
+          tR._searchMarker = [
+            new ArraySearchMarker(itB, 4, null),
+            new ArraySearchMarker(itC, 8, new Map([['italic', true]])),
+            new ArraySearchMarker(itD, 12, new Map([['italic', true]]))
+          ]
+          assertSearchMarkersExact(tR, '9az.1(a,rep):init')
+
+          // Delete B -> must skip deleted ContentFormat + deleted 'xxxx' and repair onto A!
+          dRep.transact(tr => { itB.delete(tr) })
+          assertSearchMarkersExact(tR, '9az.1(a,rep):repair-across-deleted-cf')
+          assertInvariant(itA.marker === true && tR._searchMarker.length === 3, '9az.1(a,rep): B must repair across deleted CF onto A')
+
+          // Delete C (immediately preceded by LIVE ContentFormat('italic', true)) -> MUST NOT cross!
+          dRep.transact(tr => { itC.delete(tr) })
+          assertSearchMarkersExact(tR, '9az.1(a,rep):no-cross-live-cf')
+          assertInvariant(tR._searchMarker.length === 2, '9az.1(a,rep): C after live CF must be removed, not repaired across CF')
+
+          // Mark D's left? Now A is marked at idx 0, D is at idx 4 separated by live CF. Insert E('eeee') right after D,
+          // mark both D and E, then delete E -> prev (D) ALREADY has marker=true, so E's marker is removed cleanly!
+          dRep.clientID = 91106
+          dRep.transact(tr => {
+            const itE = new Y.Item(Y.createID(91106, dRep.store.getClock(91106)), itD, itD.lastId, itD.right, itD.right ? itD.right.id : null, tR, null, new Y.ContentString('eeee'))
+            itE.integrate(tr, 0)
+            const smR = /** @type {Array<ArraySearchMarker>} */ (tR._searchMarker)
+            smR.push(new ArraySearchMarker(itE, 8, new Map([['italic', true]])))
+            assertSearchMarkersExact(tR, '9az.1(a,rep):pre-dup-prev')
+            itE.delete(tr)
+          })
+          assertSearchMarkersExact(tR, '9az.1(a,rep):post-dup-prev')
+          assertInvariant(itD.marker === true && tR._searchMarker.length === 2, '9az.1(a,rep): deleting marked item after already-marked prev must keep prev without duplicate')
+
+          // Non-countable non-ContentFormat integrate + delete must be a no-op on existing markers!
+          class NonCountableProbe {
+            getLength () { return 1 }
+            getContent () { return [] }
+            isCountable () { return false }
+            copy () { return new NonCountableProbe() }
+            splice () { return new NonCountableProbe() }
+            mergeWith () { return false }
+            integrate () {}
+            delete () {}
+            gc () {}
+            write () {}
+            getRef () { return 99 }
+          }
+          const markersBeforeNc = tR._searchMarker.map(m => ({ p: m.p, idx: m.index }))
+          dRep.clientID = 91107
+          dRep.transact(tr => {
+            const nc = new Y.Item(Y.createID(91107, dRep.store.getClock(91107)), itA, itA.lastId, itA.right, itA.right ? itA.right.id : null, tR, null, /** @type {any} */ (new NonCountableProbe()))
+            nc.integrate(tr, 0)
+            assertSearchMarkersExact(tR, '9az.1(a,rep):nc-integrate')
+            nc.delete(tr)
+          })
+          assertSearchMarkersExact(tR, '9az.1(a,rep):nc-delete')
+          assertInvariant(
+            tR._searchMarker.length === markersBeforeNc.length &&
+            markersBeforeNc.every((e, i) => tR._searchMarker !== null && tR._searchMarker[i].p === e.p && tR._searchMarker[i].index === e.idx),
+            '9az.1(a,rep): non-countable non-ContentFormat integrate/delete must leave markers untouched'
+          )
+
+          // P1-2 regression: exported legacy typeListInsertGenerics (index 0 & mid) and typeListDelete
+          // must NOT double-shift parent._searchMarker!
+          const dLeg = new Y.Doc({ gc: false })
+          dLeg.clientID = 91400
+          try {
+            const arr = dLeg.get('arr')
+            dLeg.transact(() => {
+              for (let i = 0; i < 60; i++) {
+                dLeg.clientID = 91400 + (i & 1)
+                arr.insert(arr.length, [i])
+              }
+              dLeg.clientID = 91400
+            })
+            for (let idx = 5; idx < 55; idx += 10) arr.get(idx)
+            assertInvariant(arr._searchMarker !== null && arr._searchMarker.length >= 3, '9az.1(a,legacy): expected seeded markers')
+            assertSearchMarkersExact(arr, '9az.1(a,legacy):init')
+            dLeg.transact(tr => { typeListInsertGenerics(tr, arr, 0, [100, 101, 102]) })
+            assertSearchMarkersExact(arr, '9az.1(a,legacy):insert-0')
+            dLeg.transact(tr => { typeListInsertGenerics(tr, arr, 20, [200, 201]) })
+            assertSearchMarkersExact(arr, '9az.1(a,legacy):insert-20')
+            dLeg.transact(tr => { typeListDelete(tr, arr, 10, 5) })
+            assertSearchMarkersExact(arr, '9az.1(a,legacy):delete-10')
+            assertInvariant(arr._searchMarker !== null && arr._searchMarker.length > 0 && arr.length === 60, '9az.1(a,legacy): markers should survive without double-shift')
+          } finally {
+            dLeg.destroy()
+          }
+        } finally {
+          dRep.destroy()
+        }
+      }
+
+      // (vi) Caps: > 2048 left steps without marker -> safe fallback clear; > 32 marker ops in one tx -> safe fallback clear
+      {
+        const dCap = new Y.Doc({ gc: false })
+        try {
+          const tC = dCap.get('t')
+          // Build 2200 single-char distinct-client items so distance from item 0 to item 2150 > 2048
+          dCap.transact(() => {
+            for (let i = 0; i < 2200; i++) {
+              dCap.clientID = 92000 + (i & 1)
+              tC.insert(tC.length, 'x')
+            }
+          })
+          // Place ONE marker at index 0 only
+          if (tC._searchMarker !== null) {
+            tC._searchMarker.forEach(m => { m.p.marker = false })
+            tC._searchMarker.length = 0
+          }
+          const headItem = /** @type {Y.Item} */ (tC._start)
+          tC._searchMarker = [new ArraySearchMarker(headItem, 0, null)]
+          assertSearchMarkersExact(tC, '9az.1(a,cap2048):init')
+          // Integrate an item at the very tail (> 2048 items from marker at 0) outside _updatingMarkers
+          let tailItem = headItem
+          while (tailItem.right !== null) tailItem = tailItem.right
+          dCap.clientID = 92099
+          dCap.transact(tr => {
+            const it = new Y.Item(Y.createID(92099, dCap.store.getClock(92099)), tailItem, tailItem.lastId, null, null, tC, null, new Y.ContentString('Z'))
+            it.integrate(tr, 0)
+          })
+          assertInvariant(tC._searchMarker.length === 0 && headItem.marker === false, '9az.1(a,cap2048): >2048 step walk must safely clear all markers')
+          assertSearchMarkersExact(tC, '9az.1(a,cap2048):post')
+
+          // Now seed markers and perform 35 remote inserts in ONE single transaction (> 32 _markerOps cap)
+          for (let idx = 50; idx < 2000; idx += 100) tC.get(idx)
+          assertInvariant(tC._searchMarker.length >= 10, '9az.1(a,cap32): expected >= 10 markers before bulk tx')
+          dCap.clientID = 92100
+          dCap.transact(tr => {
+            let cur = headItem
+            for (let k = 0; k < 35; k++) {
+              const it = new Y.Item(Y.createID(92100, dCap.store.getClock(92100)), cur, cur.lastId, cur.right, cur.right ? cur.right.id : null, tC, null, new Y.ContentString('q'))
+              it.integrate(tr, 0)
+              cur = it
+            }
+          })
+          assertInvariant(tC._searchMarker.length === 0, '9az.1(a,cap32): >32 marker ops in one tx must safely clear all markers')
+          assertSearchMarkersExact(tC, '9az.1(a,cap32):post')
+        } finally {
+          dCap.destroy()
+        }
+      }
+
+      verifyDocInvariants(d1, { label: '9az.1(a,d1)' })
+      verifyDocInvariants(d2, { label: '9az.1(a,d2)' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+  }
+
+  // 9az.1(b): UndoManager typing/format undo & redo, single-closer bounded walk + deferredRedundantClosers,
+  // multi-closer batch undo, custom stateful deleteFilter order & veto, and synthetic ContentFormat(k, undefined).
+  {
+    const doc = new Y.Doc({ gc: false })
+    const docRef = new Y.Doc({ gc: false })
+    doc.clientID = 93001
+    docRef.clientID = 93001
+    try {
+      const t = doc.get('t')
+      const tRef = docRef.get('t')
+      tRef._searchMarker = null
+      const populate = (/** @type {Y.Doc} */ d) => {
+        const node = d.get('t')
+        d.transact(() => {
+          for (let i = 0; i < 60; i++) {
+            d.clientID = (i & 1) === 0 ? 93001 : 93002
+            node.insert(node.length, `word${String(i).padStart(2, '0')}____`)
+          }
+          d.clientID = 93001
+          node.format(40, 120, { bold: true })
+          node.format(300, 120, { italic: true })
+        }, 'init')
+      }
+      populate(doc)
+      populate(docRef)
+      const liveT = t.delta
+      const liveRef = tRef.delta
+      for (let idx = 30; idx < 570; idx += 40) t.get(idx)
+      assertSearchMarkersExact(t, '9az.1(b):init')
+
+      const um = new Y.UndoManager(t, { trackedOrigins: new Set(['user']), captureTimeout: 0 })
+      const umRef = new Y.UndoManager(tRef, { trackedOrigins: new Set(['user']), captureTimeout: 0 })
+      try {
+        const assertParity = (/** @type {string} */ label, /** @type {boolean} */ expectMarkers) => {
+          assertSearchMarkersExact(t, `9az.1(b):${label}`)
+          if (expectMarkers) {
+            assertInvariant(t._searchMarker !== null && t._searchMarker.length > 0, `9az.1(b):${label}: expected markers to survive`)
+          }
+          assertInvariant(
+            JSON.stringify(liveT.toJSON()) === JSON.stringify(t.toDeltaDeep().toJSON()),
+            `9az.1(b):${label}: live delta cache drifted`
+          )
+          assertInvariant(
+            JSON.stringify(t.toDeltaDeep().toJSON()) === JSON.stringify(tRef.toDeltaDeep().toJSON()),
+            `9az.1(b):${label}: diverged from no-marker reference`
+          )
+          assertInvariant(
+            JSON.stringify(liveT.toJSON()) === JSON.stringify(liveRef.toJSON()),
+            `9az.1(b):${label}: live delta vs ref mismatch`
+          )
+        }
+
+        // 1. Typing insert & delete undo + redo (I2a/I2b)
+        doc.transact(() => { t.insert(260, 'TYPED_HERE') }, 'user')
+        docRef.transact(() => { tRef.insert(260, 'TYPED_HERE') }, 'user')
+        um.undo(); umRef.undo()
+        assertParity('undo-typing-insert', true)
+        um.redo(); umRef.redo()
+        assertParity('redo-typing-insert', true)
+        doc.transact(() => { t.delete(260, 10) }, 'user')
+        docRef.transact(() => { tRef.delete(260, 10) }, 'user')
+        um.undo(); umRef.undo()
+        assertParity('undo-typing-delete', true)
+        um.redo(); umRef.redo()
+        assertParity('redo-typing-delete', true)
+
+        // 2. Rare-key single-closer format undo ('underline', I2c): BOTH left (< 200) AND right (>= 280) markers MUST survive!
+        for (let idx = 30; idx < 570; idx += 40) t.get(idx)
+        const leftBefore = /** @type {Array<any>} */ (t._searchMarker).filter(m => m.index < 200).length
+        const rightBefore = /** @type {Array<any>} */ (t._searchMarker).filter(m => m.index >= 280).length
+        assertInvariant(leftBefore >= 3 && rightBefore >= 5, '9az.1(b): need markers on both sides of underline span')
+        doc.transact(() => { t.format(200, 60, { underline: true }) }, 'user')
+        docRef.transact(() => { tRef.format(200, 60, { underline: true }) }, 'user')
+        assertSearchMarkersExact(t, '9az.1(b):post-underline-fmt')
+        um.undo(); umRef.undo()
+        assertParity('undo-underline-format', true)
+        const leftAfter = /** @type {Array<any>} */ (t._searchMarker).filter(m => m.index < 200).length
+        const rightAfter = /** @type {Array<any>} */ (t._searchMarker).filter(m => m.index >= 280).length
+        assertInvariant(leftAfter === leftBefore && rightAfter === rightBefore, `9az.1(b): format undo must preserve BOTH left (${leftAfter}/${leftBefore}) and right (${rightAfter}/${rightBefore}) markers`)
+
+        // 3. Multi-closer batch undo (`closerCount > 1` for same (parent, key)) + concurrent overlapping edit protecting closer
+        doc.transact(() => {
+          t.format(100, 30, { strike: true })
+          t.format(220, 30, { strike: true })
+        }, 'user')
+        docRef.transact(() => {
+          tRef.format(100, 30, { strike: true })
+          tRef.format(220, 30, { strike: true })
+        }, 'user')
+        // Untracked concurrent edit overlaps the first span so its closer must stay protected
+        doc.transact(() => { t.format(90, 20, { strike: true }) }, 'other')
+        docRef.transact(() => { tRef.format(90, 20, { strike: true }) }, 'other')
+        um.undo(); umRef.undo()
+        assertParity('undo-multi-closer-with-protection', true)
+        um.redo(); umRef.redo()
+        assertParity('redo-multi-closer-with-protection', true)
+      } finally {
+        um.destroy()
+        umRef.destroy()
+      }
+
+      // 4. Custom stateful deleteFilter: exact reverse call order + vetoed opener keeps closer protected + vetoed closer
+      for (const vetoMode of /** @type {Array<'order-only' | 'veto-opener' | 'veto-closer'>} */ (['order-only', 'veto-opener', 'veto-closer'])) {
+        const dF = new Y.Doc({ gc: false })
+        const dR = new Y.Doc({ gc: false })
+        dF.clientID = 93100
+        dR.clientID = 93100
+        try {
+          const nF = dF.get('t')
+          const nR = dR.get('t')
+          nR._searchMarker = null
+          dF.transact(() => { nF.insert(0, 'a'.repeat(120)) }, 'init')
+          dR.transact(() => { nR.insert(0, 'a'.repeat(120)) }, 'init')
+          nF.get(20); nF.get(60); nF.get(100)
+          /** @type {Array<string>} */
+          const logF = []
+          /** @type {Array<string>} */
+          const logR = []
+          /**
+           * @param {Array<string>} log
+           */
+          const makeFilter = log => (/** @type {Y.Item} */ it) => {
+            const c = it._content
+            const tag = typeof c === 'string'
+              ? `str:${it._clock}`
+              : (c.constructor === Y.ContentFormat ? `cf:${/** @type {Y.ContentFormat} */ (c).key}=${String(/** @type {Y.ContentFormat} */ (c).value)}` : `other:${it._clock}`)
+            log.push(tag)
+            if (vetoMode === 'veto-opener' && tag === 'cf:code=true') return false
+            if (vetoMode === 'veto-closer' && tag === 'cf:code=null') return false
+            return true
+          }
+          const uF = new Y.UndoManager(nF, { trackedOrigins: new Set(['u']), captureTimeout: 0, deleteFilter: makeFilter(logF) })
+          const uR = new Y.UndoManager(nR, { trackedOrigins: new Set(['u']), captureTimeout: 0, deleteFilter: makeFilter(logR) })
+          try {
+            dF.transact(() => { nF.format(40, 30, { code: true }); nF.insert(50, 'X') }, 'u')
+            dR.transact(() => { nR.format(40, 30, { code: true }); nR.insert(50, 'X') }, 'u')
+            uF.undo()
+            uR.undo()
+            assertSearchMarkersExact(nF, `9az.1(b,df=${vetoMode})`)
+            assertInvariant(
+              JSON.stringify(logF) === JSON.stringify(logR),
+              `9az.1(b,df=${vetoMode}): deleteFilter call order diverged (${JSON.stringify(logF)} vs ${JSON.stringify(logR)})`
+            )
+            assertInvariant(
+              JSON.stringify(nF.toDeltaDeep().toJSON()) === JSON.stringify(nR.toDeltaDeep().toJSON()),
+              `9az.1(b,df=${vetoMode}): undo delta diverged from reference`
+            )
+          } finally {
+            uF.destroy()
+            uR.destroy()
+          }
+        } finally {
+          dF.destroy()
+          dR.destroy()
+        }
+      }
+
+      // 5. Synthetic ContentFormat('bold', undefined) before markers + UndoManager format undo:
+      // verifies YNODE_FLAG_HAS_UNDEF_FORMAT (bit 64) prevents Delta renderers from seeding stripped
+      // markers and keeps collectProtectedFormatDeletes 100% identical to no-marker reference!
+      {
+        const dU = new Y.Doc({ gc: false })
+        const dURef = new Y.Doc({ gc: false })
+        dU.clientID = 93200
+        dURef.clientID = 93200
+        try {
+          const nU = dU.get('t')
+          const nURef = dURef.get('t')
+          nURef._searchMarker = null
+          const setupUndef = (/** @type {Y.Doc} */ d) => {
+            const node = d.get('t')
+            d.transact(() => {
+              for (let i = 0; i < 80; i++) {
+                d.clientID = (i & 1) === 0 ? 93200 : 93201
+                node.insert(node.length, 'abc')
+              }
+              d.clientID = 93200
+            }, 'init')
+            // Integrate synthetic ContentFormat('bold', undefined) at index 12
+            d.transact(tr => {
+              let p = /** @type {Y.Item} */ (node._start)
+              for (let k = 0; k < 3 && p.right !== null; k++) p = p.right
+              const cfUndef = new Y.Item(Y.createID(93200, d.store.getClock(93200)), p, p.lastId, p.right, p.right ? p.right.id : null, node, null, new Y.ContentFormat('bold', /** @type {any} */ (undefined)))
+              cfUndef.integrate(tr, 0)
+            }, 'init')
+          }
+          setupUndef(dU)
+          setupUndef(dURef)
+          assertInvariant((nU._flags & 64) !== 0, '9az.1(b,undef): expected YNODE_FLAG_HAS_UNDEF_FORMAT (bit 64) set')
+          // P2-1: Non-vacuously verify bit 64 blocks BOTH seedSearchMarkerFromMap (renderFormattedPlainChange)
+          // AND seedSearchMarkerInternal (renderFormattedChildren + _toDeltaSingleInsert) from seeding stripped markers!
+          if (nU._searchMarker !== null) {
+            nU._searchMarker.forEach(m => { m.p.marker = false })
+            nU._searchMarker.length = 0
+          }
+          // Locate an item at step >= 72 (well past walkedSteps >= 64 periodic & cov===1 seeding thresholds)
+          let tailItemU = /** @type {Y.Item} */ (nU._start)
+          for (let step = 0; step < 72 && tailItemU.right !== null; step++) tailItemU = tailItemU.right
+          const tailIdSet = Y.createIdSet()
+          tailIdSet.add(tailItemU._client, tailItemU._clock, tailItemU.length)
+          // 1. renderFormattedPlainChange -> seedSearchMarkerFromMap
+          nU.toDelta({ itemsToRender: tailIdSet })
+          assertInvariant(nU._searchMarker === null || nU._searchMarker.length === 0, '9az.1(b,undef): bit 64 must block seedSearchMarkerFromMap in renderFormattedPlainChange')
+          // 2. renderFormattedChildren (retainInserts: true) -> seedSearchMarkerInternal
+          nU.toDelta({ itemsToRender: tailIdSet, retainInserts: true })
+          assertInvariant(nU._searchMarker === null || nU._searchMarker.length === 0, '9az.1(b,undef): bit 64 must block seedSearchMarkerInternal in renderFormattedChildren')
+          // 3. _toDeltaSingleInsert -> seedSearchMarkerInternal (via single-insert observe at step >= 72)
+          let obsTriggered = 0
+          const obsFn = (/** @type {Y.YEvent<any>} */ ev) => { obsTriggered += ev.delta.children.len }
+          nU.observe(obsFn)
+          dU.transact(tr => {
+            const ins = new Y.Item(Y.createID(93200, dU.store.getClock(93200)), tailItemU, tailItemU.lastId, tailItemU.right, tailItemU.right ? tailItemU.right.id : null, nU, null, new Y.ContentString('z'))
+            ins.integrate(tr, 0)
+          }, 'init')
+          dURef.transact(tr => {
+            let tailRef = /** @type {Y.Item} */ (nURef._start)
+            for (let step = 0; step < 72 && tailRef.right !== null; step++) tailRef = tailRef.right
+            const ins = new Y.Item(Y.createID(93200, dURef.store.getClock(93200)), tailRef, tailRef.lastId, tailRef.right, tailRef.right ? tailRef.right.id : null, nURef, null, new Y.ContentString('z'))
+            ins.integrate(tr, 0)
+          }, 'init')
+          nU.unobserve(obsFn)
+          assertInvariant(obsTriggered > 0, '9az.1(b,undef): expected _toDeltaSingleInsert observe to fire')
+          assertInvariant(nU._searchMarker === null || nU._searchMarker.length === 0, '9az.1(b,undef): bit 64 must block seedSearchMarkerInternal in _toDeltaSingleInsert')
+          // Now trigger findMarker (which preserves exact `bold => undefined`) and verify UndoManager parity!
+          nU.get(180)
+          assertInvariant(nU._searchMarker !== null && nU._searchMarker.length > 0, '9az.1(b,undef): findMarker should create marker')
+          assertSearchMarkersExact(nU, '9az.1(b,undef):after-findMarker')
+          const umU = new Y.UndoManager(nU, { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+          const umURef = new Y.UndoManager(nURef, { trackedOrigins: new Set(['u']), captureTimeout: 0 })
+          try {
+            dU.transact(() => { nU.format(190, 20, { bold: true }) }, 'u')
+            dURef.transact(() => { nURef.format(190, 20, { bold: true }) }, 'u')
+            umU.undo()
+            umURef.undo()
+            assertSearchMarkersExact(nU, '9az.1(b,undef):post-undo')
+            assertInvariant(
+              equalBytes(Y.encodeStateAsUpdateV2(dU), Y.encodeStateAsUpdateV2(dURef)),
+              '9az.1(b,undef): UndoManager with synthetic ContentFormat(k, undefined) diverged from reference'
+            )
+          } finally {
+            umU.destroy()
+            umURef.destroy()
+          }
+        } finally {
+          dU.destroy()
+          dURef.destroy()
+        }
+      }
+    } finally {
+      doc.destroy()
+      docRef.destroy()
+    }
+  }
+
+  // 9az.1(c): Randomized 3-peer mixed local + remote + UndoManager fuzz (`gc: true` and `gc: false`)
+  for (const gc of [true, false]) {
+    const gen = prng.create(seed ^ (gc ? 0x51a7 : 0x51a8))
+    const peers = [new Y.Doc({ gc }), new Y.Doc({ gc }), new Y.Doc({ gc })]
+    peers[0].clientID = 94001
+    peers[1].clientID = 94002
+    peers[2].clientID = 94003
+    const nodes = peers.map(d => d.get('t'))
+    const liveDeltas = nodes.map(n => n.delta)
+    const ums = [
+      new Y.UndoManager(nodes[0], { trackedOrigins: new Set(['u0']), captureTimeout: 0 }),
+      new Y.UndoManager(nodes[1], { trackedOrigins: new Set(['u1']), captureTimeout: 0 })
+    ]
+    try {
+      // Seed initial content on peer 0 and sync to all 3
+      peers[0].transact(() => {
+        for (let i = 0; i < 40; i++) {
+          nodes[0].insert(nodes[0].length, `p${i}_`)
+        }
+        nodes[0].format(10, 40, { bold: true })
+      }, 'init')
+      const initU = Y.encodeStateAsUpdateV2(peers[0])
+      Y.applyUpdateV2(peers[1], initU)
+      Y.applyUpdateV2(peers[2], initU)
+      for (const n of nodes) {
+        for (let idx = 10; idx < n.length; idx += 25) n.get(idx)
+        assertSearchMarkersExact(n, `9az.1(c,gc=${gc}):init`)
+      }
+
+      const fmts = [{ bold: true }, { bold: null }, { italic: true }, { italic: null }, { underline: true }, { underline: null }, { color: '#0a0' }]
+      for (let step = 0; step < 120; step++) {
+        const pi = prng.uint32(gen, 0, 2)
+        const d = peers[pi]
+        const n = nodes[pi]
+        const op = prng.uint32(gen, 0, 9)
+        if (op <= 2) {
+          // Local insert (plain or formatted)
+          const pos = prng.uint32(gen, 0, n.length)
+          const fmt = op === 2 ? fmts[prng.uint32(gen, 0, fmts.length - 1)] : undefined
+          d.transact(() => { n.insert(pos, `s${step & 7}`, fmt) }, `u${pi}`)
+        } else if (op <= 4 && n.length > 5) {
+          // Local delete
+          const pos = prng.uint32(gen, 0, n.length - 1)
+          const len = Math.min(prng.uint32(gen, 1, 8), n.length - pos)
+          d.transact(() => { n.delete(pos, len) }, `u${pi}`)
+        } else if (op <= 6 && n.length > 5) {
+          // Local format
+          const pos = prng.uint32(gen, 0, n.length - 2)
+          const len = Math.min(prng.uint32(gen, 1, 20), n.length - pos)
+          const fmt = fmts[prng.uint32(gen, 0, fmts.length - 1)]
+          d.transact(() => { n.format(pos, len, fmt) }, `u${pi}`)
+        } else if (op === 7 && pi < 2) {
+          // Undo / Redo
+          if ((step & 1) === 0) ums[pi].undo()
+          else ums[pi].redo()
+        } else {
+          // Replicate from pi to another peer
+          const dst = (pi + 1 + prng.uint32(gen, 0, 1)) % 3
+          const sv = Y.encodeStateVector(peers[dst])
+          Y.applyUpdateV2(peers[dst], Y.encodeStateAsUpdateV2(d, sv))
+        }
+        // Assert exact search markers & live delta parity on ALL 3 peers after EVERY step!
+        for (let k = 0; k < 3; k++) {
+          assertSearchMarkersExact(nodes[k], `9az.1(c,gc=${gc},step=${step},p=${k})`)
+          const stepCmp = deepEqualValues(liveDeltas[k].toJSON(), nodes[k].toDeltaDeep().toJSON())
+          assertInvariant(stepCmp.equal, `9az.1(c,gc=${gc},step=${step},p=${k}): live delta drifted: ${stepCmp.reason}`)
+        }
+      }
+
+      // Full 3-peer sync + verify convergence + live delta cache parity + invariants
+      for (let round = 0; round < 2; round++) {
+        for (let a = 0; a < 3; a++) {
+          for (let b = 0; b < 3; b++) {
+            if (a !== b) {
+              Y.applyUpdateV2(peers[b], Y.encodeStateAsUpdateV2(peers[a], Y.encodeStateVector(peers[b])))
+            }
+          }
+        }
+      }
+      for (let k = 0; k < 3; k++) {
+        assertSearchMarkersExact(nodes[k], `9az.1(c,gc=${gc}):final(p=${k})`)
+        const finalCmp = deepEqualValues(liveDeltas[k].toJSON(), nodes[k].toDeltaDeep().toJSON())
+        assertInvariant(
+          finalCmp.equal,
+          `9az.1(c,gc=${gc}): live delta drifted on peer ${k}: ${finalCmp.reason}`
+        )
+        verifyDocInvariants(peers[k], { label: `9az.1(c,gc=${gc},p=${k})` })
+      }
+      verifyConvergence(peers, ['t'])
+    } finally {
+      ums.forEach(u => u.destroy())
+      peers.forEach(d => d.destroy())
     }
   }
 }
@@ -19283,7 +20152,8 @@ if (isMain) {
     { name: 'typing-1-modified-child-early-exit-and-formatted-single-insert-oracle', fn: () => runTyping1Oracle(args.seed) },
     { name: 'typing-2-pooled-tx-encoders-and-nested-single-insert-oracle', fn: () => runTyping2Oracle() },
     { name: 'reconnect-1-deferred-apply-ds-targeted-merge-and-cleanup-oracle', fn: () => runReconnect1Oracle(args.seed) },
-    { name: 'reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle', fn: () => runReconnect2Oracle(args.seed) }
+    { name: 'reconnect-2-plain-formatted-render-and-subsuming-idset-merge-oracle', fn: () => runReconnect2Oracle(args.seed) },
+    { name: 'interactive-1-incremental-searchMarker-and-bounded-undo-format-oracle', fn: () => runInteractive1Oracle(args.seed) }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
