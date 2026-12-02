@@ -2,10 +2,14 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`50cffd7` + docs（已完成十四刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → `INTERACTIVE-2` `35004c7` R37 → `INTERACTIVE-3` `b9a8a1e` R38 → `INTERACTIVE-4` `40bbd51` R39 → `INTERACTIVE-5` `99f3160` R40 → **`INTERACTIVE-6` `50cffd7` R41**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `218` 提交）。
+- **最新提交 `HEAD`**：`c185d58` + docs（已完成十五刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → `INTERACTIVE-2` `35004c7` R37 → `INTERACTIVE-3` `b9a8a1e` R38 → `INTERACTIVE-4` `40bbd51` R39 → `INTERACTIVE-5` `99f3160` R40 → `INTERACTIVE-6` `50cffd7` R41 → **`INTERACTIVE-7` `c185d58` R42**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `220` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R41 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R42 `CLEAN`）
+- **流式快照裁剪与 `IdMap`/`ContentMap` 加速第七刀 `INTERACTIVE-7`（`c185d58`，Suite `9bf`，Audit R42 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-046`）**：
+  - `src/utils/updates.js`：TurboFan 拆分零 `Item` V1/V2 流式 `intersectUpdateWithContentIds` / `intersectUpdateWithContentIdsV2`（`skipClientStructsV1/V2`、`intersectClientV1/V2` 在 `(info & 192) !== 0 && ref === 4` 预读 `strLenDec`、冷路径 `intersectGeneralStructV1/V2`、`streamFixedItemV2ToV2`、`_rawStrMode`/`_rawStrAscii`、`enableV2KeyDiscard`、`validateRemainingRawUtf8`、精确 V2 RLE DoS 预算与自定义子类回退）。
+  - `src/utils/ids.js`：顶层 `O(|a|+|b|)` 线性双指针 `mergeSortedAttrRangesMapped` + `singleAttrArrCache` 消除 `AttributionsRenderer` 构造中的 O(N²) `Array#splice`；`idmapAttrsEqual`/`idmapAttrRangeJoin` `>16` 属性 `Set` 防 DoS；`Object.freeze` 冻结 `EMPTY_ATTRS`；线性合并 `createIdSetFromIdMap`；V2 内联 `writeIdMap`/`readIdMap`（单调 `sorted = true` 检测与 `dsCurrVal` 同步）及缓存版 `diffIdMap`/`filterIdMap`。
+  - **同机 3 轮交错 A/B（`c801916 → c185d58`，`ALL_EXACT=true`）**：`AttributionsRenderer` 构造 p50 **`16.53→3.22 ms (5.14×, mean 4.70×)`**、`decodeContentMap` **`2.59×`**、`doc1` V2 50%/稀疏裁剪 **`2.28×`/`2.28×`**、`doc2` 45k 可见快照 **`2.11×`**、`doc1` V1 50% **`1.93×`**、`ContentMap↔ContentIds` **`1.36×`**、`encodeContentMap` **`1.13×`**；`perf-gate` `13/13 PASS`（`v1/v2.encodeCpuMs 9.75/11.63 ms`，`v1/v2.coldLoadAlloc 13.39/13.54 MB`，常驻堆 `8.82/8.82 MB`，`3/3` SHA-256）、Native `353/353`、`wire-compat-oracle` `66/66`。
 - **属性快路径、`toJSON` 与 `ContentIds` 第六刀 `INTERACTIVE-6`（`50cffd7`，Suite `9be`，Audit R41 首轮 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-045`）**：
   - `src/ynode.js` + `src/utils/YEvent.js`：零 `Delta` 直写 `setAttr`/`deleteAttr`/`clearAttrs`（严守已挂载/未删/无 renderer/字符串/非 `'__proto__'`/未覆写 `applyDelta` & `forEachAttr`，保留事务次数与 `beforeTransaction` 变更）；`_toDeltaSingleAttr` & `_toDeltaSingleAttrNested` 单属性零 `IdSet`/零 `Map` 增量 delta 快路径（含 `<=16` 跳混合 list+map 祖先链与非重入事务守卫）；单遍 `nodeToJSONPlain` 保持精确 `['name','children','attrs']` 键序与自定义覆写兼容。
   - `src/utils/ids.js` + `src/utils/meta.js`：内部单遍 `createVisibleAndDeletedSetsFromStructStore`（未导出至 `src/index.js`，含 `Skip` 扣除）接入 `createContentIdsFromDoc(doc, false)`；`createContentIdsFromDocDiff` 直连 `diffDeleteSetsFromStores`。
@@ -83,8 +87,8 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R41，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-4277`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
-2. **下一步已锁定（`INTERACTIVE-7`）**：零 `Item` 流式 `intersectUpdateWithContentIds` / `intersectUpdateWithContentIdsV2`（`src/utils/updates.js`）+ `IdMap`/`ContentMap` 编解码、合并与转换加速（`src/utils/ids.js`：`writeIdMap`/`readIdMap`/`mergeIdMaps`/`createIdSetFromIdMap`/`createIdMapFromIdSet`）。
+1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R42，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-4277`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
+2. **下一步已锁定（`INTERACTIVE-8`）**：`AttributionsRenderer` 归因/历史时光机渲染加速（零分配单区间 `IdMap`/`IdSet` 查询、归因对象记忆化、连续同格式同归因文本合并）、单遍 `YNode#clone()`（消除 `toDeltaDeep` + `applyDelta` 双重深拷贝）、零包装 `typeListGet`（`YNode#get`）。
 3. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
 4. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
 5. **已缓存的大文档基准与二进制样本**：
