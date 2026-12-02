@@ -128,6 +128,10 @@ export class AttributionsRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._isPlainAttributions = this.constructor === AttributionsRenderer
+    /**
+     * @type {boolean}
+     */
+    this._isPlainDiff = false
   }
 
   get $type () { return $renderer }
@@ -2155,6 +2159,10 @@ export class DiffRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._isPlainAttributions = false
+    /**
+     * @type {boolean}
+     */
+    this._isPlainDiff = this.constructor === DiffRenderer
   }
 
   get $type () { return $renderer }
@@ -2529,5 +2537,6 @@ export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDi
   r._plainUnattributed = true
   r._renderedDeletes = r.deletes
   r._isPlainAttributions = false
+  r._isPlainDiff = true
   return r
 }

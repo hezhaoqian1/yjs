@@ -24525,6 +24525,439 @@ const runInteractive10Oracle = () => {
 }
 
 /**
+ * Suite 9bj (`INTERACTIVE-11`):
+ * Differential parity oracle for full-state `DiffRenderer` fast path (`toDeltaFullDiff`,
+ * `DiffRenderCtx`, single-client fast-reject, 2-entry MRU, `renderDiffMapFull`,
+ * `emitDiffUnformattedFallback`/`emitDiffFormattedFallback` GC rehydration, `>4096` child
+ * batching, `'__proto__'`/`formatAt: 0`, `hasOwn` monkey-patch bypass) and `YNode#applyDelta`
+ * hot paths (`applyDeltaInTransaction`, `insertDeltaNode` exact clock order, 1-key format append,
+ * CoW `EMPTY_FORMAT_MAP` + `cleanupFormattingGap`, `deltaIsEmpty`, `ModifyOp`/`ModifyAttrOp`
+ * deleted-but-rendered fixes & subclass bypass).
+ */
+const runInteractive11Oracle = () => {
+  class RefDiffRenderer extends Y.DiffRenderer {}
+
+  /**
+   * @param {Y.Node<any>} node
+   * @param {Y.DiffRenderer} fastR
+   * @param {Y.DiffRenderer} refR
+   * @param {string} label
+   */
+  const assertDiffRenderParity = (node, fastR, refR, label) => {
+    for (const deep of [false, true]) {
+      const a = node.toDelta({ renderer: fastR, deep })
+      const b = node.toDelta({ renderer: refR, deep })
+      assertInvariant(
+        a.equals(b),
+        `${label} (deep=${deep}): DiffRenderer full-state fast path diverged from RefDiffRenderer!\nfast=${JSON.stringify(a.toJSON())}\nref =${JSON.stringify(b.toJSON())}`
+      )
+    }
+  }
+
+  // 9bj.1(a): Non-GC & GC rich-text + ContentAny/Binary/Embed/Type + map attrs + straddling
+  // attributions + multi-client & single-client + formatAt:0 + '__proto__' format key + >4096 batching
+  for (const useGc of [false, true]) {
+    const prevDoc = new Y.Doc({ gc: false })
+    const nextDoc = new Y.Doc({ gc: useGc })
+    try {
+      prevDoc.clientID = 101
+      const pRoot = prevDoc.get('root')
+      const pChildLive = new Y.Node('p')
+      const pChildDel = new Y.Node('p')
+      const pMapChild = new Y.Node('meta')
+      const pMapChildDel = new Y.Node('oldmeta')
+      pRoot.push([pChildLive, pChildDel])
+      pChildLive.insert(0, 'hello bold world ', { bold: true })
+      pChildLive.insert(pChildLive.length, 'and italic ', { italic: true, color: 'blue' })
+      pChildLive.insert(pChildLive.length, 'plain tail')
+      pChildLive.insert(pChildLive.length, [1, 2, 3, 4])
+      pChildLive.insert(pChildLive.length, [new Uint8Array([9, 8, 7])])
+      pChildLive.setAttr('kLive', 'v1')
+      pChildLive.setAttr('kDel', 'willDelete')
+      pChildLive.setAttr('kNodeLive', pMapChild)
+      pChildLive.setAttr('kNodeDel', pMapChildDel)
+      pMapChild.insert(0, 'meta-live')
+      pMapChildDel.insert(0, 'meta-del')
+      pChildDel.insert(0, 'entire deleted paragraph', { bold: true })
+      pChildDel.setAttr('gone', true)
+
+      // Add second historical client in prevDoc so deletes span multiple clients
+      prevDoc.clientID = 102
+      pChildLive.insert(pChildLive.length, ' secondClientText', { bold: true, underline: true })
+
+      Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+      const nRoot = nextDoc.get('root')
+      const nChildLive = /** @type {Y.Node<any>} */ (nRoot.get(0))
+
+      // Single-client suggestions in nextDoc (exercises insSingleClient >= 0)
+      nextDoc.clientID = 501
+      nChildLive.insert(0, 'INS_START ', { bold: true })
+      nChildLive.delete(12, 16) // deletes across 'hello bold world ' + format boundary -> GC ContentDeleted when useGc=true!
+      nChildLive.format(2, 8, { italic: true, bg: 'yellow' })
+      // '__proto__' format key under DiffRenderer
+      const protoFmt = Object.defineProperty({}, '__proto__', { value: 'proto-val', enumerable: true, configurable: true, writable: true })
+      nChildLive.format(0, 5, protoFmt)
+      // Delete map attrs + set new map attr
+      nChildLive.deleteAttr('kDel')
+      nChildLive.deleteAttr('kNodeDel')
+      nChildLive.setAttr('kNew', 'added')
+      // Delete second paragraph
+      nRoot.delete(1, 1)
+      // Also create a deleted-unattributed item (inserted & deleted in nextDoc)
+      nChildLive.insert(nChildLive.length, 'ephemeral', { strike: true })
+      nChildLive.delete(nChildLive.length - 9, 9)
+
+      // Default DiffRenderer (empty attrs [])
+      const fastDefault = new Y.DiffRenderer(prevDoc, nextDoc)
+      const refDefault = new RefDiffRenderer(prevDoc, nextDoc)
+      try {
+        assertInvariant(fastDefault._isPlainDiff === true, '9bj.1(a): DiffRenderer must set _isPlainDiff=true')
+        assertInvariant(refDefault._isPlainDiff === false, '9bj.1(a): subclass must set _isPlainDiff=false')
+        assertDiffRenderParity(nRoot, fastDefault, refDefault, `9bj.1(a):default-gc=${useGc}`)
+        assertDiffRenderParity(nChildLive, fastDefault, refDefault, `9bj.1(a):child-gc=${useGc}`)
+
+        // Verify retainDeletes: true & retainInserts: true bypass matches RefDiffRenderer
+        assertInvariant(
+          nRoot.toDelta({ renderer: fastDefault, deep: true, retainDeletes: true }).equals(
+            nRoot.toDelta({ renderer: refDefault, deep: true, retainDeletes: true })
+          ),
+          `9bj.1(a): retainDeletes parity (gc=${useGc})`
+        )
+        assertInvariant(
+          nRoot.toDelta({ renderer: fastDefault, deep: true, retainInserts: true }).equals(
+            nRoot.toDelta({ renderer: refDefault, deep: true, retainInserts: true })
+          ),
+          `9bj.1(a): retainInserts parity (gc=${useGc})`
+        )
+
+        // Verify __proto__ was NOT polluted on Object.prototype
+        assertInvariant(Object.prototype.toString.call({}) === '[object Object]', '9bj.1(a): prototype intact')
+      } finally {
+        fastDefault.destroy()
+        refDefault.destroy()
+      }
+
+      // Multi-client suggestions + custom attributions with formatAt: 0 + straddling single merged item!
+      nextDoc.clientID = 502
+      nChildLive.insert(nChildLive.length, 'ABCDEFGH') // 8-char single merged string item
+      const tailItem = /** @type {Y.Item} */ (nChildLive._start)
+      let straddleTarget = tailItem
+      while (straddleTarget.right !== null) straddleTarget = straddleTarget.right
+      const customIns = Y.createIdMap()
+      // Split the 8-char item into 3 attribution slices (straddle!) with insertAt: 0
+      customIns.add(straddleTarget._client, straddleTarget._clock, 3, [
+        Y.createContentAttribute('insert', 'alice'),
+        Y.createContentAttribute('insertAt', 0)
+      ])
+      customIns.add(straddleTarget._client, straddleTarget._clock + 3, 5, [
+        Y.createContentAttribute('insert', 'bob'),
+        Y.createContentAttribute('insertAt', 42)
+      ])
+      // Attribute format markers for client 501 with insertAt: 0
+      customIns.add(501, 0, nextDoc.store.getClock(501), [
+        Y.createContentAttribute('insert', 'carol'),
+        Y.createContentAttribute('insertAt', 0)
+      ])
+      const customDel = Y.createIdMap()
+      customDel.add(101, 0, prevDoc.store.getClock(101), [
+        Y.createContentAttribute('delete', 'dave'),
+        Y.createContentAttribute('deleteAt', 0)
+      ])
+      const fastCustom = new Y.DiffRenderer(prevDoc, nextDoc, { attributions: { inserts: customIns, deletes: customDel } })
+      const refCustom = new RefDiffRenderer(prevDoc, nextDoc, { attributions: { inserts: customIns, deletes: customDel } })
+      try {
+        assertDiffRenderParity(nRoot, fastCustom, refCustom, `9bj.1(a):custom-straddle-gc=${useGc}`)
+        assertDiffRenderParity(nChildLive, fastCustom, refCustom, `9bj.1(a):custom-child-gc=${useGc}`)
+      } finally {
+        fastCustom.destroy()
+        refCustom.destroy()
+      }
+    } finally {
+      prevDoc.destroy()
+      nextDoc.destroy()
+    }
+  }
+
+  // 9bj.1(b): Post-GC snapshot edge case where nextDoc has (node._flags & 16) === 0 while
+  // prevDoc had ContentFormat inside the deleted range (triggers renderUnformattedFullDiff -> false fallback),
+  // PLUS >4096 child batching & instance-patched readContent/hasItem bypass!
+  {
+    const prevDoc = new Y.Doc({ gc: false })
+    const nextMid = new Y.Doc({ gc: true })
+    const nextLoaded = new Y.Doc({ gc: true })
+    try {
+      prevDoc.clientID = 601
+      const pt = prevDoc.get('t')
+      pt.insert(0, 'pre ')
+      pt.insert(pt.length, 'BOLD_DELETED', { bold: true })
+      pt.insert(pt.length, ' post')
+      pt.setAttr('a', 1)
+      Y.applyUpdate(nextMid, Y.encodeStateAsUpdate(prevDoc))
+      nextMid.clientID = 602
+      nextMid.get('t').delete(4, 12) // GC replaces ContentFormat + 'BOLD_DELETED' + ContentFormat with ContentDeleted!
+      // Load post-GC snapshot into fresh nextLoaded -> nextLoaded.get('t') never saw ContentFormat so _hasFormatting === false!
+      Y.applyUpdate(nextLoaded, Y.encodeStateAsUpdate(nextMid))
+      const nt = nextLoaded.get('t')
+      assertInvariant(!nt._hasFormatting, '9bj.1(b): expected unflagged post-GC node')
+      const fastR = new Y.DiffRenderer(prevDoc, nextLoaded)
+      const refR = new RefDiffRenderer(prevDoc, nextLoaded)
+      try {
+        assertDiffRenderParity(nt, fastR, refR, '9bj.1(b):post-gc-unflagged-format-rehydrate')
+      } finally {
+        fastR.destroy()
+        refR.destroy()
+      }
+
+      // Instance-patched readContent & hasItem MUST bypass toDeltaFullDiff
+      const drPatch = new Y.DiffRenderer(prevDoc, nextLoaded)
+      try {
+        let rcCalled = 0
+        const origRC = drPatch.readContent.bind(drPatch)
+        drPatch.readContent = (...args) => { rcCalled++; return origRC(...args) }
+        nt.toDelta({ renderer: drPatch })
+        assertInvariant(rcCalled > 0, '9bj.1(b): instance-patched readContent was bypassed!')
+      } finally {
+        drPatch.destroy()
+      }
+      const drPatchHas = new Y.DiffRenderer(prevDoc, nextLoaded)
+      try {
+        let hiCalled = 0
+        const origHI = drPatchHas.hasItem.bind(drPatchHas)
+        drPatchHas.hasItem = item => { hiCalled++; return origHI(item) }
+        nt.toDelta({ renderer: drPatchHas })
+        assertInvariant(hiCalled > 0, '9bj.1(b): instance-patched hasItem was bypassed!')
+      } finally {
+        drPatchHas.destroy()
+      }
+    } finally {
+      prevDoc.destroy()
+      nextMid.destroy()
+      nextLoaded.destroy()
+    }
+
+    // >4096 ContentType children batching boundary under DiffRenderer (both unformatted & formatted)
+    const bp = new Y.Doc({ gc: false })
+    const bn = new Y.Doc({ gc: false })
+    try {
+      bp.clientID = 610
+      const brp = bp.get('list')
+      bp.transact(() => {
+        const nodes = []
+        for (let i = 0; i < 4105; i++) {
+          nodes.push(new Y.Node('x'))
+        }
+        brp.push(nodes)
+      })
+      Y.applyUpdate(bn, Y.encodeStateAsUpdate(bp))
+      bn.clientID = 611
+      const brn = bn.get('list')
+      brn.insert(4100, [new Y.Node('ins')])
+      const fastB = new Y.DiffRenderer(bp, bn)
+      const refB = new RefDiffRenderer(bp, bn)
+      try {
+        assertDiffRenderParity(brn, fastB, refB, '9bj.1(b):gt4096-unformatted')
+        // Also format one child so formatted >4096 batching is verified
+        brn.format(0, 10, { bold: true })
+        assertDiffRenderParity(brn, fastB, refB, '9bj.1(b):gt4096-formatted')
+      } finally {
+        fastB.destroy()
+        refB.destroy()
+      }
+    } finally {
+      bp.destroy()
+      bn.destroy()
+    }
+  }
+
+  // 9bj.2(a): applyDelta nested Delta exact wire bijection (clock order openFmt -> ContentType ->
+  // child ops -> closeFmt), 1-key/2-key/null/undefined/'__proto__' formats, undone retain-only
+  // child delta, null opts, and CoW EMPTY_FORMAT_MAP non-mutation under cleanupFormattingGap!
+  {
+    const protoFmt = Object.defineProperty({}, '__proto__', { value: 'p1', enumerable: true, configurable: true, writable: true })
+    const childD1 = delta.create('p')
+      .setAttr('id', 'c1')
+      .setAttr('n', 42)
+      .insert('bold ', { bold: true })
+      .insert('both ', { bold: true, italic: true })
+      .insert('plain')
+      .done()
+    const childD2 = delta.create('p')
+      .setAttr('id', 'c2')
+      .insert('proto', protoFmt)
+      .done()
+    const undoneRetainChild = delta.create('empty').retain(5) // intentionally NOT .done()!
+    const rootD = delta.create('doc')
+      .insert([childD1], { highlight: true })
+      .insert([childD2, undoneRetainChild])
+      .insert('tail ', { bold: true })
+      .insert('tail2')
+      .setAttr('rootAttr', 'ok')
+      .done()
+
+    const dFast = new Y.Doc({ gc: false })
+    const dRef = new Y.Doc({ gc: false })
+    dFast.clientID = 701
+    dRef.clientID = 701
+    try {
+      // Apply via fast path (also test null opts!)
+      dFast.get('doc').applyDelta(rootD, null, /** @type {any} */ (null))
+
+      // Build reference via detached YNode.from + explicit insert/setAttr (must match wire bytes!)
+      dRef.transact(() => {
+        const rr = dRef.get('doc')
+        const c1 = Y.Node.from(childD1)
+        const c2 = Y.Node.from(childD2)
+        const c3 = Y.Node.from(undoneRetainChild)
+        rr.insert(0, [c1], { highlight: true })
+        rr.insert(rr.length, [c2, c3])
+        rr.insert(rr.length, 'tail ', { bold: true })
+        rr.insert(rr.length, 'tail2')
+        rr.setAttr('rootAttr', 'ok')
+      })
+
+      assertInvariant(
+        dFast.get('doc').toDeltaDeep().equals(dRef.get('doc').toDeltaDeep()),
+        `9bj.2(a): nested applyDelta toDeltaDeep diverged!\nfast=${JSON.stringify(dFast.get('doc').toDeltaDeep().toJSON())}\nref =${JSON.stringify(dRef.get('doc').toDeltaDeep().toJSON())}`
+      )
+      const v1Fast = Y.encodeStateAsUpdate(dFast)
+      const v1Ref = Y.encodeStateAsUpdate(dRef)
+      assertInvariant(
+        sha256Hex(v1Fast) === sha256Hex(v1Ref),
+        `9bj.2(a): nested applyDelta V1 wire bytes diverged (clock order mismatch)! fast=${v1Fast.length}B ref=${v1Ref.length}B`
+      )
+      verifyDocInvariants(dFast, { expectNoPending: true, label: '9bj.2(a):dFast' })
+    } finally {
+      dFast.destroy()
+      dRef.destroy()
+    }
+
+    // CoW EMPTY_FORMAT_MAP safety: deleteText triggering cleanupFormattingGap on formatted node
+    // starting at index 0 (EMPTY_FORMAT_MAP), then verify fresh unformatted doc has zero leaked formats!
+    const dCow1 = new Y.Doc({ gc: false })
+    const dCow2 = new Y.Doc({ gc: false })
+    try {
+      const t1 = dCow1.get('t')
+      t1.insert(0, 'aa')
+      t1.insert(2, 'bb', { bold: true })
+      t1.insert(4, 'cc')
+      // applyDelta deleting across 'aabb' starts currPos at index 0 with EMPTY_FORMAT_MAP!
+      t1.applyDelta(delta.create().delete(4).done())
+      assertInvariant(t1.toString() === 'cc', '9bj.2(a): CoW deleteText result mismatch')
+      // Now apply an unformatted delta on a fresh doc — must NOT see leaked bold format!
+      const t2 = dCow2.get('t')
+      t2.applyDelta(delta.create().insert('clean').done())
+      const d2Json = /** @type {any} */ (t2.toDelta().toJSON())
+      assertInvariant(
+        d2Json.children.length === 1 && d2Json.children[0].insert === 'clean' && d2Json.children[0].format === undefined,
+        `9bj.2(a): EMPTY_FORMAT_MAP was mutated! ${JSON.stringify(d2Json)}`
+      )
+    } finally {
+      dCow1.destroy()
+      dCow2.destroy()
+    }
+  }
+
+  // 9bj.2(b): ModifyOp / ModifyAttrOp live + deleted-but-rendered fixes (with '__proto__' invFormat)
+  // + subclass applyDelta override preservation + randomized 120-step small applyDelta marker parity!
+  {
+    const base = new Y.Doc({ gc: false })
+    const work = new Y.Doc({ gc: false })
+    base.clientID = 710
+    work.clientID = 711
+    try {
+      const br = base.get('root')
+      const liveP = new Y.Node('p')
+      const delP = new Y.Node('p')
+      const attrNode = new Y.Node('m')
+      br.push([liveP, delP])
+      liveP.insert(0, 'live')
+      delP.insert(0, 'gone')
+      br.setAttr('meta', attrNode)
+      attrNode.insert(0, 'attr-text')
+      Y.applyUpdate(work, Y.encodeStateAsUpdate(base))
+
+      const wr = work.get('root')
+      const dr = new Y.DiffRenderer(base, work)
+      try {
+        // Delete delP so it is deleted-but-rendered under DiffRenderer
+        wr.delete(1, 1)
+        // Custom override on live child applyDelta must NOT be bypassed by applyDeltaInTransaction!
+        let customChildCalls = 0
+        const wLiveP = /** @type {Y.Node<any>} */ (wr.get(0))
+        const origApply = wLiveP.applyDelta.bind(wLiveP)
+        wLiveP.applyDelta = (...args) => { customChildCalls++; return origApply(...args) }
+
+        const protoFmt = Object.defineProperty({}, '__proto__', { value: 'k', enumerable: true, configurable: true, writable: true })
+        const modDelta = delta.create()
+          .modify(delta.create().retain(4).insert('!').done())
+          .useFormats(protoFmt)
+          .modify(delta.create().retain(4).insert('?').done())
+          .useFormats(null)
+          .modifyAttr('meta', delta.create().retain(9).insert('!').done())
+          .done()
+        const fix = wr.applyDelta(modDelta, null, { renderer: dr })
+        assertInvariant(customChildCalls === 1, '9bj.2(b): subclass/instance applyDelta override on child was bypassed!')
+        assertInvariant(wLiveP.toString() === '<p>live!</p>', `9bj.2(b): live ModifyOp did not apply: ${wLiveP.toString()}`)
+        assertInvariant(/** @type {Y.Node<any>} */ (wr.getAttr('meta')).toString() === '<m>attr-text!</m>', '9bj.2(b): live ModifyAttrOp did not apply')
+        assertInvariant(fix !== null && !fix.isEmpty(), '9bj.2(b): deleted-but-rendered ModifyOp must return non-empty fix')
+      } finally {
+        dr.destroy()
+      }
+    } finally {
+      base.destroy()
+      work.destroy()
+    }
+
+    // Randomized 120-step small applyDelta edits: _searchMarker vs _searchMarker=null parity
+    const dM = new Y.Doc({ gc: false })
+    const dNoM = new Y.Doc({ gc: false })
+    dM.clientID = 720
+    dNoM.clientID = 720
+    try {
+      const tM = dM.get('t')
+      const tNoM = dNoM.get('t')
+      tNoM._searchMarker = null
+      const seedBuilder = delta.create()
+      for (let i = 0; i < 60; i++) {
+        seedBuilder.insert(`seg${i}_abcd `, i % 3 === 0 ? { bold: true } : (i % 3 === 1 ? { italic: true } : undefined))
+      }
+      const seedD = seedBuilder.done()
+      tM.applyDelta(seedD)
+      tNoM.applyDelta(seedD)
+      const gen = prng.create(11112026)
+      for (let step = 0; step < 120; step++) {
+        const L = tM.length
+        const kind = prng.uint32(gen, 0, 99)
+        /** @type {any} */
+        let edit
+        if (kind < 30 && L > 4) {
+          const p = prng.uint32(gen, 0, L - 3)
+          edit = delta.create().retain(p).delete(math.min(3, L - p)).done()
+        } else if (kind < 55 && L > 4) {
+          const p = prng.uint32(gen, 0, L - 3)
+          edit = delta.create().retain(p).retain(math.min(4, L - p), (step & 1) === 0 ? { bold: true } : { bold: null }).done()
+        } else {
+          const p = prng.uint32(gen, 0, L)
+          const f = step % 3 === 0 ? { underline: true } : (step % 3 === 1 ? { bold: true, italic: true } : undefined)
+          edit = delta.create().retain(p).insert(`x${step & 7}`, f).done()
+        }
+        tM.applyDelta(edit)
+        tNoM.applyDelta(edit)
+      }
+      assertInvariant(tM.toDelta().equals(tNoM.toDelta()), '9bj.2(b): 120-step small applyDelta marker parity diverged')
+      assertInvariant(
+        sha256Hex(Y.encodeStateAsUpdate(dM)) === sha256Hex(Y.encodeStateAsUpdate(dNoM)),
+        '9bj.2(b): 120-step small applyDelta wire bytes diverged'
+      )
+      verifyDocInvariants(dM, { expectNoPending: true, label: '9bj.2(b):dM' })
+    } finally {
+      dM.destroy()
+      dNoM.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -24624,7 +25057,8 @@ if (isMain) {
     { name: 'interactive-7-streaming-intersect-and-idmap-oracle', fn: () => runInteractive7Oracle(args.seed) },
     { name: 'interactive-8-attributions-render-clone-and-get-oracle', fn: () => runInteractive8Oracle() },
     { name: 'interactive-9-store-diffs-idmap-and-diffrenderer-oracle', fn: () => runInteractive9Oracle(args.seed) },
-    { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() }
+    { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() },
+    { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

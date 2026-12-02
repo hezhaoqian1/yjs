@@ -126,6 +126,15 @@ export class AbstractRenderer extends ObservableV2 {
      * @type {boolean}
      */
     this._isPlainAttributions = false
+    /**
+     * Whether this renderer is an un-subclassed {@link DiffRenderer} (whose `hasItem` and
+     * `readContent` are completely determined by `this.inserts`, `this.deletes`, and
+     * `this._prevDocStore`), enabling zero-wrapper single-range attribution lookups and coalesced
+     * full-state rendering.
+     *
+     * @type {boolean}
+     */
+    this._isPlainDiff = false
   }
 
   /**
