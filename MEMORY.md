@@ -2,10 +2,14 @@
 
 ## 仓库与分支状态
 - **工作目录**：`D:\oss-labs\yjs` | **分支**：`ai-lab/yjs-hardening`（基于上游 `origin/main` `15b0a62` = `@y/y` `14.0.0-rc.30`）
-- **最新提交 `HEAD`**：`35004c7` + docs（已完成十刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → **`INTERACTIVE-2` `35004c7` R37**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `210` 提交）。
+- **最新提交 `HEAD`**：`b9a8a1e` + docs（已完成十一刀：`ENCODE-V2-FAST` `6fec7af` R28 → `DIFF-STREAM-1` `43f9ee3` R29 → `GC-MERGE-1` `e455750` R30 → `MEM-ITEM-1` `3a205a8` R31 → `TYPING-1` `029d319` R32 → `TYPING-2` `415869c` R33 → `RECONNECT-1` `cd34b4b` R34 → `RECONNECT-2` `fdfe473` R35 → `INTERACTIVE-1` `df0ae40` R36 → `INTERACTIVE-2` `35004c7` R37 → **`INTERACTIVE-3` `b9a8a1e` R38**，全部 `APPROVE`；前四刀独立 PR 草稿存于 `pr-drafts/`；领先上游 `212` 提交）。
 - **推送限制**：**暂勿执行 `git push`**（Windows Git Credential Manager 凭据已过期，需用户确认重新认证后再推；且只能推 `github`，严禁推 `origin` 或 force-push）。
 
-## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R37 `CLEAN`）
+## 已完成的工作（全部过 8 步验证 + `perf-gate <= 5%` + 红队审计 R1–R38 `CLEAN`）
+- **大文档建议模式打字与全量 Delta 第三刀 `INTERACTIVE-3`（`b9a8a1e`，Suite `9bb`，Audit R38 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-042`）**：
+  - `src/utils/renderer-helpers.js` + `src/utils/Renderer.js`：未子类化 `DiffRenderer`（含多端 `deletes = diffIdMap(...)` 重赋同步）与 `AttributionsRenderer(null)` 引入 `_renderedDeletes` 能力位、`rendererContentLength` O(1) 快路径、`DiffRenderer#_nextBOH` 空集跳过惰性全表扫描。
+  - `src/ynode.js`：`findRenderedMarkerForPlainRenderer` + `computeRenderedOffsetBeforeMarker`（严格停在存活可计数标 `(p.info & 6) === 2` 防 `M_del`+`M_live` 同索引共存漏算）接入 `applyDelta`（长步寻址自动种标）与 `renderFormattedChildren` `narrowPlainExit`（对归因 `ContentFormat`/`ContentDeleted`/已删 `ContentType` 保守回退）；新增零 opts/零闭包 `toDeltaFullPlain`、`renderFormattedFull` 惰性 0/1-key 槽及 `<= 4096` 分块 `pendingChildren` 批量插入。
+  - **同机 3 轮交错 A/B（`5c28e16 → b9a8a1e`，`ALL_EXACT=true`）**：`I8d` 活跃建议删除打字 p50 **`4,631.1→160.2 μs (28.91×, mean 15.12×)`**、`I8c` 建议模式打字 p50 **`836.2→42.8 μs (19.54×, mean 17.44×, 累计 131×)`**、`I6c` `doc2` 浅 `toDelta` **`1.35×`**、`I6b` `doc2` 深 `toDeltaDeep` **`1.09×`**（`151.4→139.2 ms`）；`perf-gate` `13/13 PASS`（`v1.coldLoadAlloc` 创新低 **`13.22 MB`** `-77.0%`，`3/3` SHA-256）、Native `353/353`、`wire-compat-oracle` `62/62`。
 - **大文档差异、格式撤销与全量 Delta 第二刀 `INTERACTIVE-2`（`35004c7`，Suite `9ba`，Audit R37 `APPROVE` 0/0/0，详数见 `HOURLY_BRIEF.md` 与 `DECISIONS.md` `D-041`）**：
   - `src/utils/ids.js`：`O(1)` `_createInsertSliceFromStructs(..., false)` + 单遍双指针指数 gallop `diffDeleteSetsFromStores(nextStore, prevStore)`。
   - `src/utils/renderer-helpers.js` + `Renderer.js` + `delta-helpers.js`：未子类化 `DiffRenderer` 与 `AttributionsRenderer(null)` 引入 `_plainUnattributed` 能力位、`DiffRenderer#prevDocDeletes` 惰性化、内部 `createOneShotDiffRenderer` 消除 `diffDocsToDelta` 4 次重复全库扫描与 6 对临时 listener。
@@ -67,8 +71,8 @@
 - **内存与增量同步整轮（`1fd539e..53f4296`，Audit R20–R22 `CLEAN`）+ 大文档冷加载整波（`5867917..e6037f2`，Audits R23–R26 `CLEAN`）**：详见 `DECISIONS.md` `D-029` / `D-030`。
 
 ## 当前挂起与后续队列（待用户拍板）
-1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R37，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-3626`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
-2. **下一步已锁定（`INTERACTIVE-3`）**：(a) `applyDelta` 在 `renderer._plainUnattributed === true` 下的 Marker 快寻（含活跃建议删除场景下按局部删除项精确换算 `renderedIndex(marker)`，目标将 `I8c` `1.02 ms` 压到 `~30 μs` 级）；(b) `renderFormattedFull` 惰性 1-key 槽（消掉 `doc2` 45k 次 `new Map()` 分配）+ `renderUnformattedChildren`/`renderFormattedFull` 子节点数组批量插入（目标 `I6b` `178 ms` 与 `I6a` `5.9 ms`）。
+1. **工作区与子代理状态**：工作区干净；按 `D:\oss-labs\SUBAGENT_POLICY.md` **保留 `Sync V2 Encode Reviewer`（`7e26739f-fe92-417a-9a90-afe76287f834`，`DiffReviewer`）继续复用**（已完成 Audits R28–R38，全部 `APPROVE`）；15 分钟静默心跳守护任务（`task-3626`）正在运行。**双线并行节奏（用户 2026-12-02 指示）**：等红队审查结论期间不干等，先行推进下一块不相关方向的研究/设计与基线画像。
+2. **下一步已锁定（`INTERACTIVE-4`）**：大文档光标、选区与视口切片 O(1) 化（`createRelativePositionsFromDeltaPositions` `doc2` `2.45 ms`、`YNode#slice(mid, mid+20)` `doc2` `2.54 ms`、`RelativePosition` 互转在 `_plainUnattributed` 渲染器下 `perf112p` `0.40–1.66 ms`，全部 7 项 `60×–800×` 目标）。
 3. **上游 PR 草稿**：已拆为 4 份独立本地 PR 草稿放在 `pr-drafts/`（`README.md` 共用背景 + `01-encode-v2-fast.md` / `02-diff-stream-1.md` / `03-gc-merge-1.md` / `04-mem-item-1.md`，仅本地落盘，未推）。
 4. **3 项涉及上游线协议/公开 API 取舍的静默丢数据问题**（`lib0` `readAny` 无 `Date` / `BigUint64` 标签）：`Date → {}`、超 `int64` `BigInt` 截断回绕、V2/V1 `ContentFormat`/`ContentEmbed`（`NaN`/`Uint8Array`/`BigInt`）差异 — 待用户决定是否 fail-fast 抛错或保持上游静默兼容。
 5. **已缓存的大文档基准与二进制样本**：
