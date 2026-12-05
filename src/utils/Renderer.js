@@ -2024,26 +2024,29 @@ export class DiffRenderer extends ObservableV2 {
       }
       // update deletes
       if (tr.deleteSet.clients.size > 0) {
-        if (this._mirroringFromPrev && tr.origin === this) {
-          // Even during a prevDoc -> nextDoc mirror, unblocked `nextDoc.store.pendingDs` or
-          // `beforeTransaction` listeners can delete items in `nextDoc` that are still live in
-          // `prevDoc`; record any delete not originating from the mirrored `prevTr._deleteSet`.
-          const mirrored = this._mirroringPrevDeletes
-          if (mirrored === null || mirrored.clients.size === 0) {
-            insertIntoIdSet(this._pendingNextDeletes, tr.deleteSet)
-          } else {
-            const extra = diffIdSet(tr.deleteSet, mirrored)
-            if (extra.clients.size > 0) {
-              insertIntoIdSet(this._pendingNextDeletes, extra)
+        const unmirroredDeletes = diffIdSet(tr.deleteSet, getPrevDocDeletes())
+        if (unmirroredDeletes.clients.size > 0) {
+          if (this._mirroringFromPrev && tr.origin === this) {
+            // Even during a prevDoc -> nextDoc mirror, unblocked `nextDoc.store.pendingDs` or
+            // `beforeTransaction` listeners can delete items in `nextDoc` that are still live in
+            // `prevDoc`; record any delete not originating from the mirrored `prevTr._deleteSet`.
+            const mirrored = this._mirroringPrevDeletes
+            if (mirrored === null || mirrored.clients.size === 0) {
+              insertIntoIdSet(this._pendingNextDeletes, unmirroredDeletes)
+            } else {
+              const extra = diffIdSet(unmirroredDeletes, mirrored)
+              if (extra.clients.size > 0) {
+                insertIntoIdSet(this._pendingNextDeletes, extra)
+              }
             }
+          } else {
+            insertIntoIdSet(this._pendingNextDeletes, unmirroredDeletes)
           }
-        } else {
-          insertIntoIdSet(this._pendingNextDeletes, tr.deleteSet)
-        }
-        const diffDeletes = diffIdSet(diffIdSet(tr.deleteSet, getPrevDocDeletes()), this.inserts)
-        if (diffDeletes.clients.size > 0) {
-          insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
-          insertIntoIdSet(this.attributed, diffDeletes)
+          const diffDeletes = diffIdSet(unmirroredDeletes, this.inserts)
+          if (diffDeletes.clients.size > 0) {
+            insertIntoIdMap(this.deletes, extractAttributions(attributions?.deletes, diffDeletes))
+            insertIntoIdSet(this.attributed, diffDeletes)
+          }
         }
       }
       // @todo fire update ranges on `diffInserts` and `diffDeletes`

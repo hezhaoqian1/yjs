@@ -26552,6 +26552,348 @@ const runInteractive14Oracle = () => {
 }
 
 /**
+ * Suite 9bn: Retrospective core-kernel audit regression suite covering:
+ * - 9bn.1 (CORE-AUD-1, P1 Class A): re-entrant YNode subclass mutation preserving SearchMarker
+ *   and YNODE_FLAG_UPDATING_MARKERS invariants across insert/format/delete/applyDelta
+ * - 9bn.2 (CORE-AUD-2, P2 Class D): DiffRenderer#_pendingNextDeletes zero-leak under external
+ *   pre-registered prevDoc -> nextDoc update mirroring
+ * - 9bn.3 (CORE-AUD-3, P2 Class A/C): sliceStruct clearing Item#info BIT6 on mutated leftItem
+ * - 9bn.4 (CORE-AUD-4, P2 Class C): streamV2KeyToV2 semantic decode parity on non-canonical V2
+ *   updates with duplicate monotonic key clocks
+ */
+const runRetroAuditCoreInvariantsOracle = () => {
+  /**
+   * @param {Y.Node<any>} node
+   * @param {string} label
+   */
+  const assertAllMarkersExact = (node, label) => {
+    const sm = node._searchMarker
+    const idxMap = new Map()
+    let cur = node._start
+    let idx = 0
+    while (cur !== null) {
+      idxMap.set(cur, idx)
+      if (!cur.deleted && cur.countable) {
+        idx += cur.length
+      }
+      cur = cur.right
+    }
+    assertInvariant(idx === node._length, `${label}: node._length=${node._length} !== walked=${idx}`)
+    assertInvariant((node._flags & 8) === 0, `${label}: leaked YNODE_FLAG_UPDATING_MARKERS`)
+    if (sm !== null) {
+      for (let i = 0; i < sm.length; i++) {
+        const m = sm[i]
+        assertInvariant(idxMap.has(m.p), `${label}: marker[${i}] detached`)
+        const actual = idxMap.get(m.p)
+        assertInvariant(m.index === actual, `${label}: marker[${i}].index=${m.index} !== actual=${actual}`)
+        if (node._hasFormatting) {
+          assertInvariant(!m.p.deleted && m.p.countable, `${label}: formatted marker[${i}] points to deleted/uncountable item`)
+        }
+      }
+    }
+    /** @type {Array<any>} */
+    const elems = []
+    for (const v of node.toArray()) {
+      if (typeof v === 'string') {
+        for (let k = 0; k < v.length; k++) elems.push(v[k])
+      } else {
+        elems.push(v)
+      }
+    }
+    assertInvariant(elems.length === node.length, `${label}: flattened toArray.length=${elems.length} !== node.length=${node.length}`)
+    for (let i = 0; i < elems.length; i++) {
+      if (i < 25 || i > elems.length - 10 || (i % 17) === 0) {
+        assertInvariant(node.get(i) === elems[i], `${label}: get(${i})=${JSON.stringify(node.get(i))} !== elems[${i}]=${JSON.stringify(elems[i])}`)
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bn.1: CORE-AUD-1 (P1, Class A) re-entrant YNode subclass marker safety
+  // -------------------------------------------------------------------------
+  {
+    // 9bn.1(a): Basic double-shift on marker-seeded parent via ReentrantNode#_integrate
+    class ReentrantInsertNode extends Y.Node {
+      /**
+       * @param {Y.Doc} doc
+       * @param {Y.Item} item
+       */
+      _integrate (doc, item) {
+        super._integrate(doc, item)
+        const p = /** @type {Y.Node<any>} */ (item.parent)
+        p.insert(0, 'Z')
+      }
+    }
+    const d1 = new Y.Doc()
+    const d2 = new Y.Doc()
+    try {
+      const p1 = d1.get('root')
+      p1.insert(0, 'a'.repeat(100))
+      p1.insert(100, 'X' + 'b'.repeat(100))
+      assertInvariant(p1.get(100) === 'X', '9bn.1a: pre-seed get(100)')
+      p1.insert(0, [new ReentrantInsertNode(), 'B'])
+      assertAllMarkersExact(p1, '9bn.1a:after-insert')
+      assertInvariant(p1.get(0) === 'Z', '9bn.1a: get(0) === Z')
+      assertInvariant(p1.get(2) === 'B', '9bn.1a: get(2) === B')
+      assertInvariant(p1.get(3) === 'a', '9bn.1a: get(3) === a')
+      assertInvariant(p1.get(103) === 'X', '9bn.1a: get(103) === X')
+      // Follow-up index-based delete must target exact index and converge with fresh peer
+      p1.delete(103, 1)
+      assertAllMarkersExact(p1, '9bn.1a:after-delete')
+      assertInvariant(p1.get(103) === 'b', '9bn.1a: X deleted at 103')
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      assertInvariant(d2.get('root').toString() === p1.toString(), '9bn.1a: peer convergence')
+      verifyDocInvariants(d1, { expectNoPending: true, label: '9bn.1a:d1' })
+      verifyDocInvariants(d2, { expectNoPending: true, label: '9bn.1a:d2' })
+    } finally {
+      d1.destroy()
+      d2.destroy()
+    }
+
+    // 9bn.1(b): Stale outer currPos.index shifting left-side marker + post-inner get() re-seed
+    class ReentrantShift5AndSeedNode extends Y.Node {
+      /**
+       * @param {Y.Doc} doc
+       * @param {Y.Item} item
+       */
+      _integrate (doc, item) {
+        super._integrate(doc, item)
+        const p = /** @type {Y.Node<any>} */ (item.parent)
+        p.insert(0, 'ZZZZZ')
+        // Re-seed a marker at index 12 (strictly left of this integrated node at index 15)
+        p.get(12)
+      }
+    }
+    const d3 = new Y.Doc()
+    try {
+      const p3 = d3.get('root')
+      p3.insert(0, '0123456789')
+      p3.insert(10, 'X' + 'b'.repeat(100))
+      assertInvariant(p3.get(7) === '7', '9bn.1b: seed marker at 7')
+      assertInvariant(p3.get(10) === 'X', '9bn.1b: seed marker at 10')
+      p3.insert(10, [new ReentrantShift5AndSeedNode(), 'B'])
+      assertAllMarkersExact(p3, '9bn.1b:after-insert')
+      assertInvariant(p3.get(12) === '7', '9bn.1b: index 12 is 7')
+      assertInvariant(p3.get(16) === 'B', '9bn.1b: index 16 is B')
+      assertInvariant(p3.get(17) === 'X', '9bn.1b: index 17 is X')
+      p3.delete(12, 1)
+      assertAllMarkersExact(p3, '9bn.1b:after-delete')
+      assertInvariant(p3.get(12) === '8', '9bn.1b: deleted 7 leaving 8 at index 12')
+      verifyDocInvariants(d3, { expectNoPending: true, label: '9bn.1b:d3' })
+    } finally {
+      d3.destroy()
+    }
+
+    // 9bn.1(c): Markerless-at-entry parent where _integrate seeds markers then mutates parent
+    class ReentrantSeedFromNullNode extends Y.Node {
+      /**
+       * @param {Y.Doc} doc
+       * @param {Y.Item} item
+       */
+      _integrate (doc, item) {
+        super._integrate(doc, item)
+        const p = /** @type {Y.Node<any>} */ (item.parent)
+        p.get(100)
+        p.insert(0, 'Z')
+      }
+    }
+    const d4 = new Y.Doc()
+    try {
+      const p4 = d4.get('root')
+      p4.insert(0, 'a'.repeat(100) + 'X' + 'b'.repeat(100))
+      assertInvariant(p4._searchMarker === null || p4._searchMarker.length === 0, '9bn.1c: pre-condition markerless')
+      p4.insert(0, [new ReentrantSeedFromNullNode(), 'B'])
+      assertAllMarkersExact(p4, '9bn.1c:after-insert')
+      assertInvariant(p4.get(103) === 'X', '9bn.1c: X at 103')
+      verifyDocInvariants(d4, { expectNoPending: true, label: '9bn.1c:d4' })
+    } finally {
+      d4.destroy()
+    }
+
+    // 9bn.1(d): Re-entrant applyDelta ($modifyOp) + nested format/delete on same parent
+    class ReentrantModifyNode extends Y.Node {
+      /**
+       * @param {any} d
+       * @param {any} origin
+       * @param {any} opts
+       */
+      applyDelta (d, origin, opts) {
+        const res = super.applyDelta(d, origin, opts)
+        const p = /** @type {Y.Node<any>} */ (this._item?.parent)
+        if (p != null) {
+          p.insert(0, 'QQQ')
+          p.format(0, 3, { bold: true })
+          p.delete(0, 1)
+          p.get(10)
+        }
+        return res
+      }
+    }
+    const d5 = new Y.Doc()
+    const d5Peer = new Y.Doc()
+    try {
+      const p5 = d5.get('root')
+      p5.insert(0, 'a'.repeat(50))
+      const child = new ReentrantModifyNode('sub')
+      p5.insert(5, [child])
+      p5.insert(51, 'X' + 'b'.repeat(100))
+      assertInvariant(p5.get(51) === 'X', '9bn.1d: seed marker at X')
+      const modDelta = delta.create().retain(5).modify(delta.create().insert('ok')).insert('TAIL')
+      p5.applyDelta(modDelta)
+      assertAllMarkersExact(p5, '9bn.1d:after-applyDelta')
+      Y.applyUpdate(d5Peer, Y.encodeStateAsUpdate(d5))
+      assertInvariant(
+        JSON.stringify(p5.toDelta().toJSON()) === JSON.stringify(d5Peer.get('root').toDelta().toJSON()),
+        '9bn.1d: peer delta convergence after re-entrant applyDelta'
+      )
+      verifyDocInvariants(d5, { expectNoPending: true, label: '9bn.1d:d5' })
+      verifyDocInvariants(d5Peer, { expectNoPending: true, label: '9bn.1d:d5Peer' })
+    } finally {
+      d5.destroy()
+      d5Peer.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bn.2: CORE-AUD-2 (P2, Class D) DiffRenderer#_pendingNextDeletes zero-leak
+  // -------------------------------------------------------------------------
+  {
+    const prevDoc = new Y.Doc()
+    const nextDoc = new Y.Doc()
+    /** @type {Y.DiffRenderer | null} */
+    let dr = null
+    try {
+      prevDoc.get('t').insert(0, 'abcdefghijkl')
+      Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+      // External sync listener registered BEFORE DiffRenderer
+      prevDoc.on('update', u => Y.applyUpdate(nextDoc, u, 'ext-sync'))
+      dr = new Y.DiffRenderer(prevDoc, nextDoc)
+
+      prevDoc.get('t').delete(0, 3)
+      assertInvariant(
+        dr._pendingNextDeletes.clients.size === 0,
+        `9bn.2: pre-mirrored committed delete leaked into _pendingNextDeletes (size=${dr._pendingNextDeletes.clients.size})`
+      )
+      prevDoc.get('t').delete(2, 2)
+      assertInvariant(
+        dr._pendingNextDeletes.clients.size === 0,
+        '9bn.2: second pre-mirrored committed delete leaked into _pendingNextDeletes'
+      )
+      dr.acceptAllChanges()
+      assertInvariant(
+        dr._pendingNextDeletes.clients.size === 0,
+        '9bn.2: _pendingNextDeletes non-empty after acceptAllChanges'
+      )
+
+      // Real suggestion delete in nextDoc MUST still be tracked & flushed to prevDoc
+      nextDoc.get('t').delete(1, 2)
+      assertInvariant(
+        dr._pendingNextDeletes.clients.size === 1,
+        '9bn.2: genuine nextDoc suggestion delete missing from _pendingNextDeletes'
+      )
+      dr.acceptAllChanges()
+      assertInvariant(
+        dr._pendingNextDeletes.clients.size === 0,
+        '9bn.2: _pendingNextDeletes not cleared after accepting real suggestion delete'
+      )
+      assertInvariant(
+        prevDoc.get('t').toString() === nextDoc.get('t').toString(),
+        '9bn.2: prevDoc and nextDoc diverged after acceptAllChanges'
+      )
+      verifyDocInvariants(prevDoc, { expectNoPending: true, label: '9bn.2:prevDoc' })
+      verifyDocInvariants(nextDoc, { expectNoPending: true, label: '9bn.2:nextDoc' })
+    } finally {
+      if (dr !== null) dr.destroy()
+      prevDoc.destroy()
+      nextDoc.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bn.3: CORE-AUD-3 (P2, Class A/C) sliceStruct clears BIT6 on leftItem
+  // -------------------------------------------------------------------------
+  {
+    const item1 = new Y.Item(Y.createID(1, 0), null, null, null, null, 't', null, new ContentString('a\uD83D'))
+    item1._content = 'a\uD83D'
+    item1.info |= binary.BIT6
+    const right1 = /** @type {Y.Item} */ (sliceStruct(item1, 1))
+    assertInvariant(item1._content === 'a', `9bn.3: expected left='a', got ${JSON.stringify(item1._content)}`)
+    assertInvariant((item1.info & binary.BIT6) === 0, `9bn.3: stale BIT6 on sliced leftItem (info=${item1.info})`)
+    assertInvariant(right1._content === '\uD83D', '9bn.3: expected right high surrogate')
+    assertInvariant((right1.info & binary.BIT6) === binary.BIT6, '9bn.3: expected BIT6 set on right high surrogate')
+
+    // Mid-surrogate split of valid surrogate pair replaces both halves with U+FFFD -> BIT6 === 0 on both
+    const item2 = new Y.Item(Y.createID(1, 10), null, null, null, null, 't', null, new ContentString('a\uD83D\uDE00b'))
+    item2._content = 'a\uD83D\uDE00b'
+    item2.info |= binary.BIT6 // simulate stale/pre-set bit before split
+    const right2 = /** @type {Y.Item} */ (sliceStruct(item2, 2))
+    assertInvariant(item2._content === 'a\uFFFD', `9bn.3: expected left='a\\uFFFD', got ${JSON.stringify(item2._content)}`)
+    assertInvariant((item2.info & binary.BIT6) === 0, '9bn.3: mid-surrogate split leftItem must have BIT6 === 0')
+    assertInvariant(right2._content === '\uFFFDb', `9bn.3: expected right='\\uFFFDb', got ${JSON.stringify(right2._content)}`)
+    assertInvariant((right2.info & binary.BIT6) === 0, '9bn.3: mid-surrogate split rightItem must have BIT6 === 0')
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bn.4: CORE-AUD-4 (P2, Class C) streamV2KeyToV2 duplicate monotonic keys
+  // -------------------------------------------------------------------------
+  {
+    // Handcraft a valid non-canonical V2 update with two monotonic keyClocks (0, 1) both = 'bold'
+    const enc = new UpdateEncoderV2()
+    // 1 client (client=7, 3 structs: format bold=true, string 'hi', format bold=null)
+    encoding.writeVarUint(enc.restEncoder, 1)
+    enc.writeClient(7)
+    encoding.writeVarUint(enc.restEncoder, 3)
+    encoding.writeVarUint(enc.restEncoder, 0) // start clock 0
+    // struct 0: ContentFormat (tag 6), parent='t' (hasParentName -> info = 6)
+    enc.writeInfo(6)
+    enc.writeParentInfo(true)
+    enc.writeString('t')
+    // Emit keyClock=0 -> 'bold' directly without keyMap deduplication
+    enc.keyClockEncoder.write(0)
+    enc.writeString('bold')
+    enc.writeAny(true)
+    // struct 1: ContentString (tag 4), origin=(7,0) -> BIT8 | 4 = 132
+    enc.writeInfo(132)
+    enc.writeLeftID(Y.createID(7, 0))
+    enc.writeString('hi')
+    // struct 2: ContentFormat (tag 6), origin=(7,2) -> BIT8 | 6 = 134, duplicate monotonic keyClock=1 -> 'bold'
+    enc.writeInfo(134)
+    enc.writeLeftID(Y.createID(7, 2))
+    enc.keyClockEncoder.write(1)
+    enc.writeString('bold')
+    enc.writeAny(null)
+    // empty DeleteSet
+    encoding.writeVarUint(enc.restEncoder, 0)
+    const nonCanonV2 = enc.toUint8Array()
+
+    class NonStreamDecoderV2 extends UpdateDecoderV2 {}
+    const emptySv = Y.encodeStateVector(new Y.Doc())
+    const streamed = Y.diffUpdateV2(nonCanonV2, emptySv)
+    const refDiff = Y.diffUpdateV2(nonCanonV2, emptySv, NonStreamDecoderV2, UpdateEncoderV2)
+
+    const dStream = new Y.Doc()
+    const dRef = new Y.Doc()
+    try {
+      Y.applyUpdateV2(dStream, streamed)
+      Y.applyUpdateV2(dRef, refDiff)
+      assertInvariant(
+        JSON.stringify(dStream.get('t').toDelta().toJSON()) === JSON.stringify(dRef.get('t').toDelta().toJSON()),
+        '9bn.4: streaming diffUpdateV2 diverged semantically on duplicate monotonic V2 keys'
+      )
+      assertInvariant(
+        dStream.get('t').toString() === 'hi',
+        `9bn.4: expected 'hi', got ${JSON.stringify(dStream.get('t').toString())}`
+      )
+      verifyDocInvariants(dStream, { expectNoPending: true, label: '9bn.4:dStream' })
+      verifyDocInvariants(dRef, { expectNoPending: true, label: '9bn.4:dRef' })
+    } finally {
+      dStream.destroy()
+      dRef.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -26655,7 +26997,8 @@ if (isMain) {
     { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() },
     { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() },
     { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() },
-    { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() }
+    { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() },
+    { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

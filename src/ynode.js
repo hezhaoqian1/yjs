@@ -1068,8 +1068,15 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
   const hasListChildren = children != null && children.start !== undefined
   const firstChildOp = hasListChildren ? children.start : null
   if (firstChildOp !== null || !hasListChildren) {
+    const prevUpdating = (node._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
     const manageMarkers = renderer === null && node._searchMarker !== null
-    if (manageMarkers) {
+    const reentrantEpochBefore = _reentrantMarkerEpoch
+    if (prevUpdating) {
+      _reentrantMarkerEpoch++
+      if (node._searchMarker !== null && node._searchMarker.length > 0) {
+        clearSearchMarkers(node._searchMarker)
+      }
+    } else if (renderer === null) {
       node._flags |= YNODE_FLAG_UPDATING_MARKERS
     }
     try {
@@ -1203,13 +1210,20 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
         }
       }
     } catch (err) {
-      if (manageMarkers && node._searchMarker !== null && node._searchMarker.length > 0) {
+      if ((renderer === null || prevUpdating) && node._searchMarker !== null && node._searchMarker.length > 0) {
         clearSearchMarkers(node._searchMarker)
       }
       throw err
     } finally {
-      if (manageMarkers) {
+      if (prevUpdating) {
+        if (node._searchMarker !== null && node._searchMarker.length > 0) {
+          clearSearchMarkers(node._searchMarker)
+        }
+      } else if (renderer === null) {
         node._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+        if (_reentrantMarkerEpoch !== reentrantEpochBefore && node._searchMarker !== null && node._searchMarker.length > 0) {
+          clearSearchMarkers(node._searchMarker)
+        }
       }
     }
   }
@@ -7997,6 +8011,14 @@ const YNODE_FLAG_HAS_FORMATTING = 16
 const YNODE_FLAG_HAS_UNDEF_FORMAT = 64
 
 /**
+ * Monotonic counter bumped whenever a mutation re-enters a `YNode` that already has
+ * `YNODE_FLAG_UPDATING_MARKERS` set (e.g. a custom `YNode` subclass mutating its parent inside
+ * `_integrate` or `applyDelta`), allowing the outermost mutator to invalidate any markers seeded
+ * or shifted against a now-stale cursor position.
+ */
+let _reentrantMarkerEpoch = 0
+
+/**
  * Shared read-only empty `Map` sentinel assigned to fresh/unobserved `YNode#_observers`
  * so unobserved nodes in nested trees do not retain a 152 B `Map` backing table.
  * Guarded against accidental mutation in development mode.
@@ -9671,8 +9693,14 @@ export class YNode extends ObservableV2 {
       }
       const fmt = format == null ? emptyFormats : normalizeInsertFormats(format)
       transact(this.doc, transaction => {
-        const manageMarkers = this._searchMarker !== null
-        if (manageMarkers) {
+        const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+        const reentrantEpochBefore = _reentrantMarkerEpoch
+        if (prevUpdating) {
+          _reentrantMarkerEpoch++
+          if (this._searchMarker !== null && this._searchMarker.length > 0) {
+            clearSearchMarkers(this._searchMarker)
+          }
+        } else {
           this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
@@ -9683,13 +9711,20 @@ export class YNode extends ObservableV2 {
             insertContentHelper(transaction, this, pos, content, fmt)
           }
         } catch (err) {
-          if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+          if (this._searchMarker !== null && this._searchMarker.length > 0) {
             clearSearchMarkers(this._searchMarker)
           }
           throw err
         } finally {
-          if (manageMarkers) {
+          if (prevUpdating) {
+            if (this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
+          } else {
             this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+            if (_reentrantMarkerEpoch !== reentrantEpochBefore && this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
           }
         }
       })
@@ -9723,21 +9758,34 @@ export class YNode extends ObservableV2 {
         const fmt = normalizeRetainFormats(formats)
         if (fmt === emptyFormats) return
         transact(this.doc, transaction => {
-          const manageMarkers = this._searchMarker !== null
-          if (manageMarkers) {
+          const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+          const reentrantEpochBefore = _reentrantMarkerEpoch
+          if (prevUpdating) {
+            _reentrantMarkerEpoch++
+            if (this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
+          } else {
             this._flags |= YNODE_FLAG_UPDATING_MARKERS
           }
           try {
             const pos = seekPosition(transaction, this, index, true)
             pos.formatText(transaction, /** @type {any} */ (this), length, fmt)
           } catch (err) {
-            if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+            if (this._searchMarker !== null && this._searchMarker.length > 0) {
               clearSearchMarkers(this._searchMarker)
             }
             throw err
           } finally {
-            if (manageMarkers) {
+            if (prevUpdating) {
+              if (this._searchMarker !== null && this._searchMarker.length > 0) {
+                clearSearchMarkers(this._searchMarker)
+              }
+            } else {
               this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+              if (_reentrantMarkerEpoch !== reentrantEpochBefore && this._searchMarker !== null && this._searchMarker.length > 0) {
+                clearSearchMarkers(this._searchMarker)
+              }
             }
           }
         })
@@ -9777,21 +9825,34 @@ export class YNode extends ObservableV2 {
     if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
       if (!(length > 0)) return
       transact(this.doc, transaction => {
-        const manageMarkers = this._searchMarker !== null
-        if (manageMarkers) {
+        const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+        const reentrantEpochBefore = _reentrantMarkerEpoch
+        if (prevUpdating) {
+          _reentrantMarkerEpoch++
+          if (this._searchMarker !== null && this._searchMarker.length > 0) {
+            clearSearchMarkers(this._searchMarker)
+          }
+        } else {
           this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
           const pos = seekPosition(transaction, this, index, (this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0)
           deleteText(transaction, pos, length)
         } catch (err) {
-          if (manageMarkers && this._searchMarker !== null && this._searchMarker.length > 0) {
+          if (this._searchMarker !== null && this._searchMarker.length > 0) {
             clearSearchMarkers(this._searchMarker)
           }
           throw err
         } finally {
-          if (manageMarkers) {
+          if (prevUpdating) {
+            if (this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
+          } else {
             this._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+            if (_reentrantMarkerEpoch !== reentrantEpochBefore && this._searchMarker !== null && this._searchMarker.length > 0) {
+              clearSearchMarkers(this._searchMarker)
+            }
           }
         }
       })
@@ -10428,8 +10489,16 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
     throw lengthExceeded()
   }
   const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+  const reentrantEpochBefore = _reentrantMarkerEpoch
   if (index === 0) {
-    if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+    if (prevUpdating) {
+      _reentrantMarkerEpoch++
+      if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    } else {
+      parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+    }
     try {
       if (parent._searchMarker) {
         updateMarkerChanges(parent._searchMarker, index, content.length)
@@ -10441,7 +10510,16 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
       }
       throw err
     } finally {
-      if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      if (prevUpdating) {
+        if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+          clearSearchMarkers(parent._searchMarker)
+        }
+      } else {
+        parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+        if (_reentrantMarkerEpoch !== reentrantEpochBefore && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+          clearSearchMarkers(parent._searchMarker)
+        }
+      }
     }
   }
   const startIndex = index
@@ -10469,7 +10547,14 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
       index -= n.length
     }
   }
-  if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  if (prevUpdating) {
+    _reentrantMarkerEpoch++
+    if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      clearSearchMarkers(parent._searchMarker)
+    }
+  } else {
+    parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  }
   try {
     if (parent._searchMarker) {
       updateMarkerChanges(parent._searchMarker, startIndex, content.length)
@@ -10481,7 +10566,16 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
     }
     throw err
   } finally {
-    if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+    if (prevUpdating) {
+      if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    } else {
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      if (_reentrantMarkerEpoch !== reentrantEpochBefore && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    }
   }
 }
 
@@ -10548,7 +10642,15 @@ export const typeListDelete = (transaction, parent, index, length) => {
   }
   // delete all items until done
   const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
-  if (!prevUpdating) parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  const reentrantEpochBefore = _reentrantMarkerEpoch
+  if (prevUpdating) {
+    _reentrantMarkerEpoch++
+    if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      clearSearchMarkers(parent._searchMarker)
+    }
+  } else {
+    parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+  }
   try {
     while (length > 0 && n !== null) {
       if (!n.deleted) {
@@ -10572,7 +10674,16 @@ export const typeListDelete = (transaction, parent, index, length) => {
     }
     throw err
   } finally {
-    if (!prevUpdating) parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+    if (prevUpdating) {
+      if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    } else {
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      if (_reentrantMarkerEpoch !== reentrantEpochBefore && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    }
   }
 }
 

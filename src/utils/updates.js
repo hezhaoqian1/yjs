@@ -1730,6 +1730,9 @@ const streamV2KeyToV2 = (decoder, outEnc, outKeyClockEnc, outStrBytes, outStrEnc
   const keyCount = decoder._discardKeys ? decoder._keyCount : decoder.keys.length
   if (keyClock === keyCount) {
     if (decoder._discardKeys && kcd.pos >= kcd.arr.length && kcd.diff > 0 && outEnc.keyMap.size === 0) {
+      // Canonical `UpdateEncoderV2` streams always assign unique monotonic keyClocks, so raw-byte
+      // passthrough is bit-exact on canonical V2 inputs and semantically identical on non-canonical
+      // inputs that duplicate monotonic key strings.
       decoder._keyCount = keyCount + 1
       writeIntDiffOptRleFast(outKeyClockEnc, outEnc.keyClock++)
       copyV2StringToV2(decoder, outStrBytes, outStrEnc, outStrLensEnc)
@@ -2613,6 +2616,8 @@ export const sliceStruct = (left, diff) => {
     if (typeof lc === 'string') {
       rightContent = splitStringRight(lc, diff)
       leftItem._content = splitStringLeft(lc, diff)
+      // `splitStringLeft` replaces any trailing high surrogate with '\uFFFD', so BIT6 is always 0.
+      leftItem.info &= ~binary.BIT6
     } else if (lc.constructor === ContentDeleted) {
       rightContent = createContentDeleted(leftItem.length - diff)
       leftItem._content = createContentDeleted(diff)
