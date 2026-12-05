@@ -26894,6 +26894,698 @@ const runRetroAuditCoreInvariantsOracle = () => {
 }
 
 /**
+ * Suite 9bo: Pre-Sync-Wave (up to commit 6b75ca3) cross-commit invariant & regression suite:
+ * - 9bo.1: UndoManager GC reclaim / maxStackSize / BIT9 / keptChildCounts / keep-flag merge & COW
+ *          (74cec82, 227df8b, fbc87d4, aba4e45, cf25784, c58c206) x INTERACTIVE-13 / MEM-ITEM-1
+ * - 9bo.2: Live YNode#delta cache double-apply & COLD-4 cold-load sync (1781ac4, e6037f2)
+ * - 9bo.3: HEAP-23..25 & Audit R20 (sparse parentSub BIT10, ContentFormat flyweight/Proxy TOCTOU,
+ *          slim YNode EMPTY_OBSERVERS_MAP & _aux lifecycle)
+ * - 9bo.4: MERGE-STREAM + SYNC-APPLY-1 decoder pool + COLD-1/e14f1a4 + UPDATES-04/08 + Audit R10
+ *          overlong-varUint NaN rejection + FAST-TYPING-TAIL mid-emit split
+ * - 9bo.5: COLD-2 skipCoveredByTx re-entrant update listener + COLD-3 StructBTree/Skip out-of-order
+ * - 9bo.6: 7 V2/GC audit wave fixes (5496068, 9f45868, c5726e3, 6f42ba2, ab43adc) x INTERACTIVE-4..14
+ * - 9bo.7: DiffRenderer + default gc:true applyDelta $modifyOp & modifyAttr revert on GC'd
+ *          ContentDeleted child YNodes (single, merged with adjacent deleted text/formats, and map attr)
+ */
+const runPreSyncWaveCrossCommitInvariantsOracle = () => {
+  // -------------------------------------------------------------------------
+  // 9bo.1: UndoManager GC reclaim, maxStackSize, BIT9, keptChildCounts, keep-merge, COW
+  // -------------------------------------------------------------------------
+  for (const mode of ['forward', 'backspace', 'mixed']) {
+    const doc = new Y.Doc({ gc: true })
+    const t = doc.get('t')
+    t.insert(0, '0123456789abcdefghij')
+    const um = new Y.UndoManager(t, { captureTimeout: 100000, maxStackSize: 2 })
+    try {
+      if (mode === 'forward') {
+        t.delete(0, 1); t.delete(0, 1); um.stopCapturing()
+        t.delete(0, 1); t.delete(0, 1); um.stopCapturing()
+        t.delete(0, 1); t.delete(0, 1); um.stopCapturing()
+        t.delete(0, 1); t.delete(0, 1); um.stopCapturing()
+        const s0 = doc.store.getRaw(doc.clientID, 0)
+        const s3 = doc.store.getRaw(doc.clientID, 3)
+        const s4 = doc.store.getRaw(doc.clientID, 4)
+        assertInvariant(
+          s0 instanceof Y.Item && !s0.keep && s0._content instanceof Y.ContentDeleted && s0 === s3,
+          '9bo.1-forward: evicted 0..3 must reclaim & merge to ContentDeleted'
+        )
+        assertInvariant(
+          s4 instanceof Y.Item && s4.keep && typeof s4._content === 'string',
+          '9bo.1-forward: retained clock 4 must stay kept Item'
+        )
+      } else if (mode === 'backspace') {
+        t.delete(15, 1); t.delete(14, 1); um.stopCapturing()
+        t.delete(13, 1); t.delete(12, 1); um.stopCapturing()
+        t.delete(11, 1); t.delete(10, 1); um.stopCapturing()
+        t.delete(9, 1); t.delete(8, 1); um.stopCapturing()
+        const s15 = doc.store.getRaw(doc.clientID, 15)
+        const s12 = doc.store.getRaw(doc.clientID, 12)
+        const s11 = doc.store.getRaw(doc.clientID, 11)
+        const s8 = doc.store.getRaw(doc.clientID, 8)
+        assertInvariant(
+          s15 instanceof Y.Item && !s15.keep && s15._content instanceof Y.ContentDeleted && s15 === s12,
+          '9bo.1-backspace: evicted 12..15 must reclaim & merge to ContentDeleted'
+        )
+        assertInvariant(
+          s11 instanceof Y.Item && s11.keep && s8 instanceof Y.Item && s8.keep && s11 !== s8,
+          '9bo.1-backspace: retained 8..11 must keep BIT9 boundary separation'
+        )
+      } else {
+        t.delete(5, 2); t.delete(4, 1); um.stopCapturing()
+        t.delete(3, 1); t.delete(2, 1); um.stopCapturing()
+        t.delete(1, 1); t.delete(0, 1); um.stopCapturing()
+      }
+      assertInvariant(um.undoStack.length === 2, `9bo.1-${mode}: stack size === 2`)
+      um.undo()
+      um.undo()
+      const exp = mode === 'forward' ? '456789abcdefghij' : (mode === 'backspace' ? '0123456789abghij' : '0123789abcdefghij')
+      assertInvariant(t.toString() === exp, `9bo.1-${mode}: expected ${exp}, got ${t.toString()}`)
+      verifyDocInvariants(doc, { expectNoPending: true, label: `9bo.1-${mode}` })
+    } finally {
+      um.destroy()
+      doc.destroy()
+    }
+  }
+
+  // Dual overlapping UndoManagers + nested keptChildCounts + re-entrant clear + keep merge + StackItem COW
+  {
+    const doc = new Y.Doc({ gc: true })
+    const root = doc.get('root')
+    const child = new Y.Node('p')
+    child.insert(0, 'secret_nested_data')
+    root.insert(0, [child])
+    const umRoot = new Y.UndoManager(root, { captureTimeout: 0, maxStackSize: 1, trackedOrigins: new Set(['rootOp']) })
+    const umChild = new Y.UndoManager(child, { captureTimeout: 0, maxStackSize: 2, trackedOrigins: new Set(['childOp']) })
+    try {
+      doc.transact(() => child.delete(0, 6), 'childOp')
+      doc.transact(() => root.delete(0, 1), 'rootOp')
+      doc.transact(() => root.insert(0, 'filler'), 'rootOp')
+      const ci = /** @type {Y.Item} */ (child._item)
+      assertInvariant(doc.store.getRaw(ci._client, ci._clock) instanceof Y.Item, '9bo.1: keptChildCounts must protect deleted parent ContentType from GC')
+      verifyDocInvariants(doc, { expectNoPending: true, label: '9bo.1:nested-kept' })
+    } finally {
+      umChild.clear()
+      umChild.destroy()
+      umRoot.destroy()
+      doc.destroy()
+    }
+
+    // Re-entrant um.clear() inside stack-item-added during rolling eviction (fbc87d4)
+    const dRe = new Y.Doc({ gc: true })
+    const tRe = dRe.get('t')
+    tRe.insert(0, 'abcdef')
+    const umRe = new Y.UndoManager(tRe, { captureTimeout: 0, maxStackSize: 2 })
+    let triggerClear = false
+    umRe.on('stack-item-added', () => {
+      if (triggerClear) {
+        triggerClear = false
+        umRe.clear()
+      }
+    })
+    try {
+      tRe.delete(0, 1)
+      tRe.delete(0, 1)
+      triggerClear = true
+      tRe.delete(0, 1)
+      assertInvariant(umRe.undoStack.length === 0, '9bo.1: re-entrant clear empties stack')
+      for (let clk = 0; clk < 3; clk++) {
+        const s = dRe.store.getRaw(dRe.clientID, clk)
+        assertInvariant(!(s instanceof Y.Item && s.keep), `9bo.1: clock ${clk} leaked keep=true after reentrant clear`)
+      }
+    } finally {
+      umRe.destroy()
+      dRe.destroy()
+    }
+
+    // cf25784 mismatched keep flags & c58c206 StackItem#inserts COW
+    const dKeep = new Y.Doc({ gc: false })
+    const tKeep = dKeep.get('t')
+    tKeep.insert(0, 'ab')
+    /** @type {Y.IdSet | null} */
+    let txIns = null
+    dKeep.on('afterTransaction', tr => { txIns = tr.insertSet })
+    const umKeep = new Y.UndoManager(tKeep, { captureTimeout: 0, trackedOrigins: new Set(['kept']) })
+    try {
+      dKeep.transact(() => tKeep.delete(0, 1), 'kept')
+      dKeep.transact(() => tKeep.delete(0, 1), 'untracked')
+      const s0 = dKeep.store.getRaw(dKeep.clientID, 0)
+      const s1 = dKeep.store.getRaw(dKeep.clientID, 1)
+      assertInvariant(s0 !== s1 && s0 instanceof Y.Item && s0.keep && s1 instanceof Y.Item && !s1.keep, '9bo.1: mismatched keep flags must not merge')
+      dKeep.transact(() => tKeep.insert(0, 'Z'), 'kept')
+      const top = umKeep.undoStack[umKeep.undoStack.length - 1]
+      const insRef = /** @type {Y.IdSet} */ (/** @type {unknown} */ (txIns))
+      insRef.add(9999, 0, 5)
+      assertInvariant(!top.inserts.has(9999, 0), '9bo.1: tr.insertSet mutation must not alias StackItem#inserts')
+      top.inserts.add(8888, 0, 3)
+      assertInvariant(!insRef.has(8888, 0), '9bo.1: StackItem#inserts mutation must not alias tr.insertSet')
+    } finally {
+      umKeep.destroy()
+      dKeep.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.2: Live YNode#delta cache double-apply & COLD-4 cold-load sync
+  // -------------------------------------------------------------------------
+  {
+    const doc = new Y.Doc()
+    const dCold = new Y.Doc()
+    try {
+      const root = doc.get('root')
+      root.insert(0, 'hello')
+      /** @type {string | null} */
+      let readInObs = null
+      /** @type {string | null} */
+      let readInDeep = null
+      /** @type {string | null} */
+      let readInDelta = null
+      root.observe(() => { readInObs = JSON.stringify(root.delta.toJSON()) })
+      root.observeDeep(() => { readInDeep = JSON.stringify(root.delta.toJSON()) })
+      root.on('delta', () => { readInDelta = JSON.stringify(root.delta.toJSON()) })
+      root.insert(5, ' world')
+      const fresh = JSON.stringify(root.toDelta().toJSON())
+      assertInvariant(JSON.stringify(root.delta.toJSON()) === fresh, '9bo.2: root.delta synced after observer-time init')
+      assertInvariant(readInObs === fresh && readInDeep === fresh && readInDelta === fresh, '9bo.2: all observer reads exact')
+      let once = true
+      root.on('delta', () => {
+        if (once) {
+          once = false
+          root.insert(root.length, '!')
+        }
+      })
+      root.insert(0, '>>')
+      assertInvariant(JSON.stringify(root.delta.toJSON()) === JSON.stringify(root.toDelta().toJSON()), '9bo.2: reentrant delta edit no double-apply')
+
+      // Pre-activated .delta on empty doc before cold-load applyUpdate
+      const rCold = dCold.get('root')
+      const before = JSON.stringify(rCold.delta.toJSON())
+      Y.applyUpdate(dCold, Y.encodeStateAsUpdate(doc))
+      assertInvariant(
+        JSON.stringify(rCold.delta.toJSON()) === JSON.stringify(rCold.toDelta().toJSON()) &&
+        JSON.stringify(rCold.delta.toJSON()) !== before,
+        '9bo.2: pre-activated root.delta stays synced across cold-load'
+      )
+    } finally {
+      doc.destroy()
+      dCold.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.3: HEAP-23 sparse parentSub, HEAP-24/eb52132 ContentFormat/Proxy, HEAP-25 slim YNode
+  // -------------------------------------------------------------------------
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    const d3 = new Y.Doc({ gc: true })
+    d1.clientID = 1
+    d2.clientID = 2
+    const r1 = d1.get('root')
+    const um = new Y.UndoManager(r1, { captureTimeout: 0 })
+    try {
+      const weirdKeys = ['', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', '😀_key']
+      for (const k of weirdKeys) {
+        r1.setAttr(k, 'v1_' + k)
+        r1.setAttr(k, 'v2_' + k)
+      }
+      r1.deleteAttr('')
+      r1.deleteAttr('constructor')
+      um.undo()
+      um.undo()
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      Y.applyUpdateV2(d3, Y.encodeStateAsUpdateV2(d1))
+      for (const k of weirdKeys) {
+        assertInvariant(r1.getAttr(k) === 'v2_' + k, `9bo.3a: d1 key ${JSON.stringify(k)}`)
+        assertInvariant(d2.get('root').getAttr(k) === 'v2_' + k, `9bo.3a: V1 d2 key ${JSON.stringify(k)}`)
+        assertInvariant(d3.get('root').getAttr(k) === 'v2_' + k, `9bo.3a: V2 d3 key ${JSON.stringify(k)}`)
+      }
+
+      // Proxy TOCTOU + synthesized toJSON + caller mutation defense (HEAP-24 / eb52132)
+      let reads = 0
+      const sneakyProxy = new Proxy({ a: 'first' }, {
+        get (target, prop, recv) {
+          if (prop === 'a') {
+            reads++
+            return reads === 1 ? 'first' : 'second'
+          }
+          return Reflect.get(target, prop, recv)
+        }
+      })
+      const cfProxy = Y.createContentFormat('k', sneakyProxy)
+      const cfClean = Y.createContentFormat('k', { a: 'first' })
+      const cfProxyVal = /** @type {any} */ (cfProxy.value)
+      const cfCleanVal = /** @type {any} */ (cfClean.value)
+      assertInvariant(cfCleanVal.a === 'first' && (!Object.isFrozen(cfProxyVal) || cfProxyVal.a === 'first'), '9bo.3b: Proxy TOCTOU must not poison flyweight')
+      const plain = { x: 1, y: 'ok' }
+      const cf1 = Y.createContentFormat('style', plain)
+      plain.x = 999
+      const cf2 = Y.createContentFormat('style', { x: 1, y: 'ok' })
+      const cf1Val = /** @type {any} */ (cf1.value)
+      const cf2Val = /** @type {any} */ (cf2.value)
+      assertInvariant(cf2Val.x === 1 && (!Object.isFrozen(cf1Val) || (cf1 === cf2 && cf1Val.x === 1)), '9bo.3b: flat plain flyweight immutable when cached')
+      const cfToJson = Y.createContentFormat('style', { x: 1, toJSON () { return { serialized: true } } })
+      assertInvariant(cfToJson !== cf1, '9bo.3b: object with toJSON must bypass flat flyweight')
+
+      // HEAP-25 slim YNode EMPTY_OBSERVERS_MAP & _aux lifecycle
+      const n = d1.get('slim')
+      assertInvariant(n._observers === EMPTY_OBSERVERS_MAP && n._aux === null, '9bo.3c: fresh slim node')
+      const f1 = () => {}
+      const f2 = () => {}
+      const f3 = () => {}
+      n.observe(f1); n.observeDeep(f2); n.on('delta', f3)
+      assertInvariant(EMPTY_OBSERVERS_MAP.size === 0, '9bo.3c: EMPTY_OBSERVERS_MAP unmutated')
+      n.unobserve(f1); n.unobserveDeep(f2); n.off('delta', f3)
+      assertInvariant(n._aux === null && EMPTY_OBSERVERS_MAP.size === 0, '9bo.3c: _aux released cleanly')
+      const cloned = n.clone()
+      assertInvariant(cloned._observers === EMPTY_OBSERVERS_MAP, '9bo.3c: clone uses EMPTY_OBSERVERS_MAP')
+    } finally {
+      um.destroy()
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.4: SYNC-APPLY-1 decoder pool + e14f1a4 subclass pending/featureFlag +
+  //        Audit R10 overlong-varUint NaN + FAST-TYPING-TAIL mid-emit split
+  // -------------------------------------------------------------------------
+  {
+    const d = new Y.Doc()
+    const validSrc = new Y.Doc()
+    validSrc.get('t').insert(0, 'ok_after_error')
+    const goodV1 = Y.encodeStateAsUpdate(validSrc)
+    const goodV2 = Y.encodeStateAsUpdateV2(validSrc)
+    try {
+      const overlong = new Uint8Array([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])
+      /** @type {Array<[string, () => void]>} */
+      const badCalls = [
+        ['applyUpdate', () => Y.applyUpdate(d, overlong)],
+        ['applyUpdateV2', () => Y.applyUpdateV2(d, overlong)],
+        ['decodeStateVector', () => Y.decodeStateVector(overlong)],
+        ['decodeIdSet', () => Y.decodeIdSet(overlong)],
+        ['decodeIdMap', () => Y.decodeIdMap(overlong)],
+        ['decodeRelativePosition', () => Y.decodeRelativePosition(overlong)],
+        ['decodeSnapshot', () => Y.decodeSnapshot(overlong)],
+        ['decodeSnapshotV2', () => Y.decodeSnapshotV2(overlong)],
+        ['encodeStateVectorFromUpdate', () => Y.encodeStateVectorFromUpdate(overlong)],
+        ['encodeStateVectorFromUpdateV2', () => Y.encodeStateVectorFromUpdateV2(overlong)],
+        ['createContentIdsFromUpdate', () => Y.createContentIdsFromUpdate(overlong)],
+        ['createContentIdsFromUpdateV2', () => Y.createContentIdsFromUpdateV2(overlong)],
+        ['diffUpdate', () => Y.diffUpdate(overlong, new Uint8Array([0]))],
+        ['diffUpdateV2', () => Y.diffUpdateV2(overlong, new Uint8Array([0]))],
+        ['convertUpdateFormatV1ToV2', () => Y.convertUpdateFormatV1ToV2(overlong)],
+        ['convertUpdateFormatV2ToV1', () => Y.convertUpdateFormatV2ToV1(overlong)]
+      ]
+      for (const [label, fn] of badCalls) {
+        let threw = false
+        try { fn() } catch { threw = true }
+        assertInvariant(threw, `9bo.4: ${label} must reject overlong varUint`)
+      }
+      const badFeatV2 = goodV2.slice()
+      badFeatV2[0] = 1
+      let threwFeat = false
+      try { Y.applyUpdateV2(d, badFeatV2) } catch { threwFeat = true }
+      assertInvariant(threwFeat, '9bo.4: non-zero V2 featureFlag must throw')
+
+      const dA = new Y.Doc()
+      const dB = new Y.Doc()
+      try {
+        Y.applyUpdate(dA, goodV1)
+        Y.applyUpdateV2(dB, goodV2)
+        assertInvariant(dA.get('t').toString() === 'ok_after_error' && dB.get('t').toString() === 'ok_after_error', '9bo.4: pooled decoders clean after errors')
+      } finally {
+        dA.destroy()
+        dB.destroy()
+      }
+
+      // Subclass UpdateDecoderV2 out-of-order pendingStructs merge (e14f1a4)
+      class SubDecoderV2 extends UpdateDecoderV2 {}
+      const src = new Y.Doc(); src.clientID = 55
+      const a0 = new Y.Doc(); a0.clientID = 55
+      const dst = new Y.Doc()
+      try {
+        src.get('t').insert(0, 'A😀B')
+        a0.get('t').insert(0, 'A😀B')
+        const uPart1 = Y.encodeStateAsUpdateV2(a0)
+        const sv1 = Y.encodeStateVector(src)
+        src.get('t').insert(3, 'C👨‍👩‍👧D')
+        const sv2 = Y.encodeStateVector(src)
+        src.get('t').insert(2, 'MID')
+        const uPart2 = Y.diffUpdateV2(Y.encodeStateAsUpdateV2(src), sv1)
+        const uPart3 = Y.diffUpdateV2(Y.encodeStateAsUpdateV2(src), sv2)
+        Y.applyUpdateV2(dst, uPart3, null, SubDecoderV2)
+        Y.applyUpdateV2(dst, uPart2, null, SubDecoderV2)
+        assertInvariant(dst.store.pendingStructs !== null, '9bo.4: SubDecoderV2 queued pendingStructs')
+        Y.applyUpdateV2(dst, uPart1, null, SubDecoderV2)
+        assertInvariant(dst.store.pendingStructs === null && dst.get('t').toString() === src.get('t').toString(), '9bo.4: SubDecoderV2 drained pendingStructs & converged')
+      } finally {
+        src.destroy(); a0.destroy(); dst.destroy()
+      }
+
+      // FAST-TYPING-TAIL: mid-emit tailItem split in 'update' listener before 'updateV2' fires
+      const dTail = new Y.Doc(); dTail.clientID = 2
+      const baseTail = new Y.Doc(); baseTail.clientID = 2
+      const rV1 = new Y.Doc()
+      const rV2 = new Y.Doc()
+      /** @type {Array<Uint8Array>} */
+      const u1s = []
+      /** @type {Array<Uint8Array>} */
+      const u2s = []
+      let splitOnce = true
+      try {
+        dTail.get('t').insert(0, 'hello')
+        baseTail.get('t').insert(0, 'hello')
+        dTail.on('update', u => {
+          u1s.push(u)
+          if (splitOnce) {
+            splitOnce = false
+            dTail.get('t').insert(3, 'X')
+          }
+        })
+        dTail.on('updateV2', u => u2s.push(u))
+        dTail.get('t').insert(5, 'world')
+        Y.applyUpdate(rV1, Y.encodeStateAsUpdate(baseTail))
+        Y.applyUpdateV2(rV2, Y.encodeStateAsUpdateV2(baseTail))
+        for (const u of u1s) Y.applyUpdate(rV1, u)
+        for (const u of u2s) Y.applyUpdateV2(rV2, u)
+        assertInvariant(rV1.get('t').toString() === dTail.get('t').toString(), '9bo.4: V1 tail split replay exact')
+        assertInvariant(rV2.get('t').toString() === dTail.get('t').toString(), '9bo.4: V2 tail split replay exact')
+      } finally {
+        dTail.destroy(); baseTail.destroy(); rV1.destroy(); rV2.destroy()
+      }
+    } finally {
+      d.destroy()
+      validSrc.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.5: COLD-2 skipCoveredByTx re-entrant update + COLD-3 reverse-order StructBTree/Skip
+  // -------------------------------------------------------------------------
+  {
+    const src = new Y.Doc({ gc: true }); src.clientID = 101
+    const dLive = new Y.Doc({ gc: true }); dLive.clientID = 202
+    const dR1 = new Y.Doc({ gc: true })
+    const dR2 = new Y.Doc({ gc: true })
+    try {
+      const rt = src.get('t')
+      for (let i = 0; i < 80; i++) rt.insert(rt.length, `item${i}_`)
+      for (let i = 0; i < 30; i++) rt.delete(i * 2, 1)
+      const fullU2 = Y.encodeStateAsUpdateV2(src)
+      /** @type {Array<Uint8Array>} */
+      const e1 = []
+      /** @type {Array<Uint8Array>} */
+      const e2 = []
+      let didMutate = false
+      dLive.on('update', u => {
+        e1.push(u)
+        if (!didMutate) {
+          didMutate = true
+          dLive.get('t').insert(0, 'REENTRANT_')
+        }
+      })
+      dLive.on('updateV2', u => e2.push(u))
+      Y.applyUpdateV2(dLive, fullU2)
+      for (const u of e1) Y.applyUpdate(dR1, u)
+      for (const u of e2) Y.applyUpdateV2(dR2, u)
+      assertInvariant(dR1.get('t').toString() === dLive.get('t').toString(), '9bo.5: COLD-2 V1 replay after reentrant update')
+      assertInvariant(dR2.get('t').toString() === dLive.get('t').toString(), '9bo.5: COLD-2 V2 replay after reentrant update')
+    } finally {
+      src.destroy(); dLive.destroy(); dR1.destroy(); dR2.destroy()
+    }
+
+    const a = new Y.Doc(); a.clientID = 1
+    const b = new Y.Doc(); b.clientID = 2
+    const dIn = new Y.Doc()
+    const dRev = new Y.Doc()
+    try {
+      /** @type {Array<Uint8Array>} */
+      const chunks = []
+      for (let i = 0; i < 120; i++) {
+        const svA = Y.encodeStateVector(a)
+        a.get('t').insert(i % 2 === 0 ? 0 : a.get('t').length, `A${i}_`)
+        chunks.push(Y.encodeStateAsUpdate(a, svA))
+        if (i % 5 === 0) {
+          const svB = Y.encodeStateVector(b)
+          b.get('t').insert(0, `B${i}_`)
+          chunks.push(Y.encodeStateAsUpdate(b, svB))
+        }
+      }
+      for (const c of chunks) Y.applyUpdate(dIn, c)
+      for (let i = chunks.length - 1; i >= 0; i--) Y.applyUpdate(dRev, chunks[i])
+      assertInvariant(dRev.store.pendingStructs === null, '9bo.5: COLD-3 reverse pendingStructs drained')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dIn), Y.encodeStateAsUpdate(dRev)), '9bo.5: COLD-3 reverse-order wire-exact')
+    } finally {
+      a.destroy(); b.destroy(); dIn.destroy(); dRev.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.6: 7 V2/GC audit wave fixes x INTERACTIVE-4..14 (gc:true DiffRenderer live formats,
+  //        c5726e3/ab43adc RelativePosition batched+single, 6f42ba2 subdocsLoaded)
+  // -------------------------------------------------------------------------
+  {
+    const runLiveFormatGc = (/** @type {boolean} */ gc) => {
+      const prevDoc = new Y.Doc({ gc }); prevDoc.clientID = 1
+      const nextDoc = new Y.Doc({ gc }); nextDoc.clientID = 2
+      const pr = prevDoc.get('t')
+      pr.insert(0, 'prefix ')
+      pr.insert(7, 'bold_live_text', { bold: true, color: 'red' })
+      pr.insert(21, ' suffix')
+      Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+      const dr = new Y.DiffRenderer(prevDoc, nextDoc)
+      const nr = nextDoc.get('t')
+      /** @type {Array<any>} */
+      const evs = []
+      nr.on('delta', d => evs.push(d.toJSON()))
+      nr.useRenderer(dr)
+      try {
+        nr.format(7, 14, { bold: null })
+        const f1 = nr.toDelta({ renderer: dr }).toJSON()
+        nr.format(7, 7, { color: 'blue' })
+        const f2 = nr.toDelta({ renderer: dr }).toJSON()
+        nr.insert(10, 'INS')
+        const f3 = nr.toDelta({ renderer: dr }).toJSON()
+        /** @type {Y.Item | null} */
+        let firstAttr = null
+        /** @type {Y.Item | null} */
+        let lastAttr = null
+        for (let c = nr._start; c !== null; c = c.right) {
+          if (dr.attributed.has(c._client, c._clock)) {
+            if (firstAttr === null) firstAttr = c
+            lastAttr = c
+          }
+        }
+        dr.rejectChanges(Y.createID(/** @type {Y.Item} */ (firstAttr)._client, /** @type {Y.Item} */ (firstAttr)._clock), Y.createID(/** @type {Y.Item} */ (lastAttr)._client, /** @type {Y.Item} */ (lastAttr)._clock))
+        return { f1, f2, f3, evs, after: nr.toDelta().toJSON(), prev: pr.toDelta().toJSON() }
+      } finally {
+        dr.destroy(); prevDoc.destroy(); nextDoc.destroy()
+      }
+    }
+    const gTrue = runLiveFormatGc(true)
+    const gFalse = runLiveFormatGc(false)
+    assertInvariant(JSON.stringify(gTrue.f1) === JSON.stringify(gFalse.f1), '9bo.6a: live unformat full1 gc:true === gc:false')
+    assertInvariant(JSON.stringify(gTrue.f2) === JSON.stringify(gFalse.f2), '9bo.6a: partial reformat full2 gc:true === gc:false')
+    assertInvariant(JSON.stringify(gTrue.f3) === JSON.stringify(gFalse.f3), '9bo.6a: insert inside full3 gc:true === gc:false')
+    assertInvariant(JSON.stringify(gTrue.evs) === JSON.stringify(gFalse.evs), '9bo.6a: change-render events gc:true === gc:false')
+    assertInvariant(JSON.stringify(gTrue.after) === JSON.stringify(gTrue.prev), '9bo.6a: rejectChanges restores exact prevDoc formats under gc:true')
+
+    // c5726e3 + ab43adc RelativePosition empty root '' + DiffRenderer intra-item offsets (single & batched)
+    const dEmpty = new Y.Doc(); dEmpty.clientID = 9
+    const prevR = new Y.Doc(); prevR.clientID = 1
+    const nextR = new Y.Doc(); nextR.clientID = 2
+    const drR = new Y.DiffRenderer(prevR, nextR)
+    try {
+      const er = dEmpty.get('')
+      er.insert(0, 'hello')
+      const rpEnd = Y.createRelativePositionFromTypeIndex(er, 5)
+      const json = Y.relativePositionToJSON(rpEnd)
+      assertInvariant(json.tname === '', '9bo.6b: relativePositionToJSON preserves empty tname')
+      const apJ = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(json), dEmpty)
+      const apB = Y.createAbsolutePositionFromRelativePosition(Y.decodeRelativePosition(Y.encodeRelativePosition(rpEnd)), dEmpty)
+      assertInvariant(apJ !== null && apJ.type === er && apJ.index === 5, '9bo.6b: JSON roundtrip empty root')
+      assertInvariant(apB !== null && apB.type === er && apB.index === 5, '9bo.6b: binary roundtrip empty root')
+
+      prevR.get('t').insert(0, 'abcdef')
+      Y.applyUpdate(nextR, Y.encodeStateAsUpdate(prevR))
+      const nt = nextR.get('t')
+      nt.delete(2, 2)
+      nt.insert(2, 'XYZ')
+      /** @type {Array<any>} */
+      const allPos = []
+      for (let idx = 0; idx <= 9; idx++) {
+        for (const assoc of [0, -1]) {
+          const rp = Y.createRelativePositionFromTypeIndex(nt, idx, assoc, drR)
+          const ap = Y.createAbsolutePositionFromRelativePosition(rp, nextR, true, drR)
+          assertInvariant(ap !== null && ap.index === idx && ap.assoc === assoc, `9bo.6b: single rp idx=${idx} assoc=${assoc}`)
+          allPos.push(dpos.create(['t', idx], assoc < 0 ? -1 : 1))
+        }
+      }
+      const batchRps = Y.createRelativePositionsFromDeltaPositions(nextR, allPos, { renderer: drR })
+      const batchDps = Y.createDeltaPositionsFromRelativePositions(nextR, batchRps, { renderer: drR })
+      for (let i = 0; i < allPos.length; i++) {
+        const g = batchDps[i]
+        const e = allPos[i]
+        assertInvariant(g !== null && g.path[0] === 't' && g.path[1] === e.path[1] && g.assoc === e.assoc, `9bo.6b: batched pos[${i}]`)
+      }
+    } finally {
+      drR.destroy(); dEmpty.destroy(); prevR.destroy(); nextR.destroy()
+    }
+
+    // 6f42ba2 subdocsLoaded cleared when subdoc deleted in same transaction
+    const dSub = new Y.Doc()
+    const sub = new Y.Doc({ autoLoad: true })
+    /** @type {any} */
+    let subEv = null
+    dSub.on('subdocs', ev => { subEv = ev })
+    try {
+      dSub.transact(() => {
+        dSub.get('r').insert(0, [sub])
+        dSub.get('r').delete(0, 1)
+      })
+      assertInvariant(dSub.subdocs.size === 0, '9bo.6c: doc.subdocs empty after same-tx add+delete')
+      assertInvariant(subEv === null || (subEv.loaded.size === 0 && subEv.added.size === 0), '9bo.6c: subdocsLoaded empty')
+    } finally {
+      dSub.destroy(); sub.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bo.7: DiffRenderer + default gc:true applyDelta $modifyOp & modifyAttr revert
+  //        on GC'd ContentDeleted child YNodes (single, merged tombstone, and map attr)
+  // -------------------------------------------------------------------------
+  {
+    // 9bo.7(a) + 9bo.7(c): Single GC'd child YNode ($modifyOp with __proto__ format) + GC'd map attr YNode (modifyAttr)
+    const prevDoc = new Y.Doc({ gc: true }); prevDoc.clientID = 10
+    const nextDoc = new Y.Doc({ gc: true }); nextDoc.clientID = 20
+    const child = new Y.Node('box')
+    child.insert(0, 'abc', { bold: true })
+    child.setAttr('k', 'v1')
+    prevDoc.get('r').insert(0, [child])
+    const attrChild = new Y.Node('hdr')
+    attrChild.insert(0, 'title')
+    attrChild.setAttr('hAttr', 1)
+    prevDoc.get('r').setAttr('h', attrChild)
+    Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+    const dr = new Y.DiffRenderer(prevDoc, nextDoc)
+    try {
+      const nr = nextDoc.get('r')
+      nr.delete(0, 1)
+      nr.deleteAttr('h')
+      // Confirm GC actually downgraded both items to ContentDeleted!
+      assertInvariant(nr._start !== null && typeof nr._start._content !== 'string' && nr._start._content instanceof Y.ContentDeleted, '9bo.7a: child item must be GCd to ContentDeleted')
+      const mapItem = nr._map.get('h')
+      assertInvariant(mapItem !== undefined && typeof mapItem._content !== 'string' && mapItem._content instanceof Y.ContentDeleted, '9bo.7c: attr item must be GCd to ContentDeleted')
+
+      const prevSnapBefore = JSON.stringify(prevDoc.get('r').toDeltaDeep().toJSON())
+      const oldRendered = nr.toDeltaDeep({ renderer: dr })
+
+      const revFmt = Object.create(null)
+      Object.defineProperty(revFmt, '__proto__', { value: 'bad', enumerable: true, writable: true, configurable: true })
+      revFmt.constructor = 'bad2'
+      /** @type {Array<[string, any]>} */
+      const cases = [
+        ['modify-insert-with-proto-fmt', delta.create().modify(delta.create().insert('X'), revFmt).done()],
+        ['modify-delete', delta.create().modify(delta.create().delete(2)).done()],
+        ['modify-format', delta.create().modify(delta.create().retain(2, { bold: null, italic: true })).done()],
+        ['modify-setAttr', delta.create().modify(delta.create().setAttr('k', 'v2')).done()],
+        ['modifyAttr-insert', delta.create().modifyAttr('h', delta.create().insert('Z')).done()],
+        ['modifyAttr-delete', delta.create().modifyAttr('h', delta.create().delete(3)).done()],
+        ['modifyAttr-setAttr', delta.create().modifyAttr('h', delta.create().setAttr('hAttr', 2)).done()]
+      ]
+      for (const [label, opDelta] of cases) {
+        const fix = nr.applyDelta(opDelta, null, { renderer: dr })
+        assertInvariant(fix !== null, `9bo.7(${label}): expected non-null revert fix`)
+        const roundtrip = delta.clone(oldRendered).apply(opDelta).apply(/** @type {any} */ (fix))
+        assertInvariant(
+          roundtrip.equals(oldRendered),
+          `9bo.7(${label}): old.apply(d).apply(fix) must equal old rendered state`
+        )
+        assertInvariant(
+          JSON.stringify(prevDoc.get('r').toDeltaDeep().toJSON()) === prevSnapBefore,
+          `9bo.7(${label}): prevDoc must never be mutated`
+        )
+        assertInvariant(
+          Object.prototype.hasOwnProperty.call({}, 'bad') === false && /** @type {any} */ ({}).bad === undefined,
+          `9bo.7(${label}): Object.prototype must remain unpolluted`
+        )
+      }
+      verifyDocInvariants(prevDoc, { expectNoPending: true, label: '9bo.7ac:prevDoc' })
+      verifyDocInvariants(nextDoc, { expectNoPending: true, label: '9bo.7ac:nextDoc' })
+    } finally {
+      dr.destroy(); prevDoc.destroy(); nextDoc.destroy()
+    }
+
+    // 9bo.7(b): GC'd child YNode merged into a single multi-item ContentDeleted(len > 1) with
+    //           adjacent deleted text & deleted ContentFormat markers + trailing op in same applyDelta!
+    const prevM = new Y.Doc({ gc: true }); prevM.clientID = 30
+    const nextM = new Y.Doc({ gc: true }); nextM.clientID = 40
+    const prM = prevM.get('r')
+    prevM.transact(() => {
+      prM.insert(0, 'pre')
+      prM.insert(3, 'fmt', { bold: true })
+      const box = new Y.Node('box')
+      box.insert(0, 'inner')
+      prM.insert(6, [box])
+      prM.insert(7, 'suf')
+    })
+    Y.applyUpdate(nextM, Y.encodeStateAsUpdate(prevM))
+    const drM = new Y.DiffRenderer(prevM, nextM)
+    try {
+      const nrM = nextM.get('r')
+      // Delete 'fmt' + [box] + 'suf' together (contiguous same-client clocks -> merged into 1 ContentDeleted!)
+      nrM.delete(3, 7)
+      // Verify they actually merged into a single ContentDeleted covering > 1 clock
+      let mergedDelCount = 0
+      for (let c = nrM._start; c !== null; c = c.right) {
+        if (c.deleted && typeof c._content !== 'string' && c._content instanceof Y.ContentDeleted && c.length > 1) {
+          mergedDelCount++
+        }
+      }
+      assertInvariant(mergedDelCount >= 1, '9bo.7b: expected merged multi-clock ContentDeleted tombstone')
+      const oldRenderedM = nrM.toDeltaDeep({ renderer: drM })
+      const prevSnapM = JSON.stringify(prM.toDeltaDeep().toJSON())
+      // Retain 6 ('pre' + 'fmt'), modify [box] (delete 2 chars), retain 3 ('suf'), insert 'END'!
+      const combo = delta.create().retain(6).modify(delta.create().delete(2)).retain(3).insert('END').done()
+      const fixM = nrM.applyDelta(combo, null, { renderer: drM })
+      assertInvariant(fixM !== null, '9bo.7b: expected non-null revert fix on merged ContentDeleted')
+      assertInvariant(JSON.stringify(prM.toDeltaDeep().toJSON()) === prevSnapM, '9bo.7b: prevDoc unmutated')
+      const expectedWithEnd = delta.clone(oldRenderedM).apply(delta.create().retain(10).insert('END').done())
+      const revertedM = delta.clone(oldRenderedM).apply(combo).apply(/** @type {any} */ (fixM))
+      assertInvariant(revertedM.equals(expectedWithEnd), '9bo.7b: old.apply(combo).apply(fix) must revert [box] and retain END at exact rendered index 10')
+      const actualAfterM = /** @type {any} */ (nrM.toDeltaDeep({ renderer: drM }).toJSON())
+      const lastChild = actualAfterM.children[actualAfterM.children.length - 1]
+      assertInvariant(lastChild.insert === 'END' && Array.isArray(lastChild.attribution?.insert), '9bo.7b: actual rendered state has attributed END after suf')
+      assertInvariant(nrM.toString() === 'preEND', `9bo.7b: expected live text 'preEND', got ${JSON.stringify(nrM.toString())}`)
+      verifyDocInvariants(nextM, { expectNoPending: true, label: '9bo.7b:nextM' })
+    } finally {
+      drM.destroy(); prevM.destroy(); nextM.destroy()
+    }
+
+    // 9bo.7(d): Non-ContentType GC'd ContentDeleted (deleted string) targeted by $modifyOp / modifyAttr MUST still throw!
+    const prevS = new Y.Doc({ gc: true }); prevS.clientID = 50
+    const nextS = new Y.Doc({ gc: true }); nextS.clientID = 60
+    prevS.get('r').insert(0, 'plain')
+    prevS.get('r').setAttr('s', 'not_a_node')
+    Y.applyUpdate(nextS, Y.encodeStateAsUpdate(prevS))
+    const drS = new Y.DiffRenderer(prevS, nextS)
+    try {
+      nextS.get('r').delete(0, 5)
+      nextS.get('r').deleteAttr('s')
+      let threwList = false
+      try { nextS.get('r').applyDelta(delta.create().modify(delta.create().insert('X')).done(), null, { renderer: drS }) } catch { threwList = true }
+      assertInvariant(threwList, '9bo.7d: $modifyOp on GCd string ContentDeleted must still throw')
+      let threwAttr = false
+      try { nextS.get('r').applyDelta(delta.create().modifyAttr('s', delta.create().insert('X')).done(), null, { renderer: drS }) } catch { threwAttr = true }
+      assertInvariant(threwAttr, '9bo.7d: modifyAttr on GCd string ContentDeleted must still throw')
+    } finally {
+      drS.destroy(); prevS.destroy(); nextS.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -26998,7 +27690,8 @@ if (isMain) {
     { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() },
     { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() },
     { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() },
-    { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() }
+    { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() },
+    { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

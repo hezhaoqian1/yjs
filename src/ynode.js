@@ -1003,6 +1003,31 @@ const appendModifyFixToDelta = (fix, expectedIndex, fixLen, childFix, invFormat)
 }
 
 /**
+ * Resolve the child `YNode` for a deleted GC'd `ContentDeleted` item rehydrated by `renderer`
+ * (e.g. `DiffRenderer` under default `gc: true`). Returns the `YNode` of the first visible
+ * countable piece if it is a `ContentType`, or `null` otherwise.
+ *
+ * @param {AbstractRenderer | null} renderer
+ * @param {Item} item
+ * @return {YNode<any> | null}
+ */
+const resolveDeletedRenderedType = (renderer, item) => {
+  if (renderer === null || typeof item._content === 'string' || item._content.constructor !== ContentDeleted) {
+    return null
+  }
+  /** @type {Array<AttributedContent<any>>} */
+  const contents = []
+  renderer.readContent(contents, item._client, item._clock, true, item.content, 0)
+  for (let i = 0; i < contents.length; i++) {
+    const c = contents[i]
+    if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+      return c.content instanceof ContentType ? c.content.type : null
+    }
+  }
+  return null
+}
+
+/**
  * Apply a single `ModifyAttrOp` onto `node` inside `transaction`, returning any child fix.
  *
  * @param {Transaction} transaction
@@ -1019,13 +1044,22 @@ const applyModifyAttrOp = (transaction, node, op, origin, renderer) => {
   while (mapItem !== null && rendererMode(renderer, mapItem) === 2) {
     mapItem = mapItem.left
   }
-  const sub = mapItem === null
-    ? undefined
-    : (mapItem.deleted
-        ? (typeof mapItem._content !== 'string' && mapItem._content.constructor === ContentType && rendererContentLength(renderer, mapItem) > 0
-            ? /** @type {ContentType} */ (mapItem._content).type
-            : undefined)
-        : getContentLastValue(mapItem._content))
+  if (mapItem !== null && mapItem.deleted && rendererContentLength(renderer, mapItem) > 0) {
+    if (typeof mapItem._content !== 'string' && mapItem._content.constructor === ContentType) {
+      return /** @type {ContentType} */ (mapItem._content).type.applyDelta(op.value, origin, { renderer })
+    }
+    const rehydrated = resolveDeletedRenderedType(renderer, mapItem)
+    if (rehydrated !== null) {
+      // Deleted & GC'd but still rendered via `renderer` (e.g. DiffRenderer under `gc: true`):
+      // never call `rehydrated.applyDelta` (it belongs to `prevDoc` where it is live) — compute
+      // the read-only inverse directly against its rendered state.
+      if (deltaIsEmpty(op.value)) return null
+      const inv = delta.inverse(op.value, /** @type {any} */ (rehydrated.toDeltaDeep({ renderer })))
+      return inv.isEmpty() ? null : /** @type {any} */ (inv)
+    }
+    error.unexpectedCase()
+  }
+  const sub = mapItem === null || mapItem.deleted ? undefined : getContentLastValue(mapItem._content)
   if (!(sub instanceof YNode)) {
     error.unexpectedCase()
   }
@@ -1171,12 +1205,21 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
         } else if (opType === delta.$modifyOp) {
           let item = pos.right
           while (item !== null && rendererContentLength(renderer, item) === 0) { item = item.right }
-          if (item == null || typeof item._content === 'string' || item._content.constructor !== ContentType) { error.unexpectedCase() }
-          const itemType = /** @type {ContentType} */ (item._content).type
+          if (item == null) { error.unexpectedCase() }
+          /** @type {YNode<any> | null} */
+          let itemType = null
+          let isRehydrated = false
+          if (typeof item._content !== 'string' && item._content.constructor === ContentType) {
+            itemType = /** @type {ContentType} */ (item._content).type
+          } else if (item.deleted) {
+            itemType = resolveDeletedRenderedType(renderer, item)
+            isRehydrated = itemType !== null
+          }
+          if (itemType === null) { error.unexpectedCase() }
           if (item.deleted) {
             // deleted but rendered: revert instead of apply. Advance the cursor first (populating
             // `currentFormats` with any markers up to the node) without applying `op.format`, then
-            // recurse — the child's deleted-guard applies nothing and returns the inverse.
+            // compute the inverse without mutating any doc (rehydrated nodes live in `prevDoc`).
             pos.formatText(transaction, /** @type {any} */ (node), 1, emptyFormats)
             /** @type {{ [k:string]: any }|undefined} */
             let invFormat
@@ -1185,7 +1228,18 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
               if (invFormat === undefined) invFormat = {}
               setOwnProp(invFormat, k, pos.currentFormats.get(k) ?? null)
             }
-            const childFix = itemType.applyDelta(op.value, origin, { renderer })
+            /** @type {delta.DeltaBuilder<any> | null} */
+            let childFix = null
+            if (isRehydrated) {
+              if (!deltaIsEmpty(op.value)) {
+                const inv = delta.inverse(op.value, /** @type {any} */ (itemType.toDeltaDeep({ renderer })))
+                if (!inv.isEmpty()) {
+                  childFix = /** @type {any} */ (inv)
+                }
+              }
+            } else {
+              childFix = itemType.applyDelta(op.value, origin, { renderer })
+            }
             if (childFix !== null || invFormat !== undefined) {
               fix = appendModifyFixToDelta(fix, expectedIndex, fixLen, childFix, invFormat)
               fixLen = expectedIndex + 1
