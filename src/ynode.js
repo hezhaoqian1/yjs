@@ -743,6 +743,39 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   const doc = transaction.doc
   const ownClientId = doc.clientID
   minimizeFormatChanges(currPos, formats)
+  const deferRendererFormatMarkers =
+    currPos.renderer !== null &&
+    (currPos.renderer._isPlainDiff || currPos.renderer._isPlainAttributions) &&
+    !object.hasProperty(currPos.renderer, 'hasItem') &&
+    !object.hasProperty(currPos.renderer, 'readContent') &&
+    !object.hasProperty(currPos.renderer, 'contentLength') &&
+    !(typeof content !== 'string' && content.constructor === ContentType && (/** @type {ContentType} */ (content).type.constructor !== YNode || /** @type {ContentType} */ (content).type.applyDelta !== YNode.prototype.applyDelta || /** @type {ContentType} */ (content).type._integrate !== YNode.prototype._integrate)) &&
+    (parent._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT)) === 0 &&
+    parent._searchMarker !== null &&
+    parent._searchMarker.length > 0
+  if (deferRendererFormatMarkers) {
+    let completed = false
+    parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+    try {
+      const negatedFormats = insertFormats(transaction, parent, currPos, formats)
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      let { left, right, index } = currPos
+      right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, content)
+      right.integrate(transaction, 0)
+      currPos.right = right
+      currPos.index = index
+      currPos.forward()
+      parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+      insertNegatedFormats(transaction, parent, currPos, negatedFormats)
+      completed = true
+    } finally {
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      if (!completed && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    }
+    return
+  }
   const negatedFormats = insertFormats(transaction, parent, currPos, formats)
   let { left, right, index } = currPos
   if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
@@ -810,6 +843,42 @@ const insertDeltaNode = (transaction, parent, currPos, deltaVal, formats) => {
   const doc = transaction.doc
   const ownClientId = doc.clientID
   minimizeFormatChanges(currPos, formats)
+  const deferRendererFormatMarkers =
+    isDefaultApply &&
+    currPos.renderer !== null &&
+    (currPos.renderer._isPlainDiff || currPos.renderer._isPlainAttributions) &&
+    !object.hasProperty(currPos.renderer, 'hasItem') &&
+    !object.hasProperty(currPos.renderer, 'readContent') &&
+    !object.hasProperty(currPos.renderer, 'contentLength') &&
+    (parent._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT)) === 0 &&
+    parent._searchMarker !== null &&
+    parent._searchMarker.length > 0
+  if (deferRendererFormatMarkers) {
+    let completed = false
+    parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+    try {
+      const negatedFormats = insertFormats(transaction, parent, currPos, formats)
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      let { left, right, index } = currPos
+      right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, new ContentType(child))
+      right.integrate(transaction, 0)
+      currPos.right = right
+      currPos.index = index
+      currPos.forward()
+      if ((right.info & 4) === 0 && !deltaIsEmpty(deltaVal)) {
+        applyDeltaInTransaction(transaction, child, deltaVal, null, null)
+      }
+      parent._flags |= YNODE_FLAG_UPDATING_MARKERS
+      insertNegatedFormats(transaction, parent, currPos, negatedFormats)
+      completed = true
+    } finally {
+      parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
+      if (!completed && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        clearSearchMarkers(parent._searchMarker)
+      }
+    }
+    return
+  }
   const negatedFormats = insertFormats(transaction, parent, currPos, formats)
   let { left, right, index } = currPos
   if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
@@ -2423,6 +2492,9 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
     doc === null ||
     searchMarker === null ||
     delSet === null ||
+    object.hasProperty(renderer, 'hasItem') ||
+    object.hasProperty(renderer, 'readContent') ||
+    object.hasProperty(renderer, 'contentLength') ||
     (node._flags & (YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UPDATING_MARKERS)) !== 0
   ) {
     return false
@@ -2447,7 +2519,7 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
   for (const [client, dr] of delSet.clients) {
     const ranges = dr.getIds()
     totalRanges += ranges.length
-    if (totalRanges > 128) {
+    if (totalRanges > 2048) {
       return false
     }
     const structs = storeClients.get(client)
@@ -2470,7 +2542,7 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
           lastSeen = s
           const dLen = rendererContentLength(renderer, s)
           if (dLen > 0) {
-            if (localDelItems.length >= 64) {
+            if (localDelItems.length >= 1024) {
               return false
             }
             localDelItems.push(s)
@@ -2496,64 +2568,129 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
   if (mLen === 0) {
     return false
   }
-  /** @type {Array<number>} */
-  const delBuckets = new Array(delCount)
-  /** @type {Map<Item, number> | null} */
-  const resolved = delCount >= 4 ? new Map() : null
-  let walkSteps = 0
-  for (let i = 0; i < delCount; i++) {
-    const dItem = localDelItems[i]
-    let p = dItem.left
-    let bucketIdx = -1
-    while (p !== null) {
-      if (p.marker && (p.info & 6) === 2) {
-        let foundIdx = -2
-        for (let mIdx = 0; mIdx < mLen; mIdx++) {
-          const m = searchMarker[mIdx]
-          if (m.p === p) {
-            foundIdx = m.index
-            break
-          }
-        }
-        if (foundIdx === -2) {
-          return false
-        }
-        bucketIdx = foundIdx
-        break
-      }
-      if (resolved !== null) {
-        const cached = resolved.get(p)
-        if (cached !== undefined) {
-          bucketIdx = cached
-          break
-        }
-      }
-      if (++walkSteps > 4096) {
-        return false
-      }
-      p = p.left
-    }
-    delBuckets[i] = bucketIdx
-    if (resolved !== null) {
-      resolved.set(dItem, bucketIdx)
-    }
-  }
   /** @type {ArraySearchMarker | null} */
   let bestMarker = null
   let bestRIdx = -1
-  for (let mIdx = 0; mIdx < mLen; mIdx++) {
-    const m = searchMarker[mIdx]
-    if (m.p.deleted || !m.p.countable) continue
-    let extra = 0
-    for (let i = 0; i < delCount; i++) {
-      if (delBuckets[i] < m.index) {
-        extra += localDelLens[i]
+  if (mLen >= 8 && delCount >= 8) {
+    /** @type {Array<ArraySearchMarker>} */
+    const validMarkers = []
+    for (let mIdx = 0; mIdx < mLen; mIdx++) {
+      const m = searchMarker[mIdx]
+      if ((m.p.info & 6) === 2) {
+        validMarkers.push(m)
       }
     }
-    const rIdx = m.index + extra
-    if (rIdx < targetRenderedIndex && rIdx > bestRIdx) {
+    const vLen = validMarkers.length
+    if (vLen === 0) {
+      return false
+    }
+    validMarkers.sort((a, b) => a.index - b.index)
+    /** @type {Map<Item, number>} */
+    const markerSlotMap = new Map()
+    for (let j = 0; j < vLen; j++) {
+      if (j > 0 && validMarkers[j].index <= validMarkers[j - 1].index) {
+        return false
+      }
+      markerSlotMap.set(validMarkers[j].p, j)
+    }
+    const bucketSums = new Float64Array(vLen + 1)
+    /** @type {Map<Item, number>} */
+    const resolved = new Map()
+    let walkSteps = 0
+    for (let i = 0; i < delCount; i++) {
+      const dItem = localDelItems[i]
+      let p = dItem.left
+      let slot = -1
+      while (p !== null) {
+        if (p.marker && (p.info & 6) === 2) {
+          const foundSlot = markerSlotMap.get(p)
+          if (foundSlot === undefined) {
+            return false
+          }
+          slot = foundSlot
+          break
+        }
+        const cached = resolved.get(p)
+        if (cached !== undefined) {
+          slot = cached
+          break
+        }
+        if (++walkSteps > 16384) {
+          return false
+        }
+        p = p.left
+      }
+      resolved.set(dItem, slot)
+      bucketSums[slot + 1] += localDelLens[i]
+    }
+    let extra = 0
+    for (let j = 0; j < vLen; j++) {
+      extra += bucketSums[j]
+      const m = validMarkers[j]
+      const rIdx = m.index + extra
+      if (rIdx >= targetRenderedIndex) {
+        break
+      }
       bestRIdx = rIdx
       bestMarker = m
+    }
+  } else {
+    /** @type {Array<number>} */
+    const delBuckets = new Array(delCount)
+    /** @type {Map<Item, number> | null} */
+    const resolved = delCount >= 4 ? new Map() : null
+    let walkSteps = 0
+    for (let i = 0; i < delCount; i++) {
+      const dItem = localDelItems[i]
+      let p = dItem.left
+      let bucketIdx = -1
+      while (p !== null) {
+        if (p.marker && (p.info & 6) === 2) {
+          let foundIdx = -2
+          for (let mIdx = 0; mIdx < mLen; mIdx++) {
+            const m = searchMarker[mIdx]
+            if (m.p === p) {
+              foundIdx = m.index
+              break
+            }
+          }
+          if (foundIdx === -2) {
+            return false
+          }
+          bucketIdx = foundIdx
+          break
+        }
+        if (resolved !== null) {
+          const cached = resolved.get(p)
+          if (cached !== undefined) {
+            bucketIdx = cached
+            break
+          }
+        }
+        if (++walkSteps > 16384) {
+          return false
+        }
+        p = p.left
+      }
+      delBuckets[i] = bucketIdx
+      if (resolved !== null) {
+        resolved.set(dItem, bucketIdx)
+      }
+    }
+    for (let mIdx = 0; mIdx < mLen; mIdx++) {
+      const m = searchMarker[mIdx]
+      if (m.p.deleted || !m.p.countable) continue
+      let extra = 0
+      for (let i = 0; i < delCount; i++) {
+        if (delBuckets[i] < m.index) {
+          extra += localDelLens[i]
+        }
+      }
+      const rIdx = m.index + extra
+      if (rIdx < targetRenderedIndex && rIdx > bestRIdx) {
+        bestRIdx = rIdx
+        bestMarker = m
+      }
     }
   }
   if (bestMarker === null) {
@@ -2567,8 +2704,8 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
 
 /**
  * Inspect `renderer.attributed` for items belonging to `node` when `renderer._plainUnattributed`
- * holds. Returns `true` iff `renderer.attributed` has at most 128 ranges total, contains ZERO
- * `ContentFormat` and ZERO `ContentDeleted` items in `node`, and at most 64 deleted-and-rendered
+ * holds. Returns `true` iff `renderer.attributed` has at most 2048 ranges total, contains ZERO
+ * `ContentFormat` and ZERO `ContentDeleted` items in `node`, and at most 1024 deleted-and-rendered
  * countable items in `node` (appended to `delItemsOut` / `delLensOut`).
  *
  * When `true`, no item in `renderer.attributed` can alter format or format-attribution state in
@@ -2583,13 +2720,13 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
  */
 const collectPlainRendererNodeDeletes = (node, renderer, delItemsOut, delLensOut) => {
   const doc = node.doc
-  if (doc === null || renderer._renderedDeletes === null) return false
+  if (doc === null || renderer._renderedDeletes === null || object.hasProperty(renderer, 'hasItem') || object.hasProperty(renderer, 'readContent') || object.hasProperty(renderer, 'contentLength')) return false
   const storeClients = doc.store.clients
   let totalRanges = 0
   for (const [client, dr] of renderer.attributed.clients) {
     const ranges = dr.getIds()
     totalRanges += ranges.length
-    if (totalRanges > 128) return false
+    if (totalRanges > 2048) return false
     const structs = storeClients.get(client)
     if (structs === undefined || structs.length === 0) continue
     const firstClock = structs[0]._clock
@@ -2615,7 +2752,7 @@ const collectPlainRendererNodeDeletes = (node, renderer, delItemsOut, delLensOut
           if (s.deleted) {
             const dLen = rendererContentLength(renderer, s)
             if (dLen > 0) {
-              if (delItemsOut.length >= 64) return false
+              if (delItemsOut.length >= 1024) return false
               delItemsOut.push(s)
               delLensOut.push(dLen)
             }
@@ -2629,7 +2766,7 @@ const collectPlainRendererNodeDeletes = (node, renderer, delItemsOut, delLensOut
 
 /**
  * Sum the rendered lengths of deleted-and-rendered items in `delItems` that lie strictly to the
- * left of `sm.p` on `node`. Returns `-1` if the bounded leftward walk exceeds 4096 steps or
+ * left of `sm.p` on `node`. Returns `-1` if the bounded leftward walk exceeds 16384 steps or
  * encounters an unknown marker.
  *
  * @param {YNode<any>} node
@@ -2645,6 +2782,15 @@ const computeRenderedOffsetBeforeMarker = (node, sm, delItems, delLens) => {
   const delCount = delItems.length
   const targetIdx = sm.index
   /** @type {Map<Item, number> | null} */
+  let markerIdxMap = null
+  if (mLen >= 8 && delCount >= 8) {
+    markerIdxMap = new Map()
+    for (let mIdx = 0; mIdx < mLen; mIdx++) {
+      const m = searchMarker[mIdx]
+      markerIdxMap.set(m.p, m.index)
+    }
+  }
+  /** @type {Map<Item, number> | null} */
   const resolved = delCount >= 4 ? new Map() : null
   let walkSteps = 0
   let extraLeft = 0
@@ -2655,11 +2801,18 @@ const computeRenderedOffsetBeforeMarker = (node, sm, delItems, delLens) => {
     while (p !== null) {
       if (p.marker && (p.info & 6) === 2) {
         let foundIdx = -2
-        for (let mIdx = 0; mIdx < mLen; mIdx++) {
-          const m = searchMarker[mIdx]
-          if (m.p === p) {
-            foundIdx = m.index
-            break
+        if (markerIdxMap !== null) {
+          const mapped = markerIdxMap.get(p)
+          if (mapped !== undefined) {
+            foundIdx = mapped
+          }
+        } else {
+          for (let mIdx = 0; mIdx < mLen; mIdx++) {
+            const m = searchMarker[mIdx]
+            if (m.p === p) {
+              foundIdx = m.index
+              break
+            }
           }
         }
         if (foundIdx === -2) return -1
@@ -2673,7 +2826,7 @@ const computeRenderedOffsetBeforeMarker = (node, sm, delItems, delLens) => {
           break
         }
       }
-      if (++walkSteps > 4096) return -1
+      if (++walkSteps > 16384) return -1
       p = p.left
     }
     if (resolved !== null) {
@@ -4166,48 +4319,95 @@ const toArrayFormattedPlain = node => {
 }
 
 /**
+ * Serialize a plain `YNode` attribute value identically to `JSON.stringify` / `YNode#toString`,
+ * fast-pathing short escape-free strings, booleans, finite numbers, and `null`.
+ *
+ * @param {any} val
+ * @return {string | undefined}
+ */
+const stringifySimpleAttr = val => {
+  if (typeof val === 'string') {
+    const len = val.length
+    if (len <= 128) {
+      let simple = true
+      for (let i = 0; i < len; i++) {
+        const c = val.charCodeAt(i)
+        if (c < 0x20 || c === 0x22 || c === 0x5c || c >= 0xd800) {
+          simple = false
+          break
+        }
+      }
+      if (simple) return '"' + val + '"'
+    }
+    return JSON.stringify(val)
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? (val === 0 ? '0' : String(val)) : 'null'
+  }
+  if (typeof val === 'boolean') {
+    return val ? 'true' : 'false'
+  }
+  if (val === null) {
+    return 'null'
+  }
+  if (val instanceof YNode) {
+    return (val.toString === YNode.prototype.toString && (val._aux === null || val._aux.renderer === null) && val.forEachAttr === YNode.prototype.forEachAttr)
+      ? nodeToStringPlain(val, true)
+      : val.toString({ forceTag: true })
+  }
+  return JSON.stringify(val)
+}
+
+/**
  * Serialize a plain (`renderer === null`) `YNode`'s non-deleted `_map` attributes for `toString()`,
- * avoiding array/sort/join overhead when `0` or `1` live attribute exists.
+ * avoiding closures and array/sort/join overhead when `0`, `1`, or `2` live attributes exist.
  *
  * @param {Map<string, Item>} map
  * @return {string}
  */
 const serializePlainNodeAttrs = map => {
-  let hasFirst = false
+  let count = 0
   /** @type {string | number} */
-  let firstKey = ''
+  let k0 = ''
   /** @type {string | undefined} */
-  let firstVal
+  let v0
+  /** @type {string | number} */
+  let k1 = ''
+  /** @type {string | undefined} */
+  let v1
   /** @type {Array<[string | number, string | undefined]> | null} */
   let attrs = null
-  map.forEach((item, key) => {
-    if ((item.info & 4) !== 0) return
-    const attr = getContentLastValue(item._content)
-    const valStr = attr instanceof YNode
-      ? (attr.toString === YNode.prototype.toString && (attr._aux === null || attr._aux.renderer === null) && attr.forEachAttr === YNode.prototype.forEachAttr
-          ? nodeToStringPlain(attr, true)
-          : attr.toString({ forceTag: true }))
-      : JSON.stringify(attr)
-    if (attrs !== null) {
-      attrs.push([key, valStr])
-    } else if (!hasFirst) {
-      hasFirst = true
-      firstKey = key
-      firstVal = valStr
+  for (const [key, item] of map) {
+    if ((item.info & 4) !== 0) continue
+    const valStr = stringifySimpleAttr(getContentLastValue(item._content))
+    if (count === 0) {
+      k0 = key
+      v0 = valStr
+      count = 1
+    } else if (count === 1) {
+      k1 = key
+      v1 = valStr
+      count = 2
     } else {
-      attrs = [[firstKey, firstVal], [key, valStr]]
+      if (attrs === null) {
+        attrs = [[k0, v0], [k1, v1]]
+      }
+      attrs.push([key, valStr])
     }
-  })
-  const attrList = /** @type {Array<[string | number, string | undefined]> | null} */ (attrs)
-  if (attrList !== null) {
-    attrList.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1)
+  }
+  if (attrs !== null) {
+    attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1)
     let s = ''
-    for (let i = 0; i < attrList.length; i++) {
-      s += ' ' + attrList[i][0] + '=' + attrList[i][1]
+    for (let i = 0; i < attrs.length; i++) {
+      s += ' ' + attrs[i][0] + '=' + attrs[i][1]
     }
     return s
   }
-  return hasFirst ? ' ' + firstKey + '=' + firstVal : ''
+  if (count === 0) return ''
+  if (count === 1) return ' ' + k0 + '=' + v0
+  return k1.toString() < k0.toString()
+    ? ' ' + k1 + '=' + v1 + ' ' + k0 + '=' + v0
+    : ' ' + k0 + '=' + v0 + ' ' + k1 + '=' + v1
 }
 
 /**
@@ -6349,7 +6549,8 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let singleStart = 0
   let singleEnd = 0
   const canEarlyExit = renderer === null && itemsToRender !== null && !retainInserts
-  const plainRendererFast = renderer !== null && renderer._plainUnattributed === true
+  const plainRendererFast = renderer !== null && renderer._plainUnattributed === true && !object.hasProperty(renderer, 'hasItem')
+  const plainRendererDirect = plainRendererFast && !object.hasProperty(renderer, 'readContent') && !object.hasProperty(renderer, 'contentLength')
   const plainRendererEarlyExit = plainRendererFast && itemsToRender !== null && !retainInserts
   let attrEmpty = true
   let attrMulti = false
@@ -6361,6 +6562,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let attrCovMin = 0
   let attrCovMax = 0
   let attrCovSingle = false
+  let attrCovIdx = 0
   if (plainRendererFast) {
     extractIdSetMeta(/** @type {AbstractRenderer} */ (renderer).attributed, false)
     attrEmpty = _ismEmpty
@@ -6514,10 +6716,19 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
   }
   /**
-   * @type {delta.Formats}
+   * Active format map for inserts, materialized lazily into immutable `currentFmtObj`.
+   * @type {Map<string, any>}
    */
-  let currentFormats = {} // saves all current formats for insert
-  let usingCurrentFormats = false
+  const currentFmtMap = new Map()
+  /** @type {delta.Formats | null} */
+  let currentFmtObj = null
+  const getCurrentFmtObj = () => {
+    if (currentFmtMap.size === 0) return null
+    if (currentFmtObj === null) {
+      currentFmtObj = materializeFormatObj(currentFmtMap)
+    }
+    return currentFmtObj
+  }
   /**
    * @type {delta.Formats}
    */
@@ -6538,16 +6749,21 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
       pendingRetain = 0
     }
     if (pendingStyledRetain > 0) {
-      d.useFormats(changedFormats)
-      usingChangedFormats = true
+      if (changedFormatsCount > 0) {
+        d.useFormats(changedFormats)
+        usingChangedFormats = true
+      } else {
+        d.useFormats(null)
+      }
       d.retain(pendingStyledRetain)
       pendingStyledRetain = 0
     }
   }
   /**
-   * @type {delta.Formats}
+   * The value before changes (Map avoids V8 dictionary-mode transitions and `'__proto__'` pitfalls).
+   * @type {Map<string, any>}
    */
-  const previousFormats = object.create() // The value before changes
+  const prevFmtMap = new Map()
   /**
    * Attribution argument for a change-render retain whose content lost its *own* attribution.
    * `null` clears everything — correct in an attribution-free context — but inside an ambient
@@ -6559,14 +6775,14 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   const clearedOwnAttribution = () => d.usedAttribution == null ? null : /** @type {any} */ ({ insert: null, insertAt: null, delete: null, deleteAt: null })
   /**
    * Logic for format attribution — only allocated when `renderer !== null`.
-   * @type {delta.Formats}
+   * @type {Map<string, any> | null}
    */
-  const previousUnattributedFormats = renderer !== null ? object.create() : /** @type {any} */ (null)
+  const prevUnattrMap = renderer !== null ? new Map() : null
   /**
-   * Per-key provenance of `currentFormats` — only allocated when `renderer !== null`.
-   * @type {{ [key: string]: boolean }}
+   * Keys whose active `currentFmtMap` provenance is attributed — only allocated when `renderer !== null`.
+   * @type {Set<string> | null}
    */
-  const currentFormatsAttributed = renderer !== null ? object.create() : /** @type {any} */ (null)
+  const currFmtAttrSet = renderer !== null ? new Set() : null
   /**
    * Format keys touched by a *rendered* format marker during an attributing change render.
    * @type {Set<string>?}
@@ -6611,8 +6827,12 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             // (`c.fresh` content is exempt from `retainDeletes`: it was inserted *and*
             // deleted by this very change, so the consuming state holds nothing to retain —
             // it renders as an insert below, carrying its attribution.)
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             // change render: a retained item with no attribution means its attribution was
             // removed → emit a clear rather than `{}` (skip). Present attribution merges.
             // Under renderers that replace `insert` attribution with `delete` upon deletion
@@ -6622,8 +6842,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
               : attribution
             d.retain(/** @type {ContentString} */ (c.content).str.length, undefined, retainAttribution ?? clearedOwnAttribution())
           } else {
-            d.useFormats(currentFormats)
-            usingCurrentFormats = true
+            d.useFormats(getCurrentFmtObj())
             d.insert(/** @type {ContentString} */ (c.content).str, undefined, attribution)
           }
         } else if (renderDelete) {
@@ -6633,10 +6852,12 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           if (changedFormatsCount === 0 && d.usedAttribution == null) {
             pendingRetain += c.content.getLength()
           } else {
-            flushRetain()
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
-            d.retain(c.content.getLength())
+            if (pendingRetain > 0) {
+              d.useFormats(null)
+              d.retain(pendingRetain)
+              pendingRetain = 0
+            }
+            pendingStyledRetain += c.content.getLength()
           }
         }
         break
@@ -6650,8 +6871,12 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           flushRetain()
           if (c.deleted ? (retainDeletes && !c.fresh) : retainInserts) {
             // a retain expresses the format *diff* → use `changedFormats` (see ContentString)
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             const retainAttribution = (c.deleted && attribution != null && renderer !== null && renderer._clearsInsertOnDelete)
               ? /** @type {Attribution} */ (/** @type {unknown} */ (object.assign({ insert: null, insertAt: null }, attribution)))
               : attribution
@@ -6667,14 +6892,12 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
               d.retain(c.content.getLength(), undefined, retainAttribution ?? clearedOwnAttribution())
             }
           } else if (deep && c.content.constructor === ContentType) {
-            d.useFormats(currentFormats)
-            usingCurrentFormats = true
+            d.useFormats(getCurrentFmtObj())
             // a positive insert carries the node's full attributed state (see the `setAttr`
             // case in `nodeMapGetDelta`) — never the change-scoped opts
             d.insert([/** @type {any} */(c.content).type.toDelta({ renderer, deep: true })], undefined, attribution)
           } else {
-            d.useFormats(currentFormats)
-            usingCurrentFormats = true
+            d.useFormats(getCurrentFmtObj())
             d.insert(c.content.getContent(), undefined, attribution)
           }
         } else if (renderDelete) {
@@ -6683,49 +6906,41 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         } else if (retainContent) {
           if (c.content.constructor === ContentType && modified?.has(/** @type {ContentType} */ (c.content).type)) {
             flushRetain()
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             // @todo use current transaction instead
             d.modify(/** @type {any} */ (c.content).type.toDelta(getOptsAll()))
           } else if (changedFormatsCount === 0 && d.usedAttribution == null) {
             pendingRetain += c.content.getLength()
           } else {
-            flushRetain()
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
-            d.retain(c.content.getLength())
+            if (pendingRetain > 0) {
+              d.useFormats(null)
+              d.retain(pendingRetain)
+              pendingRetain = 0
+            }
+            pendingStyledRetain += c.content.getLength()
           }
         }
         break
       case ContentFormat: {
-        if (pendingStyledRetain > 0) {
-          flushRetain()
-        }
         const { key, value } = /** @type {ContentFormat} */ (c.content)
-        const currFormatVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
-        if (attribution != null && (c.deleted || !object.hasProperty(previousUnattributedFormats, key))) {
-          previousUnattributedFormats[key] = c.deleted ? value : currFormatVal
+        const currFormatVal = currentFmtMap.get(key) ?? null
+        const pUnattr = /** @type {Map<string, any>} */ (prevUnattrMap)
+        if (attribution != null && (c.deleted || !pUnattr.has(key))) {
+          pUnattr.set(key, c.deleted ? value : currFormatVal)
         }
-        // @todo write a function "updateCurrentFormats" and "updateChangedFormats"
         // # Update Formats
-        if (renderContent || renderDelete) {
-          // create fresh references
-          if (usingCurrentFormats) {
-            currentFormats = cloneFormatObj(currentFormats)
-            usingCurrentFormats = false
-          }
-          if (usingChangedFormats) {
-            usingChangedFormats = false
-            changedFormats = cloneFormatObj(changedFormats)
-          }
-        }
         if (renderContent || renderDelete) {
           if (itemsToRender !== null && renderer !== null) {
             // only attributing change renders consult this (see the reset branch below)
             if (renderedFormatKeys === null) renderedFormatKeys = new Set()
             renderedFormatKeys.add(key)
           }
-          // `previousFormats` tracks the value governing the current walk position in the
+          // `prevFmtMap` tracks the value governing the current walk position in the
           // *consuming cache state*, so the retain diff below stays a plain cache → new-state
           // comparison. Contributors: markers deleted by this change in event renders (their
           // value governed the cache until now; heal-rendered deletes are PRE-deleted markers
@@ -6736,52 +6951,65 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           // current value would silently drop out of the cache-reference tracking, and a later
           // marker would be misread as a restore-to-previous, swallowing a needed format diff.
           if (c.deleted) {
-            if (itemsToRender !== null && !retainInserts) previousFormats[key] = value
+            if (itemsToRender !== null && !retainInserts) prevFmtMap.set(key, value)
           } else { // !c.deleted
-            if (retainInserts) previousFormats[key] = value
+            if (retainInserts) prevFmtMap.set(key, value)
             if (value == null) {
-              delete currentFormats[key]
+              if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
             } else {
-              setOwnProp(currentFormats, key, value)
+              currentFmtMap.set(key, value)
+              currentFmtObj = null
             }
-            currentFormatsAttributed[key] = false
+            if (/** @type {Set<string>} */ (currFmtAttrSet).size > 0) {
+              /** @type {Set<string>} */ (currFmtAttrSet).delete(key)
+            }
           }
-          // the retain diff for following spans is exactly cache (previousFormats) → new
-          // state (currentFormats), recomputed per key at every rendered marker
-          const newCurrVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
-          const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+          // the retain diff for following spans is exactly cache (prevFmtMap) → new
+          // state (currentFmtMap), recomputed per key at every rendered marker
+          const newCurrVal = currentFmtMap.get(key) ?? null
+          const prevRaw = prevFmtMap.get(key)
+          const prevVal = (prevRaw !== undefined || prevFmtMap.has(key)) ? prevRaw : null
           if (equalFormats(newCurrVal, prevVal)) {
-            if (object.hasProperty(changedFormats, key)) {
+            if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+              if (pendingStyledRetain > 0) flushRetain()
+              if (usingChangedFormats) {
+                usingChangedFormats = false
+                changedFormats = cloneFormatObj(changedFormats)
+              }
               delete changedFormats[key]
               changedFormatsCount--
             }
           } else {
-            if (!object.hasProperty(changedFormats, key)) {
+            if (pendingStyledRetain > 0) flushRetain()
+            if (usingChangedFormats) {
+              usingChangedFormats = false
+              changedFormats = cloneFormatObj(changedFormats)
+            }
+            if (changedFormatsCount === 0 || !object.hasProperty(changedFormats, key)) {
               changedFormatsCount++
             }
             setOwnProp(changedFormats, key, newCurrVal)
           }
         } else if (retainContent && !c.deleted) {
-          // fresh reference to currentFormats only
-          if (usingCurrentFormats) {
-            currentFormats = cloneFormatObj(currentFormats)
-            usingCurrentFormats = false
-          }
-          if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
-            usingChangedFormats = false
-            changedFormats = cloneFormatObj(changedFormats)
-          }
           if (value == null) {
-            delete currentFormats[key]
+            if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
           } else {
-            setOwnProp(currentFormats, key, value)
+            currentFmtMap.set(key, value)
+            currentFmtObj = null
           }
-          currentFormatsAttributed[key] = false
-          if (object.hasProperty(changedFormats, key)) {
+          if (/** @type {Set<string>} */ (currFmtAttrSet).size > 0) {
+            /** @type {Set<string>} */ (currFmtAttrSet).delete(key)
+          }
+          if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+            if (pendingStyledRetain > 0) flushRetain()
+            if (usingChangedFormats) {
+              usingChangedFormats = false
+              changedFormats = cloneFormatObj(changedFormats)
+            }
             delete changedFormats[key]
             changedFormatsCount--
           }
-          previousFormats[key] = value
+          prevFmtMap.set(key, value)
         }
         // # Update Attributions
         // A format marker deleted in a change render under an *attributing* renderer nets to no
@@ -6793,16 +7021,18 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         // renderer there are no attributions to clear), and only when the deletion reverts to
         // a value that is not itself governed by a pending suggestion: either no value at all
         // (`currFormatVal == null`) or a *committed* enclosing value (provenance tracked in
-        // `currentFormatsAttributed` — e.g. an accept/reject deleting a marker re-exposes the
+        // `currFmtAttrSet` — e.g. an accept/reject deleting a marker re-exposes the
         // enclosing committed `bold:true`, and the span's stale suggested-format attribution
         // must be cleared). If it reverts to a still-pending *attributed* value (deleting a
         // `bold:null` marker re-exposes an enclosing attributed `bold:true`, as when
         // re-bolding), the attribution is preserved. Suppressed entirely while an attributed
-        // same-key range is open (`previousUnattributedFormats` has the key): there the fresh
+        // same-key range is open (`prevUnattrMap` has the key): there the fresh
         // render skips this marker — its governance belongs to the still-open attributed
         // range, whose ambient context re-stamps the correct attribution on the following
         // retains — mirroring the identical guard on `isAcceptedFormatClear`.
-        const isDeletedFormatClear = attribution == null && renderer !== null && renderDelete && c.deleted && itemsToRender != null && (currFormatVal == null || currentFormatsAttributed[key] !== true) && !equalFormats(value, currFormatVal) && !object.hasProperty(previousUnattributedFormats, key)
+        const hasPrevUnattr = pUnattr.size > 0 && pUnattr.has(key)
+        const cAttrSet = /** @type {Set<string>} */ (currFmtAttrSet)
+        const isDeletedFormatClear = attribution == null && renderer !== null && renderDelete && c.deleted && itemsToRender != null && (currFormatVal == null || cAttrSet.size === 0 || !cAttrSet.has(key)) && !equalFormats(value, currFormatVal) && !hasPrevUnattr
         // The alive-marker analogue of `isDeletedFormatClear`: a format marker whose
         // *attribution* was removed while the marker survives — its suggestion was accepted
         // (the marker's id arrives via the renderer's `'change'` event). The original change
@@ -6812,21 +7042,21 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         // `{ delete: [] }`). Gated on `retainInserts` — the diff-against-existing-content
         // mode used by attribution-heal renders: in a plain event render an unattributed
         // alive marker is just new unattributed content and must not emit spurious clears.
-        // When the key is tracked as an open attributed range (`previousUnattributedFormats`)
+        // When the key is tracked as an open attributed range (`prevUnattrMap`)
         // the accepted marker instead defers to the regular branch chain below, which mirrors
         // the fresh render exactly: mid-range it *keeps* the ambient attribution (relative to
         // the base doc the span's format is still a suggested change), and at the range end
         // (`sameAsPreviousAttributions`) it closes the attribution context.
-        const isAcceptedFormatClear = attribution == null && renderer !== null && renderContent && !c.deleted && itemsToRender != null && retainInserts && !object.hasProperty(previousUnattributedFormats, key)
-        if (attribution != null || isDeletedFormatClear || isAcceptedFormatClear || object.hasProperty(previousUnattributedFormats, key)) {
+        const isAcceptedFormatClear = attribution == null && renderer !== null && renderContent && !c.deleted && itemsToRender != null && retainInserts && !hasPrevUnattr
+        if (attribution != null || isDeletedFormatClear || isAcceptedFormatClear || hasPrevUnattr) {
           /**
              * @type {Attribution}
              */
           const formattingAttribution = object.assign({}, d.usedAttribution)
           const changedAttributedFormats = /** @type {{ [key: string]: Array<any>|null }} */ (formattingAttribution.format = formattingAttribution.format != null ? cloneFormatObj(formattingAttribution.format) : {})
           const sameAsPreviousAttributions = equalFormats(
-            object.hasProperty(previousUnattributedFormats, key) ? previousUnattributedFormats[key] : undefined,
-            object.hasProperty(currentFormats, key) ? currentFormats[key] : null
+            hasPrevUnattr ? pUnattr.get(key) : undefined,
+            currentFmtMap.get(key) ?? null
           )
           // An *unattributed* marker rendered by this change (e.g. a fresh base-doc marker)
           // that closes an open attributed same-key range by restoring the previous
@@ -6837,7 +7067,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           // while another attributed key holds the context open, the removal happens on a
           // copy that is never installed, so the key survives on the following spans and the
           // change render must NOT clear it.
-          const isRangeEndClear = attribution == null && sameAsPreviousAttributions && renderContent && !c.deleted && itemsToRender != null && renderer !== null && object.hasProperty(previousUnattributedFormats, key) && object.every(changedAttributedFormats, (_v, k) => k === key)
+          const isRangeEndClear = attribution == null && sameAsPreviousAttributions && renderContent && !c.deleted && itemsToRender != null && renderer !== null && hasPrevUnattr && object.every(changedAttributedFormats, (_v, k) => k === key)
           if ((isDeletedFormatClear || isAcceptedFormatClear) && (!object.hasProperty(changedAttributedFormats, key) || changedAttributedFormats[key] == null)) {
             // uniformly emit the per-key clear — also for a marker that *ends* a formerly
             // attributed range: the attributed render emits a trailing per-key `null` past
@@ -6845,7 +7075,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             // heal render mirrors that exact span; where the cache holds no stale
             // attribution the clear merges as a no-op.
             setOwnProp(changedAttributedFormats, key, null)
-            delete previousUnattributedFormats[key]
+            pUnattr.delete(key)
           } else if (isDeletedFormatClear || isAcceptedFormatClear) {
             // deleted or accepted marker inside a *still-attributed* (pending) range for the
             // same key — the ambient context holds an attributor list, not a clear. Relative
@@ -6868,7 +7098,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             // suggestion — which marker comes first depends on client ids), so the spans it
             // governs must drop their now-stale attribution too. For a merely-retained boundary
             // with no rendered same-key marker, or a full insert render (removal is already
-            // modeled as absence in `currentFormats`), just drop the key: a change render must
+            // modeled as absence in `currentFmtMap`), just drop the key: a change render must
             // not emit ops for unchanged ranges, and inserts must stay free of a spurious
             // `{ format: { [key]: null } }`.
             // `c.fresh`: a marker inserted (and possibly auto-deleted) by this very change —
@@ -6890,13 +7120,13 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
                 setOwnProp(changedAttributedFormats, key, null)
               }
             }
-            delete previousUnattributedFormats[key]
+            pUnattr.delete(key)
           } else {
             // an attributed marker opens pending governance for the key — a deleted attributed
-            // marker never writes `currentFormats`, hence the alive gate; an attributed marker
+            // marker never writes `currentFmtMap`, hence the alive gate; an attributed marker
             // that value-equals the previous unattributed value takes the reset branch above
             // and correctly yields committed governance
-            if (!c.deleted) currentFormatsAttributed[key] = true
+            if (!c.deleted) /** @type {Set<string>} */ (currFmtAttrSet).add(key)
             const existingBy = object.hasProperty(changedAttributedFormats, key) ? changedAttributedFormats[key] : null
             const by = existingBy != null ? existingBy.slice() : []
             setOwnProp(changedAttributedFormats, key, by)
@@ -6947,8 +7177,8 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           if (node._hasFormatting && sm.formats !== null && sm.formats.size > 0) {
             sm.formats.forEach((v, k) => {
               if (v != null) {
-                setOwnProp(currentFormats, k, v)
-                previousFormats[k] = v
+                currentFmtMap.set(k, v)
+                prevFmtMap.set(k, v)
               }
             })
           }
@@ -6976,8 +7206,8 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             if (node._hasFormatting && sm.formats !== null && sm.formats.size > 0) {
               sm.formats.forEach((v, k) => {
                 if (v != null) {
-                  setOwnProp(currentFormats, k, v)
-                  previousFormats[k] = v
+                  currentFmtMap.set(k, v)
+                  prevFmtMap.set(k, v)
                 }
               })
             }
@@ -7000,7 +7230,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     if ((item.info & 6) === 2) {
       visitedLiveCountable += item.length
       if (usePlainRendererExit && !exactIndexValid && (walkedSteps & 511) === 256 && changedFormatsCount === 0 && d.usedAttribution == null) {
-        seedSearchMarkerInternal(node, item, itemLiveIdx, currentFormats)
+        seedSearchMarkerFromMap(node, item, itemLiveIdx, currentFmtMap)
       }
     }
     let mode = 0
@@ -7010,30 +7240,58 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
       if (!attrEmpty) {
         const ic = item._client
         if (ic >= attrMinC && ic <= attrMaxC) {
-          if (attrMulti) {
-            if (ic !== attrCovC) {
-              attrCovC = ic
-              const dr = /** @type {AbstractRenderer} */ (renderer).attributed.clients.get(ic)
-              if (dr === undefined) {
+          if (attrMulti && ic !== attrCovC) {
+            attrCovC = ic
+            attrCovIdx = 0
+            const dr = /** @type {AbstractRenderer} */ (renderer).attributed.clients.get(ic)
+            if (dr === undefined) {
+              attrCovR = null
+            } else {
+              const sr = dr.getIds()
+              if (sr.length === 0) {
                 attrCovR = null
               } else {
-                const sr = dr.getIds()
-                if (sr.length === 0) {
-                  attrCovR = null
+                attrCovR = sr
+                attrCovMin = sr[0].clock
+                const lastR = sr[sr.length - 1]
+                attrCovMax = lastR.clock + lastR.len
+                attrCovSingle = sr.length === 1
+              }
+            }
+          }
+          if (attrCovR !== null) {
+            const c = item._clock
+            const end = c + item.length
+            if (c < attrCovMax && end > attrCovMin) {
+              if (attrCovSingle) {
+                attrCov = (c >= attrCovMin && end <= attrCovMax) ? 1 : 2
+              } else {
+                const rLen = attrCovR.length
+                let idx = attrCovIdx
+                let r = attrCovR[idx]
+                if (r.clock + r.len <= c) {
+                  if (idx + 1 < rLen) {
+                    idx++
+                    r = attrCovR[idx]
+                    if (r.clock + r.len <= c && idx + 1 < rLen) {
+                      idx++
+                      r = attrCovR[idx]
+                    }
+                  }
+                }
+                if (r.clock + r.len > c && (idx === 0 || attrCovR[idx - 1].clock + attrCovR[idx - 1].len <= c)) {
+                  attrCovIdx = idx
+                  attrCov = r.clock >= end ? 0 : ((r.clock <= c && end <= r.clock + r.len) ? 1 : 2)
                 } else {
-                  attrCovR = sr
-                  attrCovMin = sr[0].clock
-                  const lastR = sr[sr.length - 1]
-                  attrCovMax = lastR.clock + lastR.len
-                  attrCovSingle = sr.length === 1
+                  const found = findRangeStartInIdRanges(attrCovR, c)
+                  if (found !== null) {
+                    attrCovIdx = found
+                    const rr = attrCovR[found]
+                    attrCov = rr.clock >= end ? 0 : ((rr.clock <= c && end <= rr.clock + rr.len) ? 1 : 2)
+                  }
                 }
               }
             }
-            if (attrCovR !== null) {
-              attrCov = lookupInRanges(attrCovR, attrCovMin, attrCovMax, attrCovSingle, item._clock, item.length)
-            }
-          } else if (attrCovR !== null) {
-            attrCov = lookupInRanges(attrCovR, attrCovMin, attrCovMax, attrCovSingle, item._clock, item.length)
           }
           if (attrCov !== 0) mode = 1
         }
@@ -7106,12 +7364,15 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         } else if (itemsToRender == null) {
           flushRetain()
           if (retainInserts) {
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             d.retain(rawContent.length, undefined, clearedOwnAttribution())
           } else {
-            d.useFormats(currentFormats)
-            usingCurrentFormats = true
+            d.useFormats(getCurrentFmtObj())
             d.insert(rawContent)
           }
         } else {
@@ -7119,7 +7380,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           if (cov === 0) {
             if (changedFormatsCount === 0 && d.usedAttribution == null) {
               if (exactIndexValid && (walkedSteps & 511) === 64) {
-                seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+                seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
               }
               pendingRetain += rawContent.length
             } else {
@@ -7134,18 +7395,21 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           } else if (cov === 1) {
             if (exactIndexValid) {
               if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null) {
-                seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+                seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
               }
               exactIndexValid = false
             }
             flushRetain()
             if (retainInserts) {
-              d.useFormats(changedFormats)
-              usingChangedFormats = true
+              if (changedFormatsCount > 0) {
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+              } else {
+                d.useFormats(null)
+              }
               d.retain(rawContent.length, undefined, clearedOwnAttribution())
             } else {
-              d.useFormats(currentFormats)
-              usingCurrentFormats = true
+              d.useFormats(getCurrentFmtObj())
               d.insert(rawContent)
             }
             if (canEarlyExit) {
@@ -7155,7 +7419,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           } else {
             if (exactIndexValid) {
               if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null) {
-                seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+                seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
               }
               exactIndexValid = false
             }
@@ -7168,22 +7432,27 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
                 if (changedFormatsCount === 0 && d.usedAttribution == null) {
                   pendingRetain += idrange.len
                 } else {
-                  flushRetain()
-                  d.useFormats(changedFormats)
-                  usingChangedFormats = true
-                  d.retain(idrange.len)
+                  if (pendingRetain > 0) {
+                    d.useFormats(null)
+                    d.retain(pendingRetain)
+                    pendingRetain = 0
+                  }
+                  pendingStyledRetain += idrange.len
                 }
                 if (!isLast) str = splitStringRight(str, idrange.len)
               } else if (retainInserts) {
                 flushRetain()
-                d.useFormats(changedFormats)
-                usingChangedFormats = true
+                if (changedFormatsCount > 0) {
+                  d.useFormats(changedFormats)
+                  usingChangedFormats = true
+                } else {
+                  d.useFormats(null)
+                }
                 d.retain(idrange.len, undefined, clearedOwnAttribution())
                 if (!isLast) str = splitStringRight(str, idrange.len)
               } else {
                 flushRetain()
-                d.useFormats(currentFormats)
-                usingCurrentFormats = true
+                d.useFormats(getCurrentFmtObj())
                 const curStr = isLast ? str : splitStringLeft(str, idrange.len)
                 if (!isLast) str = splitStringRight(str, idrange.len)
                 d.insert(curStr)
@@ -7194,29 +7463,24 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           }
         }
       } else if (rawContent.constructor === ContentFormat) {
-        if (pendingStyledRetain > 0) {
-          flushRetain()
-        }
         if (renderer === null) {
           const { key, value } = /** @type {ContentFormat} */ (rawContent)
           if (itemsToRender === null) {
             if (item.deleted) continue
-            if (usingCurrentFormats) {
-              currentFormats = cloneFormatObj(currentFormats)
-              usingCurrentFormats = false
-            }
             if (value == null) {
-              delete currentFormats[key]
+              if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
             } else {
-              setOwnProp(currentFormats, key, value)
+              currentFmtMap.set(key, value)
+              currentFmtObj = null
             }
             if (retainInserts) {
-              previousFormats[key] = value
-              if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
-                usingChangedFormats = false
-                changedFormats = cloneFormatObj(changedFormats)
-              }
-              if (object.hasProperty(changedFormats, key)) {
+              prevFmtMap.set(key, value)
+              if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+                if (pendingStyledRetain > 0) flushRetain()
+                if (usingChangedFormats) {
+                  usingChangedFormats = false
+                  changedFormats = cloneFormatObj(changedFormats)
+                }
                 delete changedFormats[key]
                 changedFormatsCount--
               }
@@ -7226,57 +7490,59 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             if (isRendered) {
               exactIndexValid = false
               if (canEarlyExit) remainingRenderIds -= 1
-              if (usingCurrentFormats) {
-                currentFormats = cloneFormatObj(currentFormats)
-                usingCurrentFormats = false
-              }
-              if (usingChangedFormats) {
-                usingChangedFormats = false
-                changedFormats = cloneFormatObj(changedFormats)
-              }
               if (item.deleted) {
-                if (!retainInserts) previousFormats[key] = value
+                if (!retainInserts) prevFmtMap.set(key, value)
               } else {
-                if (retainInserts) previousFormats[key] = value
+                if (retainInserts) prevFmtMap.set(key, value)
                 if (value == null) {
-                  delete currentFormats[key]
+                  if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
                 } else {
-                  setOwnProp(currentFormats, key, value)
+                  currentFmtMap.set(key, value)
+                  currentFmtObj = null
                 }
               }
-              const curVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
-              const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+              const curVal = currentFmtMap.get(key) ?? null
+              const prevRaw = prevFmtMap.get(key)
+              const prevVal = (prevRaw !== undefined || prevFmtMap.has(key)) ? prevRaw : null
               if (equalFormats(curVal, prevVal)) {
-                if (object.hasProperty(changedFormats, key)) {
+                if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+                  if (pendingStyledRetain > 0) flushRetain()
+                  if (usingChangedFormats) {
+                    usingChangedFormats = false
+                    changedFormats = cloneFormatObj(changedFormats)
+                  }
                   delete changedFormats[key]
                   changedFormatsCount--
                 }
               } else {
-                if (!object.hasProperty(changedFormats, key)) {
+                if (pendingStyledRetain > 0) flushRetain()
+                if (usingChangedFormats) {
+                  usingChangedFormats = false
+                  changedFormats = cloneFormatObj(changedFormats)
+                }
+                if (changedFormatsCount === 0 || !object.hasProperty(changedFormats, key)) {
                   changedFormatsCount++
                 }
                 setOwnProp(changedFormats, key, curVal)
               }
               if (canEarlyExit && remainingRenderIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
             } else if (!item.deleted) {
-              if (usingCurrentFormats) {
-                currentFormats = cloneFormatObj(currentFormats)
-                usingCurrentFormats = false
-              }
-              if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
-                usingChangedFormats = false
-                changedFormats = cloneFormatObj(changedFormats)
-              }
               if (value == null) {
-                delete currentFormats[key]
+                if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
               } else {
-                setOwnProp(currentFormats, key, value)
+                currentFmtMap.set(key, value)
+                currentFmtObj = null
               }
-              if (object.hasProperty(changedFormats, key)) {
+              if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+                if (pendingStyledRetain > 0) flushRetain()
+                if (usingChangedFormats) {
+                  usingChangedFormats = false
+                  changedFormats = cloneFormatObj(changedFormats)
+                }
                 delete changedFormats[key]
                 changedFormatsCount--
               }
-              previousFormats[key] = value
+              prevFmtMap.set(key, value)
               if (canEarlyExit && remainingRenderIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0) break
             }
           }
@@ -7285,28 +7551,29 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           // fast-path unrendered unattributed markers whose key is not under an open attributed range.
           const isRend = itemsToRender == null ? true : (!modeZeroCovZero && itemCoverage(item._client, item._clock, 1) !== 0)
           const cf = /** @type {ContentFormat} */ (rawContent)
-          if (!isRend && !object.hasProperty(previousUnattributedFormats, cf.key)) {
+          const pUnattr = /** @type {Map<string, any>} */ (prevUnattrMap)
+          if (!isRend && (pUnattr.size === 0 || !pUnattr.has(cf.key))) {
             if (!item.deleted) {
               const { key, value } = cf
-              if (usingCurrentFormats) {
-                currentFormats = cloneFormatObj(currentFormats)
-                usingCurrentFormats = false
-              }
-              if (usingChangedFormats && object.hasProperty(changedFormats, key)) {
-                usingChangedFormats = false
-                changedFormats = cloneFormatObj(changedFormats)
-              }
               if (value == null) {
-                delete currentFormats[key]
+                if (currentFmtMap.size > 0 && currentFmtMap.delete(key)) currentFmtObj = null
               } else {
-                setOwnProp(currentFormats, key, value)
+                currentFmtMap.set(key, value)
+                currentFmtObj = null
               }
-              currentFormatsAttributed[key] = false
-              if (object.hasProperty(changedFormats, key)) {
+              if (/** @type {Set<string>} */ (currFmtAttrSet).size > 0) {
+                /** @type {Set<string>} */ (currFmtAttrSet).delete(key)
+              }
+              if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+                if (pendingStyledRetain > 0) flushRetain()
+                if (usingChangedFormats) {
+                  usingChangedFormats = false
+                  changedFormats = cloneFormatObj(changedFormats)
+                }
                 delete changedFormats[key]
                 changedFormatsCount--
               }
-              previousFormats[key] = value
+              prevFmtMap.set(key, value)
             }
           } else {
             exactIndexValid = false
@@ -7349,24 +7616,28 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
                 if (prevStruct instanceof Item && !prevStruct.deleted) {
                   const pc = prevStruct._content
                   if (typeof pc !== 'string' && pc.constructor === ContentFormat) {
-                    if (pendingStyledRetain > 0) {
-                      flushRetain()
-                    }
                     const { key, value } = pc
-                    if (usingChangedFormats) {
-                      usingChangedFormats = false
-                      changedFormats = cloneFormatObj(changedFormats)
-                    }
-                    if (!retainInserts) previousFormats[key] = value
-                    const curVal = object.hasProperty(currentFormats, key) ? currentFormats[key] : null
-                    const prevVal = object.hasProperty(previousFormats, key) ? previousFormats[key] : null
+                    if (!retainInserts) prevFmtMap.set(key, value)
+                    const curVal = currentFmtMap.get(key) ?? null
+                    const prevRaw = prevFmtMap.get(key)
+                    const prevVal = (prevRaw !== undefined || prevFmtMap.has(key)) ? prevRaw : null
                     if (equalFormats(curVal, prevVal)) {
-                      if (object.hasProperty(changedFormats, key)) {
+                      if (changedFormatsCount > 0 && object.hasProperty(changedFormats, key)) {
+                        if (pendingStyledRetain > 0) flushRetain()
+                        if (usingChangedFormats) {
+                          usingChangedFormats = false
+                          changedFormats = cloneFormatObj(changedFormats)
+                        }
                         delete changedFormats[key]
                         changedFormatsCount--
                       }
                     } else {
-                      if (!object.hasProperty(changedFormats, key)) {
+                      if (pendingStyledRetain > 0) flushRetain()
+                      if (usingChangedFormats) {
+                        usingChangedFormats = false
+                        changedFormats = cloneFormatObj(changedFormats)
+                      }
+                      if (changedFormatsCount === 0 || !object.hasProperty(changedFormats, key)) {
                         changedFormatsCount++
                       }
                       setOwnProp(changedFormats, key, curVal)
@@ -7419,13 +7690,16 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         if (retainInserts) {
           // attribution-overlay render (e.g. `toDelta({ renderer, retainInserts: true })`):
           // existing content is retained, clearing any formerly cached own-attribution
-          d.useFormats(changedFormats)
-          usingChangedFormats = true
+          if (changedFormatsCount > 0) {
+            d.useFormats(changedFormats)
+            usingChangedFormats = true
+          } else {
+            d.useFormats(null)
+          }
           d.retain(rawContent.getLength(), undefined, clearedOwnAttribution())
         } else {
           // full render: a plain insert of the whole item
-          d.useFormats(currentFormats)
-          usingCurrentFormats = true
+          d.useFormats(getCurrentFmtObj())
           if (deep && rawContent.constructor === ContentType) {
             d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
           } else {
@@ -7441,13 +7715,17 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
           if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
             if (exactIndexValid) {
               if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null) {
-                seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+                seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
               }
               exactIndexValid = false
             }
             flushRetain()
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             // @todo use current transaction instead
             d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()))
             if (canEarlyExit) {
@@ -7470,22 +7748,25 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         } else if (cov === 1) {
           if (exactIndexValid) {
             if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null) {
-              seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+              seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
             }
             exactIndexValid = false
           }
           flushRetain()
           if (retainInserts) {
-            d.useFormats(changedFormats)
-            usingChangedFormats = true
+            if (changedFormatsCount > 0) {
+              d.useFormats(changedFormats)
+              usingChangedFormats = true
+            } else {
+              d.useFormats(null)
+            }
             if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
               d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()), undefined, clearedOwnAttribution())
             } else {
               d.retain(rawContent.getLength(), undefined, clearedOwnAttribution())
             }
           } else {
-            d.useFormats(currentFormats)
-            usingCurrentFormats = true
+            d.useFormats(getCurrentFmtObj())
             if (deep && rawContent.constructor === ContentType) {
               d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
             } else {
@@ -7499,7 +7780,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
         } else {
           if (exactIndexValid) {
             if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null) {
-              seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+              seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
             }
             exactIndexValid = false
           }
@@ -7514,22 +7795,32 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
             if (!idrange.exists) {
               if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
                 flushRetain()
-                d.useFormats(changedFormats)
-                usingChangedFormats = true
+                if (changedFormatsCount > 0) {
+                  d.useFormats(changedFormats)
+                  usingChangedFormats = true
+                } else {
+                  d.useFormats(null)
+                }
                 // @todo use current transaction instead
                 d.modify(/** @type {ContentType} */ (rawContent).type.toDelta(getOptsAll()))
               } else if (changedFormatsCount === 0 && d.usedAttribution == null) {
                 pendingRetain += idrange.len
               } else {
-                flushRetain()
-                d.useFormats(changedFormats)
-                usingChangedFormats = true
-                d.retain(idrange.len)
+                if (pendingRetain > 0) {
+                  d.useFormats(null)
+                  d.retain(pendingRetain)
+                  pendingRetain = 0
+                }
+                pendingStyledRetain += idrange.len
               }
             } else if (retainInserts) {
               flushRetain()
-              d.useFormats(changedFormats)
-              usingChangedFormats = true
+              if (changedFormatsCount > 0) {
+                d.useFormats(changedFormats)
+                usingChangedFormats = true
+              } else {
+                d.useFormats(null)
+              }
               if (rawContent.constructor === ContentType && modified?.has(/** @type {ContentType} */ (rawContent).type)) {
                 // a de/re-attributed node (e.g. its insert-suggestion was accepted): clear its
                 // own attribution and descend so the nested walk heals exactly the child ids
@@ -7541,8 +7832,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
               }
             } else {
               flushRetain()
-              d.useFormats(currentFormats)
-              usingCurrentFormats = true
+              d.useFormats(getCurrentFmtObj())
               if (deep && rawContent.constructor === ContentType) {
                 d.insert([/** @type {any} */(rawContent).type.toDelta({ renderer, deep: true })]) // full state, see above
               } else {
@@ -7557,70 +7847,102 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     } else {
       if (exactIndexValid) {
         if (walkedSteps >= 64 && changedFormatsCount === 0 && d.usedAttribution == null && !item.deleted && item.countable) {
-          seedSearchMarkerInternal(node, item, pendingRetain, currentFormats)
+          seedSearchMarkerFromMap(node, item, pendingRetain, currentFmtMap)
         }
         exactIndexValid = false
       }
       const rawC = item._content
       const isStr = typeof rawC === 'string'
-      const content = isStr ? new ContentString(rawC) : rawC
       const r = /** @type {AbstractRenderer} */ (renderer) // mode 1 implies a renderer
-      cs.length = 0
       if (itemsToRender != null) {
-        const rslice = itemsToRender.slice(item._client, item._clock, item.length)
-        // fresh content deleted by the very change being rendered gets mode 3: it renders as
-        // an insert even under `retainDeletes` — the consuming state (e.g. the maintained
-        // `delta` cache) has never seen it, so there is nothing to retain. Freshness is
-        // decided per id range, NOT per item: structs merge across cleanups (e.g. a queued
-        // transaction's render runs after an earlier finally-block merged its fresh item into
-        // an older neighbor), so one item can span fresh and pre-existing ids. ContentFormat
-        // markers are exempt and keep mode 0 (the retained-marker path; they never merge, so
-        // the whole-item check is exact): the format state machine treats fresh-deleted
-        // markers exactly like before this change rendered.
-        const checkFresh = item.deleted && insertedItems !== null && (isStr || content.constructor !== ContentFormat)
-        const freshFormat = item.deleted && insertedItems !== null && !isStr && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
-        let itemContent = (!isStr && rslice.length > 1) ? content.copy() : content
-        const owned = isStr || rslice.length > 1
-        for (let ir = 0; ir < rslice.length; ir++) {
-          const idrange = rslice[ir]
-          let c = itemContent
-          if (ir !== rslice.length - 1) {
-            itemContent = itemContent.splice(idrange.len)
-          }
-          if (!idrange.exists || !checkFresh) {
-            r.readContent(cs, item._client, idrange.clock, item.deleted, c,
-              idrange.exists ? (freshFormat ? 0 : 2) : 0)
-          } else {
-            // an exists range may itself straddle fresh and pre-existing ids (ranges from
-            // different sources merge in `itemsToRender`) — split it against `insertedItems`
-            const fslice = insertedItems.slice(item._client, idrange.clock, idrange.len)
-            let subContent = (!owned && fslice.length > 1) ? c.copy() : c
-            for (let fi = 0; fi < fslice.length; fi++) {
-              const frange = fslice[fi]
-              c = subContent
-              if (fi !== fslice.length - 1) {
-                subContent = subContent.splice(frange.len)
+        const iCov = itemCoverage(item._client, item._clock, item.length)
+        if (iCov === 0 && plainRendererDirect && isStr) {
+          const retLen = item.deleted ? r.contentLength(item) : rawC.length
+          if (retLen > 0) {
+            if (changedFormatsCount === 0 && d.usedAttribution == null) {
+              pendingRetain += retLen
+            } else {
+              if (pendingRetain > 0) {
+                d.useFormats(null)
+                d.retain(pendingRetain)
+                pendingRetain = 0
               }
-              r.readContent(cs, item._client, frange.clock, item.deleted, c, frange.exists ? 3 : 2)
+              pendingStyledRetain += retLen
             }
           }
-        }
-        if (freshFormat) {
-          // fresh format markers stay on the retained path (mode 0, see `checkFresh`), but
-          // the format state machine must still see their freshness: a fresh clear marker
-          // that resets-to-previous ends an attributed range and must emit the per-key
-          // attribution clear (`cs` is reset per item; a freshFormat item is a single
-          // len-1 ContentFormat, so this marks exactly its pieces)
-          for (let i = 0; i < cs.length; i++) { cs[i].fresh = true }
+        } else {
+          const content = isStr ? new ContentString(rawC) : rawC
+          cs.length = 0
+          if (iCov === 0) {
+            const freshFormat = item.deleted && insertedItems !== null && !isStr && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
+            r.readContent(cs, item._client, item._clock, item.deleted, content, 0)
+            if (freshFormat) {
+              for (let i = 0; i < cs.length; i++) { cs[i].fresh = true }
+            }
+          } else if (iCov === 1 && !item.deleted) {
+            r.readContent(cs, item._client, item._clock, false, content, 2)
+          } else {
+            const rslice = itemsToRender.slice(item._client, item._clock, item.length)
+            // fresh content deleted by the very change being rendered gets mode 3: it renders as
+            // an insert even under `retainDeletes` — the consuming state (e.g. the maintained
+            // `delta` cache) has never seen it, so there is nothing to retain. Freshness is
+            // decided per id range, NOT per item: structs merge across cleanups (e.g. a queued
+            // transaction's render runs after an earlier finally-block merged its fresh item into
+            // an older neighbor), so one item can span fresh and pre-existing ids. ContentFormat
+            // markers are exempt and keep mode 0 (the retained-marker path; they never merge, so
+            // the whole-item check is exact): the format state machine treats fresh-deleted
+            // markers exactly like before this change rendered.
+            const checkFresh = item.deleted && insertedItems !== null && (isStr || content.constructor !== ContentFormat)
+            const freshFormat = item.deleted && insertedItems !== null && !isStr && content.constructor === ContentFormat && insertedItems.has(item._client, item._clock)
+            let itemContent = (!isStr && rslice.length > 1) ? content.copy() : content
+            const owned = isStr || rslice.length > 1
+            for (let ir = 0; ir < rslice.length; ir++) {
+              const idrange = rslice[ir]
+              let c = itemContent
+              if (ir !== rslice.length - 1) {
+                itemContent = itemContent.splice(idrange.len)
+              }
+              if (!idrange.exists || !checkFresh) {
+                r.readContent(cs, item._client, idrange.clock, item.deleted, c,
+                  idrange.exists ? (freshFormat ? 0 : 2) : 0)
+              } else {
+                // an exists range may itself straddle fresh and pre-existing ids (ranges from
+                // different sources merge in `itemsToRender`) — split it against `insertedItems`
+                const fslice = insertedItems.slice(item._client, idrange.clock, idrange.len)
+                let subContent = (!owned && fslice.length > 1) ? c.copy() : c
+                for (let fi = 0; fi < fslice.length; fi++) {
+                  const frange = fslice[fi]
+                  c = subContent
+                  if (fi !== fslice.length - 1) {
+                    subContent = subContent.splice(frange.len)
+                  }
+                  r.readContent(cs, item._client, frange.clock, item.deleted, c, frange.exists ? 3 : 2)
+                }
+              }
+            }
+            if (freshFormat) {
+              // fresh format markers stay on the retained path (mode 0, see `checkFresh`), but
+              // the format state machine must still see their freshness: a fresh clear marker
+              // that resets-to-previous ends an attributed range and must emit the per-key
+              // attribution clear (`cs` is reset per item; a freshFormat item is a single
+              // len-1 ContentFormat, so this marks exactly its pieces)
+              for (let i = 0; i < cs.length; i++) { cs[i].fresh = true }
+            }
+          }
+          for (let i = 0; i < cs.length; i++) {
+            /** @type {(c: AttributedContent<any>) => void} */ (processContent)(cs[i])
+          }
         }
       } else {
+        const content = isStr ? new ContentString(rawC) : rawC
+        cs.length = 0
         r.readContent(cs, item._client, item._clock, item.deleted, content, 1)
-      }
-      for (let i = 0; i < cs.length; i++) {
-        /** @type {(c: AttributedContent<any>) => void} */ (processContent)(cs[i])
+        for (let i = 0; i < cs.length; i++) {
+          /** @type {(c: AttributedContent<any>) => void} */ (processContent)(cs[i])
+        }
       }
     }
-    if (usePlainRendererExit && remainingExitIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0 && object.isEmpty(previousUnattributedFormats)) {
+    if (usePlainRendererExit && remainingExitIds <= 0 && remainingModifiedChildren <= 0 && changedFormatsCount === 0 && (prevUnattrMap === null || prevUnattrMap.size === 0)) {
       if (d.usedAttribution == null) {
         break
       }

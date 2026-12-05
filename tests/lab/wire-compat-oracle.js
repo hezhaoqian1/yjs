@@ -25637,14 +25637,16 @@ const runInteractive13Oracle = () => {
       const umP1 = new Y.UndoManager(tP1, { captureTimeout: 0 })
       tP1.format(200, 30, { bold: true })
       umP1.undo()
-      tP1.format(0, 400, { bold: 'outer' })
+      dP1.transact(() => {
+        tP1.format(0, 400, { bold: 'outer' })
+      }, 'remote')
       tP1.get(350) // marker at >= 230 holds bold='outer'
       assertMarkersExact(tP1, '9bl.2(e):pre-nested-redo')
       dP1.transact(() => {
         // Insert a same-transaction non-deferred bold:null left of opener (at 100) before umP1.redo()
         tP1.format(100, 10, { bold: null })
-        umP1.redo()
-      })
+        assertInvariant(umP1.redo() !== null, '9bl.2(e): expected umP1.redo() to actually redo stack item')
+      }, 'remote')
       assertMarkersExact(tP1, '9bl.2(e):post-nested-redo')
       const dCheck1 = new Y.Doc({ gc: false })
       Y.applyUpdate(dCheck1, Y.encodeStateAsUpdate(dP1))
@@ -25863,29 +25865,47 @@ const runInteractive13Oracle = () => {
       um3.destroy()
 
       // Explicit AUDIT-07 split-promotion check: redoItem splits a queued singleDeleteItem
+      // *during* popStackItem via traceRedoneNeighborToParent on a restored child YNode!
       const dSp = new Y.Doc({ gc: false })
       dSp.clientID = 945
       try {
-        const tSp = dSp.get('t')
-        tSp.insert(0, 'ABCD')
-        const umSp = new Y.UndoManager(tSp, { captureTimeout: 60000 })
-        // Within one StackItem: delete 'BC' (1..3) and insert contiguous 'XY' at pos 1
-        tSp.delete(1, 2)
-        tSp.insert(1, 'X')
-        tSp.insert(2, 'Y')
-        assertInvariant(tSp.toString() === 'AXYD', `9bl.5(audit07): setup mismatch ${tSp.toString()}`)
-        // Force a split on 'XY' during redoItem by inserting a remote anchor between X and Y
-        const dPeer = new Y.Doc({ gc: false })
-        dPeer.clientID = 946
-        Y.applyUpdate(dPeer, Y.encodeStateAsUpdate(dSp))
-        const svSp = Y.encodeStateVector(dSp)
-        dPeer.get('t').insert(2, '!')
-        Y.applyUpdate(dSp, Y.encodeStateAsUpdate(dPeer, svSp), 'remote')
-        assertInvariant(tSp.toString() === 'AX!YD', `9bl.5(audit07): remote split setup mismatch ${tSp.toString()}`)
+        const rSp = dSp.get('r')
+        const c = new Y.Node('p')
+        dSp.transact(() => {
+          rSp.insert(0, [c])
+          c.insert(0, 'AZB')
+        }, 'init')
+        const umB = new Y.UndoManager(rSp, { captureTimeout: 0, trackedOrigins: new Set(['delAB']) })
+        const umA = new Y.UndoManager(rSp, { captureTimeout: 0, trackedOrigins: new Set(['delC']) })
+        const umSp = new Y.UndoManager(rSp, { captureTimeout: 60000, trackedOrigins: new Set(['sp', umB]) })
+        // 1) Delete 'Z' on c (captured in umSp.undoStack[0].deletes)
+        dSp.transact(() => { c.delete(1, 1) }, 'sp')
+        // 2) Delete 'AB' on c via umB, then delete empty c via umA, then restore empty c2 via umA.undo()
+        dSp.transact(() => { c.delete(0, 2) }, 'delAB')
+        dSp.transact(() => { rSp.delete(0, 1) }, 'delC')
+        umA.undo()
+        // 3) umB.undo() restores 'A'+'B' onto c2, merging into ONE unsplit Item 'AB' (len=2)
+        //    and coalescing into umSp.undoStack[0].inserts as a singleDeleteItem!
+        umB.undo()
+        const c2 = /** @type {Y.Node<any>} */ (rSp.get(0))
+        const pre = c2._start
+        assertInvariant(c2.toString() === '<p>AB</p>', `9bl.5(audit07): setup mismatch ${c2.toString()}`)
+        if (pre === null) {
+          throw new Error('9bl.5(audit07): expected non-null c2._start')
+        }
+        assertInvariant(pre.length === 2 && pre._content === 'AB', '9bl.5(audit07): expected unsplit merged singleDeleteItem AB before undo')
+        const preClock = pre._clock
+        let midLen = -1
+        dSp.on('beforeObserverCalls', () => {
+          midLen = dSp.store.getRaw(945, preClock).length
+        })
+        // umSp.undo() queues 'AB' as singleDeleteItem, then redoItem('Z') traces 'A' onto c2
+        // and splits 'AB' (len 2 -> len 1) mid-popStackItem -> AUDIT-07 must delete BOTH halves!
         umSp.undo()
-        assertInvariant(tSp.toString() === 'AB!CD' || tSp.toString() === 'A!BCD' || tSp.toString() === 'ABC!D', `9bl.5(audit07): singleDeleteItem split leaked char! got ${tSp.toString()}`)
-        assertInvariant(!tSp.toString().includes('X') && !tSp.toString().includes('Y'), `9bl.5(audit07): leaked X or Y after split undo: ${tSp.toString()}`)
-        dPeer.destroy()
+        assertInvariant(midLen === 1, `9bl.5(audit07): expected singleDeleteItem to split mid-redoItem (len=1), got ${midLen}`)
+        assertInvariant(c2.toString() === '<p>Z</p>', `9bl.5(audit07): singleDeleteItem split during redoItem leaked char! got ${c2.toString()}`)
+        umA.destroy()
+        umB.destroy()
         umSp.destroy()
       } finally {
         dSp.destroy()
@@ -25894,6 +25914,639 @@ const runInteractive13Oracle = () => {
       verifyDocInvariants(d1, { expectNoPending: true, label: '9bl.5:d1' })
     } finally {
       d1.destroy()
+    }
+  }
+}
+
+/**
+ * Suite 9bm (INTERACTIVE-14): Renderer change-render Map/Set format state & pendingStyledRetain
+ * coalescing, attrCovIdx sequential cursor hint, mode===1 iCov===0 fast path, instance-patched
+ * renderer bypass, cold-doc pre-seeded marker preservation under DiffRenderer/AttributionsRenderer,
+ * O(M log M + D) findRenderedMarkerForPlainRenderer prefix sums (>128 ranges / >64 deletes),
+ * and inline 0/1/2-attr serializePlainNodeAttrs parity.
+ */
+const runInteractive14Oracle = () => {
+  /**
+   * Verify every `ArraySearchMarker` on `node` has exact live index and active format map.
+   *
+   * @param {Y.Node<any>} node
+   * @param {string} label
+   */
+  const assertMarkersExact = (node, label) => {
+    const sm = node._searchMarker
+    if (sm === null || sm.length === 0) return
+    /** @type {Map<Y.Item, { idx: number, fmts: Map<string, any> }>} */
+    const truth = new Map()
+    /** @type {Map<string, any>} */
+    const active = new Map()
+    let idx = 0
+    for (let it = node._start; it !== null; it = it.right) {
+      if (it.marker) {
+        truth.set(it, { idx, fmts: new Map(active) })
+      }
+      if ((it.info & 4) === 0) {
+        if ((it.info & 2) !== 0) {
+          idx += it.length
+        } else if (typeof it._content !== 'string' && it._content instanceof Y.ContentFormat) {
+          if (it._content.value === null) active.delete(it._content.key)
+          else active.set(it._content.key, it._content.value)
+        }
+      }
+    }
+    assertInvariant(idx === node._length, `${label}: _length mismatch ${idx} vs ${node._length}`)
+    for (let i = 0; i < sm.length; i++) {
+      const m = sm[i]
+      assertInvariant(m.p.marker, `${label}: marker[${i}] missing item.marker flag`)
+      if (node._hasFormatting) {
+        assertInvariant(!m.p.deleted && m.p.countable, `${label}: invalid formatted marker[${i}]`)
+      }
+      const exp = truth.get(m.p)
+      if (exp === undefined) {
+        throw new Error(`${label}: marker[${i}] not in live list`)
+      }
+      assertInvariant(m.index === exp.idx, `${label}: marker[${i}] index ${m.index} != ${exp.idx}`)
+      const mf = m.formats
+      if (exp.fmts.size === 0) {
+        assertInvariant(mf === null || mf.size === 0, `${label}: marker[${i}] expected empty formats`)
+      } else {
+        assertInvariant(mf !== null && mf.size === exp.fmts.size, `${label}: marker[${i}] formats size mismatch`)
+        exp.fmts.forEach((v, k) => {
+          assertInvariant(mf !== null && mf.get(k) === v, `${label}: marker[${i}] fmt[${k}] mismatch`)
+        })
+      }
+    }
+  }
+
+  // 9bm.1: Cold-document regression — load rich-text doc from encoded update, pre-seed search
+  // markers, then edit under DiffRenderer & AttributionsRenderer (both text insertContent with
+  // format changes and insertDeltaNode); verify pre-seeded markers are NOT wiped, remain 100%
+  // exact, match markerless reference doc, and clean up on exception.
+  {
+    const dSrc = new Y.Doc({ gc: false })
+    dSrc.clientID = 1401
+    const tSrc = dSrc.get('t')
+    const dBuild = delta.create()
+    for (let i = 0; i < 60; i++) {
+      const fmt = i % 3 === 0 ? { bold: true } : (i % 3 === 1 ? { italic: true, color: '#336699' } : undefined)
+      dBuild.insert(`seg${String(i).padStart(2, '0')}_` + 'x'.repeat(494), fmt)
+    }
+    tSrc.applyDelta(dBuild.done())
+    const coldUpdate = Y.encodeStateAsUpdate(dSrc)
+    dSrc.destroy()
+
+    // (a) Cold-doc + DiffRenderer (with pre-seeded markers vs markerless ref)
+    const dPrev = new Y.Doc({ gc: false })
+    const dNext = new Y.Doc({ gc: false })
+    const dPrevRef = new Y.Doc({ gc: false })
+    const dNextRef = new Y.Doc({ gc: false })
+    dPrev.clientID = 1402
+    dNext.clientID = 1403
+    dPrevRef.clientID = 1402
+    dNextRef.clientID = 1403
+    try {
+      Y.applyUpdate(dPrev, coldUpdate)
+      Y.applyUpdate(dNext, coldUpdate)
+      Y.applyUpdate(dPrevRef, coldUpdate)
+      Y.applyUpdate(dNextRef, coldUpdate)
+      const tNext = dNext.get('t')
+      const tNextRef = dNextRef.get('t')
+      tNextRef._searchMarker = null // markerless reference
+
+      // Pre-seed markers across the cold loaded document (read-only gets)
+      for (let pos = 500; pos < 29500; pos += 1000) {
+        tNext.get(pos)
+      }
+      const initialMarkerCount = tNext._searchMarker !== null ? tNext._searchMarker.length : 0
+      assertInvariant(initialMarkerCount >= 20, `9bm.1(a): expected >=20 pre-seeded cold markers, got ${initialMarkerCount}`)
+      assertMarkersExact(tNext, '9bm.1(a):pre-edit')
+
+      const dr = new Y.DiffRenderer(dPrev, dNext)
+      const drRef = new Y.DiffRenderer(dPrevRef, dNextRef)
+      // Track maintained delta via observe on both
+      let cached = tNext.toDelta({ renderer: dr })
+      tNext.observe(ev => {
+        cached = delta.create().apply(cached).apply(ev.getDelta({ renderer: dr })).done()
+      })
+
+      // 30 formatted text inserts across the cold doc under DiffRenderer
+      for (let k = 0; k < 30; k++) {
+        const pos = 700 + k * 900
+        const fmt = k % 3 === 0 ? { underline: true } : (k % 3 === 1 ? { bold: true, italic: true } : undefined)
+        const op = delta.create().retain(pos).insert(`INS${k}`, fmt).done()
+        tNext.applyDelta(op, null, { renderer: dr })
+        tNextRef.applyDelta(op, null, { renderer: drRef })
+      }
+      const afterTextMarkers = tNext._searchMarker !== null ? tNext._searchMarker.length : 0
+      assertInvariant(afterTextMarkers >= 20, `9bm.1(a): cold pre-seeded markers wiped by formatted insertContent! got ${afterTextMarkers}`)
+      assertMarkersExact(tNext, '9bm.1(a):post-text-inserts')
+
+      // Also exercise insertDeltaNode with format changes under DiffRenderer
+      for (let k = 0; k < 5; k++) {
+        const pos = 1200 + k * 5000
+        const childD = delta.create('span').setAttr('k', `v${k}`).insert(`node${k}`).done()
+        const op = delta.create().retain(pos).insert([childD], { bold: true, tag: `t${k}` }).done()
+        tNext.applyDelta(op, null, { renderer: dr })
+        tNextRef.applyDelta(op, null, { renderer: drRef })
+      }
+      const afterNodeMarkers = tNext._searchMarker !== null ? tNext._searchMarker.length : 0
+      assertInvariant(afterNodeMarkers >= 20, `9bm.1(a): cold pre-seeded markers wiped by insertDeltaNode! got ${afterNodeMarkers}`)
+      assertMarkersExact(tNext, '9bm.1(a):post-delta-nodes')
+
+      const fresh = tNext.toDelta({ renderer: dr })
+      const freshRef = tNextRef.toDelta({ renderer: drRef })
+      assertInvariant(fresh.equals(freshRef), '9bm.1(a): cold-doc DiffRenderer delta mismatch vs markerless ref')
+      assertInvariant(cached.equals(fresh), '9bm.1(a): cold-doc DiffRenderer maintained delta mismatch')
+
+      // Exception cleanup inside insertDeltaNode under DiffRenderer: invalid nested retain throws
+      const badChild = delta.create('bad').retain(999).insert('oops').done()
+      const badOp = delta.create().retain(2000).insert([badChild], { italic: true }).done()
+      let threw = false
+      try {
+        tNext.applyDelta(badOp, null, { renderer: dr })
+      } catch (_e) {
+        threw = true
+      }
+      assertInvariant(threw, '9bm.1(a): expected invalid insertDeltaNode to throw')
+      assertInvariant((tNext._flags & 8) === 0, '9bm.1(a): YNODE_FLAG_UPDATING_MARKERS leaked after throw!')
+      assertInvariant(tNext._searchMarker !== null && tNext._searchMarker.length === 0, '9bm.1(a): expected markers cleared on insertDeltaNode exception')
+
+      dr.destroy()
+      drRef.destroy()
+    } finally {
+      dPrev.destroy()
+      dNext.destroy()
+      dPrevRef.destroy()
+      dNextRef.destroy()
+    }
+
+    // (b) Cold-doc + AttributionsRenderer (default & custom renderedContent)
+    const dAttr = new Y.Doc({ gc: false })
+    const dAttrRef = new Y.Doc({ gc: false })
+    dAttr.clientID = 1404
+    dAttrRef.clientID = 1404
+    try {
+      Y.applyUpdate(dAttr, coldUpdate)
+      Y.applyUpdate(dAttrRef, coldUpdate)
+      const tA = dAttr.get('t')
+      const tARef = dAttrRef.get('t')
+      tARef._searchMarker = null
+      for (let pos = 500; pos < 29500; pos += 1000) tA.get(pos)
+      assertInvariant(tA._searchMarker !== null && tA._searchMarker.length >= 20, '9bm.1(b): expected >=20 pre-seeded markers')
+      const insMap = Y.createIdMap()
+      insMap.add(1401, 1000, 500, [Y.createContentAttribute('insert', 'alice')])
+      const ar = new Y.AttributionsRenderer({ inserts: insMap, deletes: Y.createIdMap() })
+      const arRef = new Y.AttributionsRenderer({ inserts: insMap, deletes: Y.createIdMap() })
+      for (let k = 0; k < 15; k++) {
+        const op = delta.create().retain(600 + k * 1500).insert(`BLAME${k}`, { bold: true }).done()
+        tA.applyDelta(op, null, { renderer: ar })
+        tARef.applyDelta(op, null, { renderer: arRef })
+      }
+      assertInvariant(tA._searchMarker !== null && tA._searchMarker.length >= 20, '9bm.1(b): AttributionsRenderer wiped cold markers!')
+      assertMarkersExact(tA, '9bm.1(b):post-attr-edits')
+      assertInvariant(tA.toDelta({ renderer: ar }).equals(tARef.toDelta({ renderer: arRef })), '9bm.1(b): AttributionsRenderer parity mismatch')
+
+      // Custom renderedContent (_isPlainAttributions === true, _plainUnattributed === false)
+      const rcSet = Y.createInsertSetFromStructStore(dAttr.store, false)
+      const arCustom = new Y.AttributionsRenderer({ inserts: insMap, deletes: Y.createIdMap() }, { renderedContent: rcSet })
+      const arCustomRef = new Y.AttributionsRenderer({ inserts: insMap, deletes: Y.createIdMap() }, { renderedContent: rcSet })
+      for (let k = 0; k < 5; k++) {
+        const op = delta.create().retain(700 + k * 2500).insert(`CUST${k}`, { underline: true }).done()
+        tA.applyDelta(op, null, { renderer: arCustom })
+        tARef.applyDelta(op, null, { renderer: arCustomRef })
+      }
+      assertInvariant(tA._searchMarker !== null && tA._searchMarker.length >= 20, '9bm.1(b): custom renderedContent AttributionsRenderer wiped cold markers!')
+      assertMarkersExact(tA, '9bm.1(b):post-custom-rc-edits')
+      assertInvariant(tA.toDelta({ renderer: arCustom }).equals(tARef.toDelta({ renderer: arCustomRef })), '9bm.1(b): custom renderedContent parity mismatch')
+
+      // Re-entrancy guard (R49 P1 #2): inserting a preliminary YNode with custom applyDelta
+      // under a renderer must NOT leave stale markers visible while opening formats are unclosed.
+      const customChild = new Y.Node('box')
+      customChild.insert(0, 'prelim')
+      let reentrantMarkerOk = false
+      const origApply = customChild.applyDelta.bind(customChild)
+      customChild.applyDelta = (dArg, origArg, optsArg) => {
+        assertMarkersExact(tA, '9bm.1(b):inside-custom-child-applyDelta')
+        reentrantMarkerOk = true
+        return origApply(dArg, origArg, optsArg)
+      }
+      tA.applyDelta(delta.create().retain(1000).insert([customChild], { strike: true }).done(), null, { renderer: ar })
+      assertInvariant(reentrantMarkerOk, '9bm.1(b): custom child applyDelta did not run')
+      assertMarkersExact(tA, '9bm.1(b):post-custom-child')
+
+      arCustom.destroy()
+      arCustomRef.destroy()
+      ar.destroy()
+      arRef.destroy()
+    } finally {
+      dAttr.destroy()
+      dAttrRef.destroy()
+    }
+  }
+
+  // 9bm.2: Large suggestion count (>128 ranges, >64 deletes = 160 suggestions) exercising
+  // findRenderedMarkerForPlainRenderer O(M log M + D) prefix sum + collectPlainRendererNodeDeletes
+  // + computeRenderedOffsetBeforeMarker (markerIdxMap), plus small (<8) delete path.
+  {
+    const dPrev = new Y.Doc({ gc: false })
+    const dNext = new Y.Doc({ gc: false })
+    const dPrevRef = new Y.Doc({ gc: false })
+    const dNextRef = new Y.Doc({ gc: false })
+    dPrev.clientID = 1411
+    dNext.clientID = 1412
+    dPrevRef.clientID = 1411
+    dNextRef.clientID = 1412
+    try {
+      const base = delta.create()
+      for (let i = 0; i < 200; i++) {
+        base.insert(`W${String(i).padStart(3, '0')}_` + 'a'.repeat(95))
+      }
+      const initD = base.done()
+      dPrev.get('t').applyDelta(initD)
+      Y.applyUpdate(dNext, Y.encodeStateAsUpdate(dPrev))
+      Y.applyUpdate(dPrevRef, Y.encodeStateAsUpdate(dPrev))
+      Y.applyUpdate(dNextRef, Y.encodeStateAsUpdate(dPrev))
+      const tNext = dNext.get('t')
+      const tNextRef = dNextRef.get('t')
+      tNextRef._searchMarker = null
+
+      const dr = new Y.DiffRenderer(dPrev, dNext)
+      const drRef = new Y.DiffRenderer(dPrevRef, dNextRef)
+
+      // Create 80 suggested deletes + 80 suggested inserts = 160 suggestions (>128 ranges, >64 deletes!)
+      for (let i = 0; i < 80; i++) {
+        const delPos = i * 220 + 10
+        const delOp = delta.create().retain(delPos).delete(6).done()
+        tNext.applyDelta(delOp, null, { renderer: dr })
+        tNextRef.applyDelta(delOp, null, { renderer: drRef })
+        const insOp = delta.create().retain(delPos + 50).insert(`S${i}`).done()
+        tNext.applyDelta(insOp, null, { renderer: dr })
+        tNextRef.applyDelta(insOp, null, { renderer: drRef })
+      }
+      // Seed >=15 markers so mLen >= 8 && delCount >= 8 triggers prefix-sum & markerIdxMap paths
+      for (let pos = 500; pos < tNext.length - 500; pos += 1000) tNext.get(pos)
+      assertInvariant(tNext._searchMarker !== null && tNext._searchMarker.length >= 15, '9bm.2: expected >=15 markers')
+      assertMarkersExact(tNext, '9bm.2:pre-editor-ops')
+
+      let cached = tNext.toDelta({ renderer: dr })
+      tNext.observe(ev => {
+        cached = delta.create().apply(cached).apply(ev.getDelta({ renderer: dr })).done()
+      })
+
+      // Perform 30 editor inserts & deletes across start/middle/end
+      const positions = [5, 400, 1500, 3200, 6100, 9400, 12700, 15900, 18500, 19800]
+      for (let round = 0; round < 3; round++) {
+        for (let p = 0; p < positions.length; p++) {
+          const pos = positions[p] + round * 17
+          if (p % 2 === 0) {
+            const op = delta.create().retain(pos).insert(`E${round}_${p}`).done()
+            tNext.applyDelta(op, null, { renderer: dr })
+            tNextRef.applyDelta(op, null, { renderer: drRef })
+          } else {
+            const op = delta.create().retain(pos).delete(4).done()
+            tNext.applyDelta(op, null, { renderer: dr })
+            tNextRef.applyDelta(op, null, { renderer: drRef })
+          }
+        }
+      }
+      assertMarkersExact(tNext, '9bm.2:post-editor-ops')
+      const fresh = tNext.toDelta({ renderer: dr })
+      const freshRef = tNextRef.toDelta({ renderer: drRef })
+      assertInvariant(fresh.equals(freshRef), '9bm.2: >128-range DiffRenderer mismatch vs markerless ref')
+      assertInvariant(cached.equals(fresh), '9bm.2: >128-range maintained delta mismatch')
+
+      // Small delete count (<8 deletes) branch sanity check
+      const dSmallP = new Y.Doc({ gc: false })
+      const dSmallN = new Y.Doc({ gc: false })
+      dSmallP.clientID = 1415
+      dSmallN.clientID = 1416
+      try {
+        dSmallP.get('t').insert(0, 'z'.repeat(8000))
+        Y.applyUpdate(dSmallN, Y.encodeStateAsUpdate(dSmallP))
+        const tSN = dSmallN.get('t')
+        const drS = new Y.DiffRenderer(dSmallP, dSmallN)
+        for (let i = 0; i < 3; i++) tSN.applyDelta(delta.create().retain(1000 + i * 2000).delete(5).done(), null, { renderer: drS })
+        for (let pos = 400; pos < 7600; pos += 600) tSN.get(pos)
+        let cachedS = tSN.toDelta({ renderer: drS })
+        tSN.observe(ev => {
+          cachedS = delta.create().apply(cachedS).apply(ev.getDelta({ renderer: drS })).done()
+        })
+        tSN.applyDelta(delta.create().retain(6500).insert('TINY').done(), null, { renderer: drS })
+        assertInvariant(cachedS.equals(tSN.toDelta({ renderer: drS })), '9bm.2: small-delete branch mismatch')
+        drS.destroy()
+      } finally {
+        dSmallP.destroy()
+        dSmallN.destroy()
+      }
+
+      dr.destroy()
+      drRef.destroy()
+    } finally {
+      dPrev.destroy()
+      dNext.destroy()
+      dPrevRef.destroy()
+      dNextRef.destroy()
+    }
+  }
+
+  // 9bm.3: renderFormattedChildren — '__proto__' format keys, pendingStyledRetain coalescing
+  // across unrendered ContentFormats & cov===2 splits, attrCovIdx non-monotonic/multi-client
+  // clocks vs subclass oracle, mode===1 iCov===0 partially-attributed deletes, and instance-patched
+  // hasItem/readContent/contentLength bypass.
+  {
+    // Subclass oracle that forces _plainUnattributed = false so every item uses rendererMode/readContent
+    class SubDiffRenderer extends Y.DiffRenderer {}
+    class SubAttrRenderer extends Y.AttributionsRenderer {}
+
+    // (a) '__proto__' format key + pendingStyledRetain coalescing across unrendered formats & cov===2
+    const dP = new Y.Doc({ gc: false })
+    const dN = new Y.Doc({ gc: false })
+    dP.clientID = 1421
+    dN.clientID = 1422
+    try {
+      const tP = dP.get('t')
+      const init = delta.create()
+      for (let i = 0; i < 40; i++) {
+        init.insert(`tok${i}_`, i % 2 === 0 ? { italic: true } : { underline: true })
+      }
+      tP.applyDelta(init.done())
+      Y.applyUpdate(dN, Y.encodeStateAsUpdate(dP))
+      const tN = dN.get('t')
+      const drFast = new Y.DiffRenderer(dP, dN)
+      const drSub = new SubDiffRenderer(dP, dN)
+      assertInvariant(drFast._plainUnattributed === true && drSub._plainUnattributed === false, '9bm.3(a): expected plain vs subclass distinction')
+
+      let cachedFast = tN.toDelta({ renderer: drFast })
+      let cachedSub = tN.toDelta({ renderer: drSub })
+      tN.observe(ev => {
+        const df = ev.getDelta({ renderer: drFast })
+        const ds = ev.getDelta({ renderer: drSub })
+        assertInvariant(df.equals(ds), '9bm.3(a): event delta mismatch between plain and subclass DiffRenderer')
+        cachedFast = delta.create().apply(cachedFast).apply(df).done()
+        cachedSub = delta.create().apply(cachedSub).apply(ds).done()
+      })
+
+      // Apply attributed format spans covering 30 unrendered ContentFormat markers!
+      tN.format(10, 150, { bold: true, strike: true })
+      // Trigger a mid-item (cov===2) split inside the attributed format span!
+      tN.insert(75, 'MID')
+      // Delete a single char inside an attributed string item (creates partial attribution on deleted string)
+      tN.delete(20, 3)
+      // Clear strike format on a sub-range
+      tN.format(30, 40, { strike: null })
+      // Edit outside the attributed span to exercise mode===1 iCov===0 over attributed deleted + live strings!
+      tN.insert(tN.length, 'TAIL')
+
+      const freshFast = tN.toDelta({ renderer: drFast })
+      const freshSub = tN.toDelta({ renderer: drSub })
+      assertInvariant(freshFast.equals(freshSub), '9bm.3(a): fresh delta mismatch vs subclass')
+      assertInvariant(cachedFast.equals(freshFast), '9bm.3(a): cachedFast != freshFast')
+      assertInvariant(cachedSub.equals(freshSub), '9bm.3(a): cachedSub != freshSub')
+
+      // Separately verify '__proto__' format keys: both event deltas and full renders must match
+      // SubDiffRenderer bit-for-bit without polluting Object.prototype (lib0's delta.apply strips
+      // '__proto__' on merge, so verify direct event/fresh parity here).
+      const protoFmt = {}
+      Object.defineProperty(protoFmt, '__proto__', { value: 'protoVal', enumerable: true, configurable: true, writable: true })
+      tN.format(12, 80, protoFmt)
+      const protoClear = {}
+      Object.defineProperty(protoClear, '__proto__', { value: null, enumerable: true, configurable: true, writable: true })
+      tN.format(24, 30, protoClear)
+      const freshProtoFast = tN.toDelta({ renderer: drFast })
+      const freshProtoSub = tN.toDelta({ renderer: drSub })
+      assertInvariant(freshProtoFast.equals(freshProtoSub), '9bm.3(a): __proto__ fresh delta mismatch vs subclass')
+      for (const op of freshProtoFast.children) {
+        if ('format' in op && op.format != null) {
+          assertInvariant(Object.getPrototypeOf(op.format) === Object.prototype, '9bm.3(a): polluted format prototype!')
+        }
+      }
+      drFast.destroy()
+      drSub.destroy()
+    } finally {
+      dP.destroy()
+      dN.destroy()
+    }
+
+    // (b) attrCovIdx non-monotonic/reversed/multi-client clocks + mode===1 iCov===0 under AttributionsRenderer
+    const d1 = new Y.Doc({ gc: false })
+    const d2 = new Y.Doc({ gc: false })
+    const d3 = new Y.Doc({ gc: false })
+    d1.clientID = 1431
+    d2.clientID = 1432
+    d3.clientID = 1433
+    try {
+      // Interleave inserts at pos 0 (strictly reversed clock order in document!) across 3 clients
+      for (let i = 0; i < 30; i++) {
+        d1.get('t').insert(0, `A${i}_`, i % 2 === 0 ? { bold: true } : { italic: true })
+      }
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      Y.applyUpdate(d3, Y.encodeStateAsUpdate(d1))
+      for (let i = 0; i < 20; i++) {
+        d2.get('t').insert((i * 13) % (d2.get('t').length + 1), `B${i}_`, { color: 'red' })
+        d3.get('t').insert((i * 7) % (d3.get('t').length + 1), `C${i}_`)
+      }
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d3))
+      const t1 = d1.get('t')
+
+      // Delete several spans so deleted items are partially attributed (testing iCov===0 deleted contentLength!)
+      t1.delete(10, 5)
+      t1.delete(40, 7)
+
+      // Build multi-range, multi-client attribution map with many disjoint gaps (>2 range skips & backward clock jumps!)
+      const insMap = Y.createIdMap()
+      const delMap = Y.createIdMap()
+      const c1Max = d1.store.getClock(1431)
+      const c2Max = d1.store.getClock(1432)
+      for (let clk = 0; clk < c1Max; clk += 7) {
+        insMap.add(1431, clk, 3, [Y.createContentAttribute('insert', 'u1')])
+        delMap.add(1431, clk + 1, 2, [Y.createContentAttribute('delete', 'u1')])
+      }
+      for (let clk = 0; clk < c2Max; clk += 9) {
+        insMap.add(1432, clk, 4, [Y.createContentAttribute('insert', 'u2')])
+      }
+      const arFast = new Y.AttributionsRenderer({ inserts: insMap, deletes: delMap })
+      const arSub = new SubAttrRenderer({ inserts: insMap, deletes: delMap })
+      let cachedA = t1.toDelta({ renderer: arFast })
+      t1.observe(ev => {
+        const df = ev.getDelta({ renderer: arFast })
+        const ds = ev.getDelta({ renderer: arSub })
+        assertInvariant(df.equals(ds), '9bm.3(b): attrCovIdx/iCov===0 event delta mismatch vs SubAttrRenderer!')
+        cachedA = delta.create().apply(cachedA).apply(df).done()
+      })
+      // Trigger change renders at start, middle, end
+      t1.insert(0, 'HEAD')
+      t1.insert(Math.floor(t1.length / 2), 'CENTER', { bold: true })
+      t1.delete(Math.floor(t1.length / 3), 2)
+      t1.insert(t1.length, 'END')
+      assertInvariant(cachedA.equals(t1.toDelta({ renderer: arFast })), '9bm.3(b): cached AttributionsRenderer delta mismatch')
+      assertInvariant(cachedA.equals(t1.toDelta({ renderer: arSub })), '9bm.3(b): AttributionsRenderer vs SubAttrRenderer mismatch')
+
+      // (c) Instance-patched hasItem / readContent / contentLength must bypass plainRendererFast/Direct!
+      const dPatchP = new Y.Doc({ gc: false })
+      const dPatchN = new Y.Doc({ gc: false })
+      dPatchP.clientID = 1441
+      dPatchN.clientID = 1442
+      try {
+        dPatchP.get('t').insert(0, 'h'.repeat(3000))
+        Y.applyUpdate(dPatchN, Y.encodeStateAsUpdate(dPatchP))
+        const tPN = dPatchN.get('t')
+        tPN.insert(50, 'XYZ') // attributed item near start on dPatchN
+        for (let pos = 500; pos < 2800; pos += 500) tPN.get(pos) // pre-seed markers >= 500
+        // Patch 1: instance-patched readContent on DiffRenderer (edit strictly AFTER markers &
+        // 'XYZ' so collectPlainRendererNodeDeletes would jump past 'XYZ' unless guarded!)
+        const drPatchRead = new Y.DiffRenderer(dPatchP, dPatchN)
+        let readCalls = 0
+        const origRead = drPatchRead.readContent.bind(drPatchRead)
+        drPatchRead.readContent = (cs, cli, clk, del, content, sr) => {
+          readCalls++
+          return origRead(cs, cli, clk, del, content, sr)
+        }
+        tPN.observe(ev => { ev.getDelta({ renderer: drPatchRead }) })
+        tPN.applyDelta(delta.create().retain(2500).insert('!').done(), null, { renderer: drPatchRead })
+        assertInvariant(readCalls > 0, '9bm.3(c): instance-patched readContent was bypassed!')
+
+        // Patch 2: instance-patched hasItem on AttributionsRenderer
+        const arPatchHas = new Y.AttributionsRenderer({ inserts: Y.createIdMap(), deletes: Y.createIdMap() })
+        let hasCalls = 0
+        const origHas = arPatchHas.hasItem.bind(arPatchHas)
+        arPatchHas.hasItem = item => {
+          hasCalls++
+          return origHas(item)
+        }
+        tPN.observe(ev => { ev.getDelta({ renderer: arPatchHas }) })
+        tPN.insert(0, '?')
+        assertInvariant(hasCalls > 0, '9bm.3(c): instance-patched hasItem was bypassed!')
+
+        // Patch 3: instance-patched contentLength on DiffRenderer (with a suggested delete present)
+        tPN.delete(2, 2)
+        const drPatchLen = new Y.DiffRenderer(dPatchP, dPatchN)
+        let lenCalls = 0
+        const origLen = drPatchLen.contentLength.bind(drPatchLen)
+        drPatchLen.contentLength = item => {
+          lenCalls++
+          return origLen(item)
+        }
+        for (let i = 500; i < tPN.length; i += 500) tPN.get(i)
+        tPN.applyDelta(delta.create().retain(6).insert('Q').done(), null, { renderer: drPatchLen })
+        assertInvariant(lenCalls > 0, '9bm.3(c): instance-patched contentLength was bypassed!')
+
+        drPatchRead.destroy()
+        arPatchHas.destroy()
+        drPatchLen.destroy()
+      } finally {
+        dPatchP.destroy()
+        dPatchN.destroy()
+      }
+
+      arFast.destroy()
+      arSub.destroy()
+    } finally {
+      d1.destroy()
+      d2.destroy()
+      d3.destroy()
+    }
+  }
+
+  // 9bm.4: serializePlainNodeAttrs 0/1/2/3+ live attrs, deleted attrs, special chars, surrogates,
+  // -0, NaN, Infinity, undefined, long >128-char strings, nested YNode parity vs JSON.stringify.
+  {
+    const d = new Y.Doc()
+    try {
+      const root = d.get('root')
+      /**
+       * @param {Y.Node<any>} n
+       * @param {string} label
+       */
+      const checkToString = (n, label) => {
+        const fast = n.toString()
+        const anyN = /** @type {any} */ (n)
+        anyN.forEachAttr = /** @param {any} cb */ function (cb) {
+          return Y.Node.prototype.forEachAttr.call(this, cb)
+        }
+        const slow = n.toString()
+        delete anyN.forEachAttr
+        assertInvariant(fast === slow, `${label}: toString mismatch:\n  fast=${fast}\n  slow=${slow}`)
+      }
+
+      // 0 live attrs (empty + only deleted attrs)
+      const n0 = new Y.Node('empty')
+      root.insert(0, [n0])
+      checkToString(n0, '9bm.4:0-empty')
+      n0.setAttr('gone', 'bye')
+      n0.deleteAttr('gone')
+      checkToString(n0, '9bm.4:0-deleted')
+
+      // 1 live attr across every edge-case value type
+      /** @type {Array<[string, any]>} */
+      const edgeVals = [
+        ['ascii', 'hello-world_123'],
+        ['emptyStr', ''],
+        ['quote', 'say "hi"'],
+        ['slash', 'c:\\tmp\\x'],
+        ['ctrl', 'a\nb\tc\x00\x1fd'],
+        ['emoji', 'hi 😀🚀'],
+        ['loneSurr', 'bad\ud800surr'],
+        ['longStr', 'L'.repeat(150)],
+        ['zero', 0],
+        ['negZero', -0],
+        ['int', 42],
+        ['float', 3.14159],
+        ['nan', Number.NaN],
+        ['inf', Number.POSITIVE_INFINITY],
+        ['ninf', Number.NEGATIVE_INFINITY],
+        ['boolT', true],
+        ['boolF', false],
+        ['nil', null],
+        ['undef', undefined],
+        ['obj', { a: 1, b: [true, 'x'] }],
+        ['arr', [1, 'two', null]]
+      ]
+      for (let i = 0; i < edgeVals.length; i++) {
+        const [name, val] = edgeVals[i]
+        const n1 = new Y.Node('p')
+        root.insert(root.length, [n1])
+        n1.setAttr('v', val)
+        n1.insert(0, name)
+        checkToString(n1, `9bm.4:1-${name}`)
+      }
+
+      // Nested YNode attr (1-attr and 2-attr)
+      const nNested = new Y.Node('box')
+      root.insert(root.length, [nNested])
+      const attrNode = new Y.Node('badge')
+      attrNode.setAttr('id', 'b1')
+      attrNode.insert(0, 'ok')
+      nNested.setAttr('meta', attrNode)
+      checkToString(nNested, '9bm.4:1-ynode')
+
+      // 2 live attrs: sorted order, reverse order, and mixed with deleted attrs
+      const n2a = new Y.Node('p')
+      root.insert(root.length, [n2a])
+      n2a.setAttr('alpha', 'first')
+      n2a.setAttr('beta', 2)
+      checkToString(n2a, '9bm.4:2-sorted')
+
+      const n2b = new Y.Node('p')
+      root.insert(root.length, [n2b])
+      n2b.setAttr('zeta', 'last')
+      n2b.setAttr('deletedMid', 'drop')
+      n2b.deleteAttr('deletedMid')
+      n2b.setAttr('alpha', true)
+      checkToString(n2b, '9bm.4:2-reversed-with-deleted')
+
+      // 3+ live attrs in scrambled order
+      const n3 = new Y.Node('div')
+      root.insert(root.length, [n3])
+      n3.setAttr('d', null)
+      n3.setAttr('b', 'two\nlines')
+      n3.setAttr('a', -0)
+      n3.setAttr('c', false)
+      n3.insert(0, 'body')
+      checkToString(n3, '9bm.4:4-scrambled')
+
+      verifyDocInvariants(d, { expectNoPending: true, label: '9bm.4:d' })
+    } finally {
+      d.destroy()
     }
   }
 }
@@ -26001,7 +26654,8 @@ if (isMain) {
     { name: 'interactive-10-batched-position-helpers-and-cursor-oracle', fn: () => runInteractive10Oracle() },
     { name: 'interactive-11-diffrenderer-full-render-and-applydelta-oracle', fn: () => runInteractive11Oracle() },
     { name: 'interactive-12-single-delete-deep-cache-path-and-breadcrumbs-oracle', fn: () => runInteractive12Oracle() },
-    { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() }
+    { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() },
+    { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
