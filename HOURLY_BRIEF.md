@@ -1,33 +1,29 @@
-# Yjs Hardening Lab — Milestone Brief (234 Commits | Audits R1–R49 CLEAN | `INTERACTIVE-14` Landed)
+# Yjs Hardening Lab — Milestone Brief (237 Commits | Audits R1–R50 CLEAN | Retro Quality Audit Landed)
 
-- **Updated**: 2026-12-06 05:22 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`234` commits through `4e8d84f`; `github` at `4b28c49` — `195` local commits pending Windows GCM re-auth; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..037` (`TYPING-1+2`, R32–R33) | `D-038..039` (`RECONNECT-1+2`, R34–R35) | `D-040..052` (`INTERACTIVE-1..13`, R36–R48) | **`D-053` (`INTERACTIVE-14` `4e8d84f`: Renderer Change-Render Fast Paths, Cold Marker Preservation, Prefix-Sum Seeks & Inline `toString` Attrs, Suite `9bm`, R49b APPROVE)**
-
----
-
-## 1. Latest Cut: `INTERACTIVE-14` (`4e8d84f`, Audit R49b APPROVE) — Suggestion/Blame Render Loop, Cold Markers & `toString`
-
-*Strict same-machine 3-round interleaved A/B (`1465821` → `4e8d84f`, median-of-3, Node v24.19.0 win32-x64). **`ALL_EXACT=true`** (100% bit-exact SHA-256 across all 6 workloads).*
-
-| Scenario | Workload / Document Profile | p50 (`1465821` → `4e8d84f`) | p50 Speedup | Mean Speedup | p99 Before → After |
-|---|---|---:|---:|---:|---:|
-| **R6 5k-node tree `toString`** | 5,000 nested `<p id class>` nodes × 10 `toString()` | `214.06 → 20.94 ms` | **`10.22×`** | **`7.36×`** | `576.6 → 68.3 ms` |
-| **R5 `AttributionsRenderer` 100 spans** | 120k rich text, 100 blame spans, editor inserts | `789.78 → 131.98 ms` | **`5.98×`** | **`6.66×`** | `1237.5 → 151.6 ms` |
-| **R1 `DiffRenderer` 200 text sugs (ins)** | 120k doc, 200 text suggestions, editor inserts | `2319.50 → 468.94 ms` | **`4.95×`** | **`4.53×`** | `4353.2 → 1477.3 ms` |
-| **R2 `DiffRenderer` 200 text sugs (del)** | 120k doc, 200 text suggestions, editor deletes | `1792.76 → 433.85 ms` | **`4.13×`** | **`4.21×`** | `2927.4 → 801.7 ms` |
-| **R3 `DiffRenderer` 100 fmt sugs (ins)** | 120k rich text, 100 format suggestions, inserts | `510.70 → 153.74 ms` | **`3.32×`** | **`3.52×`** | `1063.8 → 267.1 ms` |
-| **R4 `DiffRenderer` 100 fmt sugs (del)** | 120k rich text, 100 format suggestions, deletes | `457.69 → 139.77 ms` | **`3.27×`** | **`2.89×`** | `531.7 → 249.6 ms` |
-
-- **`INTERACTIVE-14` Mechanics (`4e8d84f`)**: (a) `src/ynode.js` `renderFormattedChildren`: replaced dictionary-mode format objects with `currentFmtMap` (lazy immutable `currentFmtObj`) / `prevFmtMap` / `prevUnattrMap` / `currFmtAttrSet`, eliminated 12k×/key spurious `pendingStyledRetain` flushes & coalesced `retainContent`/`cov===2` into `pendingStyledRetain`, added O(1) `attrCovIdx` sequential cursor hint on `attrCovR`, added `mode===1` `iCov===0` direct string retain (`plainRendererDirect`) & zero-slice paths, and guarded instance-patched `hasItem`/`readContent`/`contentLength`; (b) `insertContent`/`insertDeltaNode`: preserved pre-seeded cold-doc markers under plain `DiffRenderer`/`AttributionsRenderer` via `YNODE_FLAG_UPDATING_MARKERS` around `insertFormats`/`insertNegatedFormats` (with `right.integrate` unwrapped, custom `ContentType`/renderer guards, and exception `clearSearchMarkers` cleanup); (c) `findRenderedMarkerForPlainRenderer` / `collectPlainRendererNodeDeletes` / `computeRenderedOffsetBeforeMarker`: raised caps (`2048`/`1024`/`16384`) and upgraded marker lookup + delete summation to O(M log M + D) `Float64Array` prefix sums + `Map` lookup; (d) `serializePlainNodeAttrs` + `stringifySimpleAttr`: closure-free `for..of` with inline 0/1/2-attr formatting and safe ASCII/number/boolean serialization; (e) `tests/lab/wire-compat-oracle.js`: folded R48b's 2 test strengthenings in `9bl.2(e)`/`9bl.5` (true mid-`redoItem` AUDIT-07 split) and added Suite `9bm` (including cold-doc pre-seeded marker regression).
-- **Audit R49 / R49b (`Hardening Diff Reviewer` `53617c51`, `DiffReviewerV2`, retained)**: R49 caught 2 P1 instance-patch/re-entrancy guards (`readContent` check in `findRenderedMarkerForPlainRenderer`/`collectPlainRendererNodeDeletes`; `hasItem`/`readContent`/custom-`ContentType` guards in `deferRendererFormatMarkers`) + 2 P2 oracle additions; all fixed & verified → R49b **`VERDICT: APPROVE` (0 P0 / 0 P1 / 0 P2)**.
+- **Updated**: 2026-12-06 07:20 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`237` commits through `657488c` + docs; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed to upstream).
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave, R23–R31) | `D-036..039` (`TYPING/RECONNECT`, R32–R35) | `D-040..053` (`INTERACTIVE-1..14`, R36–R49) | **`D-054` (12-Commit Dual-Auditor Retro Quality Audit & Fixes `657488c`, Suite `9bn`, R50 APPROVE)**
 
 ---
 
-## 2. Prior Cuts Summary (`ENCODE-V2-FAST` → `INTERACTIVE-13`)
+## 1. Latest Milestone: 12-Commit Dual-Auditor Retrospective Quality Audit & Fixes (`657488c`, R50 APPROVE)
+
+- **Scope**: Two independent read-only subagents audited 12 non-overlapping high-risk commits across **Class A** (multi-peer convergence/CRDT/markers), **Class B** (post-undo state consistency), **Class C** (V1/V2 wire format), and **Class D** (memory/perf regressions):
+  - `RetroQualityAuditor` (fresh `Model: inherit`): `4e8d84f` (`INTERACTIVE-14`), `2745751` (`INTERACTIVE-13`), `9c4890d` (`INTERACTIVE-12`), `20f2ef4` (`INTERACTIVE-11`), `31b16fb` (`INTERACTIVE-9`), `c185d58` (`INTERACTIVE-7`) → **`0 P0 / 0 P1 / 0 P2` (CLEAN)**.
+  - `DiffReviewerV2` (`53617c51`, retained): `99f3160` (`INTERACTIVE-5`), `df0ae40` (`INTERACTIVE-1`), `cd34b4b` (`RECONNECT-1`), `43f9ee3` (`DIFF-STREAM-1`), `e455750` (`GC-MERGE-1`), `3a205a8` (`MEM-ITEM-1`) → **`0 P0 / 1 P1 / 3 P2`**.
+- **Reproduced-First Fixes (`657488c` + Suite `9bn`)**:
+  1. **`CORE-AUD-1` (P1, Class A — `src/ynode.js`)**: Re-entrant `YNode` subclass `_integrate`/`applyDelta` mutating `parent` could prematurely clear `YNODE_FLAG_UPDATING_MARKERS` (double-shifting markers) or shift/re-seed markers against stale outer `currPos.index`. Fixed via `prevUpdating` preservation + `_reentrantMarkerEpoch` invalidation across all 6 marker-updating entrypoints (`9bn.1a/b/c/d`).
+  2. **`CORE-AUD-2` (P2, Class D — `src/utils/Renderer.js`)**: External pre-registered `prevDoc -> nextDoc` sync listeners leaked already-committed deletes permanently in `DiffRenderer#_pendingNextDeletes`. Fixed in `_nextBOH` by pre-filtering with `diffIdSet(tr.deleteSet, getPrevDocDeletes())` (`9bn.2`).
+  3. **`CORE-AUD-3` (P2, Class A/C — `src/utils/updates.js`)**: Cleared `leftItem.info &= ~binary.BIT6` after `splitStringLeft` in `sliceStruct` to match `Item#split` (`9bn.3`).
+  4. **`CORE-AUD-4` (P2, Class C — `src/utils/updates.js`)**: Documented `streamV2KeyToV2` canonical-input passthrough invariant and added non-canonical duplicate-key semantic decode parity test (`9bn.4`).
+
+---
+
+## 2. Prior Performance Cuts (`ENCODE-V2-FAST` → `INTERACTIVE-14`)
 
 | Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Memory / Alloc Delta |
 |---|---|---:|---:|---:|
+| **`INTERACTIVE-14`** `4e8d84f` (R49b) | `R6` 5k `toString` / `R5` AttrR / `R1..R4` DiffR | `214→20.9` / `790→132` / `2320→469 ms` | **`3.27×–10.22×`** | `v1/v2.alloc 13.32 MB` |
 | **`INTERACTIVE-13`** `2745751` (R48b) | `U6` 160k BS undo/redo / `U7` dual-UM / `U4b` / `U1..5` | `22.0→4.9` / `22.8→6.6` / `28.2→8.4 ms` | **`1.09×–4.51×`** | `v1/v2.alloc 13.19 MB` |
 | **`INTERACTIVE-12`** `9c4890d` (R47) | `DM1` multi-deep / `BS3` richText BS / `BS2/1` / `GP1` | `25.6→6.4` / `16.3→5.8` / `2.3→1.2` / `6.4→5.1 ms` | **`1.27×–4.04×`** | `v1/v2.alloc 13.34 MB` |
 | **`INTERACTIVE-11`** `20f2ef4` (R46) | `DR2/3` `DiffRenderer` / `AD2` 5k nested `applyDelta` / `DR1` | `10.1→3.0` / `48.3→18.8` / `291→148 ms` | **`1.09×–3.37×`** | `v1/v2.alloc 13.33 MB` |
@@ -50,15 +46,16 @@
 
 ---
 
-## 3. `perf-gate.js` & Quality Gates (`4e8d84f`)
+## 3. Quiet Solo `perf-gate.js` & Quality Gates (`657488c`)
 
-| Metric | Upstream (`15b0a62`) | `2745751` (`INTERACTIVE-13`) | **`4e8d84f` (`INTERACTIVE-14`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `4e8d84f` (`INTERACTIVE-14`) | **`657488c` (Retro Audit Fixes)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`3/3`) | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `19.38 / 23.50 ms` | **`25.38 / 25.38 ms`** | **`-41.0% / -52.0%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.19 / 13.42 MB` | **`13.32 / 13.38 MB`** | **`-76.8% / -74.2%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.82 MB` | **`8.81 / 8.81 MB`** | **`-44.8% / -45.2%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `25.38 / 25.38 ms` | **`23.50 / 25.38 ms`** | **`-45.35% / -52.00%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `328.0 / 392.0 ms` | **`359.0 / 360.0 ms`** | **`-0.28% / -4.00%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.32 / 13.38 MB` | **`13.40 / 13.49 MB`** | **`-76.71% / -74.03%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.81 / 8.81 MB` | **`8.83 / 8.83 MB`** | **`-44.69% / -45.07%`** | PASS |
 
-- **All Verification Gates (`4e8d84f`)**: Native **353 / 353** (`NODE_ENV=development`) ✅ | `wire-compat-oracle` **73 / 73** (Suite `9bm` added, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R49 **CLEAN** ✅ | `perf-gate` `3/3` SHA-256 + alloc/heap/encode PASS (cold-load decode untouched; transient host load jitter noted).
-- **Next Steps**: Confirm `BUG-RT-2` direction (`D-009` diagnostic-only per [UPSTREAM_REPORT.md](UPSTREAM_REPORT.md#L290-L355) vs opt-in quiescent compaction) & continue `INTERACTIVE-15` (`DiffRenderer` selective `acceptChanges`/`rejectChanges`, `diffDocsToDelta`, and remaining rich-text/sync hot paths).
-- **Open User Decisions**: (1) 3 upstream wire/API trade-offs (`Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`); (2) Windows GCM re-auth before pushing `github`.
+- **All Verification Gates (`657488c`)**: Native **353 / 353** (`NODE_ENV=development`) ✅ | `wire-compat-oracle` **74 / 74** (Suite `9bn`, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Red-Team Audits R1–R50 **CLEAN** ✅ | Quiet solo `perf-gate.js` **13 / 13 PASS** ✅.
+- **Next Steps**: Pop stashed `INTERACTIVE-15` WIP (`DiffRenderer` selective `acceptChanges`/`rejectChanges`, `encoding.js` batch threshold, `diffDocsToDelta`, `nodeToJSONPlain`) once user is ready to resume forward optimization.
+- **Open Upstream Policy Items** (unchanged): `BUG-RT-2` (`#830`, `D-009`), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
