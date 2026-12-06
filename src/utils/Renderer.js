@@ -559,6 +559,93 @@ const collectDeletedSubtree = (tr, renderer, deletedTypesStack, inserts, deletes
 }
 
 /**
+ * Return `true` iff every struct in `tr.insertSet` is already integrated (non-`Skip`) in `store`
+ * and every ID in `tr.deleteSet` is already deleted (or `GC`'d) in `store`. Used by
+ * `DiffRenderer#_prevUpdateListener` to skip pointless self-echo `applyUpdate(nextDoc, ...)`
+ * decodes during `acceptChanges` / `rejectChanges` / `acceptAllChanges`.
+ *
+ * @param {StructStore} store
+ * @param {Transaction} tr
+ * @return {boolean}
+ */
+const isTransactionAlreadyAppliedInStore = (store, tr) => {
+  if (store.pendingStructs !== null || store.pendingDs !== null || store._batchActive) {
+    return false
+  }
+  if (
+    (tr._subdocsAdded !== null && tr._subdocsAdded.size > 0) ||
+    (tr._subdocsRemoved !== null && tr._subdocsRemoved.size > 0) ||
+    (tr._subdocsLoaded !== null && tr._subdocsLoaded.size > 0)
+  ) {
+    return false
+  }
+  const clients = store.clients
+  const skips = store.skips
+  const insSet = tr._insertSet
+  if (insSet === null) {
+    const client = tr._insClient
+    if (client !== -1 && tr._insLen > 0) {
+      const structs = clients.get(client)
+      if (structs === undefined || structs.length === 0) return false
+      const firstClock = structs[0]._clock
+      const last = structs[structs.length - 1]
+      const endClock = last._clock + last.length
+      const rStart = tr._insClock
+      const rLen = tr._insLen
+      if (rStart < firstClock || rStart + rLen > endClock) return false
+      if (skips.clients.has(client) && skips.intersects(client, rStart, rLen)) return false
+    }
+  } else if (insSet.clients.size > 0) {
+    for (const [client, dr] of insSet.clients) {
+      const ranges = dr.getIds()
+      if (ranges.length === 0) continue
+      const structs = clients.get(client)
+      if (structs === undefined || structs.length === 0) return false
+      const firstClock = structs[0]._clock
+      const last = structs[structs.length - 1]
+      const endClock = last._clock + last.length
+      const hasSkips = skips.clients.has(client)
+      for (let i = 0; i < ranges.length; i++) {
+        const r = ranges[i]
+        if (r.len <= 0) continue
+        if (r.clock < firstClock || r.clock + r.len > endClock) return false
+        if (hasSkips && skips.intersects(client, r.clock, r.len)) return false
+      }
+    }
+  }
+  const ds = tr._deleteSet
+  if (ds !== null && ds.clients.size > 0) {
+    for (const [client, dr] of ds.clients) {
+      const ranges = dr.getIds()
+      if (ranges.length === 0) continue
+      const structs = clients.get(client)
+      if (structs === undefined || structs.length === 0) return false
+      const firstClock = structs[0]._clock
+      const last = structs[structs.length - 1]
+      const endClock = last._clock + last.length
+      for (let i = 0; i < ranges.length; i++) {
+        const r = ranges[i]
+        if (r.len <= 0) continue
+        const rStart = r.clock
+        const rEnd = rStart + r.len
+        if (rStart < firstClock || rEnd > endClock) return false
+        let si = findIndexSS(structs, rStart)
+        while (si < structs.length) {
+          const s = structs[si++]
+          if (s._clock >= rEnd) break
+          if (s.isItem) {
+            if ((/** @type {Item} */ (s).info & binary.BIT3) === 0) return false
+          } else if (s.constructor !== GC) {
+            return false
+          }
+        }
+      }
+    }
+  }
+  return true
+}
+
+/**
  * Find the committed (`prevDoc`) format value for `key` active immediately before `item` in
  * `renderer._nextDoc`. Items outside `renderer.inserts` that are either live or deleted only in
  * `nextDoc` (`renderer.deletes`) were live in `prevDoc`; under `gc: true`, deleted committed items
@@ -2009,6 +2096,7 @@ export class DiffRenderer extends ObservableV2 {
     /** @type {IdSet | null} */
     this._mirroringPrevDeletes = null
     this._mirroringFromPrev = false
+    this._suppressRedundantEcho = false
     this._destroyed = false
     this._prevDoc = prevDoc
     this._prevDocStore = prevDoc.store
@@ -2053,52 +2141,133 @@ export class DiffRenderer extends ObservableV2 {
       // @todo fire update ranges on `diffInserts` and `diffDeletes`
     })
     this._prevBOH = prevDoc.on('beforeObserverCalls', tr => {
-      if (prevDocDeletes !== null) {
-        insertIntoIdSet(prevDocDeletes, tr.deleteSet)
+      const changeObs = this._observers.size > 0 ? this._observers.get('change') : undefined
+      const hasChangeListeners = this.emit !== ObservableV2.prototype.emit || (changeObs !== undefined && changeObs.size > 0)
+      const trDel = tr._deleteSet
+      const delClients = trDel !== null ? trDel.clients.size : 0
+      const trIns = tr._insertSet
+      if (delClients === 0 && trIns === null) {
+        const insClient = tr._insClient
+        const insLen = tr._insLen
+        if (insClient !== -1 && insLen > 0) {
+          const insClock = tr._insClock
+          this.inserts.delete(insClient, insClock, insLen)
+          this.attributed.delete(insClient, insClock, insLen)
+          if (this.deletes.clients.has(insClient) && this.deletes.coveredLength(insClient, insClock, insLen) > 0) {
+            const delSlices = this.deletes.slice(insClient, insClock, insLen)
+            for (let i = 0; i < delSlices.length; i++) {
+              const s = delSlices[i]
+              if (s.attrs !== null) {
+                this.attributed.add(insClient, s.clock, s.len)
+              }
+            }
+          }
+          if (hasChangeListeners) {
+            const changed = createIdSet()
+            changed.add(insClient, insClock, insLen)
+            this.emit('change', [changed, tr.origin, tr.local])
+          }
+        } else if (hasChangeListeners) {
+          this.emit('change', [createIdSet(), tr.origin, tr.local])
+        }
+        return
       }
-      if (tr.deleteSet.clients.size > 0 && this._pendingNextDeletes.clients.size > 0) {
-        if (tr.deleteSet.clients.size < 2) {
-          tr.deleteSet.forEach((r, client) => {
-            this._pendingNextDeletes.delete(client, r.clock, r.len)
+      if (delClients > 0) {
+        const ds = /** @type {IdSet} */ (trDel)
+        if (prevDocDeletes !== null) {
+          insertIntoIdSet(prevDocDeletes, ds)
+        }
+        if (this._pendingNextDeletes.clients.size > 0) {
+          if (delClients < 2) {
+            ds.forEach((r, client) => {
+              this._pendingNextDeletes.delete(client, r.clock, r.len)
+            })
+          } else {
+            this._pendingNextDeletes = diffIdSet(this._pendingNextDeletes, ds)
+          }
+        }
+        // insertIntoIdMap(this.deletes, createIdMapFromIdSet(intersectSets(ds, this.deletes), [createAttributionItem('acceptDelete', 'unknown')]))
+        if (delClients < 2) {
+          ds.forEach((attrRange, client) => {
+            this.deletes.delete(client, attrRange.clock, attrRange.len)
           })
         } else {
-          this._pendingNextDeletes = diffIdSet(this._pendingNextDeletes, tr.deleteSet)
+          this.deletes = diffIdMap(this.deletes, ds)
+          if (this._plainUnattributed) {
+            this._renderedDeletes = this.deletes
+          }
         }
       }
-      if (tr.insertSet.clients.size < 2) {
-        tr.insertSet.forEach((attrRange, client) => {
-          this.inserts.delete(client, attrRange.clock, attrRange.len)
-        })
-      } else {
-        this.inserts = diffIdMap(this.inserts, tr.insertSet)
-      }
-      // insertIntoIdMap(this.deletes, createIdMapFromIdSet(intersectSets(tr.deleteSet, this.deletes), [createAttributionItem('acceptDelete', 'unknown')]))
-      if (tr.deleteSet.clients.size < 2) {
-        tr.deleteSet.forEach((attrRange, client) => {
-          this.deletes.delete(client, attrRange.clock, attrRange.len)
-        })
-      } else {
-        this.deletes = diffIdMap(this.deletes, tr.deleteSet)
-        if (this._plainUnattributed) {
-          this._renderedDeletes = this.deletes
+      const insEmpty = trIns === null ? (tr._insClient === -1 || tr._insLen <= 0) : trIns.clients.size === 0
+      const delEmpty = delClients === 0
+      if (!insEmpty) {
+        if (trIns === null) {
+          this.inserts.delete(tr._insClient, tr._insClock, tr._insLen)
+        } else if (trIns.clients.size < 2) {
+          trIns.forEach((attrRange, client) => {
+            this.inserts.delete(client, attrRange.clock, attrRange.len)
+          })
+        } else {
+          this.inserts = diffIdMap(this.inserts, trIns)
         }
       }
       // evict the accepted/rejected ranges from the coverage set, then re-add whatever the maps
       // still claim: `tr.insertSet` only evicts insert-attributions and `tr.deleteSet` only evicts
       // delete-attributions, but a single range can be covered by both maps (e.g. an accepted
       // insert with a still-pending delete suggestion on the same ids must stay attributed).
-      const evicted = mergeIdSets([tr.insertSet, tr.deleteSet])
-      this.attributed = diffIdSet(this.attributed, evicted)
-      insertIntoIdSet(this.attributed, intersectSets(evicted, this.inserts))
-      insertIntoIdSet(this.attributed, intersectSets(evicted, this.deletes))
-      // fire event of "changed" attributions. exclude items that were added & deleted in the same
-      // transaction
-      this.emit('change', [diffIdSet(mergeIdSets([tr.insertSet, tr.deleteSet]), intersectSets(tr.insertSet, tr.deleteSet)), tr.origin, tr.local])
+      if (!insEmpty || !delEmpty) {
+        const insSet = insEmpty ? null : (trIns !== null ? trIns : tr.insertSet)
+        const delSet = delEmpty ? null : /** @type {IdSet} */ (trDel)
+        const evicted = insSet === null
+          ? /** @type {IdSet} */ (delSet)
+          : (delSet === null ? insSet : mergeIdSets([insSet, delSet]))
+        if (evicted.clients.size < 2) {
+          let singleClient = -1
+          evicted.forEach((r, client) => {
+            singleClient = client
+            this.attributed.delete(client, r.clock, r.len)
+          })
+          if (singleClient !== -1) {
+            if (delSet !== null && this.inserts.clients.has(singleClient)) {
+              insertIntoIdSet(this.attributed, intersectSets(evicted, this.inserts))
+            }
+            if (insSet !== null && this.deletes.clients.has(singleClient)) {
+              insertIntoIdSet(this.attributed, intersectSets(evicted, this.deletes))
+            }
+          }
+        } else {
+          this.attributed = diffIdSet(this.attributed, evicted)
+          if (delSet !== null && this.inserts.clients.size > 0) {
+            insertIntoIdSet(this.attributed, intersectSets(evicted, this.inserts))
+          }
+          if (insSet !== null && this.deletes.clients.size > 0) {
+            insertIntoIdSet(this.attributed, intersectSets(evicted, this.deletes))
+          }
+        }
+        if (hasChangeListeners) {
+          // fire event of "changed" attributions. exclude items that were added & deleted in the same
+          // transaction
+          const changed = (insSet === null || delSet === null)
+            ? mergeIdSets([evicted])
+            : diffIdSet(evicted, intersectSets(insSet, delSet))
+          this.emit('change', [changed, tr.origin, tr.local])
+        }
+      } else if (hasChangeListeners) {
+        this.emit('change', [createIdSet(), tr.origin, tr.local])
+      }
     })
     // changes from prevDoc should always flow into suggestionDoc
     // changes from suggestionDoc only flow into ydoc if suggestion-mode is disabled
     this._prevUpdateListener = prevDoc.on('update', (update, origin, _doc, prevTr) => {
       if (origin !== this) {
+        if (
+          this._suppressRedundantEcho &&
+          (origin === diffRendererAcceptOrigin || origin === diffRendererRejectOrigin) &&
+          prevTr != null &&
+          isTransactionAlreadyAppliedInStore(nextDoc.store, prevTr)
+        ) {
+          return
+        }
         const prevMirroring = this._mirroringFromPrev
         const prevMirrorDels = this._mirroringPrevDeletes
         this._mirroringFromPrev = true
@@ -2192,29 +2361,41 @@ export class DiffRenderer extends ObservableV2 {
   }
 
   acceptAllChanges () {
-    applyUpdate(
-      this._prevDoc,
-      encodeDiffUpdateFromNextToPrev(this._nextDoc, this._prevDoc, this._destroyed ? null : this._pendingNextDeletes),
-      diffRendererAcceptOrigin
-    )
-  }
-
-  rejectAllChanges () {
-    this._prevDoc.transact(tr => {
+    const prevSuppress = this._suppressRedundantEcho
+    this._suppressRedundantEcho = true
+    try {
       applyUpdate(
         this._prevDoc,
         encodeDiffUpdateFromNextToPrev(this._nextDoc, this._prevDoc, this._destroyed ? null : this._pendingNextDeletes),
-        diffRendererRejectOrigin
+        diffRendererAcceptOrigin
       )
-      const um = new UndoManager(this._prevDoc, { ignoreRemoteAttributeChanges: true })
-      try {
-        um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
-        um.undo()
-      } finally {
-        um.clear()
-        um.destroy()
-      }
-    }, diffRendererRejectOrigin)
+    } finally {
+      this._suppressRedundantEcho = prevSuppress
+    }
+  }
+
+  rejectAllChanges () {
+    const prevSuppress = this._suppressRedundantEcho
+    this._suppressRedundantEcho = false
+    try {
+      this._prevDoc.transact(tr => {
+        applyUpdate(
+          this._prevDoc,
+          encodeDiffUpdateFromNextToPrev(this._nextDoc, this._prevDoc, this._destroyed ? null : this._pendingNextDeletes),
+          diffRendererRejectOrigin
+        )
+        const um = new UndoManager(this._prevDoc, { ignoreRemoteAttributeChanges: true })
+        try {
+          um.undoStack.push(new StackItem(tr.insertSet, tr.deleteSet))
+          um.undo()
+        } finally {
+          um.clear()
+          um.destroy()
+        }
+      }, diffRendererRejectOrigin)
+    } finally {
+      this._suppressRedundantEcho = prevSuppress
+    }
   }
 
   /**
@@ -2227,7 +2408,13 @@ export class DiffRenderer extends ObservableV2 {
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
     writeIdSet(encoder, deletes)
-    applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererAcceptOrigin)
+    const prevSuppress = this._suppressRedundantEcho
+    this._suppressRedundantEcho = true
+    try {
+      applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererAcceptOrigin)
+    } finally {
+      this._suppressRedundantEcho = prevSuppress
+    }
   }
 
   /**
@@ -2379,7 +2566,13 @@ export class DiffRenderer extends ObservableV2 {
     const encoder = new UpdateEncoderV1()
     writeStructsFromIdSet(encoder, this._nextDoc.store, inserts)
     writeIdSet(encoder, deletes)
-    applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererRejectOrigin)
+    const prevSuppress = this._suppressRedundantEcho
+    this._suppressRedundantEcho = true
+    try {
+      applyUpdate(this._prevDoc, encoder.toUint8Array(), diffRendererRejectOrigin)
+    } finally {
+      this._suppressRedundantEcho = prevSuppress
+    }
   }
 
   /**
@@ -2542,6 +2735,8 @@ export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDi
   r._renderedDeletes = r.deletes
   r._isPlainAttributions = false
   r._isPlainDiff = true
+  r._suppressRedundantEcho = false
+  r._destroyed = false
   return r
 }
 
