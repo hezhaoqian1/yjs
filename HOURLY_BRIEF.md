@@ -62,5 +62,6 @@
 
 - **Total Retained Memory (`heapUsed + external`, Upstream `15b0a62` → `854ff5f`)**: `doc1.v2` `177.07 → 71.91 MB` (**`-59.4%`**) | `doc2.v2` `226.84 → 90.65 MB` (**`-60.0%`**) | `doc3.v2` `105.49 → 65.20 MB` (**`-38.2%`**, eliminating upstream's `33.48 MB` pinned `TextDecoder` `external` leak) | `realistic` `15.96/16.07 → 7.71/7.70 MB` (**`-52.07%`**) | `--tree` `3.57 → 2.68 MB` (**`-25.0%`**).
 - **All Verification Gates (`854ff5f`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream — `D-058` Option B) ✅ | `wire-compat-oracle` **86 / 86** (`10/10` SHA-256) ✅ | `doc1`/`doc2`/`doc3` V1/V2 SHA-256 exact ✅ | fuzzers **4/4 + 16/16** ✅ | `standard`/`tsc`/`dpdm` (0 cycles) ✅ | **3-run solo `perf-gate.js` median 13/13 PASS** ✅.
-- **Next Track**: Cold-load `applyUpdateV2` CPU hotspot profiling (`doc1`/`doc2`/`doc3`/`realistic`) & `COLD-5` optimization wave.
+- **D-058 (`gc:true`) 正式结案 — 方案 B（保持上游契约不动）**: 经拍板选定**方案 B**：不改 `tests/y-xml.tests.js:210/220/244` 断言、不引入偏离上游的 `gc:true` 语义改动（`r51_with_finding2a.patch` 仅归档参考）；**原因**：保持未修改官方套件 `353/353` 的 100% 契约兼容与上游 PR 零冲突基线，避免破坏现有下游对 `gc:true` 的预期。
+- **Next Track**: Cold-load `applyUpdateV2` CPU hotspot wave (`COLD-5`) — V8 100µs profile已出炉：`doc1/doc2` 头号热点为 `getMissing` / `_resolveOriginsPairRaw` / `findIndexBatch`（`28.3% / 26.7%` 总耗时，其中 `findIndexBatch` 自耗时 `15.0% / 17.7%`），`doc3` 头号热点为解码路径 `readBlockSetBody`（`58.7%`）。
 - **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
