@@ -1,13 +1,14 @@
-# Yjs Hardening Lab — Milestone Brief (264 Commits | Retained Heap -52.03% vs Upstream! MEM-STR-2 Landed)
+# Yjs Hardening Lab — Milestone Brief (266 Commits | Retained Heap -52.07% vs Upstream! Audit R63b APPROVE)
 
-- **Updated**: 2026-12-07 03:48 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`264` commits through `MEM-STR-2`; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
-- **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed to upstream).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..066` (**Audit `9bn`–`9bt` + `INTERACTIVE-15a/b/c` + 5-cut `MEM` wave**)
+- **Updated**: 2026-12-07 06:04 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`266` commits through Audit R63b `854ff5f`; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01`–`04`, expanding to `05`–`09` with standalone `15b0a62` `353/353` verification next; local-only, not pushed to upstream).
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..067` (**Audit `9bn`–`9bt` + `INTERACTIVE-15a/b/c` + 5-cut `MEM` wave + Audit R63b `9bz` + `D-058` Option B closed**)
 
 ---
 
 ## 1. Quality Hardening Wave (`657488c` + `8a14dfa` + `d5d72db` + `e4e166e` + `c2be32f` + `0996f11` + R56c)
 
+- **Audit R63 / R63b Cross-Commit Fixes (`854ff5f`, Suite `9bz`, `93571fc4` APPROVE)**: Closed **P0** `SmallYMapIterator` global `_activeIters` `Y.Doc` leak via per-map `WeakMap<SmallYMap, WeakRef[]>` + `.return()`-forwarding `YNodeAttrIterator` (`0/50` leaked); closed **P1** `setNodeMap` `4→5` overflow bypass & `0→1` lazy binding; closed **P1** re-entrant `SmallYMap` attr drops across `toString`/`toJSON`/`toDelta`/`AttributionsRenderer`/`DiffRenderer` (slots `0..3`); closed **P2** V2 binary-blob `_strCache` over-allocation (`Math.min(restLen, streamBudget)` + `new Array(slots).fill('')`) & `resetInternCaches <= 1024` reuse; hardened `encoding.js` `getMissing` masks (`0x38800`/`0x3a800`).
 - **Audit R55 / R56 / R56c Fixes (Suite `9bt`, `8d56f280` APPROVE)**: Closed P0/P1 `ArraySearchMarker` unclosed-format re-entrancy poisoning across `insertFormats`/`formatText`/`insertContent`/`insertDeltaNode` + all marker readers (`YNODE_FLAG_UNCLOSED_FORMAT = 128` across `ynode.js`, `Renderer.js`, `UndoManager.js`); guarded `UndoManager#emit` & `YNode#destroy` (`_defaultYNodeEmit`) for 0-listener overrides; replaced `3× hasOwnProperty` plain-renderer checks with module-init method-identity checks (`renderer-helpers.js` / `Renderer.js`, closing prototype-chain & monkey-patch bypasses) + `isStandardRestDecoder` in `readContentFormat`.
 - **Audit R52 / R52b / R52c Fixes (`0996f11`, Suite `9bs`, `e1532b0a` APPROVE)**: Fixed 4 Class A/C override-bypass defects across `renderer-helpers.js`, `RelativePosition.js`, `position-helpers.js`, `YEvent.js`, `ynode.js`, `UpdateDecoder.js`, `updates.js`, and `BlockSet.js`.
 - **Audit R51 / R51b Fixes (`c2be32f`, Suite `9br`, `fe07a484` APPROVE)**: Fixed **P0** `diffDocsToDelta`/`DiffRenderer` churn coordinate drift & phantom `{ delete: [] }` (`pureDeleteDiff` in `delta-helpers.js` / `Renderer.js`), **P1** merged map `ContentDeleted` newest-piece resolution (`resolveDeletedRenderedType(..., true)` in `ynode.js`), **P1** `FAST-TX` `doc.emit` check (`registerDefaultDocEmit(Doc.prototype.emit)` restoring `_transactionCleanups` reuse and `-52.0%` V2 encode / `-29.1%` V2 cold load), and **P2** `YNode` subclass `_callObserver` guards (`Transaction.js` / `encoding.js` / `ynode.js`).
@@ -51,21 +52,21 @@
 
 ---
 
-## 3. Quiet Solo `perf-gate.js` & Quality Gates (`MEM-STR-2` `84668c1` — 3-Run Median, 15 Samples)
+## 3. Quiet Solo `perf-gate.js` & Quality Gates (`Audit R63b` `854ff5f` — 3-Run Median, 15 Samples)
 
-| Metric | Upstream (`15b0a62`) | `MEM-ID-1` (`83f788e`) | **`MEM-STR-2` (`84668c1`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `MEM-STR-2` (`84668c1`) | **`Audit R63b` (`854ff5f`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
-| **Wire V1 / V2 / Delta SHA-256** | exact | exact (`5/5`) | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `23.50 / 25.50 ms` | **`21.50 / 23.50 ms`** | **`-50.00% / -55.56%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `360.0 / 375.0 ms` | **`375.0 / 344.0 ms`** | **`+4.17% / -8.27%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `12.59 / 12.51 MB` | **`12.52 / 12.48 MB`** | **`-78.24% / -75.97%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `7.70 / 7.71 MB` | **`7.69 / 7.71 MB`** | **`-51.81% / -52.03%`** | PASS |
+| **Wire V1 / V2 / Delta SHA-256** | exact | exact (`3/3`) | **exact (`3/3`)** | **`0%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `21.50 / 23.50 ms` | **`23.50 / 29.25 ms`** | **`-45.35% / -44.69%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `375.0 / 344.0 ms` | **`359.0 / 343.0 ms`** | **`-0.28% / -8.53%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `12.52 / 12.48 MB` | **`12.53 / 12.49 MB`** | **`-78.21% / -75.95%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `7.69 / 7.71 MB` | **`7.71 / 7.70 MB`** | **`-51.70% / -52.07%`** | PASS |
 
-- **All Verification Gates (`84668c1` alone)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **85 / 85** (`10/10` SHA-256, Suite `9by` added) ✅ | `doc1`/`doc2`/`doc3` V1/V2 SHA-256 byte-exact ✅ | fuzzers **4/4 + 16/16** ✅ | `standard` / `tsc` / `dpdm` (0 cycles) ✅ | **3× consecutive solo `perf-gate.js` 39/39 PASS** ✅.
-- **Complete 5-Cut Heap-Snapshot Progression (`ANY-1` → `MAP-1` → `STR-1` → `ID-1` → `STR-2`)**:
-  - `doc1` (6.23M): `86.32` → `77.09` → `74.86` → **`71.91 MB` (`-14.41 MB / -16.69%`; `-93.2%` strings, dupes at `0.63 MB` V8 floor!)**
-  - `doc2` (45k paras): `103.89` → `102.96` → `101.61` → `93.43` → `91.03` → **`90.65 MB` (`-13.24 MB / -12.74%`; `ID=0, Pair=2`)**
-  - `doc3` (CJK+comments): `69.96` → `66.61` → `66.60` → **`65.16 MB` (`-4.80 MB / -6.86%`; `_u16` dropped after 9-round ablation showed `u16=128` V2 wall `+8.00%`, 9/9 rounds slower)**
-  - `realistic` / `--tree`: `realistic` `15.96/16.07` upstream (`8.82` pre-wave) → **`7.69/7.71 MB` (`-52.03%`!)** | `--tree` `3.57` → **`2.67 MB` (`-25.2%`)**.
-- **Memory Wave Complete (Structural Floor Reached)**: `Item` (`96 B`) is now `90.7%` of `doc1`, `79.9%` of `doc2`, and `81.7%` of `realistic` retained heap (`Item#info` leaves only `BIT31` sign bit unused). Remaining minor retainers (`doc3` CJK dupes `~1.42 MB`, `ContentType` `1.37 MB doc2`, `ContentAny` len-1 `1.15 MB doc3`) are intentionally deferred due to cost/risk tradeoffs.
-- **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `gc:true` `y-xml:210` vs `attribution:227` (`D-058`, ready patch `r51_with_finding2a.patch` awaiting user Option A/B sign-off), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
+- **All Verification Gates (`854ff5f`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **86 / 86** (`10/10` SHA-256, Suite `9bz` added) ✅ | `doc1`/`doc2`/`doc3` V1/V2 SHA-256 byte-exact ✅ | fuzzers **4/4 + 16/16** ✅ | `standard` / `tsc` / `dpdm` (0 cycles) ✅ | **3-run solo `perf-gate.js` median 13/13 PASS** ✅.
+- **Complete 5-Cut Heap-Snapshot Progression (`ANY-1` → `MAP-1` → `STR-1` → `ID-1` → `STR-2` → `R63b`)**:
+  - `doc1` (6.23M): `170.09` upstream (`86.32` pre-wave) → **`71.91 MB` (`-57.7%` vs upstream / `-16.69%` wave; dupes at `0.63 MB` V8 floor!)**
+  - `doc2` (45k paras): `221.19` upstream (`103.89` pre-wave) → **`90.65 MB` (`-59.0%` vs upstream / `-12.74%` wave; `ID=0, Pair=2`)**
+  - `doc3` (CJK+comments): `71.95` upstream (`69.96` pre-wave) → **`65.20 MB` (`-9.4%` vs upstream; `_u16` skipped after 9-round ablation showed `u16=128` V2 wall `+8.00%`, 9/9 rounds slower)**
+  - `realistic` / `--tree`: `realistic` `15.96/16.07` upstream → **`7.71/7.70 MB` (`-52.07%`!)** | `--tree` `3.57` → **`2.68 MB` (`-25.0%`)**.
+- **Memory Wave Closed (Structural Floor)**: `Item` (`96 B`) is `90.7%` of `doc1`, `79.9%` of `doc2`, `81.7%` of `realistic`. Next: (1) standalone `15b0a62` upstream PR ports (`353/353` each) & `pr-drafts/05–09`; (2) `origin/main` post-`rc.30` update check; (3) `applyUpdateV2` cold-load CPU hotspot wave.
+- **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed` *(note: `D-058` `gc:true` formally closed Option B — keep unmodified `353/353` upstream contract)*.
