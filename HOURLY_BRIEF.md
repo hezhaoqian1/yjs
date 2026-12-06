@@ -1,13 +1,14 @@
-# Yjs Hardening Lab — Milestone Brief (245 Commits | Audit R51b APPROVE, Fresh Audit Active)
+# Yjs Hardening Lab — Milestone Brief (247 Commits | Audit R52c APPROVE, MEM-ANY-1 & S1/S2 Queued)
 
-- **Updated**: 2026-12-06 17:08 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`245` commits through `c2be32f` + docs; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Updated**: 2026-12-06 19:32 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`247` commits through Audit R52/R52b/R52c closure; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
 - **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed to upstream).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..058` (**Quality Audit Wave**: `9bn`–`9br`, R51b APPROVE)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..059` (**Quality Audit Wave**: `9bn`–`9bs`, R52c APPROVE)
 
 ---
 
-## 1. Quality Hardening Wave (`657488c` + `8a14dfa` + `d5d72db` + `e4e166e` + `c2be32f`)
+## 1. Quality Hardening Wave (`657488c` + `8a14dfa` + `d5d72db` + `e4e166e` + `c2be32f` + R52c)
 
+- **Audit R52 / R52b / R52c Fixes (Suite `9bs`, `e1532b0a` APPROVE)**: Fixed 4 Class A/C override-bypass defects: (1) centralized `isPlainUnattributedRenderer`/`isPlainAttributionsRenderer`/`isPlainDiffRenderer` (`!object.hasProperty(r, 'hasItem'|'readContent'|'contentLength')`) across `renderer-helpers.js`, `RelativePosition.js`, `position-helpers.js`, and `ynode.js` (fixing `applyDelta` corruption & cursor shifts on own-overridden `r.hasItem`); (2) guarded `_toDeltaSingleInsert`/`_toDeltaSingleInsertNested` (`ynode.js` + `YEvent.js`) against `YNode` subclass `toDelta` overrides; (3) guarded `toArray`, `toJSON`, and `toString` (+ `canUsePlainToString`) against `toDelta`/`toArray` overrides; (4) exported `isStandardRestDecoder` & `hasStandard*SubDecodersV2` (`UpdateDecoder.js`) and guarded `UpdateDecoderV2`, `updates.js`, and `BlockSet.js` so custom V2 sub-decoder `.read()` overrides are honored.
 - **Audit R51 / R51b Fixes (`c2be32f`, Suite `9br`, `fe07a484` APPROVE)**: Fixed **P0** `diffDocsToDelta`/`DiffRenderer` churn coordinate drift & phantom `{ delete: [] }` (`pureDeleteDiff` in `delta-helpers.js` / `Renderer.js`), **P1** merged map `ContentDeleted` newest-piece resolution (`resolveDeletedRenderedType(..., true)` in `ynode.js`), **P1** `FAST-TX` `doc.emit` check (`registerDefaultDocEmit(Doc.prototype.emit)` restoring `_transactionCleanups` reuse and `-52.0%` V2 encode / `-29.1%` V2 cold load), and **P2** `YNode` subclass `_callObserver` guards (`Transaction.js` / `encoding.js` / `ynode.js`).
 - **Early Pre-151 (#1–#132) Deep Oracle Closure (`e4e166e`, Suite `9bq`, 0 new defects)**: Verified true fallback-subclass parity across `ENC-01`, `HEAP-09..13`, `UPDATES-01..08`, `_rawStrMode` emoji straddles + invalid UTF-8 tail, V2 `keyClock` back-refs/OOB, `BUG-WRITE-SURROGATE-SLICE`, `AUDIT-04`, `StructBTree >2^32`, `TX-1/3`, `DOC-2`, `BUG-RT-1/3`, `BUG-DELTA-MODIFY-*`, `P-3`, `COLLAB-02/11/12`, and `DiffRenderer` selective `rejectChanges`.
 - **Pre-151 (#1–#132) Subclass Override Fixes (`d5d72db`, Suite `9bp`)**: Fixed 2 P1 API regressions — `FAST-EDIT-1` (`src/ynode.js` `insert`/`format`/`delete` bypassing `applyDelta` overrides) and `FAST-TX` (`src/utils/Transaction.js` / `encoding.js` dropping 7 lifecycle events on custom `Doc#emit` with 0 listeners).
@@ -43,16 +44,16 @@
 
 ---
 
-## 3. Quiet Solo `perf-gate.js` & Quality Gates (`c2be32f`)
+## 3. Quiet Solo `perf-gate.js` & Quality Gates (Audit R52c)
 
-| Metric | Upstream (`15b0a62`) | `d5d72db` (Suite `9bp`) | **`c2be32f` (Suite `9br`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `c2be32f` (Suite `9br`) | **R52c (Suite `9bs`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`3/3`) | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `27.38 / 31.38 ms` | **`25.25 / 25.38 ms`** | **`-41.28% / -52.00%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `345.0 / 376.0 ms` | **`343.0 / 266.0 ms`** | **`-4.72% / -29.07%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.54 / 13.81 MB` | **`13.31 / 13.54 MB`** | **`-76.87% / -73.93%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.83 MB` | **`8.83 / 8.82 MB`** | **`-44.71% / -45.09%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `25.25 / 25.38 ms` | **`25.50 / 27.25 ms`** | **`-40.70% / -48.47%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `343.0 / 266.0 ms` | **`266.0 / 297.0 ms`** | **`-26.11% / -20.80%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.31 / 13.54 MB` | **`13.63 / 13.77 MB`** | **`-76.31% / -73.49%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.83 / 8.82 MB` | **`8.78 / 8.82 MB`** | **`-45.00% / -45.10%`** | PASS |
 
-- **All Verification Gates (`c2be32f`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **78 / 78** (Suites `9bn`–`9br`, `10/10` SHA-256) ✅ | `bug-reproducers` **92 / 93** (only deferred `BUG-RT-2`) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Quiet solo `perf-gate.js` **13 / 13 PASS** ✅.
-- **Next Steps**: Fresh read-only quality audit (R52) over most critical recent commits (convergence / undo / wire format / perf-memory) before resuming `INTERACTIVE-15` from `stash@{0}`.
+- **All Verification Gates (R52c)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **79 / 79** (Suites `9bn`–`9bs`, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Quiet solo `perf-gate.js` **13 / 13 PASS** ✅.
+- **Next Steps**: Integrate, solo-gate (`<= 5%`), audit (`APPROVE`), commit, and push two verified atomic cuts ready in scratch: (1) **`MEM-ANY-1`** (V8 heap-snapshot dominant retainer #1: compact 40 B len-1 `ContentAny`, `-11.5% / -420 KB` on tree docs & `-1.70% / -153.6 KB` on realistic 112.8p); (2) **`INTERACTIVE-15a`** (`DiffRenderer` self-echo skip + `_prevBOH` in-place eviction + lazy `'change'` emit in `src/utils/Renderer.js`).
 - **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `gc:true` `y-xml:210` vs `attribution:227` (`D-058`, ready patch `r51_with_finding2a.patch` awaiting user Option A/B sign-off), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
