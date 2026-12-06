@@ -1987,15 +1987,16 @@ export class DiffRenderer extends ObservableV2 {
     const getPrevDocDeletes = () => prevDocDeletes ?? (prevDocDeletes = createDeleteSetFromStructStore(prevDoc.store))
     const insertDiff = diffInsertSetsFromStores(nextDoc.store, prevDoc.store)
     const deleteDiff = diffDeleteSetsFromStores(nextDoc.store, prevDoc.store)
+    const pureDeleteDiff = diffIdSet(deleteDiff, insertDiff)
     this.inserts = extractAttributions(attributions?.inserts, insertDiff)
-    this.deletes = extractAttributions(attributions?.deletes, deleteDiff)
+    this.deletes = extractAttributions(attributions?.deletes, pureDeleteDiff)
     /**
      * Raw coverage of `inserts` ∪ `deletes`, maintained alongside them. Over-approximates the
      * actually-rendered set (e.g. it keeps suggested-inserts that were deleted later) —
      * `readContent` remains authoritative. See {@link AbstractRenderer#attributed}.
      * @type {IdSet}
      */
-    this.attributed = mergeIdSets([insertDiff, deleteDiff])
+    this.attributed = mergeIdSets([insertDiff, pureDeleteDiff])
     /**
      * Exact superset of deletes present in `nextDoc` that have not yet been observed in `prevDoc`
      * (including deletions of suggested inserts that `this.deletes` omits). Maintained in O(|tx|)

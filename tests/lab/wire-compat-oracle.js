@@ -28561,6 +28561,267 @@ export const runPre151EarlyDeepOracle = () => {
 }
 
 /**
+ * Suite 9br: Adversarial Red-Team Audit (R51) regression suite covering all 4 verified findings:
+ * - 9br.1 (Finding 1, P0 Class A/B): `diffDocsToDelta` and `DiffRenderer` ctor excluding `nextDoc`-only
+ *   churn (`insertDiff`) from `renderer.deletes` under `gc:true` + `UndoManager` and `gc:false`.
+ * - 9br.2 (Finding 2b, P1 Class A/B): `gc:false` deleted child `YNode` cache/revert/`prevDoc`-edit parity,
+ *   `gc:true` post-GC RDT revert parity (preserving unmodified `tests/y-xml.tests.js:210`), and newest-piece
+ *   resolution (`takeLast = true`) in `resolveDeletedRenderedType` for merged map `ContentDeleted`.
+ * - 9br.3 (Finding 3, P1 Class D): `Transaction.js` comparing `doc.emit` against `Doc.prototype.emit`
+ *   (not `ObservableV2.prototype.emit`) so `FAST-TX` reuses `_transactionCleanups` on standard `Doc`s.
+ * - 9br.4 (Finding 4, P2 Class A): `Transaction.js` `_observersSkipped` and `encoding.js` `canSkipChanged`
+ *   honoring `YNode` subclass `_callObserver` overrides.
+ */
+export const runAuditR51FindingsOracle = () => {
+  // 9br.1a: diffDocsToDelta with v2-only churn under gc:true + UndoManager AND gc:false
+  for (const gc of [true, false]) {
+    const v1 = new Y.Doc({ gc }); v1.clientID = 1
+    const v2 = new Y.Doc({ gc }); v2.clientID = 2
+    v1.get('t').insert(0, 'hello world')
+    Y.applyUpdate(v2, Y.encodeStateAsUpdate(v1))
+    const um = gc ? new Y.UndoManager(v2.get('t')) : null
+    try {
+      v2.get('t').insert(5, 'XXXXX')
+      if (um !== null) um.stopCapturing()
+      v2.get('t').delete(5, 5)
+      v2.get('t').insert(5, '!')
+      const diff = Y.diffDocsToDelta(v1, v2)
+      const applied = delta.create().setAttr('t', v1.get('t').toDelta()).apply(/** @type {any} */ (diff))
+      const expected = delta.create().setAttr('t', v2.get('t').toDelta())
+      // Strip attributions when comparing final text content & coordinates
+      const stripAttr = /** @param {any} o @return {any} */ o => {
+        if (Array.isArray(o)) return o.map(stripAttr)
+        if (o && typeof o === 'object') {
+          /** @type {Record<string, any>} */
+          const out = {}
+          for (const [k, v] of Object.entries(o)) {
+            if (k !== 'attribution') out[k] = stripAttr(v)
+          }
+          return out
+        }
+        return o
+      }
+      const appChildren = stripAttr(applied.toJSON()).attrs.t.value.children
+      const appText = appChildren.map(/** @param {any} op */ op => op.insert).join('')
+      assertInvariant(appText === 'hello! world', `9br.1a(gc=${gc}): diffDocsToDelta churn corrupted coords: got=${JSON.stringify(appText)} diff=${JSON.stringify(diff.toJSON())}`)
+      assertInvariant(JSON.stringify(stripAttr(expected.toJSON()).attrs.t.value.children.map(/** @param {any} op */ op => op.insert).join('')) === JSON.stringify(appText), `9br.1a(gc=${gc}): exact match`)
+    } finally {
+      if (um !== null) um.destroy()
+      v1.destroy(); v2.destroy()
+    }
+  }
+
+  // 9br.1b: DiffRenderer constructed AFTER nextDoc-only churn must not render phantom { delete: [] }
+  for (const gc of [true, false]) {
+    const prevDoc = new Y.Doc({ gc }); prevDoc.clientID = 1
+    const nextDoc = new Y.Doc({ gc }); nextDoc.clientID = 2
+    prevDoc.get('t').insert(0, 'base')
+    Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+    const rBefore = new Y.DiffRenderer(prevDoc, nextDoc)
+    const um = gc ? new Y.UndoManager(nextDoc.get('t')) : null
+    try {
+      nextDoc.get('t').insert(4, 'GHOST')
+      if (um !== null) um.stopCapturing()
+      nextDoc.get('t').delete(4, 5)
+      const rAfter = new Y.DiffRenderer(prevDoc, nextDoc)
+      try {
+        const dBefore = nextDoc.get('t').toDeltaDeep({ renderer: rBefore })
+        const dAfter = nextDoc.get('t').toDeltaDeep({ renderer: rAfter })
+        assertInvariant(dAfter.equals(dBefore), `9br.1b(gc=${gc}): post-churn DiffRenderer rendered phantom deletes: after=${JSON.stringify(dAfter.toJSON())} before=${JSON.stringify(dBefore.toJSON())}`)
+        assertInvariant(JSON.stringify(dAfter.toJSON()) === JSON.stringify(prevDoc.get('t').toDeltaDeep().toJSON()), `9br.1b(gc=${gc}): no phantom GHOST in delta`)
+        // acceptAllChanges() must still ship tombstones for churned inserts so prevDoc has zero GHOST
+        rAfter.acceptAllChanges()
+        assertInvariant(prevDoc.get('t').toString() === 'base', `9br.1b(gc=${gc}): acceptAllChanges keeps prevDoc clean`)
+      } finally {
+        rAfter.destroy()
+      }
+    } finally {
+      if (um !== null) um.destroy()
+      rBefore.destroy(); prevDoc.destroy(); nextDoc.destroy()
+    }
+  }
+
+  // 9br.2a: Deleted child YNodes under DiffRenderer:
+  // - Under gc:false (the upstream RDT DiffRenderer mode, tests/attribution.tests.js:2368,2436,2492),
+  //   live delta cache, toDeltaDeep, RDT applyDelta revert, and subsequent prevDoc edits stay 100% equal.
+  // - Under gc:true, fresh post-GC toDeltaDeep and RDT applyDelta revert match upstream's
+  //   tests/y-xml.tests.js:210 contract (note: pre-GC live delta cache under gc:true hits the upstream
+  //   tests/y-xml.tests.js:210 vs tests/attribution.tests.js:227 contradiction, tracked in D-058).
+  {
+    const prevDoc = new Y.Doc({ gc: false }); prevDoc.clientID = 1
+    const prevP = new Y.Node('p')
+    prevP.insert(0, 'hello')
+    prevP.format(0, 2, { bold: true })
+    prevP.setAttr('a', 'v1')
+    const prevInner = new Y.Node('span')
+    prevInner.insert(0, 'in')
+    prevP.insert(5, [prevInner])
+    prevDoc.get('root').insert(0, [prevP])
+    const prevAttrNode = new Y.Node('b')
+    prevAttrNode.insert(0, 'attrtxt')
+    prevDoc.get('root').setAttr('childAttr', prevAttrNode)
+
+    const nextDoc = new Y.Doc({ gc: false }); nextDoc.clientID = 2
+    Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+    const r = new Y.DiffRenderer(prevDoc, nextDoc)
+    const nextRoot = nextDoc.get('root')
+    nextRoot.useRenderer(r)
+    try {
+      const initDelta = nextRoot.delta
+      assertInvariant(initDelta != null, '9br.2a(gc=false): init delta non-null')
+      nextRoot.delete(0, 1)
+      nextRoot.deleteAttr('childAttr')
+      const cached = nextRoot.delta
+      const fresh = nextRoot.toDeltaDeep({ renderer: r })
+      assertInvariant(cached.equals(fresh), '9br.2a(gc=false): nextRoot.delta !== toDeltaDeep')
+
+      const editList = delta.create().modify(delta.create().delete(2))
+      const expectedList = delta.create().apply(/** @type {any} */ (cached)).apply(/** @type {any} */ (editList))
+      const fixList = nextRoot.applyDelta(editList, null, { renderer: r })
+      assertInvariant(fixList !== null, '9br.2a(gc=false): list modify fix non-null')
+      const revertedList = delta.create().apply(/** @type {any} */ (expectedList)).apply(/** @type {any} */ (fixList))
+      assertInvariant(revertedList.equals(/** @type {any} */ (cached)), '9br.2a(gc=false): list modify revert broke RDT invariant')
+
+      const editAttr = delta.create().modifyAttr('childAttr', delta.create().delete(3))
+      const expectedAttr = delta.create().apply(/** @type {any} */ (cached)).apply(/** @type {any} */ (editAttr))
+      const fixAttr = nextRoot.applyDelta(editAttr, null, { renderer: r })
+      assertInvariant(fixAttr !== null, '9br.2a(gc=false): map modifyAttr fix non-null')
+      const revertedAttr = delta.create().apply(/** @type {any} */ (expectedAttr)).apply(/** @type {any} */ (fixAttr))
+      assertInvariant(revertedAttr.equals(/** @type {any} */ (cached)), '9br.2a(gc=false): map modifyAttr revert broke RDT invariant')
+
+      prevP.insert(5, '!')
+      assertInvariant(nextRoot.delta.equals(nextRoot.toDeltaDeep({ renderer: r })), '9br.2a(gc=false): post-prevP-edit cache !== fresh')
+    } finally {
+      r.destroy(); prevDoc.destroy(); nextDoc.destroy()
+    }
+
+    // gc:true post-GC RDT revert against fresh rendered state (preserves upstream tests/y-xml.tests.js:210)
+    const prevGc = new Y.Doc({ gc: true }); prevGc.clientID = 1
+    const pGc = new Y.Node('p'); pGc.insert(0, 'hello')
+    prevGc.get('root').insert(0, [pGc])
+    const attrGc = new Y.Node('b'); attrGc.insert(0, 'attrtxt')
+    prevGc.get('root').setAttr('childAttr', attrGc)
+    const nextGc = new Y.Doc({ gc: true }); nextGc.clientID = 2
+    Y.applyUpdate(nextGc, Y.encodeStateAsUpdate(prevGc))
+    nextGc.get('root').delete(0, 1)
+    nextGc.get('root').deleteAttr('childAttr')
+    const rGc = new Y.DiffRenderer(prevGc, nextGc)
+    try {
+      const freshGc = nextGc.get('root').toDeltaDeep({ renderer: rGc })
+      const editL = delta.create().modify(delta.create().delete(2))
+      const expL = delta.create().apply(/** @type {any} */ (freshGc)).apply(/** @type {any} */ (editL))
+      const fixL = nextGc.get('root').applyDelta(editL, null, { renderer: rGc })
+      assertInvariant(fixL !== null && delta.create().apply(/** @type {any} */ (expL)).apply(/** @type {any} */ (fixL)).equals(/** @type {any} */ (freshGc)), '9br.2a(gc=true): list revert !== fresh')
+      const editA = delta.create().modifyAttr('childAttr', delta.create().delete(3))
+      const expA = delta.create().apply(/** @type {any} */ (freshGc)).apply(/** @type {any} */ (editA))
+      const fixA = nextGc.get('root').applyDelta(editA, null, { renderer: rGc })
+      assertInvariant(fixA !== null && delta.create().apply(/** @type {any} */ (expA)).apply(/** @type {any} */ (fixA)).equals(/** @type {any} */ (freshGc)), '9br.2a(gc=true): map attr revert !== fresh')
+    } finally {
+      rGc.destroy(); prevGc.destroy(); nextGc.destroy()
+    }
+  }
+
+  // 9br.2b: Merged ContentDeleted map item (len=2) resolves newest piece in applyModifyAttrOp
+  {
+    // Case 1: clock 0 = scalar 'old', clock 1 = YNode('newChild') -> newest is YNode, must succeed!
+    const prev1 = new Y.Doc({ gc: true }); prev1.clientID = 1
+    prev1.get('r').setAttr('k', 'old')
+    const newChild = new Y.Node('p')
+    newChild.insert(0, 'hi')
+    prev1.get('r').setAttr('k', newChild)
+    const next1 = new Y.Doc({ gc: true }); next1.clientID = 2
+    Y.applyUpdate(next1, Y.encodeStateAsUpdate(prev1))
+    // Merge both writes into a single deleted ContentDeleted(2) by deleting in next1
+    const r1 = new Y.DiffRenderer(prev1, next1)
+    try {
+      next1.get('r').deleteAttr('k')
+      // Ensure mapItem in next1 is indeed merged or single ContentDeleted and revert works
+      const mapItem = next1.get('r')._map.get('k')
+      assertInvariant(mapItem !== undefined && mapItem.deleted, '9br.2b: mapItem deleted')
+      // Force-test a custom renderer exposing BOTH clock 0 ('old') and clock 1 (newChild) from a merged ContentDeleted(2)
+      const mergedItem = new Y.Item(Y.createID(1, 0), null, null, null, null, next1.get('r'), 'k', createContentDeleted(2))
+      mergedItem.markDeleted()
+      next1.get('r')._map.set('k', mergedItem)
+      const dualRenderer = Object.create(r1)
+      dualRenderer.readContent = (/** @type {Array<any>} */ cs, /** @type {number} */ client, /** @type {number} */ clock, /** @type {boolean} */ del, /** @type {any} */ content, /** @type {number} */ sr) => {
+        if (client === 1 && clock === 0 && content.getLength() === 2) {
+          cs.push(new AttributedContent(new Y.ContentAny(['old']), 0, true, [], /** @type {any} */ (sr)))
+          cs.push(new AttributedContent(new Y.ContentType(newChild), 1, true, [], /** @type {any} */ (sr)))
+          return
+        }
+        r1.readContent(cs, client, clock, del, content, /** @type {any} */ (sr))
+      }
+      dualRenderer.contentLength = (/** @type {Y.Item} */ it) => it === mergedItem ? 2 : r1.contentLength(it)
+      const fix = next1.get('r').applyDelta(delta.create().modifyAttr('k', delta.create().retain(2).insert('!')), null, { renderer: dualRenderer })
+      assertInvariant(fix !== null && JSON.stringify(fix.toJSON()).includes('"delete":1'), `9br.2b: merged map ContentDeleted must resolve newest YNode, got=${JSON.stringify(fix ? fix.toJSON() : null)}`)
+    } finally {
+      r1.destroy(); prev1.destroy(); next1.destroy()
+    }
+  }
+
+  // 9br.3: FAST-TX _transactionCleanups reuse on standard Y.Doc (doc.emit === Doc.prototype.emit)
+  {
+    const doc = new Y.Doc()
+    try {
+      const cleanupsRef = doc._transactionCleanups
+      doc.get('t').insert(0, 'a')
+      doc.get('t').insert(1, 'b')
+      assertInvariant(doc._transactionCleanups === cleanupsRef, '9br.3: standard Y.Doc must reuse _transactionCleanups without reallocation (FAST-TX)')
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9br.4: YNode subclass _callObserver honored by Transaction._observersSkipped and encoding.canSkipChanged
+  {
+    class ObservedSubNode extends Y.Node {
+      /** @param {string | null} [name] */
+      constructor (name = null) {
+        super(name)
+        this.callCount = 0
+      }
+
+      /**
+       * @param {Y.Transaction} tr
+       * @param {Set<string | null>} subs
+       */
+      _callObserver (tr, subs) {
+        this.callCount++
+        super._callObserver(tr, subs)
+      }
+    }
+
+    const doc = new Y.Doc()
+    const um = new Y.UndoManager(doc.get('root'))
+    try {
+      const sub = new ObservedSubNode('s')
+      doc.get('root').insert(0, [sub])
+      sub.insert(0, 'hi')
+      assertInvariant(sub.callCount >= 1, `9br.4: SubNode._callObserver skipped (calls=${sub.callCount})`)
+      const beforeUndo = sub.callCount
+      um.undo()
+      assertInvariant(sub.callCount > beforeUndo, `9br.4: SubNode._callObserver skipped during undo (calls=${sub.callCount})`)
+    } finally {
+      um.destroy(); doc.destroy()
+    }
+
+    // Cold-load applyUpdate into pre-registered YNode subclass root
+    const src = new Y.Doc(); src.clientID = 1
+    const dst = new Y.Doc(); dst.clientID = 2
+    try {
+      src.get('root').insert(0, 'cold')
+      const subRoot = new ObservedSubNode(null)
+      subRoot._integrate(dst, null)
+      dst.share.set('root', subRoot)
+      Y.applyUpdate(dst, Y.encodeStateAsUpdate(src))
+      assertInvariant(subRoot.callCount >= 1, `9br.4: cold-load canSkipChanged skipped SubNode root _callObserver (calls=${subRoot.callCount})`)
+    } finally {
+      src.destroy(); dst.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -28668,7 +28929,8 @@ if (isMain) {
     { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() },
     { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() },
     { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() },
-    { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() }
+    { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() },
+    { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

@@ -2,7 +2,6 @@ import * as error from 'lib0/error'
 import * as map from 'lib0/map'
 import * as binary from 'lib0/binary'
 import * as logging from 'lib0/logging'
-import { ObservableV2 } from 'lib0/observable'
 
 import { ContentFormat } from '../structs/Item.js'
 import { getStateVector } from './StructStore.js'
@@ -808,13 +807,57 @@ const hasAncestorDeepOrDelta = type => {
 }
 
 /**
+ * Reference to `Doc.prototype.emit`, registered once at module init by `Doc.js` so `Transaction.js`
+ * detects custom `Doc` subclass or instance `emit` overrides without circular imports (and without
+ * comparing against `ObservableV2.prototype.emit`, which `Doc.prototype.emit` itself overrides).
+ *
+ * @type {Function | null}
+ */
+let _defaultDocEmit = null
+
+/**
+ * @param {Function} fn
+ * @private
+ */
+export const registerDefaultDocEmit = fn => {
+  _defaultDocEmit = fn
+}
+
+/**
+ * Reference to `YNode.prototype._callObserver`, registered once at module init by `ynode.js` so
+ * `Transaction.js` and `encoding.js` honor custom `YNode` subclass `_callObserver` overrides
+ * without circular imports.
+ *
+ * @type {Function | null}
+ */
+let _defaultYNodeCallObserver = null
+
+/**
+ * @param {Function} fn
+ * @private
+ */
+export const registerDefaultYNodeCallObserver = fn => {
+  _defaultYNodeCallObserver = fn
+}
+
+/**
+ * @param {Function} fn
+ * @return {boolean}
+ * @private
+ */
+export const isDefaultYNodeCallObserver = fn => fn === _defaultYNodeCallObserver
+
+/**
  * Whether `type` or any of its ancestor `YNode`s has an active `observe`, `observeDeep`,
- * `'delta'` channel listener, or live `YNode.delta` cache.
+ * `'delta'` channel listener, live `YNode.delta` cache, or custom `_callObserver` override.
  *
  * @param {YNode<any>} type
  * @return {boolean}
  */
 const hasNodeOrAncestorObservers = type => {
+  if (type._callObserver !== _defaultYNodeCallObserver) {
+    return true
+  }
   const aux = type._aux
   return (aux !== null && aux.eH !== null && aux.eH.l.length > 0) || hasAncestorDeepOrDelta(type)
 }
@@ -970,7 +1013,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         let hasObsErr = false
         transaction._inObservers = true
         try {
-          if ((doc._observers.size > 0 && doc._observers.has('beforeObserverCalls')) || doc.emit !== ObservableV2.prototype.emit) {
+          if ((doc._observers.size > 0 && doc._observers.has('beforeObserverCalls')) || doc.emit !== _defaultDocEmit) {
             doc.emit('beforeObserverCalls', [transaction, doc])
           }
           // observe events on changed types. Deleted types are included: `callTypeObservers` tracks
@@ -1074,7 +1117,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               hasObsErr = true
             }
           }
-          if ((doc._observers.size > 0 && doc._observers.has('afterTransaction')) || doc.emit !== ObservableV2.prototype.emit) {
+          if ((doc._observers.size > 0 && doc._observers.has('afterTransaction')) || doc.emit !== _defaultDocEmit) {
             try {
               doc.emit('afterTransaction', [transaction, doc])
             } catch (err) {
@@ -1241,7 +1284,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
       }
       // @todo Merge all the transactions into one and provide send the data as a single update message
-      if ((doc._observers.size > 0 && doc._observers.has('afterTransactionCleanup')) || doc.emit !== ObservableV2.prototype.emit) {
+      if ((doc._observers.size > 0 && doc._observers.has('afterTransactionCleanup')) || doc.emit !== _defaultDocEmit) {
         try {
           doc.emit('afterTransactionCleanup', [transaction, doc])
         } catch (err) {
@@ -1318,7 +1361,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         for (const subdoc of removed) {
           doc.subdocs.delete(subdoc)
         }
-        if ((doc._observers.size > 0 && doc._observers.has('subdocs')) || doc.emit !== ObservableV2.prototype.emit) {
+        if ((doc._observers.size > 0 && doc._observers.has('subdocs')) || doc.emit !== _defaultDocEmit) {
           try {
             doc.emit('subdocs', [{ loaded, added, removed }, doc, transaction])
           } catch (err) {
@@ -1341,7 +1384,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       }
     }
   } finally {
-    emitAfterAll = (doc._observers.size > 0 && doc._observers.has('afterAllTransactions')) || doc.emit !== ObservableV2.prototype.emit
+    emitAfterAll = (doc._observers.size > 0 && doc._observers.has('afterAllTransactions')) || doc.emit !== _defaultDocEmit
     if (doc._transactionCleanups === transactionCleanups) {
       if (emitAfterAll) {
         doc._transactionCleanups = []
@@ -1454,7 +1497,7 @@ export const transact = (doc, f, origin = null, local = true) => {
   }
   try {
     if (initialCall) {
-      const customEmit = doc.emit !== ObservableV2.prototype.emit
+      const customEmit = doc.emit !== _defaultDocEmit
       if (customEmit || doc._observers.size > 0) {
         if (transactionCleanups.length === 1 && (customEmit || doc._observers.has('beforeAllTransactions'))) {
           doc.emit('beforeAllTransactions', [doc])

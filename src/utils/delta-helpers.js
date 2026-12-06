@@ -12,12 +12,13 @@ import { computeModifiedFromItems } from '../ynode.js'
 export const diffDocsToDelta = (v1, v2, opts) => {
   const insertDiff = diffInsertSetsFromStores(v2.store, v1.store)
   const deleteDiff = diffDeleteSetsFromStores(v2.store, v1.store)
+  const pureDeleteDiff = diffIdSet(deleteDiff, insertDiff)
   // churn — inserted *and* deleted between the docs — is left out on both sides: v1 never held it,
   // so neither an insert nor a delete of it belongs in the change (as `YEvent.getDelta` does)
-  const itemsToRender = mergeIdSets([diffIdSet(insertDiff, deleteDiff), diffIdSet(deleteDiff, insertDiff)])
+  const itemsToRender = mergeIdSets([diffIdSet(insertDiff, deleteDiff), pureDeleteDiff])
   const useDefaultDiffRenderer = opts?.renderer === undefined
   const renderer = useDefaultDiffRenderer
-    ? createOneShotDiffRenderer(v1, v2, insertDiff, deleteDiff, mergeIdSets([insertDiff, deleteDiff]))
+    ? createOneShotDiffRenderer(v1, v2, insertDiff, pureDeleteDiff, mergeIdSets([insertDiff, pureDeleteDiff]))
     : (opts?.renderer ?? null)
   /**
    * @type {Map<YNode, Set<string|null>>}

@@ -34,6 +34,7 @@ import { Skip, createSkipRaw } from '../structs/Skip.js'
 import { Item, getItemOriginClient, getItemOriginClock, getItemRightOriginClient, getItemRightOriginClock } from '../structs/Item.js'
 import { GC } from '../structs/GC.js'
 import { Doc, defaultGcFilter } from './Doc.js'
+import { isDefaultYNodeCallObserver } from './Transaction.js'
 import { writeFullClientStructsV2, writeStructs } from './encoding-helpers.js'
 
 /**
@@ -573,7 +574,8 @@ const hasAnyRootNodeObservers = doc => {
     if (
       node._aux !== null ||
       node._observers.size > 0 ||
-      (node._searchMarker !== null && node._searchMarker.length > 0)
+      (node._searchMarker !== null && node._searchMarker.length > 0) ||
+      !isDefaultYNodeCallObserver(node._callObserver)
     ) {
       return true
     }

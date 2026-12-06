@@ -39,7 +39,7 @@ import { AttributedContent, rendererContentLength, rendererMode } from './utils/
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
 import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits, mergeIdSets, lookupIdSetCoverageInRanges, lookupIdMapAttrsInRanges } from './utils/ids.js'
 import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
-import { transact } from './utils/Transaction.js'
+import { transact, registerDefaultYNodeCallObserver } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
 import { UpdateDecoderV1, UpdateDecoderV2 } from './utils/UpdateDecoder.js'
@@ -1004,20 +1004,32 @@ const appendModifyFixToDelta = (fix, expectedIndex, fixLen, childFix, invFormat)
 
 /**
  * Resolve the child `YNode` for a deleted GC'd `ContentDeleted` item rehydrated by `renderer`
- * (e.g. `DiffRenderer` under default `gc: true`). Returns the `YNode` of the first visible
- * countable piece if it is a `ContentType`, or `null` otherwise.
+ * (e.g. `DiffRenderer` under default `gc: true`). When `takeLast` is `true` (map attributes,
+ * matching `nodeMapGetDelta`), inspects the newest visible countable piece; otherwise (list
+ * children, where `pos.formatText` already split at exact offset) inspects the first visible
+ * countable piece. Returns its `YNode` if it is a `ContentType`, or `null` otherwise.
  *
  * @param {AbstractRenderer | null} renderer
  * @param {Item} item
+ * @param {boolean} [takeLast=false]
  * @return {YNode<any> | null}
  */
-const resolveDeletedRenderedType = (renderer, item) => {
+const resolveDeletedRenderedType = (renderer, item, takeLast = false) => {
   if (renderer === null || typeof item._content === 'string' || item._content.constructor !== ContentDeleted) {
     return null
   }
   /** @type {Array<AttributedContent<any>>} */
   const contents = []
   renderer.readContent(contents, item._client, item._clock, true, item.content, 0)
+  if (takeLast) {
+    for (let i = contents.length - 1; i >= 0; i--) {
+      const c = contents[i]
+      if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+        return c.content instanceof ContentType ? c.content.type : null
+      }
+    }
+    return null
+  }
   for (let i = 0; i < contents.length; i++) {
     const c = contents[i]
     if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
@@ -1048,7 +1060,7 @@ const applyModifyAttrOp = (transaction, node, op, origin, renderer) => {
     if (typeof mapItem._content !== 'string' && mapItem._content.constructor === ContentType) {
       return /** @type {ContentType} */ (mapItem._content).type.applyDelta(op.value, origin, { renderer })
     }
-    const rehydrated = resolveDeletedRenderedType(renderer, mapItem)
+    const rehydrated = resolveDeletedRenderedType(renderer, mapItem, true)
     if (rehydrated !== null) {
       // Deleted & GC'd but still rendered via `renderer` (e.g. DiffRenderer under `gc: true`):
       // never call `rehydrated.applyDelta` (it belongs to `prevDoc` where it is live) — compute
@@ -10242,6 +10254,7 @@ export class YNode extends ObservableV2 {
  * lives - {@link $node} builds on it. Mirrors lib0's `$deltaAny` / `$delta` split.
  */
 export const $nodeAny = /** @type {s.Schema<YNode<any>>} */ (YNode.prototype.$type = s.$type('y:node', YNode))
+registerDefaultYNodeCallObserver(YNode.prototype._callObserver)
 
 /**
  * Schema of a {@link YNode} with a specific delta configuration.

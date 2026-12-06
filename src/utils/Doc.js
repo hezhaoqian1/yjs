@@ -9,7 +9,7 @@ import * as array from 'lib0/array'
 import * as promise from 'lib0/promise'
 
 import { StructStore } from './StructStore.js'
-import { transact, generateNewClientId } from './Transaction.js'
+import { transact, generateNewClientId, registerDefaultDocEmit } from './Transaction.js'
 import { defaultGcFilter } from './transaction-helpers.js'
 import { ContentDoc } from '../structs/Item.js'
 import { YNode } from '../ynode.js'
@@ -304,3 +304,4 @@ export class Doc extends ObservableV2 {
 }
 
 Doc.prototype.$type = $doc
+registerDefaultDocEmit(Doc.prototype.emit)
