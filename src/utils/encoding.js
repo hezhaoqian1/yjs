@@ -620,7 +620,7 @@ const applyDecodedUpdate = (ydoc, decoded, ds, transactionOrigin) => {
   const isTopLevelTx = ydoc._transaction === null && ydoc._transactionCleanups.length === 0
   const txSeqBefore = ydoc._txSeq
   let wasEmptyStore = ydoc.store.clients.size === 0 && ydoc.store.pendingStructs === null
-  const canSkipChanged = isTopLevelTx && wasEmptyStore && ydoc.constructor === Doc && ydoc.transact === Doc.prototype.transact && ydoc.get === Doc.prototype.get && (!ydoc.gc || ydoc.gcFilter === defaultGcFilter) && !hasAnyDocTxObservers(ydoc) && !hasAnyRootNodeObservers(ydoc)
+  const canSkipChanged = isTopLevelTx && wasEmptyStore && ydoc.constructor === Doc && ydoc.transact === Doc.prototype.transact && ydoc.get === Doc.prototype.get && ydoc.emit === Doc.prototype.emit && (!ydoc.gc || ydoc.gcFilter === defaultGcFilter) && !hasAnyDocTxObservers(ydoc) && !hasAnyRootNodeObservers(ydoc)
   try {
     ydoc.transact(transaction => {
       // force that transaction.local is set to non-local

@@ -9736,7 +9736,7 @@ export class YNode extends ObservableV2 {
    * @param {delta.Formats} [format]
    */
   insert (index, content, format) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null) && this.applyDelta === YNode.prototype.applyDelta) {
       const isStr = typeof content === 'string'
       if (isStr) {
         if (content.length === 0) return
@@ -9806,7 +9806,7 @@ export class YNode extends ObservableV2 {
    *
    */
   format (index, length, formats) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null) && this.applyDelta === YNode.prototype.applyDelta) {
       if (!(length > 0)) return
       if (formats !== null) {
         const fmt = normalizeRetainFormats(formats)
@@ -9876,7 +9876,7 @@ export class YNode extends ObservableV2 {
    * @param {number} length The number of elements to remove. Defaults to 1.
    */
   delete (index, length = 1) {
-    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null)) {
+    if (this.doc !== null && (this._item === null || !this._item.deleted) && (this._aux === null || this._aux.renderer === null) && this.applyDelta === YNode.prototype.applyDelta) {
       if (!(length > 0)) return
       transact(this.doc, transaction => {
         const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0

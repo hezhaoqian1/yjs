@@ -27586,6 +27586,338 @@ const runPreSyncWaveCrossCommitInvariantsOracle = () => {
 }
 
 /**
+ * Suite 9bp: Pre-151 commits #1..#132 adversarial invariant & regression suite:
+ * - 9bp.1 (FAST-EDIT-1 cc81c2c): YNode subclass overriding applyDelta must be invoked by
+ *   insert/push/unshift/format/delete/setAttr/deleteAttr/clearAttrs + direct-vs-applyDelta edge inputs
+ * - 9bp.2 (FAST-TX b93763a): Doc subclass overriding emit() and instance-patched doc.emit with
+ *   0 listeners must receive all 7 upstream lifecycle events (and lazy tr.changedParentTypes)
+ * - 9bp.3: Regression coverage for HEAP-18..22, LIVE-DELTA-1/2a/2b, RELPOS, V2-MERGE-1,
+ *   FAST-TX-2a/2b, HEAP-06/11/13, ENC-01, Audit R5 split Skips, BUG-SV-SKIP0, COLLAB-01..03, ID-COPY-2
+ */
+const runPre151Commits1To132Oracle = () => {
+  // -------------------------------------------------------------------------
+  // 9bp.1: FAST-EDIT-1 (cc81c2c) subclass applyDelta override + edge-input parity
+  // -------------------------------------------------------------------------
+  {
+    let calls = 0
+    class CustomApplyNode extends Y.Node {
+      /**
+       * @param {any} d
+       * @param {any} origin
+       * @param {any} opts
+       */
+      applyDelta (d, origin, opts) {
+        calls++
+        return super.applyDelta(d, origin, opts)
+      }
+    }
+    const dSub = new Y.Doc()
+    try {
+      const subN = new CustomApplyNode('c')
+      dSub.get('root').insert(0, [subN])
+      calls = 0
+      subN.insert(0, 'abc')
+      assertInvariant(calls === 1, `9bp.1: YNode#insert bypassed subclass applyDelta (calls=${calls})`)
+      subN.push('d')
+      assertInvariant(calls === 2, `9bp.1: YNode#push bypassed subclass applyDelta (calls=${calls})`)
+      subN.unshift('z')
+      assertInvariant(calls === 3, `9bp.1: YNode#unshift bypassed subclass applyDelta (calls=${calls})`)
+      subN.format(0, 2, { bold: true })
+      assertInvariant(calls === 4, `9bp.1: YNode#format bypassed subclass applyDelta (calls=${calls})`)
+      subN.delete(0, 1)
+      assertInvariant(calls === 5, `9bp.1: YNode#delete bypassed subclass applyDelta (calls=${calls})`)
+      subN.setAttr('k', 'v')
+      assertInvariant(calls === 6, `9bp.1: YNode#setAttr bypassed subclass applyDelta (calls=${calls})`)
+      subN.deleteAttr('k')
+      assertInvariant(calls === 7, `9bp.1: YNode#deleteAttr bypassed subclass applyDelta (calls=${calls})`)
+      subN.setAttr('k2', 'v2')
+      subN.clearAttrs()
+      assertInvariant(calls === 9, `9bp.1: YNode#clearAttrs bypassed subclass applyDelta (calls=${calls})`)
+      assertInvariant(subN.toString() === '<c>abcd</c>', `9bp.1: expected '<c>abcd</c>', got ${JSON.stringify(subN.toString())}`)
+    } finally {
+      dSub.destroy()
+    }
+
+    /**
+     * @param {string} label
+     * @param {(t: Y.Node<any>) => void} directFn
+     * @param {() => any} deltaFn
+     */
+    const checkParity = (label, directFn, deltaFn) => {
+      const d1 = new Y.Doc(); d1.clientID = 1
+      const d2 = new Y.Doc(); d2.clientID = 1
+      try {
+        const t1 = d1.get('t'); t1.insert(0, 'abcdef')
+        const t2 = d2.get('t'); t2.insert(0, 'abcdef')
+        /** @type {string | null} */
+        let e1 = null
+        /** @type {string | null} */
+        let e2 = null
+        try { directFn(t1) } catch (err) { e1 = err instanceof Error ? err.message : String(err) }
+        try { t2.applyDelta(deltaFn()) } catch (err) { e2 = err instanceof Error ? err.message : String(err) }
+        assertInvariant((e1 !== null) === (e2 !== null), `9bp.1(${label}): throw mismatch direct=${e1} delta=${e2}`)
+        if (e1 === null) {
+          assertInvariant(t1.toDelta().equals(t2.toDelta()), `9bp.1(${label}): delta parity mismatch`)
+        }
+      } finally {
+        d1.destroy(); d2.destroy()
+      }
+    }
+    checkParity('insert-empty-str', t => t.insert(2, ''), () => delta.create().retain(2).insert('').done())
+    checkParity('insert-empty-arr', t => t.insert(2, []), () => delta.create().retain(2).insert([]).done())
+    checkParity('insert-oob', t => t.insert(99, 'X'), () => delta.create().retain(99).insert('X').done())
+    checkParity('insert-neg', t => t.insert(-1, 'X'), () => delta.create().retain(-1).insert('X').done())
+    checkParity('insert-NaN', t => t.insert(NaN, 'X'), () => delta.create().retain(NaN).insert('X').done())
+    checkParity('insert-undef-fmt', t => t.insert(2, 'X', { bold: undefined, italic: null, color: 'red' }), () => delta.create().retain(2).insert('X', { bold: undefined, italic: null, color: 'red' }).done())
+    checkParity('format-zero', t => t.format(2, 0, { bold: true }), () => delta.create().retain(2).retain(0, { bold: true }).done())
+    checkParity('format-neg', t => t.format(2, -1, { bold: true }), () => delta.create().retain(2).retain(-1, { bold: true }).done())
+    checkParity('format-oob', t => t.format(4, 99, { bold: true }), () => delta.create().retain(4).retain(99, { bold: true }).done())
+    checkParity('format-undef', t => t.format(2, 2, { bold: undefined }), () => delta.create().retain(2).retain(2, { bold: undefined }).done())
+    checkParity('delete-zero', t => t.delete(2, 0), () => delta.create().retain(2).delete(0).done())
+    checkParity('delete-neg', t => t.delete(2, -1), () => delta.create().retain(2).delete(-1).done())
+    checkParity('delete-oob', t => t.delete(4, 99), () => delta.create().retain(4).delete(99).done())
+    checkParity('delete-neg-idx', t => t.delete(-1, 1), () => delta.create().retain(-1).delete(1).done())
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bp.2: FAST-TX (b93763a) Doc subclass / instance-patched emit() lifecycle parity
+  // -------------------------------------------------------------------------
+  {
+    /** @type {Array<string>} */
+    const subEvents = []
+    let cptSizeInAfterTx = -1
+    class CustomEmitDoc extends Y.Doc {
+      /**
+       * @param {any} name
+       * @param {any} args
+       */
+      emit (name, args) {
+        subEvents.push(name)
+        if (name === 'afterTransaction') {
+          cptSizeInAfterTx = args[0].changedParentTypes.size
+        }
+        return super.emit(name, args)
+      }
+    }
+    const dEmit = new CustomEmitDoc()
+    const sub = new Y.Doc({ autoLoad: false })
+    try {
+      const root = dEmit.get('root')
+      const child = new Y.Node('p')
+      root.insert(0, [child])
+      subEvents.length = 0
+      cptSizeInAfterTx = -1
+      dEmit.transact(() => {
+        child.insert(0, 'hi')
+        root.insert(1, [sub])
+      })
+      for (const expectedEv of [
+        'beforeAllTransactions',
+        'beforeTransaction',
+        'beforeObserverCalls',
+        'afterTransaction',
+        'afterTransactionCleanup',
+        'subdocs',
+        'afterAllTransactions'
+      ]) {
+        assertInvariant(
+          subEvents.includes(expectedEv),
+          `9bp.2: CustomEmitDoc missing '${expectedEv}' (got ${JSON.stringify(subEvents)})`
+        )
+      }
+      // Upstream 15b0a62 only emits 'update'/'updateV2' when registered in _observers
+      assertInvariant(!subEvents.includes('update') && !subEvents.includes('updateV2'), '9bp.2: update/updateV2 must not emit without observer')
+      assertInvariant(cptSizeInAfterTx === 2, `9bp.2: lazy changedParentTypes in custom emit expected 2, got ${cptSizeInAfterTx}`)
+    } finally {
+      dEmit.destroy(); sub.destroy()
+    }
+
+    // Instance-patched doc.emit on a plain Doc during cold-load applyUpdate (tests encoding.js canSkipChanged!)
+    const src = new Y.Doc()
+    src.get('t').insert(0, 'cold_payload')
+    const uCold = Y.encodeStateAsUpdate(src)
+    const dPatched = new Y.Doc()
+    /** @type {Array<string>} */
+    const patchedEvents = []
+    let coldChangedSize = -1
+    const origEmit = dPatched.emit.bind(dPatched)
+    dPatched.emit = (name, args) => {
+      patchedEvents.push(name)
+      if (name === 'afterTransaction') {
+        coldChangedSize = /** @type {Y.Transaction} */ (args[0]).changed.size
+      }
+      return origEmit(name, args)
+    }
+    try {
+      Y.applyUpdate(dPatched, uCold)
+      assertInvariant(
+        patchedEvents.includes('beforeAllTransactions') &&
+        patchedEvents.includes('afterTransaction') &&
+        patchedEvents.includes('afterAllTransactions'),
+        `9bp.2: instance-patched doc.emit missed cold-load events (${JSON.stringify(patchedEvents)})`
+      )
+      assertInvariant(coldChangedSize === 1, `9bp.2: instance-patched doc.emit cold-load changed.size=${coldChangedSize}, expected 1`)
+    } finally {
+      src.destroy(); dPatched.destroy()
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9bp.3: Uncovered pre-151 regression sweep (#1..#132)
+  // -------------------------------------------------------------------------
+  {
+    // 9bp.3a: HEAP-18/18b >140KB UpdateEncoderV2 single-buffer & Skip-hole writeDeleteSetFromStructStore
+    const d = new Y.Doc({ gc: true }); d.clientID = 7
+    const r88 = new Y.Doc(); r88.clientID = 88
+    const dChk = new Y.Doc({ gc: true })
+    try {
+      const t = d.get('t')
+      t.insert(0, 'A'.repeat(70000) + '😀'.repeat(5000) + 'B'.repeat(70000), { bold: true })
+      t.delete(100, 5000)
+      t.delete(80000, 3000)
+      r88.get('t').insert(0, 'first')
+      const sv88 = Y.encodeStateVector(r88)
+      r88.get('other').insert(0, 'independent_after_skip')
+      r88.get('other').delete(0, 5)
+      Y.applyUpdate(d, Y.encodeStateAsUpdate(r88, sv88))
+      const u1 = Y.encodeStateAsUpdate(d)
+      const u2 = Y.encodeStateAsUpdateV2(d)
+      const refDs = createDeleteSetFromStructStore(d.store)
+      assertInvariant(Y.equalIdSets(Y.decodeUpdate(u1).ds, refDs), '9bp.3a: V1 DS === createDeleteSetFromStructStore')
+      assertInvariant(Y.equalIdSets(Y.decodeUpdateV2(u2).ds, refDs), '9bp.3a: V2 DS === createDeleteSetFromStructStore')
+      Y.applyUpdateV2(dChk, u2)
+      assertInvariant(dChk.get('t').toString() === t.toString() && dChk.get('other').toString() === d.get('other').toString(), '9bp.3a: >140KB V2 roundtrip exact')
+    } finally {
+      d.destroy(); r88.destroy(); dChk.destroy()
+    }
+
+    // 9bp.3b: EMPTY_YMAP + LIVE-DELTA-2a/2b leftmost marker jump + RELPOS formatted/redone parity
+    const dM = new Y.Doc({ gc: false }); dM.clientID = 1
+    const dNoM = new Y.Doc({ gc: false }); dNoM.clientID = 1
+    try {
+      const nEmpty = dM.get('empty')
+      assertInvariant(nEmpty._map === EMPTY_YMAP, '9bp.3b: fresh YNode uses EMPTY_YMAP')
+      nEmpty.deleteAttr('x'); nEmpty.clearAttrs()
+      assertInvariant(nEmpty._map === EMPTY_YMAP && EMPTY_YMAP.size === 0, '9bp.3b: EMPTY_YMAP unmutated')
+
+      const r = dM.get('r')
+      const c0 = new Y.Node('p')
+      c0.insert(0, 'child0')
+      r.insert(0, [c0])
+      r.insert(1, 'a'.repeat(300))
+      r.get(200)
+      r.delete(150, 10)
+      r.get(150)
+      Y.applyUpdate(dNoM, Y.encodeStateAsUpdate(dM))
+      const rNoM = dNoM.get('r')
+      rNoM._searchMarker = null
+      const c0NoM = /** @type {Y.Node<any>} */ (rNoM.get(0))
+      /** @type {string | null} */
+      let deep1 = null
+      /** @type {string | null} */
+      let deep2 = null
+      r.on('delta', dd => { deep1 = JSON.stringify(dd.toJSON()) })
+      rNoM.on('delta', dd => { deep2 = JSON.stringify(dd.toJSON()) })
+      dM.transact(() => { c0.insert(0, 'X'); r.insert(240, 'Y') })
+      dNoM.transact(() => { c0NoM.insert(0, 'X'); rNoM.insert(240, 'Y') })
+      assertInvariant(deep1 !== null && deep1 === deep2, '9bp.3b: leftmost marker jump mixed child0 + post-marker delta exact')
+    } finally {
+      dM.destroy(); dNoM.destroy()
+    }
+
+    // 9bp.3c: V2-MERGE-1 BOM/NUL/DEL/emoji + Audit R5 320-root split Skips + BUG-SV-SKIP0 + ContentJSON/BigInt
+    const srcSk = new Y.Doc(); srcSk.clientID = 77
+    const dstSk = new Y.Doc()
+    try {
+      /** @type {Array<Uint8Array>} */
+      const chunks = []
+      for (let i = 0; i < 320; i++) {
+        const sv = Y.encodeStateVector(srcSk)
+        srcSk.get('r' + i).insert(0, 'x')
+        chunks.push(Y.encodeStateAsUpdate(srcSk, sv))
+      }
+      for (let rem = 3; rem >= 0; rem--) {
+        for (let i = rem; i < chunks.length; i += 4) Y.applyUpdate(dstSk, chunks[i])
+        if (rem === 3) {
+          const svMid = Y.decodeStateVector(Y.encodeStateVector(dstSk))
+          assertInvariant(!svMid.has(77) || svMid.get(77) === 0, '9bp.3c: BUG-SV-SKIP0 SV clock === 0 on leading Skip')
+        }
+      }
+      assertInvariant(dstSk.store.skips.isEmpty(), '9bp.3c: all 80 split Skip holes consumed across array + StructBTree')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dstSk), Y.encodeStateAsUpdate(srcSk)), '9bp.3c: wire-exact after out-of-order Skip fills')
+    } finally {
+      srcSk.destroy(); dstSk.destroy()
+    }
+
+    const dJson = new Y.Doc(); dJson.clientID = 33
+    const dJson1 = new Y.Doc()
+    const dJson2 = new Y.Doc()
+    try {
+      dJson.get('r').insert(0, [0n, 9007199254740993n, -9007199254740993n, '\uFEFFbom', '\x00\x7f'])
+      const jr = dJson.get('jsonRoot')
+      const ji = new Y.Item(Y.createID(33, dJson.store.getClock(33)), null, null, null, null, jr, null, new ContentJSON([
+        null, true, false, -42, 1.5e10, 'a"b\\c\n\t\u0000😀', [], {}, { a: [1, 'x"y'] }
+      ]))
+      dJson.transact(tr => ji.integrate(tr, 0))
+      const u1 = Y.encodeStateAsUpdate(dJson)
+      const u2 = Y.encodeStateAsUpdateV2(dJson)
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdate(u1), Y.encodeStateVector(dJson)), '9bp.3c: V1 SV scan over ContentJSON/BigInt')
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdateV2(u2), Y.encodeStateVector(dJson)), '9bp.3c: V2 SV scan over ContentJSON/BigInt')
+      Y.applyUpdate(dJson1, Y.convertUpdateFormatV2ToV1(u2))
+      Y.applyUpdateV2(dJson2, Y.convertUpdateFormatV1ToV2(u1))
+      assertInvariant(JSON.stringify(dJson1.get('jsonRoot').toArray()) === JSON.stringify(jr.toArray()), '9bp.3c: V2->V1 ContentJSON exact')
+      assertInvariant(JSON.stringify(dJson2.get('jsonRoot').toArray()) === JSON.stringify(jr.toArray()), '9bp.3c: V1->V2 ContentJSON exact')
+      assertInvariant(dJson1.get('r').get(1) === 9007199254740993n && dJson2.get('r').get(1) === 9007199254740993n, '9bp.3c: BigInt roundtrip exact')
+    } finally {
+      dJson.destroy(); dJson1.destroy(); dJson2.destroy()
+    }
+
+    // 9bp.3d: COLLAB-01/03 collaborative LWW map undo/redo + ID-COPY-2 dedup & AttrRanges strip
+    for (const gc of [false, true]) {
+      const p1 = new Y.Doc({ gc }); p1.clientID = 1
+      const p2 = new Y.Doc({ gc }); p2.clientID = 2
+      const m1 = p1.get('m')
+      const m2 = p2.get('m')
+      m1.setAttr('k', 'init')
+      Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1), 'remote')
+      const um1 = new Y.UndoManager(m1, { captureTimeout: 0, ignoreRemoteAttributeChanges: false })
+      try {
+        m1.setAttr('k', 'local1')
+        m2.setAttr('k', 'remote2')
+        Y.applyUpdate(p1, Y.encodeStateAsUpdate(p2, Y.encodeStateVector(p1)), 'remote')
+        Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1, Y.encodeStateVector(p2)), 'remote')
+        um1.undo()
+        Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1, Y.encodeStateVector(p2)), 'remote')
+        assertInvariant(m1.getAttr('k') === 'remote2' && m2.getAttr('k') === 'remote2', `9bp.3d(gc=${gc}): undo preserves concurrent remote2`)
+        m1.setAttr('k', 'local3')
+        Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1, Y.encodeStateVector(p2)), 'remote')
+        um1.undo()
+        Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1, Y.encodeStateVector(p2)), 'remote')
+        assertInvariant(m1.getAttr('k') === 'remote2' && m2.getAttr('k') === 'remote2', `9bp.3d(gc=${gc}): undo of local3 restores remote2`)
+        m2.deleteAttr('k')
+        Y.applyUpdate(p1, Y.encodeStateAsUpdate(p2, Y.encodeStateVector(p1)), 'remote')
+        um1.redo()
+        Y.applyUpdate(p2, Y.encodeStateAsUpdate(p1, Y.encodeStateVector(p2)), 'remote')
+        Y.applyUpdate(p1, Y.encodeStateAsUpdate(p2, Y.encodeStateVector(p1)), 'remote')
+        assertInvariant(m1.getAttr('k') === m2.getAttr('k'), `9bp.3d(gc=${gc}): peers converged after conflicted redo`)
+      } finally {
+        um1.destroy(); p1.destroy(); p2.destroy()
+      }
+    }
+
+    const idm = Y.createIdMap()
+    idm.add(1, 0, 5, [Y.createContentAttribute('a', 1), Y.createContentAttribute('a', 1)])
+    assertInvariant(idm.slice(1, 0, 5)[0].attrs?.length === 1, '9bp.3d: IdMap dedup equal ContentAttributes')
+    const ids = Y.createIdSet()
+    ids.add(1, 5, 5)
+    const idmAsSet = /** @type {any} */ (idm)
+    const merged = Y.mergeIdSets([idmAsSet, ids])
+    merged.add(2, 0, 3)
+    assertInvariant(!idm.has(2, 0) && !ids.has(2, 0) && merged.clients.get(1)?.constructor === IdRanges, '9bp.3d: mergeIdSets strips AttrRanges & avoids aliasing')
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -27691,7 +28023,8 @@ if (isMain) {
     { name: 'interactive-13-undomanager-and-marker-maintenance-oracle', fn: () => runInteractive13Oracle() },
     { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() },
     { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() },
-    { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() }
+    { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() },
+    { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

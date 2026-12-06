@@ -2,6 +2,7 @@ import * as error from 'lib0/error'
 import * as map from 'lib0/map'
 import * as binary from 'lib0/binary'
 import * as logging from 'lib0/logging'
+import { ObservableV2 } from 'lib0/observable'
 
 import { ContentFormat } from '../structs/Item.js'
 import { getStateVector } from './StructStore.js'
@@ -969,7 +970,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         let hasObsErr = false
         transaction._inObservers = true
         try {
-          if (doc._observers.size > 0 && doc._observers.has('beforeObserverCalls')) {
+          if ((doc._observers.size > 0 && doc._observers.has('beforeObserverCalls')) || doc.emit !== ObservableV2.prototype.emit) {
             doc.emit('beforeObserverCalls', [transaction, doc])
           }
           // observe events on changed types. Deleted types are included: `callTypeObservers` tracks
@@ -1073,7 +1074,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
               hasObsErr = true
             }
           }
-          if (doc._observers.size > 0 && doc._observers.has('afterTransaction')) {
+          if ((doc._observers.size > 0 && doc._observers.has('afterTransaction')) || doc.emit !== ObservableV2.prototype.emit) {
             try {
               doc.emit('afterTransaction', [transaction, doc])
             } catch (err) {
@@ -1240,17 +1241,17 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         }
       }
       // @todo Merge all the transactions into one and provide send the data as a single update message
-      if (doc._observers.size > 0) {
-        if (doc._observers.has('afterTransactionCleanup')) {
-          try {
-            doc.emit('afterTransactionCleanup', [transaction, doc])
-          } catch (err) {
-            if (!hasErr) {
-              hasErr = true
-              firstErr = err
-            }
+      if ((doc._observers.size > 0 && doc._observers.has('afterTransactionCleanup')) || doc.emit !== ObservableV2.prototype.emit) {
+        try {
+          doc.emit('afterTransactionCleanup', [transaction, doc])
+        } catch (err) {
+          if (!hasErr) {
+            hasErr = true
+            firstErr = err
           }
         }
+      }
+      if (doc._observers.size > 0) {
         if (doc._observers.has('update')) {
           try {
             const encoder = acquireTxUpdateEncoderV1()
@@ -1317,7 +1318,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
         for (const subdoc of removed) {
           doc.subdocs.delete(subdoc)
         }
-        if (doc._observers.size > 0 && doc._observers.has('subdocs')) {
+        if ((doc._observers.size > 0 && doc._observers.has('subdocs')) || doc.emit !== ObservableV2.prototype.emit) {
           try {
             doc.emit('subdocs', [{ loaded, added, removed }, doc, transaction])
           } catch (err) {
@@ -1340,7 +1341,7 @@ const cleanupTransactions = (transactionCleanups, startIndex) => {
       }
     }
   } finally {
-    emitAfterAll = doc._observers.size > 0 && doc._observers.has('afterAllTransactions')
+    emitAfterAll = (doc._observers.size > 0 && doc._observers.has('afterAllTransactions')) || doc.emit !== ObservableV2.prototype.emit
     if (doc._transactionCleanups === transactionCleanups) {
       if (emitAfterAll) {
         doc._transactionCleanups = []
@@ -1452,12 +1453,15 @@ export const transact = (doc, f, origin = null, local = true) => {
     transactionCleanups.push(tr)
   }
   try {
-    if (initialCall && doc._observers.size > 0) {
-      if (transactionCleanups.length === 1 && doc._observers.has('beforeAllTransactions')) {
-        doc.emit('beforeAllTransactions', [doc])
-      }
-      if (doc._observers.has('beforeTransaction')) {
-        doc.emit('beforeTransaction', [tr, doc])
+    if (initialCall) {
+      const customEmit = doc.emit !== ObservableV2.prototype.emit
+      if (customEmit || doc._observers.size > 0) {
+        if (transactionCleanups.length === 1 && (customEmit || doc._observers.has('beforeAllTransactions'))) {
+          doc.emit('beforeAllTransactions', [doc])
+        }
+        if (customEmit || doc._observers.has('beforeTransaction')) {
+          doc.emit('beforeTransaction', [tr, doc])
+        }
       }
     }
     result = f(tr)
