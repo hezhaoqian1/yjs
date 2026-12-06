@@ -255,8 +255,10 @@ const captureStreamingHeapSummary = async () => {
       const tName = nodeTypeNames[nodeType[i]] ?? 'unknown'
       const rawName = strings[nodeName[i]] ?? ''
       let key
-      if (tName === 'object' || tName === 'native' || tName === 'closure') {
+      if (tName === 'object' || tName === 'native') {
         key = rawName.length > 0 ? rawName : '(anonymous)'
+      } else if (tName === 'closure') {
+        key = '(closure)'
       } else if (tName === 'string' || tName === 'concatenated string' || tName === 'sliced string') {
         key = `(${tName})`
       } else if (tName === 'hidden') {
@@ -304,6 +306,7 @@ const inspectYjsDomain = doc => {
   let parentIsIdCount = 0
   let rawStringChars = 0
   let contentAnyItems = 0
+  let contentAnyLen1Items = 0
   let contentAnyElements = 0
   let totalContentFormatItems = 0
   let aliveContentFormatItems = 0
@@ -384,7 +387,9 @@ const inspectYjsDomain = doc => {
           distinctFormats.add(`${rawContent.key}\0${JSON.stringify(rawContent.value)}`)
         } else if (rawContent instanceof Y.ContentAny) {
           contentAnyItems++
-          contentAnyElements += rawContent.arr.length
+          const caLen = rawContent.getLength()
+          if (caLen === 1) contentAnyLen1Items++
+          contentAnyElements += caLen
         } else if (rawContent instanceof Y.ContentType) {
           yNodeCount++
         }
@@ -435,6 +440,7 @@ const inspectYjsDomain = doc => {
       rawStringChars,
       rawStringUtf16Bytes: rawStringChars * 2,
       contentAnyItems,
+      contentAnyLen1Items,
       contentAnyElements
     },
     contentBreakdown
@@ -458,19 +464,55 @@ const warmupFormat = (fmt, payload) => {
 }
 
 /**
+ * Pack a `SnapshotSummary` into an unpooled external `Buffer` so `snapA.buckets` (Map + flat keys +
+ * bucket objects) can be completely GC'd before taking `snapB`, eliminating phantom diff noise.
+ *
+ * @param {SnapshotSummary} snap
+ * @return {Buffer}
+ */
+const packSnapshotSummary = snap => {
+  const json = JSON.stringify({
+    totalNodes: snap.totalNodes,
+    totalShallowBytes: snap.totalShallowBytes,
+    entries: Array.from(snap.buckets.entries())
+  })
+  const byteLen = Buffer.byteLength(json, 'utf8')
+  const buf = Buffer.allocUnsafeSlow(byteLen)
+  buf.write(json, 0, byteLen, 'utf8')
+  return buf
+}
+
+/**
+ * Unpack a `SnapshotSummary` previously packed with `packSnapshotSummary`.
+ *
+ * @param {Buffer} buf
+ * @return {SnapshotSummary}
+ */
+const unpackSnapshotSummary = buf => {
+  /** @type {{ totalNodes: number, totalShallowBytes: number, entries: Array<[string, Bucket]> }} */
+  const parsed = JSON.parse(buf.toString('utf8'))
+  return {
+    totalNodes: parsed.totalNodes,
+    totalShallowBytes: parsed.totalShallowBytes,
+    buckets: new Map(parsed.entries)
+  }
+}
+
+/**
  * Cold-load a Doc, sample post-GC retained heap & Snapshot B, and destroy in an isolated frame
  * so `doc` cannot remain pinned across subsequent profiles.
  *
  * @param {{
  *   fmt: 'v1' | 'v2',
  *   payload: Uint8Array<ArrayBuffer>,
- *   charLength: number,
+ *   rootKey: string,
+ *   rootLength: number,
  *   commentsLength: number,
  *   memBeforeHeapUsed: number,
  *   gcFn: () => void
  * }} opts
  */
-const loadAndCaptureSnapshotB = async ({ fmt, payload, charLength, commentsLength, memBeforeHeapUsed, gcFn }) => {
+const loadAndCaptureSnapshotB = async ({ fmt, payload, rootKey, rootLength, commentsLength, memBeforeHeapUsed, gcFn }) => {
   const doc = new Y.Doc({ gc: true })
   liveDocSink = doc
   try {
@@ -486,8 +528,8 @@ const loadAndCaptureSnapshotB = async ({ fmt, payload, charLength, commentsLengt
     const memAfter = process.memoryUsage()
     const retainedHeapBytes = Math.max(0, memAfter.heapUsed - memBeforeHeapUsed)
 
-    if (liveDocSink !== doc || doc.get('text').length !== charLength || doc.get('comments').length !== commentsLength) {
-      throw new Error(`Cold load (${fmt}) state mismatch: text=${doc.get('text').length}/${charLength}`)
+    if (liveDocSink !== doc || doc.get(rootKey).length !== rootLength || doc.get('comments').length !== commentsLength) {
+      throw new Error(`Cold load (${fmt}) state mismatch: ${rootKey}=${doc.get(rootKey).length}/${rootLength}, comments=${doc.get('comments').length}/${commentsLength}`)
     }
 
     const snapB = await captureStreamingHeapSummary()
@@ -509,24 +551,34 @@ const loadAndCaptureSnapshotB = async ({ fmt, payload, charLength, commentsLengt
 }
 
 /**
+ * Capture Snapshot A in an isolated frame and return it packed in an unpooled Buffer so the
+ * intermediate Map/String/Bucket objects cannot linger on the heap during Snapshot B.
+ *
+ * @return {Promise<Buffer>}
+ */
+const capturePackedSnapshotA = async () => packSnapshotSummary(await captureStreamingHeapSummary())
+
+/**
  * Profile cold-loading one binary format (V1 or V2) using Snapshot B - Snapshot A diffing.
  *
  * @param {{
  *   fmt: 'v1' | 'v2',
  *   payload: Uint8Array<ArrayBuffer>,
- *   charLength: number,
+ *   rootKey: string,
+ *   rootLength: number,
  *   commentsLength: number,
  *   topN: number,
  *   gcFn: () => void
  * }} opts
  */
-const profileColdLoadFormat = async ({ fmt, payload, charLength, commentsLength, topN, gcFn }) => {
+const profileColdLoadFormat = async ({ fmt, payload, rootKey, rootLength, commentsLength, topN, gcFn }) => {
   // 1. Warmup V8 decoder ICs in an isolated stack frame and fully unwind + GC
   warmupFormat(fmt, payload)
   await yieldAndGc(gcFn)
 
-  // 2. Capture Snapshot A, then unwind + GC so ALL Snapshot A parser buffers are freed before sampling baseline stats!
-  const snapA = await captureStreamingHeapSummary()
+  // 2. Capture Snapshot A in an isolated frame, pack into external Buffer, and GC so snapA.buckets
+  //    is completely freed before sampling baseline stats & Snapshot B!
+  const packedSnapA = await capturePackedSnapshotA()
   await yieldAndGc(gcFn)
 
   const v8Before = v8.getHeapStatistics()
@@ -536,13 +588,15 @@ const profileColdLoadFormat = async ({ fmt, payload, charLength, commentsLength,
   const loaded = await loadAndCaptureSnapshotB({
     fmt,
     payload,
-    charLength,
+    rootKey,
+    rootLength,
     commentsLength,
     memBeforeHeapUsed: memBefore.heapUsed,
     gcFn
   })
   await yieldAndGc(gcFn)
 
+  const snapA = unpackSnapshotSummary(packedSnapA)
   const { coldLoadMs, peakHeapBytes, retainedHeapBytes, rssBytes, v8After, snapB, domain } = loaded
 
   // Compute exact Snapshot B - Snapshot A per-constructor delta
@@ -603,7 +657,7 @@ const profileColdLoadFormat = async ({ fmt, payload, charLength, commentsLength,
  * Print human-readable V8 heap snapshot diff + Yjs domain struct breakdown.
  *
  * @param {{
- *   env: { node: string, platform: string, scale: BenchScale, seed: number, charLength: number, estimatedPages: number },
+ *   env: { node: string, platform: string, scale: BenchScale | 'tree', seed: number, charLength: number, estimatedPages: number },
  *   profiles: Array<Awaited<ReturnType<typeof profileColdLoadFormat>>>
  * }} report
  */
@@ -674,7 +728,7 @@ const printHeapReport = report => {
     )
     console.log(`   ContentFormat      : ${d.formatAccounting.totalContentFormatItems.toLocaleString()} total (${d.formatAccounting.aliveContentFormatItems.toLocaleString()} alive) vs ONLY ${d.formatAccounting.distinctFormatPairs} distinct (key, value) pairs!`)
     console.log(`   DeleteSet (IdSet)  : ${d.deleteSetAccounting.dsRanges.toLocaleString()} IdRange entries across ${d.deleteSetAccounting.dsClients} clients`)
-    console.log(`   Raw Payload vs Heap: ${d.payloadAccounting.rawStringChars.toLocaleString()} chars (${fmtBytes(d.payloadAccounting.rawStringUtf16Bytes)} UTF-16) + ${d.payloadAccounting.contentAnyElements.toLocaleString()} ContentAny elements (${d.payloadAccounting.contentAnyItems} items) vs ${fmtBytes(p.retainedHeapBytes)} retained heap`)
+    console.log(`   Raw Payload vs Heap: ${d.payloadAccounting.rawStringChars.toLocaleString()} chars (${fmtBytes(d.payloadAccounting.rawStringUtf16Bytes)} UTF-16) + ${d.payloadAccounting.contentAnyElements.toLocaleString()} ContentAny elements (${d.payloadAccounting.contentAnyItems} items, ${d.payloadAccounting.contentAnyLen1Items} len-1) vs ${fmtBytes(p.retainedHeapBytes)} retained heap`)
     console.log('')
   }
 }
@@ -692,6 +746,7 @@ const parseArgs = argv => {
   let seed = DEFAULT_SEED
   let topN = 25
   let jsonOnly = false
+  let treeMode = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
@@ -723,17 +778,92 @@ const parseArgs = argv => {
         console.error('Invalid --top (expected positive integer)')
         process.exit(2)
       }
+    } else if (arg === '--tree') {
+      treeMode = true
     } else if (arg === '--json') {
       jsonOnly = true
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node --expose-gc ./benchmarks/lab/heap-profile.js [--scale realistic|quick] [--format v1|v2|both] [--seed N] [--top 25] [--json]')
+      console.log('Usage: node --expose-gc ./benchmarks/lab/heap-profile.js [--scale realistic|quick] [--tree] [--format v1|v2|both] [--seed N] [--top 25] [--json]')
       process.exit(0)
     }
   }
-  return { scale, format, seed, topN, jsonOnly }
+  return { scale, format, seed, topN, jsonOnly, treeMode }
 }
 
 const isMain = process.argv[1] !== undefined && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop() || '')
+
+/**
+ * Build a deterministic rich `YNode` tree fixture (250 sections x 8 paragraphs = 2,000 paragraphs,
+ * ~2,252 YNodes) with per-node attributes (`setAttr`) and multi-client comments (`comments.push`),
+ * exercising attribute-heavy & len-1 `ContentAny` retained heap.
+ *
+ * @param {ProfileFormat} format
+ * @param {number} seed
+ */
+const buildTreeWireFixture = (format, seed) => {
+  const numSections = 250
+  const parasPerSection = 8
+  const alignments = ['left', 'center', 'right', 'justify']
+  const authors = ['alice', 'bob', 'carol', 'dave', 'eve', 'frank']
+  const doc = new Y.Doc({ gc: true })
+  try {
+    let rng = (seed ^ 0x9e3779b9) >>> 0
+    /** @param {number} max */
+    const nextInt = max => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0
+      return rng % max
+    }
+    const body = doc.get('body')
+    const comments = doc.get('comments')
+    let charLength = 0
+    let commentId = 0
+
+    for (let s = 0; s < numSections; s++) {
+      doc.clientID = 100 + (s % authors.length)
+      const sec = new Y.Node('section')
+      sec.setAttr('id', `sec-${s}`)
+      sec.setAttr('level', (s % 3) + 1)
+      sec.setAttr('collapsed', (s & 7) === 0)
+      body.insert(body.length, [sec])
+      for (let p = 0; p < parasPerSection; p++) {
+        const pIdx = s * parasPerSection + p
+        const para = new Y.Node('p')
+        para.setAttr('id', `p-${pIdx}`)
+        para.setAttr('align', alignments[nextInt(alignments.length)])
+        para.setAttr('indent', p % 4)
+        if ((pIdx & 3) === 0) {
+          para.setAttr('author', authors[pIdx % authors.length])
+        }
+        const txt = `Paragraph ${pIdx} in section ${s}: structured rich-tree collaborative block with attributes.`
+        para.insert(0, txt)
+        if ((pIdx & 1) === 0) {
+          para.format(0, 10, { bold: true })
+        }
+        charLength += txt.length
+        sec.insert(sec.length, [para])
+        if (pIdx % 5 === 0) {
+          // Rotate clientID across comments to mirror interleaved multi-author pushes (len-1 ContentAny)
+          doc.clientID = 200 + (commentId % 12)
+          comments.push([{
+            id: `c-${commentId}`,
+            paraId: `p-${pIdx}`,
+            author: authors[commentId % authors.length],
+            resolved: (commentId & 3) === 0,
+            text: `Review note #${commentId} on paragraph ${pIdx}`
+          }])
+          commentId++
+        }
+      }
+    }
+    const rootLength = body.length
+    const commentsLength = comments.length
+    const fullV1 = (format === 'v1' || format === 'both') ? Y.encodeStateAsUpdate(doc) : null
+    const fullV2 = (format === 'v2' || format === 'both') ? Y.encodeStateAsUpdateV2(doc) : null
+    return { rootKey: 'body', rootLength, charLength, commentsLength, fullV1, fullV2 }
+  } finally {
+    doc.destroy()
+  }
+}
 
 /**
  * Build & encode wire fixture in an isolated stack frame so `master` is released before Snapshot A.
@@ -749,7 +879,7 @@ const buildWireFixture = (cfg, format, seed) => {
     const commentsLength = built.master.get('comments').length
     const fullV1 = (format === 'v1' || format === 'both') ? Y.encodeStateAsUpdate(built.master) : null
     const fullV2 = (format === 'v2' || format === 'both') ? Y.encodeStateAsUpdateV2(built.master) : null
-    return { charLength, commentsLength, fullV1, fullV2 }
+    return { rootKey: 'text', rootLength: charLength, charLength, commentsLength, fullV1, fullV2 }
   } finally {
     built.master.destroy()
   }
@@ -764,9 +894,11 @@ const main = async () => {
     process.exit(2)
   }
 
-  const cfg = SCALE_CONFIGS[args.scale]
-  const { charLength, commentsLength, fullV1, fullV2 } = buildWireFixture(cfg, args.format, args.seed)
-  // Unwind buildWireFixture stack frame & flush master completely before Snapshot A
+  const fixture = args.treeMode
+    ? buildTreeWireFixture(args.format, args.seed)
+    : buildWireFixture(SCALE_CONFIGS[args.scale], args.format, args.seed)
+  const { rootKey, rootLength, charLength, commentsLength, fullV1, fullV2 } = fixture
+  // Unwind fixture builder stack frame & flush master completely before Snapshot A
   await yieldAndGc(maybeGc)
 
   /** @type {Array<Awaited<ReturnType<typeof profileColdLoadFormat>>>} */
@@ -775,7 +907,8 @@ const main = async () => {
     profiles.push(await profileColdLoadFormat({
       fmt: 'v1',
       payload: fullV1,
-      charLength,
+      rootKey,
+      rootLength,
       commentsLength,
       topN: args.topN,
       gcFn: maybeGc
@@ -785,7 +918,8 @@ const main = async () => {
     profiles.push(await profileColdLoadFormat({
       fmt: 'v2',
       payload: fullV2,
-      charLength,
+      rootKey,
+      rootLength,
       commentsLength,
       topN: args.topN,
       gcFn: maybeGc
@@ -796,7 +930,7 @@ const main = async () => {
     env: {
       node: process.version,
       platform: `${os.platform()}-${os.arch()}`,
-      scale: args.scale,
+      scale: /** @type {BenchScale | 'tree'} */ (args.treeMode ? 'tree' : args.scale),
       seed: args.seed,
       charLength,
       estimatedPages: Number((charLength / CHARS_PER_PAGE).toFixed(1))

@@ -1928,37 +1928,116 @@ export class AbstractContent {
   }
 }
 
+/**
+ * Internal sentinel passed to `new ContentAny(_contentAnySingleSentinel)` by `createContentAny1`
+ * so compact length-1 instances share the exact same monomorphic V8 hidden class (40 B, 2 slots).
+ *
+ * @type {Array<any>}
+ */
+const _contentAnySingleSentinel = /** @type {Array<any>} */ ([])
+
 export class ContentAny {
   /**
    * @param {Array<any>} arr
    */
   constructor (arr) {
-    /**
-     * @type {Array<any>}
-     */
-    this.arr = arr
-    /**
-     * Copy-on-Write guard: true while `this.arr` may be aliased externally (caller input,
-     * `getContent()`, `copy()`, or `isDevMode` frozen arrays).
-     * @type {boolean}
-     */
-    this._shared = true
-    isDevMode && object.deepFreeze(arr)
+    if (arr === _contentAnySingleSentinel) {
+      /**
+       * Compact payload: when `(_f & 1) === 0`, holds the single length-1 element directly
+       * without allocating a wrapper `[val]` Array + FixedArray; when `(_f & 1) !== 0`, holds
+       * the backing `Array<any>`.
+       * @type {any}
+       */
+      this._d = undefined
+      /**
+       * Bitfield (always Smi):
+       * - bit 0 (1): `1` = `_d` is `Array<any>`, `0` = compact length-1 value in `_d`
+       * - bit 1 (2): `1` = shared / externally aliased / dev-frozen (CoW guard for `mergeWith`)
+       * @type {number}
+       */
+      this._f = 0
+      return
+    }
+    if (isDevMode) {
+      object.deepFreeze(arr)
+    }
+    if (arr.length === 1) {
+      this._d = arr[0]
+      this._f = 2
+    } else {
+      this._d = arr
+      this._f = 3
+    }
+  }
+
+  /**
+   * Backing array view. Lazily materializes `[this._d]` for compact length-1 instances and marks
+   * the array shared so external aliasing or `Object.freeze(c.arr)` remains CoW-safe.
+   *
+   * @return {Array<any>}
+   */
+  get arr () {
+    if ((this._f & 1) === 0) {
+      const a = [this._d]
+      if (isDevMode) {
+        Object.freeze(a)
+      }
+      this._d = a
+      this._f = 3
+      return a
+    }
+    this._f |= 2
+    return /** @type {Array<any>} */ (this._d)
+  }
+
+  /**
+   * @param {Array<any>} val
+   */
+  set arr (val) {
+    if (isDevMode) {
+      object.deepFreeze(val)
+    }
+    this._d = val
+    this._f = 3
+  }
+
+  /**
+   * Copy-on-Write guard: true while backing array may be aliased externally (caller input,
+   * `getContent()`, `copy()`, `.arr`, or `isDevMode` frozen arrays).
+   *
+   * @return {boolean}
+   */
+  get _shared () {
+    return (this._f & 2) !== 0
+  }
+
+  /**
+   * @param {boolean} val
+   */
+  set _shared (val) {
+    this._f = val ? (this._f | 2) : (this._f & ~2)
   }
 
   /**
    * @return {number}
    */
   getLength () {
-    return this.arr.length
+    return (this._f & 1) === 0 ? 1 : /** @type {Array<any>} */ (this._d).length
   }
 
   /**
    * @return {Array<any>}
    */
   getContent () {
-    this._shared = true
-    return this.arr
+    if ((this._f & 1) === 0) {
+      const out = [this._d]
+      if (isDevMode) {
+        Object.freeze(out)
+      }
+      return out
+    }
+    this._f |= 2
+    return /** @type {Array<any>} */ (this._d)
   }
 
   /**
@@ -1972,8 +2051,14 @@ export class ContentAny {
    * @return {ContentAny}
    */
   copy () {
-    this._shared = true
-    return new ContentAny(this.arr)
+    if ((this._f & 1) === 0) {
+      const c = new ContentAny(_contentAnySingleSentinel)
+      c._d = this._d
+      c._f = this._f
+      return c
+    }
+    this._f |= 2
+    return new ContentAny(/** @type {Array<any>} */ (this._d))
   }
 
   /**
@@ -1981,10 +2066,56 @@ export class ContentAny {
    * @return {ContentAny}
    */
   splice (offset) {
-    const right = new ContentAny(this.arr.slice(offset))
-    right._shared = isDevMode
-    this.arr = this.arr.slice(0, offset)
-    this._shared = isDevMode
+    if ((this._f & 1) === 0) {
+      if (!(offset >= 1)) {
+        const right = new ContentAny(_contentAnySingleSentinel)
+        right._d = this._d
+        right._f = isDevMode ? 2 : 0
+        this._d = isDevMode ? Object.freeze([]) : []
+        this._f = isDevMode ? 3 : 1
+        return right
+      }
+      const right = new ContentAny([])
+      right._f = isDevMode ? 3 : 1
+      this._f = isDevMode ? 2 : 0
+      return right
+    }
+    const arr = /** @type {Array<any>} */ (this._d)
+    const len = arr.length
+    if (offset > 0 && offset < len && (offset | 0) === offset) {
+      /** @type {ContentAny} */
+      let right
+      if (len - offset === 1) {
+        right = new ContentAny(_contentAnySingleSentinel)
+        right._d = arr[offset]
+        right._f = isDevMode ? 2 : 0
+      } else {
+        right = new ContentAny(arr.slice(offset))
+        right._f = isDevMode ? 3 : 1
+      }
+      if (offset === 1) {
+        this._d = arr[0]
+        this._f = isDevMode ? 2 : 0
+      } else {
+        const leftArr = arr.slice(0, offset)
+        if (isDevMode) Object.freeze(leftArr)
+        this._d = leftArr
+        this._f = isDevMode ? 3 : 1
+      }
+      return right
+    }
+    const rSlice = arr.slice(offset)
+    const lSlice = arr.slice(0, offset)
+    const right = new ContentAny(rSlice)
+    right._f = rSlice.length === 1 ? (isDevMode ? 2 : 0) : (isDevMode ? 3 : 1)
+    if (lSlice.length === 1) {
+      this._d = lSlice[0]
+      this._f = isDevMode ? 2 : 0
+    } else {
+      if (isDevMode) Object.freeze(lSlice)
+      this._d = lSlice
+      this._f = isDevMode ? 3 : 1
+    }
     return right
   }
 
@@ -1993,30 +2124,66 @@ export class ContentAny {
    * @return {boolean}
    */
   mergeWith (right) {
-    if (isDevMode) {
-      this.arr = this.arr.concat(right.arr)
-      this._shared = true
-      return true
-    }
-    const larr = this.arr
-    const rarr = right.arr
-    const rlen = rarr.length
-    if (this._shared) {
+    const lf = this._f
+    const rf = right._f
+    if ((rf & 1) === 0) {
+      if ((lf & 1) === 0) {
+        this._d = [this._d, right._d]
+        this._f = isDevMode ? 3 : 1
+        return true
+      }
+      const larr = /** @type {Array<any>} */ (this._d)
+      if (!isDevMode && (lf & 2) === 0) {
+        larr.push(right._d)
+        return true
+      }
       const llen = larr.length
-      const merged = new Array(llen + rlen)
+      if (llen === 0) {
+        this._d = right._d
+        this._f = isDevMode ? 2 : 0
+        return true
+      }
+      const merged = new Array(llen + 1)
       for (let i = 0; i < llen; i++) {
         merged[i] = larr[i]
       }
+      merged[llen] = right._d
+      this._d = merged
+      this._f = isDevMode ? 3 : 1
+      return true
+    }
+    const rarr = /** @type {Array<any>} */ (right._d)
+    const rlen = rarr.length
+    if (rlen === 0) {
+      return true
+    }
+    if ((lf & 1) === 0) {
+      const merged = new Array(1 + rlen)
+      merged[0] = this._d
       for (let i = 0; i < rlen; i++) {
-        merged[llen + i] = rarr[i]
+        merged[1 + i] = rarr[i]
       }
-      this.arr = merged
-      this._shared = false
-    } else {
+      this._d = merged
+      this._f = isDevMode ? 3 : 1
+      return true
+    }
+    const larr = /** @type {Array<any>} */ (this._d)
+    if (!isDevMode && (lf & 2) === 0) {
       for (let i = 0; i < rlen; i++) {
         larr.push(rarr[i])
       }
+      return true
     }
+    const llen = larr.length
+    const merged = new Array(llen + rlen)
+    for (let i = 0; i < llen; i++) {
+      merged[i] = larr[i]
+    }
+    for (let i = 0; i < rlen; i++) {
+      merged[llen + i] = rarr[i]
+    }
+    this._d = merged
+    this._f = isDevMode ? 3 : 1
     return true
   }
 
@@ -2039,11 +2206,19 @@ export class ContentAny {
    * @param {number} offsetEnd
    */
   write (encoder, offset, offsetEnd) {
-    const end = this.arr.length - offsetEnd
+    if ((this._f & 1) === 0) {
+      const len = 1 - offset - offsetEnd
+      encoder.writeLen(len)
+      if (len > 0) {
+        encoder.writeAny(this._d)
+      }
+      return
+    }
+    const arr = /** @type {Array<any>} */ (this._d)
+    const end = arr.length - offsetEnd
     encoder.writeLen(end - offset)
     for (let i = offset; i < end; i++) {
-      const c = this.arr[i]
-      encoder.writeAny(c)
+      encoder.writeAny(arr[i])
     }
   }
 
@@ -2053,6 +2228,25 @@ export class ContentAny {
   getRef () {
     return 8
   }
+}
+
+/**
+ * Construct a compact length-1 `ContentAny` directly from a single value without allocating a
+ * wrapper `[val]` Array + FixedArray backing store (saves 56 B per len-1 item while keeping V8's
+ * single monomorphic 40 B `ContentAny` hidden class).
+ *
+ * @param {any} val
+ * @return {ContentAny}
+ *
+ * @private
+ */
+export const createContentAny1 = val => {
+  const c = new ContentAny(_contentAnySingleSentinel)
+  c._d = val
+  if (isDevMode && val !== null && (typeof val === 'object' || typeof val === 'function')) {
+    object.deepFreeze(val)
+  }
+  return c
 }
 
 export class ContentBinary {

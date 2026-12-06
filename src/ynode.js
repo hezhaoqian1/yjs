@@ -19,6 +19,7 @@ import {
   splitStringLeft,
   splitStringRight,
   ContentAny,
+  createContentAny1,
   ContentBinary,
   ContentDeleted,
   createContentDeleted,
@@ -91,9 +92,14 @@ const getContentLastValue = c => {
     return c.length > 0 ? c[c.length - 1] : undefined
   }
   switch (c.constructor) {
-    case ContentAny:
+    case ContentAny: {
+      const ca = /** @type {ContentAny} */ (c)
+      if ((ca._f & 1) === 0) return ca._d
+      const arr = /** @type {Array<any>} */ (ca._d)
+      return arr[arr.length - 1]
+    }
     case ContentJSON: {
-      const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+      const arr = /** @type {ContentJSON} */ (c).arr
       return arr[arr.length - 1]
     }
     case ContentType:
@@ -973,7 +979,7 @@ export const insertContentHelper = (transaction, parent, currPos, insert, format
         return
       }
     }
-    insertContent(transaction, parent, currPos, new ContentAny([first]), formats)
+    insertContent(transaction, parent, currPos, createContentAny1(first), formats)
     return
   }
   for (let i = 0; i < len;) {
@@ -1003,7 +1009,7 @@ export const insertContentHelper = (transaction, parent, currPos, insert, format
         break
       }
     }
-    insertContent(transaction, parent, currPos, new ContentAny(insert.slice(i, j)), formats)
+    insertContent(transaction, parent, currPos, j - i === 1 ? createContentAny1(insert[i]) : new ContentAny(insert.slice(i, j)), formats)
     i = j
   }
 }
@@ -4411,8 +4417,30 @@ const toArrayFormattedPlain = node => {
         fmtTouchedSinceStr = false
       }
       children.push(/** @type {ContentType} */ (c).type)
-    } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
-      const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+    } else if (c.constructor === ContentAny) {
+      const ca = /** @type {ContentAny} */ (c)
+      if ((ca._f & 1) === 0) {
+        if (pendingStr.length > 0) {
+          children.push(pendingStr)
+          pendingStr = ''
+          fmtTouchedSinceStr = false
+        }
+        children.push(ca._d)
+      } else {
+        const arr = /** @type {Array<any>} */ (ca._d)
+        if (arr.length > 0) {
+          if (pendingStr.length > 0) {
+            children.push(pendingStr)
+            pendingStr = ''
+            fmtTouchedSinceStr = false
+          }
+          for (let i = 0; i < arr.length; i++) {
+            children.push(arr[i])
+          }
+        }
+      }
+    } else if (c.constructor === ContentJSON) {
+      const arr = /** @type {ContentJSON} */ (c).arr
       if (arr.length > 0) {
         if (pendingStr.length > 0) {
           children.push(pendingStr)
@@ -4555,9 +4583,23 @@ const serializePlainNodeAttrs = map => {
  * @return {string}
  */
 const serializeNonTextContentToString = c => {
-  const arr = (c.constructor === ContentAny || c.constructor === ContentJSON)
-    ? /** @type {ContentAny | ContentJSON} */ (c).arr
-    : c.getContent()
+  if (c.constructor === ContentAny) {
+    const ca = /** @type {ContentAny} */ (c)
+    if ((ca._f & 1) === 0) {
+      const el = ca._d
+      if (typeof el === 'string') return el
+      if (el instanceof YNode) {
+        return canUsePlainToString(el)
+          ? nodeToStringPlain(el, true)
+          : el.toString({ forceTag: true })
+      }
+      const sEl = JSON.stringify(el)
+      return sEl !== undefined ? sEl : ''
+    }
+  }
+  const arr = c.constructor === ContentAny
+    ? /** @type {Array<any>} */ (/** @type {ContentAny} */ (c)._d)
+    : (c.constructor === ContentJSON ? /** @type {ContentJSON} */ (c).arr : c.getContent())
   let out = ''
   for (let i = 0; i < arr.length; i++) {
     const el = arr[i]
@@ -4675,12 +4717,28 @@ const nodeToJSONPlain = node => {
           out.push(canUsePlainToJSON(child) ? nodeToJSONPlain(child) : child.toJSON())
         } else if (c.constructor === ContentString) {
           pendingStr += /** @type {ContentString} */ (c).str
-        } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
+        } else if (c.constructor === ContentAny) {
           if (pendingStr.length > 0) {
             out.push(pendingStr)
             pendingStr = ''
           }
-          const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+          const ca = /** @type {ContentAny} */ (c)
+          if ((ca._f & 1) === 0) {
+            const el = ca._d
+            out.push(el instanceof YNode ? (canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()) : el)
+          } else {
+            const arr = /** @type {Array<any>} */ (ca._d)
+            for (let i = 0; i < arr.length; i++) {
+              const el = arr[i]
+              out.push(el instanceof YNode ? (canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()) : el)
+            }
+          }
+        } else if (c.constructor === ContentJSON) {
+          if (pendingStr.length > 0) {
+            out.push(pendingStr)
+            pendingStr = ''
+          }
+          const arr = /** @type {ContentJSON} */ (c).arr
           for (let i = 0; i < arr.length; i++) {
             const el = arr[i]
             out.push(el instanceof YNode ? (canUsePlainToJSON(el) ? nodeToJSONPlain(el) : el.toJSON()) : el)
@@ -10124,8 +10182,18 @@ export class YNode extends ObservableV2 {
             }
             if (c.constructor === ContentType) {
               children.push(/** @type {ContentType} */ (c).type)
-            } else if (c.constructor === ContentAny || c.constructor === ContentJSON) {
-              const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+            } else if (c.constructor === ContentAny) {
+              const ca = /** @type {ContentAny} */ (c)
+              if ((ca._f & 1) === 0) {
+                children.push(ca._d)
+              } else {
+                const arr = /** @type {Array<any>} */ (ca._d)
+                for (let i = 0; i < arr.length; i++) {
+                  children.push(arr[i])
+                }
+              }
+            } else if (c.constructor === ContentJSON) {
+              const arr = /** @type {ContentJSON} */ (c).arr
               for (let i = 0; i < arr.length; i++) {
                 children.push(arr[i])
               }
@@ -10254,9 +10322,24 @@ export class YNode extends ObservableV2 {
             case ContentType:
               children += /** @type {ContentType} */ (c).type.toString({ forceTag: true })
               break
-            case ContentAny:
+            case ContentAny: {
+              const ca = /** @type {ContentAny} */ (c)
+              if ((ca._f & 1) === 0) {
+                const el = ca._d
+                const sEl = typeof el === 'string' ? el : (el instanceof YNode ? el.toString({ forceTag: true }) : JSON.stringify(el))
+                if (sEl !== undefined) children += sEl
+              } else {
+                const arr = /** @type {Array<any>} */ (ca._d)
+                for (let i = 0; i < arr.length; i++) {
+                  const el = arr[i]
+                  const sEl = typeof el === 'string' ? el : (el instanceof YNode ? el.toString({ forceTag: true }) : JSON.stringify(el))
+                  if (sEl !== undefined) children += sEl
+                }
+              }
+              break
+            }
             case ContentJSON: {
-              const arr = /** @type {ContentAny | ContentJSON} */ (c).arr
+              const arr = /** @type {ContentJSON} */ (c).arr
               for (let i = 0; i < arr.length; i++) {
                 const el = arr[i]
                 const sEl = typeof el === 'string' ? el : (el instanceof YNode ? el.toString({ forceTag: true }) : JSON.stringify(el))
@@ -10563,10 +10646,36 @@ export const typeListSlice = (type, start, end) => {
         start -= n.length
       } else {
         const raw = n._content
-        const c = typeof raw === 'string' ? raw : raw.getContent()
-        for (let i = start; i < c.length && len > 0; i++) {
-          cs.push(c[i])
-          len--
+        if (typeof raw === 'string') {
+          for (let i = start; i < raw.length && len > 0; i++) {
+            cs.push(raw[i])
+            len--
+          }
+        } else if (raw.constructor === ContentAny) {
+          const ca = /** @type {ContentAny} */ (raw)
+          if ((ca._f & 1) === 0) {
+            if (start === 0) {
+              cs.push(ca._d)
+              len--
+            } else {
+              for (let i = start; i < 1 && len > 0; i++) {
+                cs.push(i === 0 ? ca._d : undefined)
+                len--
+              }
+            }
+          } else {
+            const arr = /** @type {Array<any>} */ (ca._d)
+            for (let i = start; i < arr.length && len > 0; i++) {
+              cs.push(arr[i])
+              len--
+            }
+          }
+        } else {
+          const c = raw.getContent()
+          for (let i = start; i < c.length && len > 0; i++) {
+            cs.push(c[i])
+            len--
+          }
         }
         start = 0
       }
@@ -10605,9 +10714,12 @@ export const typeListGet = (type, index) => {
         switch (raw.constructor) {
           case ContentType:
             return index === 0 ? /** @type {ContentType} */ (raw).type : undefined
-          case ContentAny:
+          case ContentAny: {
+            const ca = /** @type {ContentAny} */ (raw)
+            return (ca._f & 1) === 0 ? (index === 0 ? ca._d : undefined) : /** @type {Array<any>} */ (ca._d)[index]
+          }
           case ContentJSON:
-            return /** @type {ContentAny | ContentJSON} */ (raw).arr[index]
+            return /** @type {ContentJSON} */ (raw).arr[index]
           case ContentBinary:
             return index === 0 ? /** @type {ContentBinary} */ (raw).content : undefined
           case ContentEmbed:
@@ -10648,7 +10760,8 @@ export const typeListInsertGenericsAfter = (transaction, parent, referenceItem, 
   let jsonContent = []
   const packJsonContent = () => {
     if (jsonContent.length > 0) {
-      left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, new ContentAny(jsonContent))
+      const ca = jsonContent.length === 1 ? createContentAny1(jsonContent[0]) : new ContentAny(jsonContent)
+      left = createLocalItem(ownClientId, store.getClock(ownClientId), left, right, parent, null, ca)
       left.integrate(transaction, 0)
       jsonContent = []
     }
@@ -10949,7 +11062,7 @@ export const nodeMapSet = (transaction, parent, key, value) => {
   const ownClientId = doc.clientID
   let content
   if (value == null) {
-    content = new ContentAny([value])
+    content = createContentAny1(value)
   } else {
     switch (value.constructor) {
       case Number:
@@ -10959,7 +11072,7 @@ export const nodeMapSet = (transaction, parent, key, value) => {
       case String:
       case Date:
       case BigInt:
-        content = new ContentAny([value])
+        content = createContentAny1(value)
         break
       case Uint8Array:
         content = new ContentBinary(/** @type {Uint8Array} */ (value))
@@ -11393,7 +11506,7 @@ export const readContentAny = decoder => {
     throw error.create('Unexpected end of array')
   }
   if (len === 1) {
-    return new ContentAny([decoder.readAny()])
+    return createContentAny1(decoder.readAny())
   }
   if (len === 2) {
     return new ContentAny([decoder.readAny(), decoder.readAny()])

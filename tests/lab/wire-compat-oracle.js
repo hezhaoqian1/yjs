@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import * as Y from '../../src/index.js'
 import { mergeStructsFrom, tryMergeClocks, cleanupFormattingGap, cleanupContextlessFormattingGap } from '../../src/utils/transaction-helpers.js'
 import {
+  createContentAny1,
   createContentDeleted,
   EMPTY_YMAP,
   OriginPair,
@@ -29576,6 +29577,240 @@ const runAuditR55FindingsOracle = () => {
 }
 
 /**
+ * Suite 9bu: MEM-ANY-1 compact len-1 ContentAny invariants & R57 regressions.
+ * Covers len-0/len-1 value types (nested arrays/undefined/null/BigInt), lazy .arr
+ * materialization & CoW freeze resilience, non-materializing getContent() anti-aliasing,
+ * mergeWith (all 4 combos + nested arrays), splice (incl. negative/fractional/NaN),
+ * copy() isolation, YNode API compactness & typeListSlice negative/fractional start,
+ * serializeNonTextContentToString subclass toArray override, V1/V2 wire/diff/merge/
+ * convert/obfuscate parity, and UndoManager + GC roundtrip.
+ */
+const runMemAny1CompactOracle = () => {
+  const isDevMode = process.env.NODE_ENV === 'development'
+  /** @param {Y.ContentAny} c */
+  const isCompact = c => (c._f & 1) === 0
+  /** @param {Y.ContentAny} c */
+  const isArrayMode = c => (c._f & 1) !== 0
+  /** @param {any} a @param {any} b */
+  const eqv = (a, b) => deepEqualValues(a, b).equal
+
+  // 9bu.1: len-0 & len-1 all value types (including nested arrays, undefined, null, BigInt)
+  {
+    const c0 = new Y.ContentAny([])
+    assertInvariant(isArrayMode(c0) && c0.getLength() === 0 && c0.isCountable() && c0.getRef() === 8, '9bu.1: len-0 basics')
+    assertInvariant(c0.mergeWith(createContentAny1('only')) && isCompact(c0) && c0.getLength() === 1 && c0.getContent()[0] === 'only', '9bu.1: 0+1 compacts')
+
+    const samples = [0, -0, 42, Number.NaN, '', 'hello', 'emoji-🚀', true, false, null, undefined, [], [1, 2], [['nested'], { k: [3] }], { a: 1 }, 9007199254740993n]
+    for (let i = 0; i < samples.length; i++) {
+      const val = samples[i]
+      const c1 = createContentAny1(val)
+      const c2 = new Y.ContentAny([val])
+      assertInvariant(isCompact(c1) && c1.getLength() === 1 && Object.is(c1.getContent()[0], val) && isCompact(c1), `9bu.1: createContentAny1 sample ${i}`)
+      assertInvariant(isCompact(c2) && c2.getLength() === 1 && Object.is(c2.getContent()[0], val) && isCompact(c2), `9bu.1: new ContentAny([val]) sample ${i}`)
+    }
+  }
+
+  // 9bu.2: lazy .arr materialization, reference stability, freeze resilience, setter & getContent() anti-aliasing
+  {
+    const c = createContentAny1('alpha')
+    const snap = c.getContent()
+    assertInvariant(isCompact(c) && !c._shared, '9bu.2: getContent does not materialize')
+    if (!isDevMode) {
+      snap[0] = 'mutated'
+      assertInvariant(c.getContent()[0] === 'alpha', '9bu.2: len-1 getContent anti-aliasing')
+    }
+    const a1 = c.arr
+    assertInvariant(isArrayMode(c) && c._shared && c.arr === a1 && a1.length === 1 && a1[0] === 'alpha', '9bu.2: .arr materializes & caches identity')
+
+    const f1 = createContentAny1(10)
+    Object.freeze(f1.arr)
+    assertInvariant(f1.mergeWith(createContentAny1(20)) && f1.mergeWith(createContentAny1(30)), '9bu.2: frozen len-1 mergeWith')
+    assertInvariant(eqv(f1.getContent(), [10, 20, 30]), '9bu.2: frozen len-1 result')
+
+    const ext = ['x']
+    const s = createContentAny1('old')
+    s.arr = ext
+    assertInvariant(s.arr === ext, '9bu.2: arr setter identity')
+    assertInvariant(s.mergeWith(createContentAny1('z')), '9bu.2: mergeWith after set arr')
+    assertInvariant(ext.length === 1 && ext[0] === 'x' && eqv(s.getContent(), ['x', 'z']), '9bu.2: CoW after set arr')
+  }
+
+  // 9bu.3: mergeWith all 4 combos + splice edge cases (incl. fractional/NaN R57 P1-3) + copy() isolation
+  {
+    const c11 = createContentAny1([1, 2])
+    assertInvariant(c11.mergeWith(createContentAny1([3, 4])) && c11.getLength() === 2 && eqv(c11.getContent(), [[1, 2], [3, 4]]), '9bu.3: nested 1+1')
+
+    const c2 = new Y.ContentAny(['L', 'R'])
+    const r2 = c2.splice(1)
+    assertInvariant(isCompact(c2) && isCompact(r2) && c2.getContent()[0] === 'L' && r2.getContent()[0] === 'R', '9bu.3: 2->1+1 compact splice')
+
+    const orig = new Y.ContentAny([10, 20, 30])
+    const copied = orig.copy()
+    const right = orig.splice(1)
+    right.mergeWith(createContentAny1(40))
+    orig.mergeWith(createContentAny1(15))
+    assertInvariant(eqv(copied.getContent(), [10, 20, 30]) && eqv(orig.getContent(), [10, 15]) && eqv(right.getContent(), [20, 30, 40]), '9bu.3: copy/splice isolation')
+
+    // R57 P1-3: fractional & NaN offsets preserve _f bit-0 / payload invariant
+    const c3 = new Y.ContentAny([10, 20, 30])
+    const r3 = c3.splice(2.5)
+    assertInvariant(isCompact(r3) && r3.getLength() === 1 && r3.getContent()[0] === 30 && eqv(c3.getContent(), [10, 20]), '9bu.3: array splice(2.5)')
+
+    const mat1 = createContentAny1('solo')
+    assertInvariant(mat1.arr.length === 1, '9bu.3: materialized len-1')
+    const rMat = mat1.splice(0.5)
+    assertInvariant(isCompact(rMat) && rMat.getContent()[0] === 'solo' && mat1.getLength() === 0, '9bu.3: materialized len-1 splice(0.5)')
+
+    const cHalf = createContentAny1('x')
+    const rHalf = cHalf.splice(0.5)
+    assertInvariant(isCompact(rHalf) && rHalf.getContent()[0] === 'x' && cHalf.getLength() === 0, '9bu.3: compact splice(0.5)')
+
+    const cNan = createContentAny1('y')
+    const rNan = cNan.splice(Number.NaN)
+    assertInvariant(isCompact(rNan) && rNan.getContent()[0] === 'y' && cNan.getLength() === 0, '9bu.3: compact splice(NaN)')
+  }
+
+  // 9bu.4: YNode reads/encodes preserve compactness + R57 P1-1 (slice negative/fractional) + R57 P1-2 (toArray override)
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      doc.clientID = 11
+      const root = doc.get('root')
+      const p1 = new Y.Node('p')
+      p1.setAttr('str', 'hello')
+      p1.setAttr('arr', [1, 2, 3])
+      p1.setAttr('nil', null)
+      p1.setAttr('undef', undefined)
+      root.insert(0, [p1])
+      p1.insert(0, 'Hello ')
+      p1.format(0, 5, { bold: true })
+
+      const list = doc.get('list')
+      list.push(['a'])
+      doc.clientID = 12
+      list.push([[10, 20]])
+      doc.clientID = 13
+      list.push([undefined])
+
+      /** @param {Y.Doc} d @param {string} tag */
+      const assertAllLen1Compact = (d, tag) => {
+        d.store.clients.forEach(structs => {
+          for (let i = 0; i < structs.length; i++) {
+            const s = structs[i]
+            if (s instanceof Y.Item && s._content instanceof Y.ContentAny && s._content.getLength() === 1) {
+              assertInvariant(isCompact(s._content), `9bu.4(${tag}): len-1 ContentAny materialized`)
+            }
+          }
+        })
+      }
+
+      assertAllLen1Compact(doc, 'init')
+      assertInvariant(p1.getAttr('str') === 'hello' && eqv(p1.getAttr('arr'), [1, 2, 3]) && p1.getAttr('nil') === null && p1.getAttr('undef') === undefined, '9bu.4: getAttr')
+      assertInvariant(eqv(list.toArray(), ['a', [10, 20], undefined]) && eqv(list.slice(0, 3), ['a', [10, 20], undefined]), '9bu.4: list reads')
+      assertInvariant(typeof root.toJSON() === 'object' && root.toDelta({ deep: true }) !== null && typeof root.toString() === 'string', '9bu.4: toJSON/toDelta/toString')
+
+      const v1 = Y.encodeStateAsUpdate(doc)
+      const v2 = Y.encodeStateAsUpdateV2(doc)
+      assertAllLen1Compact(doc, 'after-read-encode')
+
+      const d1 = new Y.Doc({ gc: false })
+      const d2 = new Y.Doc({ gc: false })
+      try {
+        Y.applyUpdate(d1, v1)
+        Y.applyUpdateV2(d2, v2)
+        assertAllLen1Compact(d1, 'decoded-v1')
+        assertAllLen1Compact(d2, 'decoded-v2')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), v1) && equalBytes(Y.encodeStateAsUpdateV2(d2), v2), '9bu.4: V1/V2 roundtrip')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d1), v2) && equalBytes(Y.encodeStateAsUpdate(d2), v1), '9bu.4: V1<->V2 cross-roundtrip')
+        const obfDoc = new Y.Doc({ gc: false })
+        try {
+          Y.applyUpdate(obfDoc, Y.obfuscateUpdate(v1))
+          assertInvariant(obfDoc.get('list').length === 3, '9bu.4: obfuscateUpdate preserves length')
+        } finally {
+          obfDoc.destroy()
+        }
+      } finally {
+        d1.destroy(); d2.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+
+    // R57 P1-1: typeListSlice with start < -length and fractional start matches array-mode
+    const ds = new Y.Doc()
+    try {
+      ds.clientID = 101
+      const l = ds.get('l')
+      l.push([10])
+      ds.clientID = 102
+      l.push([20])
+      const s0 = /** @type {Y.Item} */ (l._start)
+      const s1 = /** @type {Y.Item} */ (s0.right)
+      assertInvariant(isCompact(/** @type {Y.ContentAny} */ (s0._content)) && isCompact(/** @type {Y.ContentAny} */ (s1._content)), '9bu.4(P1-1): compact before slice')
+      const compactNeg = l.slice(-10, 2)
+      const compactFrac = l.slice(0.5, 2)
+      assertInvariant(/** @type {Y.ContentAny} */ (s0._content).arr.length === 1 && /** @type {Y.ContentAny} */ (s1._content).arr.length === 1, '9bu.4(P1-1): materialize')
+      assertInvariant(eqv(compactNeg, l.slice(-10, 2)) && compactNeg.length === 10 && compactNeg[8] === 10 && compactNeg[9] === 20, '9bu.4(P1-1): negative start parity')
+      assertInvariant(eqv(compactFrac, l.slice(0.5, 2)), '9bu.4(P1-1): fractional start parity')
+    } finally {
+      ds.destroy()
+    }
+
+    // R57 P1-2: serializeNonTextContentToString honors subclass toArray override inside compact len-1 ContentAny
+    const do3 = new Y.Doc()
+    try {
+      class CustomArrayNode extends Y.Node {
+        toArray () { return ['CUSTOM_ARR'] }
+      }
+      const r = do3.get('r')
+      const h = do3.get('h')
+      const cn = new CustomArrayNode('cn')
+      h.insert(0, [cn])
+      cn.insert(0, 'raw')
+      const ca = createContentAny1(null)
+      ca._d = cn
+      do3.transact(tr => {
+        const it = new Y.Item(Y.createID(999, 0), null, null, null, null, r, null, ca)
+        it.integrate(tr, 0)
+      })
+      assertInvariant(isCompact(ca) && r.toString() === '<cn>CUSTOM_ARR</cn>', '9bu.4(P1-2): compact YNode toArray override honored')
+    } finally {
+      do3.destroy()
+    }
+  }
+
+  // 9bu.5: UndoManager undo/redo + GC roundtrip on split/merged compact ContentAny
+  for (const gc of [false, true]) {
+    const du = new Y.Doc({ gc })
+    try {
+      du.clientID = 55
+      const root = du.get('root')
+      const um = new Y.UndoManager(root, { captureTimeout: 0 })
+      du.transact(() => { root.setAttr('t', 'v1'); root.push([10, 20, 30]) })
+      du.transact(() => { root.setAttr('t', 'v2'); root.delete(1, 1) })
+      du.transact(() => { root.deleteAttr('t'); root.push([[1, 2]]) })
+      um.undo()
+      assertInvariant(root.getAttr('t') === 'v2' && eqv(root.toArray(), [10, 30]), `9bu.5(gc=${gc}): undo 1`)
+      um.undo()
+      assertInvariant(root.getAttr('t') === 'v1' && eqv(root.toArray(), [10, 20, 30]), `9bu.5(gc=${gc}): undo 2`)
+      um.redo()
+      um.redo()
+      assertInvariant(root.getAttr('t') === undefined && eqv(root.toArray(), [10, 30, [1, 2]]), `9bu.5(gc=${gc}): redo 2`)
+      const m = new Y.Doc({ gc })
+      try {
+        Y.applyUpdateV2(m, Y.encodeStateAsUpdateV2(du))
+        assertInvariant(eqv(m.get('root').toJSON(), root.toJSON()), `9bu.5(gc=${gc}): mirror parity`)
+      } finally {
+        m.destroy()
+      }
+      um.destroy()
+    } finally {
+      du.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -29686,7 +29921,8 @@ if (isMain) {
     { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() },
     { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() },
     { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() },
-    { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() }
+    { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() },
+    { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

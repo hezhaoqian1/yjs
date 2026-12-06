@@ -186,12 +186,21 @@ export const writeStructV2Fast = (encoder, struct, offset, offsetEnd, strOverrid
           break
         }
         case 8: { // ContentAny
-          const arr = /** @type {ContentAny} */ (c).arr
-          const end = arr.length - offsetEnd
-          writeUintOptRleFast(encoder.lenEncoder, end - offset)
-          const restEnc = encoder.restEncoder
-          for (let k = offset; k < end; k++) {
-            writeFastAny(restEnc, arr[k])
+          const ca = /** @type {ContentAny} */ (c)
+          if ((ca._f & 1) === 0) {
+            const len = 1 - offset - offsetEnd
+            writeUintOptRleFast(encoder.lenEncoder, len)
+            if (len > 0) {
+              writeFastAny(encoder.restEncoder, ca._d)
+            }
+          } else {
+            const arr = /** @type {Array<any>} */ (ca._d)
+            const end = arr.length - offsetEnd
+            writeUintOptRleFast(encoder.lenEncoder, end - offset)
+            const restEnc = encoder.restEncoder
+            for (let k = offset; k < end; k++) {
+              writeFastAny(restEnc, arr[k])
+            }
           }
           break
         }
@@ -400,11 +409,17 @@ export const writeFullClientStructsV2 = (encoder, structs, client) => {
             break
           }
           case 8: { // ContentAny
-            const arr = /** @type {ContentAny} */ (c).arr
-            const alen = arr.length
-            writeUintOptRleFast(lenEnc, alen)
-            for (let k = 0; k < alen; k++) {
-              writeFastAny(restEnc, arr[k])
+            const ca = /** @type {ContentAny} */ (c)
+            if ((ca._f & 1) === 0) {
+              writeUintOptRleFast(lenEnc, 1)
+              writeFastAny(restEnc, ca._d)
+            } else {
+              const arr = /** @type {Array<any>} */ (ca._d)
+              const alen = arr.length
+              writeUintOptRleFast(lenEnc, alen)
+              for (let k = 0; k < alen; k++) {
+                writeFastAny(restEnc, arr[k])
+              }
             }
             break
           }

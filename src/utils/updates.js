@@ -68,6 +68,7 @@ import {
   splitStringLeft,
   splitStringRight,
   ContentAny,
+  createContentAny1,
   ContentBinary,
   ContentDeleted,
   createContentDeleted,
@@ -1453,6 +1454,9 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
             clock += len
             continue
           }
+          if (len > number.MAX_SAFE_INTEGER - clock) {
+            throw error.unexpectedCase()
+          }
           const cs = len <= 256 ? new Array(len) : []
           for (let k = 0; k < len; k++) {
             if (len <= 256) {
@@ -1460,9 +1464,6 @@ const diffStructsToWriterV1 = (decoder, state, lazyStructWriter) => {
             } else {
               cs.push(decoder.readAny())
             }
-          }
-          if (len > number.MAX_SAFE_INTEGER - clock) {
-            throw error.unexpectedCase()
           }
           straddleContent = new ContentAny(cs)
           straddleLen = len
@@ -2319,6 +2320,9 @@ const diffStructsToWriterV2 = (decoder, state, lazyStructWriter) => {
             clock += len
             continue
           }
+          if (len > number.MAX_SAFE_INTEGER - clock) {
+            throw error.unexpectedCase()
+          }
           const cs = len <= 256 ? new Array(len) : []
           for (let k = 0; k < len; k++) {
             if (len <= 256) {
@@ -2326,9 +2330,6 @@ const diffStructsToWriterV2 = (decoder, state, lazyStructWriter) => {
             } else {
               cs.push(decoder.readAny())
             }
-          }
-          if (len > number.MAX_SAFE_INTEGER - clock) {
-            throw error.unexpectedCase()
           }
           straddleContent = new ContentAny(cs)
           straddleLen = len
@@ -3400,7 +3401,11 @@ const createObfuscator = ({ formatting = true, subdocs = true, name = true } = {
             }
             case ContentAny: {
               const c = /** @type {ContentAny} */ (content)
-              c.arr = c.arr.map(() => i)
+              if ((c._f & 1) === 0) {
+                c._d = i
+              } else {
+                c.arr = /** @type {Array<any>} */ (c._d).map(() => i)
+              }
               break
             }
             case ContentBinary: {
@@ -4016,15 +4021,19 @@ const intersectGeneralStructV1 = (decoder, restDecoder, arr, arrLen, lazyStructW
         if (cEnd === rEnd) st.ri++
         return cEnd
       }
-      const cs = len <= 256 ? new Array(len) : []
-      for (let k = 0; k < len; k++) {
-        if (len <= 256) {
-          cs[k] = decoder.readAny()
-        } else {
-          cs.push(decoder.readAny())
+      if (len === 1) {
+        straddleContent = createContentAny1(decoder.readAny())
+      } else {
+        const cs = len <= 256 ? new Array(len) : []
+        for (let k = 0; k < len; k++) {
+          if (len <= 256) {
+            cs[k] = decoder.readAny()
+          } else {
+            cs.push(decoder.readAny())
+          }
         }
+        straddleContent = new ContentAny(cs)
       }
-      straddleContent = new ContentAny(cs)
       break
     }
     case 2: { // ContentJSON
@@ -5154,15 +5163,19 @@ const intersectGeneralStructV2 = (decoder, lazyStructWriter, outEncV2, client, c
         if (cEnd === rEnd) st.ri++
         return cEnd
       }
-      const cs = len <= 256 ? new Array(len) : []
-      for (let k = 0; k < len; k++) {
-        if (len <= 256) {
-          cs[k] = decoder.readAny()
-        } else {
-          cs.push(decoder.readAny())
+      if (len === 1) {
+        straddleContent = createContentAny1(decoder.readAny())
+      } else {
+        const cs = len <= 256 ? new Array(len) : []
+        for (let k = 0; k < len; k++) {
+          if (len <= 256) {
+            cs[k] = decoder.readAny()
+          } else {
+            cs.push(decoder.readAny())
+          }
         }
+        straddleContent = new ContentAny(cs)
       }
-      straddleContent = new ContentAny(cs)
       break
     }
     case 2: { // ContentJSON
