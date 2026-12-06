@@ -14,6 +14,9 @@ import * as traits from 'lib0/traits'
 import { ObservableV2 } from 'lib0/observable'
 import {
   EMPTY_YMAP,
+  SMALL_MAP_EMPTY,
+  SMALL_MAP_OVERFLOW,
+  SmallYMap,
   Item,
   createItemRaw,
   splitStringLeft,
@@ -4525,13 +4528,12 @@ const canUsePlainToString = node =>
   node.toDelta === YNode.prototype.toDelta
 
 /**
- * Serialize a plain (`renderer === null`) `YNode`'s non-deleted `_map` attributes for `toString()`,
- * avoiding closures and array/sort/join overhead when `0`, `1`, or `2` live attributes exist.
+ * Cold fallback for `serializePlainNodeAttrs` on native `Map` (>4 keys) or overflowed `SmallYMap`.
  *
  * @param {Map<string, Item>} map
  * @return {string}
  */
-const serializePlainNodeAttrs = map => {
+const serializePlainNodeAttrsSlow = map => {
   let count = 0
   /** @type {string | number} */
   let k0 = ''
@@ -4559,6 +4561,90 @@ const serializePlainNodeAttrs = map => {
         attrs = [[k0, v0], [k1, v1]]
       }
       attrs.push([key, valStr])
+    }
+  }
+  if (attrs !== null) {
+    attrs.sort((a, b) => a[0].toString() < b[0].toString() ? -1 : 1)
+    let s = ''
+    for (let i = 0; i < attrs.length; i++) {
+      s += ' ' + attrs[i][0] + '=' + attrs[i][1]
+    }
+    return s
+  }
+  if (count === 0) return ''
+  if (count === 1) return ' ' + k0 + '=' + v0
+  return k1.toString() < k0.toString()
+    ? ' ' + k1 + '=' + v1 + ' ' + k0 + '=' + v0
+    : ' ' + k0 + '=' + v0 + ' ' + k1 + '=' + v1
+}
+
+/**
+ * Serialize a plain (`renderer === null`) `YNode`'s non-deleted `_map` attributes for `toString()`,
+ * avoiding closures, iterators, and array/sort/join overhead when `0`, `1`, or `2` live attributes exist.
+ *
+ * @param {Map<string, Item>} map
+ * @return {string}
+ */
+const serializePlainNodeAttrs = map => {
+  if (map.constructor !== SmallYMap || /** @type {SmallYMap} */ (map)._k0 === SMALL_MAP_OVERFLOW) {
+    return serializePlainNodeAttrsSlow(map)
+  }
+  const sm = /** @type {SmallYMap} */ (map)
+  const sk0 = sm._k0
+  if (sk0 === SMALL_MAP_EMPTY) return ''
+  let count = 0
+  /** @type {string | number} */
+  let k0 = ''
+  /** @type {string | undefined} */
+  let v0
+  /** @type {string | number} */
+  let k1 = ''
+  /** @type {string | undefined} */
+  let v1
+  /** @type {Array<[string | number, string | undefined]> | null} */
+  let attrs = null
+  const iv0 = /** @type {Item} */ (sm._v0)
+  if ((iv0.info & 4) === 0) {
+    k0 = sk0
+    v0 = stringifySimpleAttr(getContentLastValue(iv0._content))
+    count = 1
+  }
+  const sk1 = sm._k1
+  if (sk1 !== SMALL_MAP_EMPTY) {
+    const iv1 = /** @type {Item} */ (sm._v1)
+    if ((iv1.info & 4) === 0) {
+      const valStr = stringifySimpleAttr(getContentLastValue(iv1._content))
+      if (count === 0) { k0 = sk1; v0 = valStr; count = 1 } else { k1 = sk1; v1 = valStr; count = 2 }
+    }
+    const sk2 = sm._k2
+    if (sk2 !== SMALL_MAP_EMPTY) {
+      const iv2 = /** @type {Item} */ (sm._v2)
+      if ((iv2.info & 4) === 0) {
+        const valStr = stringifySimpleAttr(getContentLastValue(iv2._content))
+        if (count === 0) {
+          k0 = sk2; v0 = valStr; count = 1
+        } else if (count === 1) {
+          k1 = sk2; v1 = valStr; count = 2
+        } else {
+          attrs = [[k0, v0], [k1, v1], [sk2, valStr]]
+        }
+      }
+      const sk3 = sm._k3
+      if (sk3 !== SMALL_MAP_EMPTY) {
+        const iv3 = /** @type {Item} */ (sm._v3)
+        if ((iv3.info & 4) === 0) {
+          const valStr = stringifySimpleAttr(getContentLastValue(iv3._content))
+          if (attrs !== null) {
+            attrs.push([sk3, valStr])
+          } else if (count === 0) {
+            k0 = sk3; v0 = valStr; count = 1
+          } else if (count === 1) {
+            k1 = sk3; v1 = valStr; count = 2
+          } else {
+            attrs = [[k0, v0], [k1, v1], [sk3, valStr]]
+          }
+        }
+      }
     }
   }
   if (attrs !== null) {
@@ -4627,7 +4713,8 @@ const serializeNonTextContentToString = c => {
  * @return {string}
  */
 const nodeToStringPlain = (node, forceTag) => {
-  const attrsString = node._map.size > 0 ? serializePlainNodeAttrs(node._map) : ''
+  const nMap = node._map
+  const attrsString = nMap !== EMPTY_YMAP ? serializePlainNodeAttrs(nMap) : ''
   const untagged = node.name == null && !forceTag && attrsString.length === 0
   if (!untagged) {
     node.doc ?? warnPrematureAccess()
@@ -4676,6 +4763,111 @@ const canUsePlainToJSON = node =>
   node.getAttrs === YNode.prototype.getAttrs
 
 /**
+ * Cold fallback for `nodeToJSONPlainAttrs` on native `Map` (>4 keys) or overflowed `SmallYMap`.
+ *
+ * @param {Map<string, Item>} nMap
+ * @return {{ [K:string]: any } | null}
+ */
+const nodeToJSONPlainAttrsSlow = nMap => {
+  /** @type {{ [K:string]: any } | null} */
+  let attrs = null
+  for (const [key, item] of nMap) {
+    if ((item.info & 4) !== 0) continue
+    const attr = getContentLastValue(item._content)
+    if (attrs === null) attrs = {}
+    setOwnProp(
+      attrs,
+      key,
+      typeof attr === 'object' && attr !== null && attr instanceof YNode
+        ? (canUsePlainToJSON(attr) ? nodeToJSONPlain(attr) : attr.toJSON())
+        : attr
+    )
+  }
+  return attrs
+}
+
+/**
+ * Compact unrolled plain attribute object builder for `nodeToJSONPlain`: avoids iterator/`[k, v]`
+ * allocations, keeps per-slot property stores monomorphic in V8, and short-circuits primitive
+ * attribute values before `instanceof YNode`.
+ *
+ * @param {Map<string, Item>} nMap
+ * @return {{ [K:string]: any } | null}
+ */
+const nodeToJSONPlainAttrs = nMap => {
+  if (nMap.constructor !== SmallYMap || /** @type {SmallYMap} */ (nMap)._k0 === SMALL_MAP_OVERFLOW) {
+    return nodeToJSONPlainAttrsSlow(nMap)
+  }
+  const sm = /** @type {SmallYMap} */ (nMap)
+  const k0 = sm._k0
+  if (k0 === SMALL_MAP_EMPTY) return null
+  /** @type {{ [K:string]: any } | null} */
+  let attrs = null
+  const v0 = /** @type {Item} */ (sm._v0)
+  if ((v0.info & 4) === 0) {
+    let a0 = getContentLastValue(v0._content)
+    if (typeof a0 === 'object' && a0 !== null && a0 instanceof YNode) {
+      a0 = canUsePlainToJSON(a0) ? nodeToJSONPlain(a0) : a0.toJSON()
+    }
+    attrs = {}
+    if (k0 === '__proto__') {
+      setOwnProp(attrs, k0, a0)
+    } else {
+      attrs[k0] = a0
+    }
+  }
+  const k1 = sm._k1
+  if (k1 !== SMALL_MAP_EMPTY) {
+    const v1 = /** @type {Item} */ (sm._v1)
+    if ((v1.info & 4) === 0) {
+      let a1 = getContentLastValue(v1._content)
+      if (typeof a1 === 'object' && a1 !== null && a1 instanceof YNode) {
+        a1 = canUsePlainToJSON(a1) ? nodeToJSONPlain(a1) : a1.toJSON()
+      }
+      if (attrs === null) attrs = {}
+      if (k1 === '__proto__') {
+        setOwnProp(attrs, k1, a1)
+      } else {
+        attrs[k1] = a1
+      }
+    }
+    const k2 = sm._k2
+    if (k2 !== SMALL_MAP_EMPTY) {
+      const v2 = /** @type {Item} */ (sm._v2)
+      if ((v2.info & 4) === 0) {
+        let a2 = getContentLastValue(v2._content)
+        if (typeof a2 === 'object' && a2 !== null && a2 instanceof YNode) {
+          a2 = canUsePlainToJSON(a2) ? nodeToJSONPlain(a2) : a2.toJSON()
+        }
+        if (attrs === null) attrs = {}
+        if (k2 === '__proto__') {
+          setOwnProp(attrs, k2, a2)
+        } else {
+          attrs[k2] = a2
+        }
+      }
+      const k3 = sm._k3
+      if (k3 !== SMALL_MAP_EMPTY) {
+        const v3 = /** @type {Item} */ (sm._v3)
+        if ((v3.info & 4) === 0) {
+          let a3 = getContentLastValue(v3._content)
+          if (typeof a3 === 'object' && a3 !== null && a3 instanceof YNode) {
+            a3 = canUsePlainToJSON(a3) ? nodeToJSONPlain(a3) : a3.toJSON()
+          }
+          if (attrs === null) attrs = {}
+          if (k3 === '__proto__') {
+            setOwnProp(attrs, k3, a3)
+          } else {
+            attrs[k3] = a3
+          }
+        }
+      }
+    }
+  }
+  return attrs
+}
+
+/**
  * Direct single-pass plain `YNode#toJSON()` implementation for attached nodes with no renderer and
  * unmodified `toArray`/`toDelta`/`getAttrs`. Eliminates throwaway `getAttrs()` objects, throwaway
  * `toArray()` + `.map()` arrays/closures, redundant `_map` scans for `attrSize`, and incremental
@@ -4687,7 +4879,8 @@ const canUsePlainToJSON = node =>
 const nodeToJSONPlain = node => {
   const name = node.name
   const hasLen = node._length > 0
-  const hasMap = node._map.size > 0
+  const nMap = node._map
+  const hasMap = nMap !== EMPTY_YMAP
   /** @type {Array<any> | null} */
   let children = null
   if (hasLen) {
@@ -4770,22 +4963,7 @@ const nodeToJSONPlain = node => {
       children = out
     }
   }
-  /** @type {{ [K:string]: any } | null} */
-  let attrs = null
-  if (hasMap) {
-    for (const [key, item] of node._map) {
-      if ((item.info & 4) !== 0) continue
-      const attr = getContentLastValue(item._content)
-      if (attrs === null) attrs = {}
-      setOwnProp(
-        attrs,
-        key,
-        attr instanceof YNode
-          ? (canUsePlainToJSON(attr) ? nodeToJSONPlain(attr) : attr.toJSON())
-          : attr
-      )
-    }
-  }
+  const attrs = hasMap ? nodeToJSONPlainAttrs(nMap) : null
   if (name != null) {
     if (children !== null) {
       return attrs !== null ? { name, children, attrs } : { name, children }
@@ -4796,6 +4974,73 @@ const nodeToJSONPlain = node => {
     return attrs !== null ? { children, attrs } : { children }
   }
   return attrs !== null ? { attrs } : {}
+}
+
+/**
+ * Single-entry plain delta attribute writer shared by unrolled `SmallYMap` slots.
+ *
+ * @param {delta.DeltaBuilderAny} d
+ * @param {string} key
+ * @param {Item} item
+ * @param {boolean} deep
+ */
+const addDeltaPlainAttr = (d, key, item, deep) => {
+  let c = getContentLastValue(item._content)
+  if (deep && c instanceof YNode) {
+    c = c.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(c, true) : c.toDelta({ renderer: null, deep: true })
+  }
+  d.setAttr(key, c)
+}
+
+/**
+ * Cold fallback for `buildDeltaPlainAttrs` on native `Map` (>4 keys) or overflowed `SmallYMap`.
+ *
+ * @param {Map<string, Item>} nMap
+ * @param {delta.DeltaBuilderAny} d
+ * @param {boolean} deep
+ */
+const buildDeltaPlainAttrsSlow = (nMap, d, deep) => {
+  if (nMap.size > 0) {
+    for (const [key, item] of nMap) {
+      if ((item.info & 4) !== 0) continue
+      addDeltaPlainAttr(d, key, item, deep)
+    }
+  }
+}
+
+/**
+ * Compact unrolled plain attribute delta builder for `buildDeltaFullPlain`, avoiding
+ * iterator/`[k, v]` allocations and loop/ternary overhead on inline `SmallYMap`.
+ *
+ * @param {Map<string, Item>} nMap
+ * @param {delta.DeltaBuilderAny} d
+ * @param {boolean} deep
+ */
+const buildDeltaPlainAttrs = (nMap, d, deep) => {
+  if (nMap.constructor !== SmallYMap || /** @type {SmallYMap} */ (nMap)._k0 === SMALL_MAP_OVERFLOW) {
+    buildDeltaPlainAttrsSlow(nMap, d, deep)
+    return
+  }
+  const sm = /** @type {SmallYMap} */ (nMap)
+  const k0 = sm._k0
+  if (k0 === SMALL_MAP_EMPTY) return
+  const v0 = /** @type {Item} */ (sm._v0)
+  if ((v0.info & 4) === 0) addDeltaPlainAttr(d, k0, v0, deep)
+  const k1 = sm._k1
+  if (k1 !== SMALL_MAP_EMPTY) {
+    const v1 = /** @type {Item} */ (sm._v1)
+    if ((v1.info & 4) === 0) addDeltaPlainAttr(d, k1, v1, deep)
+    const k2 = sm._k2
+    if (k2 !== SMALL_MAP_EMPTY) {
+      const v2 = /** @type {Item} */ (sm._v2)
+      if ((v2.info & 4) === 0) addDeltaPlainAttr(d, k2, v2, deep)
+      const k3 = sm._k3
+      if (k3 !== SMALL_MAP_EMPTY) {
+        const v3 = /** @type {Item} */ (sm._v3)
+        if ((v3.info & 4) === 0) addDeltaPlainAttr(d, k3, v3, deep)
+      }
+    }
+  }
 }
 
 /**
@@ -4812,15 +5057,9 @@ const nodeToJSONPlain = node => {
 const buildDeltaFullPlain = (node, deep, name) => {
   /** @type {delta.DeltaBuilderAny} */
   const d = /** @type {any} */ (delta.create(name))
-  if (node._map.size > 0) {
-    for (const [key, item] of node._map) {
-      if ((item.info & 4) !== 0) continue
-      let c = getContentLastValue(item._content)
-      if (deep && c instanceof YNode) {
-        c = c.toDelta === YNode.prototype.toDelta ? toDeltaFullPlain(c, true) : c.toDelta({ renderer: null, deep: true })
-      }
-      d.setAttr(key, c)
-    }
+  const nMap = node._map
+  if (nMap !== EMPTY_YMAP) {
+    buildDeltaPlainAttrs(nMap, d, deep)
   }
   if (node._start !== null) {
     if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
@@ -5000,8 +5239,31 @@ const renderAttrChildNode = (child, renderer, ctx) =>
 const renderAttrMapFull = (node, d, renderer, deep, ctx) => {
   const custom = ctx.rc !== null
   const hasRa = ctx.hasRa
-  for (const [key, mapItem] of node._map) {
-    let item = mapItem
+  const nMap = node._map
+  const isSmall = nMap.constructor === SmallYMap && /** @type {SmallYMap} */ (nMap)._k0 !== SMALL_MAP_OVERFLOW
+  /** @type {MapIterator<[string, Item]> | null} */
+  let mapIter = null
+  let si = 0
+  for (;;) {
+    /** @type {string} */
+    let key
+    /** @type {Item} */
+    let item
+    if (isSmall) {
+      if (si >= 4) break
+      const sm = /** @type {SmallYMap} */ (nMap)
+      const sk = si === 0 ? sm._k0 : si === 1 ? sm._k1 : si === 2 ? sm._k2 : sm._k3
+      if (sk === SMALL_MAP_EMPTY) break
+      key = sk
+      item = si === 0 ? sm._v0 : si === 1 ? sm._v1 : si === 2 ? sm._v2 : sm._v3
+      si++
+    } else {
+      if (mapIter === null) mapIter = nMap.entries()
+      const step = mapIter.next()
+      if (step.done) break
+      key = step.value[0]
+      item = step.value[1]
+    }
     for (;;) {
       const itemDeleted = (item.info & 4) !== 0
       let inRC = !itemDeleted
@@ -5767,7 +6029,31 @@ const renderDiffChildNode = (child, renderer, ctx) =>
 const renderDiffMapFull = (node, d, renderer, deep, ctx) => {
   const hasIns = ctx.hasIns
   const hasDel = ctx.hasDel
-  for (const [key, item] of node._map) {
+  const nMap = node._map
+  const isSmall = nMap.constructor === SmallYMap && /** @type {SmallYMap} */ (nMap)._k0 !== SMALL_MAP_OVERFLOW
+  /** @type {MapIterator<[string, Item]> | null} */
+  let mapIter = null
+  let si = 0
+  for (;;) {
+    /** @type {string} */
+    let key
+    /** @type {Item} */
+    let item
+    if (isSmall) {
+      if (si >= 4) break
+      const sm = /** @type {SmallYMap} */ (nMap)
+      const sk = si === 0 ? sm._k0 : si === 1 ? sm._k1 : si === 2 ? sm._k2 : sm._k3
+      if (sk === SMALL_MAP_EMPTY) break
+      key = sk
+      item = si === 0 ? sm._v0 : si === 1 ? sm._v1 : si === 2 ? sm._v2 : sm._v3
+      si++
+    } else {
+      if (mapIter === null) mapIter = nMap.entries()
+      const step = mapIter.next()
+      if (step.done) break
+      key = step.value[0]
+      item = step.value[1]
+    }
     const itemDeleted = (item.info & 4) !== 0
     if (!itemDeleted) {
       const attrs = hasIns ? lookupCtxDiffIns(ctx, item._client, item._clock, item.length) : null
@@ -10405,11 +10691,55 @@ export class YNode extends ObservableV2 {
    * @param {(val:delta.DeltaConfGetAttrs<DConf>[any],key:Exclude<keyof delta.DeltaConfGetAttrs<DConf>,symbol>,ynode:this)=>any} f
    */
   forEachAttr (f) {
-    this._map.forEach((item, key) => {
-      if (!item.deleted) {
-        f(getContentLastValue(item._content), /** @type {any} */ (key), this)
+    const pMap = this._map
+    if (pMap === EMPTY_YMAP) return
+    if (pMap.constructor !== SmallYMap || /** @type {SmallYMap} */ (pMap)._k0 === SMALL_MAP_OVERFLOW) {
+      nodeForEachAttrSlow(pMap, this, f)
+      return
+    }
+    const sm = /** @type {SmallYMap} */ (pMap)
+    const k0 = sm._k0
+    if (k0 === SMALL_MAP_EMPTY) return
+    const v0 = /** @type {Item} */ (sm._v0)
+    if ((v0.info & 4) === 0) {
+      f(getContentLastValue(v0._content), /** @type {any} */ (k0), this)
+      if (this._map !== sm || sm._k0 === SMALL_MAP_OVERFLOW) {
+        nodeForEachAttrResume(this._map, this, f, 1)
+        return
       }
-    })
+    }
+    const k1 = sm._k1
+    if (k1 !== SMALL_MAP_EMPTY) {
+      const v1 = /** @type {Item} */ (sm._v1)
+      if ((v1.info & 4) === 0) {
+        f(getContentLastValue(v1._content), /** @type {any} */ (k1), this)
+        if (this._map !== sm || sm._k0 === SMALL_MAP_OVERFLOW) {
+          nodeForEachAttrResume(this._map, this, f, 2)
+          return
+        }
+      }
+      const k2 = sm._k2
+      if (k2 !== SMALL_MAP_EMPTY) {
+        const v2 = /** @type {Item} */ (sm._v2)
+        if ((v2.info & 4) === 0) {
+          f(getContentLastValue(v2._content), /** @type {any} */ (k2), this)
+          if (this._map !== sm || sm._k0 === SMALL_MAP_OVERFLOW) {
+            nodeForEachAttrResume(this._map, this, f, 3)
+            return
+          }
+        }
+        const k3 = sm._k3
+        if (k3 !== SMALL_MAP_EMPTY) {
+          const v3 = /** @type {Item} */ (sm._v3)
+          if ((v3.info & 4) === 0) {
+            f(getContentLastValue(v3._content), /** @type {any} */ (k3), this)
+            if (this._map !== sm || sm._k0 === SMALL_MAP_OVERFLOW) {
+              nodeForEachAttrResume(this._map, this, f, 4)
+            }
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -10446,9 +10776,27 @@ export class YNode extends ObservableV2 {
    */
   get attrSize () {
     this.doc ?? warnPrematureAccess()
+    const pMap = this._map
+    if (pMap === EMPTY_YMAP) return 0
     let size = 0
-    this._map.forEach(item => {
-      if (!item.deleted) size++
+    if (pMap.constructor === SmallYMap && /** @type {SmallYMap} */ (pMap)._k0 !== SMALL_MAP_OVERFLOW) {
+      const sm = /** @type {SmallYMap} */ (pMap)
+      if (sm._k0 !== SMALL_MAP_EMPTY) {
+        if ((/** @type {Item} */ (sm._v0).info & 4) === 0) size++
+        if (sm._k1 !== SMALL_MAP_EMPTY) {
+          if ((/** @type {Item} */ (sm._v1).info & 4) === 0) size++
+          if (sm._k2 !== SMALL_MAP_EMPTY) {
+            if ((/** @type {Item} */ (sm._v2).info & 4) === 0) size++
+            if (sm._k3 !== SMALL_MAP_EMPTY) {
+              if ((/** @type {Item} */ (sm._v3).info & 4) === 0) size++
+            }
+          }
+        }
+      }
+      return size
+    }
+    pMap.forEach(item => {
+      if ((item.info & 4) === 0) size++
     })
     return size
   }
@@ -11048,6 +11396,43 @@ export const nodeMapDelete = (transaction, parent, key, renderer = null) => {
 }
 
 /**
+ * Cold fallback for `YNode#forEachAttr` on native `Map` (>4 keys) or overflowed `SmallYMap`,
+ * kept out-of-line so `YNode#forEachAttr` allocates zero closures/contexts on inline `SmallYMap`.
+ *
+ * @param {Map<string, Item>} pMap
+ * @param {YNode<any>} node
+ * @param {(val: any, key: any, ynode: any) => any} f
+ */
+const nodeForEachAttrSlow = (pMap, node, f) => {
+  pMap.forEach((item, key) => {
+    if ((item.info & 4) === 0) {
+      f(getContentLastValue(item._content), key, node)
+    }
+  })
+}
+
+/**
+ * Resume `YNode#forEachAttr` after a callback promoted or overflowed `node._map` past slot `skip`.
+ *
+ * @param {Map<string, Item>} pMap
+ * @param {YNode<any>} node
+ * @param {(val: any, key: any, ynode: any) => any} f
+ * @param {number} skip
+ */
+const nodeForEachAttrResume = (pMap, node, f, skip) => {
+  const iter = pMap.entries()
+  for (let s = skip; s > 0; s--) {
+    if (iter.next().done) return
+  }
+  for (let step = iter.next(); !step.done; step = iter.next()) {
+    const item = step.value[1]
+    if ((item.info & 4) === 0) {
+      f(getContentLastValue(item._content), step.value[0], node)
+    }
+  }
+}
+
+/**
  * @param {Transaction} transaction
  * @param {YNode} parent
  * @param {string} key
@@ -11057,7 +11442,10 @@ export const nodeMapDelete = (transaction, parent, key, renderer = null) => {
  * @function
  */
 export const nodeMapSet = (transaction, parent, key, value) => {
-  const left = parent._map.get(key) || null
+  const pMap = parent._map
+  const left = pMap.constructor === SmallYMap
+    ? (/** @type {SmallYMap} */ (pMap).get(key) || null)
+    : (pMap === EMPTY_YMAP ? null : (pMap.get(key) || null))
   const doc = transaction.doc
   const ownClientId = doc.clientID
   let content
@@ -11100,8 +11488,11 @@ export const nodeMapSet = (transaction, parent, key, value) => {
  */
 export const nodeMapGet = (parent, key) => {
   parent.doc ?? warnPrematureAccess()
-  const val = parent._map.get(key)
-  return val !== undefined && !val.deleted ? getContentLastValue(val._content) : undefined
+  const pMap = parent._map
+  const val = pMap.constructor === SmallYMap
+    ? /** @type {SmallYMap} */ (pMap).get(key)
+    : (pMap === EMPTY_YMAP ? undefined : pMap.get(key))
+  return val !== undefined && (val.info & 4) === 0 ? getContentLastValue(val._content) : undefined
 }
 
 /**
@@ -11117,11 +11508,38 @@ export const nodeMapGetAll = (parent) => {
    */
   const res = {}
   parent.doc ?? warnPrematureAccess()
-  parent._map.forEach((value, key) => {
-    if (!value.deleted) {
-      res[key] = getContentLastValue(value._content)
+  const pMap = parent._map
+  if (pMap !== EMPTY_YMAP) {
+    if (pMap.constructor === SmallYMap && /** @type {SmallYMap} */ (pMap)._k0 !== SMALL_MAP_OVERFLOW) {
+      const sm = /** @type {SmallYMap} */ (pMap)
+      const k0 = sm._k0
+      if (k0 !== SMALL_MAP_EMPTY) {
+        const v0 = /** @type {Item} */ (sm._v0)
+        if ((v0.info & 4) === 0) res[k0] = getContentLastValue(v0._content)
+        const k1 = sm._k1
+        if (k1 !== SMALL_MAP_EMPTY) {
+          const v1 = /** @type {Item} */ (sm._v1)
+          if ((v1.info & 4) === 0) res[k1] = getContentLastValue(v1._content)
+          const k2 = sm._k2
+          if (k2 !== SMALL_MAP_EMPTY) {
+            const v2 = /** @type {Item} */ (sm._v2)
+            if ((v2.info & 4) === 0) res[k2] = getContentLastValue(v2._content)
+            const k3 = sm._k3
+            if (k3 !== SMALL_MAP_EMPTY) {
+              const v3 = /** @type {Item} */ (sm._v3)
+              if ((v3.info & 4) === 0) res[k3] = getContentLastValue(v3._content)
+            }
+          }
+        }
+      }
+    } else {
+      pMap.forEach((value, key) => {
+        if ((value.info & 4) === 0) {
+          res[key] = getContentLastValue(value._content)
+        }
+      })
     }
-  })
+  }
   return res
 }
 
@@ -11290,8 +11708,11 @@ export const nodeMapGetDelta = (d, parent, attrsToRender, renderer, deep, modifi
  */
 export const nodeMapHas = (parent, key) => {
   parent.doc ?? warnPrematureAccess()
-  const val = parent._map.get(key)
-  return val !== undefined && !val.deleted
+  const pMap = parent._map
+  const val = pMap.constructor === SmallYMap
+    ? /** @type {SmallYMap} */ (pMap).get(key)
+    : (pMap === EMPTY_YMAP ? undefined : pMap.get(key))
+  return val !== undefined && (val.info & 4) === 0
 }
 
 /**

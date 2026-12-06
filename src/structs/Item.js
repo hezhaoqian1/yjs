@@ -24,9 +24,11 @@ const isDevMode = env.getVariable('node_env') === 'development'
 
 /**
  * Shared read-only empty `Map` sentinel for attribute-free `YNode._map` instances,
- * materialized lazily to a fresh mutable `Map` on first map-attribute integration.
+ * materialized lazily to a 4-slot inline `SmallYMap` on first map-attribute integration
+ * and promoted to a native `Map` at >4 distinct keys.
  * In `development` mode, mutators throw loudly to catch accidental direct writes while
- * production keeps the exact stock `Map` V8 hidden class (zero polymorphic IC overhead).
+ * production keeps the exact stock `Map` V8 hidden class (zero polymorphic IC overhead
+ * on attribute-free workloads).
  *
  * @type {Map<string, Item>}
  */
@@ -35,6 +37,932 @@ if (isDevMode) {
   EMPTY_YMAP.set = () => { throw error.unexpectedCase() }
   EMPTY_YMAP.delete = () => { throw error.unexpectedCase() }
   EMPTY_YMAP.clear = () => { throw error.unexpectedCase() }
+}
+
+/**
+ * Private empty-slot sentinel for `SmallYMap` (distinct from `undefined`, `null`, `''`,
+ * `'__proto__'`, `Symbol`, etc.).
+ *
+ * @private
+ * @type {any}
+ */
+export const SMALL_MAP_EMPTY = {}
+
+/**
+ * Private overflow-mode sentinel stored in `SmallYMap._k0` when an external direct
+ * `.set()` call pushes a `SmallYMap` past 4 inline entries (`_v0` then holds a native `Map`).
+ *
+ * @private
+ * @type {any}
+ */
+export const SMALL_MAP_OVERFLOW = {}
+
+// Fast depth-0 scalar frame for non-nested `SmallYMap#forEach` (zero array indexing, zero alloc),
+// with a pre-sized LIFO overflow stack for arbitrarily nested re-entrant `forEach` calls.
+/** @type {SmallYMap | null} */
+let _fe0Map = null
+let _fe0Cursor = 0
+/** @type {MapIterator<[string, Item]> | null} */
+let _fe0Iter = null
+/** @type {Array<SmallYMap | null>} */
+const _feMap = [null, null, null, null, null, null, null, null]
+/** @type {Array<number>} */
+const _feCursor = [0, 0, 0, 0, 0, 0, 0, 0]
+/** @type {Array<MapIterator<[string, Item]> | null>} */
+const _feIter = [null, null, null, null, null, null, null, null]
+let _feLen = 0
+
+// Active `SmallYMapIterator` registry for exact live-mutation tracking (`delete`/`clear`/overflow).
+// Uses an O(1) swap-remove array in normal usage (`< 32` concurrent iterators, length 0 when idle)
+// and automatically demotes to `WeakRef` storage under pathological abandoned-iterator churn so
+// un-exhausted manual iterators never cause unbounded retention.
+/** @type {Array<SmallYMapIterator<any>>} */
+const _activeIters = []
+/** @type {Array<WeakRef<SmallYMapIterator<any>>>} */
+const _weakIters = []
+let _weakSweepThreshold = 64
+
+/**
+ * @param {SmallYMapIterator<any>} iter
+ */
+const _registerSmallMapIter = iter => {
+  if (_activeIters.length < 32) {
+    iter._regIdx = _activeIters.length
+    _activeIters.push(iter)
+    return
+  }
+  if (_weakIters.length >= _weakSweepThreshold) {
+    let w = 0
+    for (let i = 0; i < _weakIters.length; i++) {
+      const ref = _weakIters[i]
+      const it = ref.deref()
+      if (it !== undefined && it._map !== null && it._overflowIter === null) {
+        _weakIters[w++] = ref
+      }
+    }
+    _weakIters.length = w
+    _weakSweepThreshold = w >= 32 ? w * 2 : 64
+  }
+  for (let i = 0; i < _activeIters.length; i++) {
+    const existing = _activeIters[i]
+    existing._regIdx = -2
+    _weakIters.push(new WeakRef(existing))
+  }
+  _activeIters.length = 0
+  iter._regIdx = -2
+  _weakIters.push(new WeakRef(iter))
+}
+
+/**
+ * @param {SmallYMapIterator<any>} iter
+ */
+const _unregisterSmallMapIter = iter => {
+  const idx = iter._regIdx
+  if (idx >= 0) {
+    const last = /** @type {SmallYMapIterator<any>} */ (_activeIters.pop())
+    if (idx < _activeIters.length) {
+      _activeIters[idx] = last
+      last._regIdx = idx
+    }
+    iter._regIdx = -1
+  } else if (idx === -2) {
+    iter._regIdx = -1
+  }
+}
+
+/**
+ * @param {SmallYMap} map
+ * @param {number} pos
+ */
+const _notifySmallMapDelete = (map, pos) => {
+  if (_fe0Map === map && _fe0Iter === null && pos < _fe0Cursor) {
+    _fe0Cursor--
+  }
+  for (let i = 0; i < _feLen; i++) {
+    if (_feMap[i] === map && _feIter[i] === null && pos < _feCursor[i]) {
+      _feCursor[i]--
+    }
+  }
+  for (let i = 0; i < _activeIters.length; i++) {
+    const it = _activeIters[i]
+    if (it._map === map && it._overflowIter === null && pos < it._cursor) {
+      it._cursor--
+    }
+  }
+  if (_weakIters.length > 0) {
+    let w = 0
+    for (let i = 0; i < _weakIters.length; i++) {
+      const ref = _weakIters[i]
+      const it = ref.deref()
+      if (it !== undefined && it._map !== null && it._overflowIter === null) {
+        if (it._map === map && pos < it._cursor) {
+          it._cursor--
+        }
+        _weakIters[w++] = ref
+      }
+    }
+    _weakIters.length = w
+  }
+}
+
+/**
+ * @param {SmallYMap} map
+ */
+const _notifySmallMapClear = map => {
+  if (_fe0Map === map && _fe0Iter === null) {
+    _fe0Cursor = 0
+  }
+  for (let i = 0; i < _feLen; i++) {
+    if (_feMap[i] === map && _feIter[i] === null) {
+      _feCursor[i] = 0
+    }
+  }
+  for (let i = 0; i < _activeIters.length; i++) {
+    const it = _activeIters[i]
+    if (it._map === map && it._overflowIter === null) {
+      it._cursor = 0
+    }
+  }
+  if (_weakIters.length > 0) {
+    let w = 0
+    for (let i = 0; i < _weakIters.length; i++) {
+      const ref = _weakIters[i]
+      const it = ref.deref()
+      if (it !== undefined && it._map !== null && it._overflowIter === null) {
+        if (it._map === map) {
+          it._cursor = 0
+        }
+        _weakIters[w++] = ref
+      }
+    }
+    _weakIters.length = w
+  }
+}
+
+/**
+ * @param {SmallYMap} map
+ * @param {Map<string, Item>} nativeMap
+ */
+const _notifySmallMapOverflow = (map, nativeMap) => {
+  if (_fe0Map === map && _fe0Iter === null) {
+    const iter = nativeMap.entries()
+    for (let s = _fe0Cursor; s > 0; s--) {
+      iter.next()
+    }
+    _fe0Iter = iter
+  }
+  for (let i = 0; i < _feLen; i++) {
+    if (_feMap[i] === map && _feIter[i] === null) {
+      const iter = nativeMap.entries()
+      for (let s = _feCursor[i]; s > 0; s--) {
+        iter.next()
+      }
+      _feIter[i] = iter
+    }
+  }
+  for (let i = _activeIters.length - 1; i >= 0; i--) {
+    const it = _activeIters[i]
+    if (it._map === map && it._overflowIter === null) {
+      const iter = it._kind === 0
+        ? nativeMap.entries()
+        : it._kind === 1
+          ? nativeMap.keys()
+          : nativeMap.values()
+      for (let s = it._cursor; s > 0; s--) {
+        iter.next()
+      }
+      it._overflowIter = iter
+      _unregisterSmallMapIter(it)
+    }
+  }
+  if (_weakIters.length > 0) {
+    let w = 0
+    for (let i = 0; i < _weakIters.length; i++) {
+      const ref = _weakIters[i]
+      const it = ref.deref()
+      if (it !== undefined && it._map !== null && it._overflowIter === null) {
+        if (it._map === map) {
+          const iter = it._kind === 0
+            ? nativeMap.entries()
+            : it._kind === 1
+              ? nativeMap.keys()
+              : nativeMap.values()
+          for (let s = it._cursor; s > 0; s--) {
+            iter.next()
+          }
+          it._overflowIter = iter
+          it._regIdx = -1
+          continue
+        }
+        _weakIters[w++] = ref
+      }
+    }
+    _weakIters.length = w
+  }
+}
+
+const _IteratorProto = Object.getPrototypeOf(Object.getPrototypeOf(new Map().entries()))
+
+/**
+ * Lightweight non-generator iterator for inline `SmallYMap` instances (`0`=entries, `1`=keys,
+ * `2`=values). Tracks an exact live cursor updated on `delete`/`clear`/overflow so iteration
+ * semantics match ECMAScript `Map` 1:1.
+ *
+ * @template T
+ */
+class SmallYMapIterator {
+  /**
+   * @param {SmallYMap} map
+   * @param {number} kind
+   */
+  constructor (map, kind) {
+    /** @type {SmallYMap | null} */
+    this._map = map
+    /** @type {number} */
+    this._cursor = 0
+    /** @type {number} */
+    this._kind = kind
+    /** @type {MapIterator<any> | null} */
+    this._overflowIter = null
+    /** @type {number} */
+    this._regIdx = -1
+  }
+
+  /**
+   * @return {IteratorResult<T, undefined>}
+   */
+  next () {
+    const ov = this._overflowIter
+    if (ov !== null) {
+      const step = ov.next()
+      if (step.done) {
+        this._overflowIter = null
+        this._map = null
+      }
+      return step
+    }
+    const map = this._map
+    if (map === null) {
+      return { value: undefined, done: true }
+    }
+    if (map._k0 === SMALL_MAP_OVERFLOW) {
+      const backing = /** @type {Map<string, Item>} */ (map._v0)
+      const iter = this._kind === 0
+        ? backing.entries()
+        : this._kind === 1
+          ? backing.keys()
+          : backing.values()
+      this._overflowIter = iter
+      const step = iter.next()
+      if (step.done) {
+        this._overflowIter = null
+        this._map = null
+      }
+      return /** @type {any} */ (step)
+    }
+    const c = this._cursor
+    if (c >= 4) {
+      _unregisterSmallMapIter(this)
+      this._map = null
+      return { value: undefined, done: true }
+    }
+    const k = c === 0 ? map._k0 : c === 1 ? map._k1 : c === 2 ? map._k2 : map._k3
+    if (k === SMALL_MAP_EMPTY) {
+      _unregisterSmallMapIter(this)
+      this._map = null
+      return { value: undefined, done: true }
+    }
+    this._cursor = c + 1
+    if (this._regIdx === -1) {
+      _registerSmallMapIter(this)
+    }
+    if (this._kind === 1) {
+      return { value: /** @type {any} */ (k), done: false }
+    }
+    const v = c === 0 ? map._v0 : c === 1 ? map._v1 : c === 2 ? map._v2 : map._v3
+    return {
+      value: /** @type {any} */ (this._kind === 0 ? [k, v] : v),
+      done: false
+    }
+  }
+
+  /**
+   * @param {any} [value]
+   * @return {IteratorResult<T, any>}
+   */
+  return (value) {
+    const ov = this._overflowIter
+    if (ov !== null) {
+      this._overflowIter = null
+      if (typeof ov.return === 'function') {
+        ov.return()
+      }
+    }
+    _unregisterSmallMapIter(this)
+    this._map = null
+    return { value, done: true }
+  }
+
+  /**
+   * @return {this}
+   */
+  [Symbol.iterator] () {
+    return this
+  }
+
+  /**
+   * @return {string}
+   */
+  get [Symbol.toStringTag] () {
+    return 'Map Iterator'
+  }
+}
+Object.setPrototypeOf(SmallYMapIterator.prototype, _IteratorProto)
+
+/**
+ * Cold `NaN` key lookup helper for `SmallYMap#get`.
+ *
+ * @param {SmallYMap} map
+ * @return {Item | undefined}
+ */
+const _getSmallMapNaN = map => {
+  if (Number.isNaN(map._k0)) return map._v0
+  if (Number.isNaN(map._k1)) return map._v1
+  if (Number.isNaN(map._k2)) return map._v2
+  if (Number.isNaN(map._k3)) return map._v3
+  return undefined
+}
+
+/**
+ * Cold `NaN` key presence helper for `SmallYMap#has`.
+ *
+ * @param {SmallYMap} map
+ * @return {boolean}
+ */
+const _hasSmallMapNaN = map =>
+  Number.isNaN(map._k0) || Number.isNaN(map._k1) || Number.isNaN(map._k2) || Number.isNaN(map._k3)
+
+/**
+ * Cold `NaN` key update/append helper for `SmallYMap#_setInline`, kept out-of-line so the
+ * string-key fast path in `_setInline` stays small enough for V8 TurboFan inlining.
+ *
+ * @param {SmallYMap} map
+ * @param {Item} value
+ * @return {boolean}
+ */
+const _setInlineNaN = (map, value) => {
+  const k0 = map._k0
+  if (k0 === SMALL_MAP_EMPTY) {
+    map._k0 = NaN
+    map._v0 = value
+    return true
+  }
+  if (Number.isNaN(k0)) {
+    map._v0 = value
+    return true
+  }
+  const k1 = map._k1
+  if (k1 === SMALL_MAP_EMPTY) {
+    map._k1 = NaN
+    map._v1 = value
+    return true
+  }
+  if (Number.isNaN(k1)) {
+    map._v1 = value
+    return true
+  }
+  const k2 = map._k2
+  if (k2 === SMALL_MAP_EMPTY) {
+    map._k2 = NaN
+    map._v2 = value
+    return true
+  }
+  if (Number.isNaN(k2)) {
+    map._v2 = value
+    return true
+  }
+  const k3 = map._k3
+  if (k3 === SMALL_MAP_EMPTY) {
+    map._k3 = NaN
+    map._v3 = value
+    return true
+  }
+  if (Number.isNaN(k3)) {
+    map._v3 = value
+    return true
+  }
+  return false
+}
+
+/**
+ * Cold overflow fallback for `SmallYMap#forEach`, kept out-of-line so `SmallYMap#forEach`
+ * contains zero nested closures and allocates zero V8 `FunctionContext` objects on inline calls.
+ *
+ * @param {SmallYMap} map
+ * @param {(value: Item, key: string, map: Map<string, Item>) => void} callbackFn
+ * @param {any} thisArg
+ */
+const _forEachSmallMapOverflow = (map, callbackFn, thisArg) => {
+  const backing = /** @type {Map<string, Item>} */ (map._v0)
+  if (thisArg === undefined) {
+    backing.forEach((v, k) => { callbackFn(v, k, map) })
+  } else {
+    backing.forEach((v, k) => { callbackFn.call(thisArg, v, k, map) })
+  }
+}
+
+/**
+ * Resume depth-0 `SmallYMap#forEach` after a live mutation (`delete`, `clear`, or overflow)
+ * or when a non-undefined `thisArg` was supplied.
+ *
+ * @param {SmallYMap} map
+ * @param {(value: Item, key: string, map: Map<string, Item>) => void} callbackFn
+ * @param {any} thisArg
+ */
+const _forEachSmallMapSlow0 = (map, callbackFn, thisArg) => {
+  for (;;) {
+    const iter = _fe0Iter
+    if (iter !== null) {
+      for (let step = iter.next(); !step.done; step = iter.next()) {
+        const entry = step.value
+        if (thisArg === undefined) {
+          callbackFn(entry[1], entry[0], map)
+        } else {
+          callbackFn.call(thisArg, entry[1], entry[0], map)
+        }
+      }
+      return
+    }
+    const c = _fe0Cursor
+    if (c >= 4) return
+    const k = c === 0 ? map._k0 : c === 1 ? map._k1 : c === 2 ? map._k2 : map._k3
+    if (k === SMALL_MAP_EMPTY) return
+    const v = c === 0 ? map._v0 : c === 1 ? map._v1 : c === 2 ? map._v2 : map._v3
+    _fe0Cursor = c + 1
+    if (thisArg === undefined) {
+      callbackFn(v, k, map)
+    } else {
+      callbackFn.call(thisArg, v, k, map)
+    }
+  }
+}
+
+/**
+ * Re-entrant nested `SmallYMap#forEach` when depth-0 `_fe0Map` is already occupied.
+ *
+ * @param {SmallYMap} map
+ * @param {(value: Item, key: string, map: Map<string, Item>) => void} callbackFn
+ * @param {any} thisArg
+ */
+const _forEachSmallMapNested = (map, callbackFn, thisArg) => {
+  const fi = _feLen++
+  _feMap[fi] = map
+  _feCursor[fi] = 0
+  _feIter[fi] = null
+  try {
+    for (;;) {
+      const iter = /** @type {MapIterator<[string, Item]> | null} */ (_feIter[fi])
+      if (iter !== null) {
+        for (let step = iter.next(); !step.done; step = iter.next()) {
+          const entry = step.value
+          if (thisArg === undefined) {
+            callbackFn(entry[1], entry[0], map)
+          } else {
+            callbackFn.call(thisArg, entry[1], entry[0], map)
+          }
+        }
+        return
+      }
+      const c = _feCursor[fi]
+      if (c >= 4) return
+      const k = c === 0 ? map._k0 : c === 1 ? map._k1 : c === 2 ? map._k2 : map._k3
+      if (k === SMALL_MAP_EMPTY) return
+      const v = c === 0 ? map._v0 : c === 1 ? map._v1 : c === 2 ? map._v2 : map._v3
+      _feCursor[fi] = c + 1
+      if (thisArg === undefined) {
+        callbackFn(v, k, map)
+      } else {
+        callbackFn.call(thisArg, v, k, map)
+      }
+    }
+  } finally {
+    _feMap[fi] = null
+    _feIter[fi] = null
+    _feLen = fi
+  }
+}
+
+/**
+ * Compact 4-slot inline `Map<string, Item>` backing `YNode._map` for attributed nodes with
+ * 1..4 distinct keys (`88 B` shallow, 0 owned sub-arrays vs `184 B` for `Map` + `OrderedHashMap`).
+ * `setNodeMap` promotes `YNode._map` directly to a native `Map` on the 5th distinct key so
+ * larger maps have zero wrapper overhead; direct `.set()` calls past 4 keys transparently
+ * transition `_k0/_v0` to an internal overflow `Map`.
+ *
+ * @private
+ * @implements {Map<string, Item>}
+ */
+export class SmallYMap {
+  /**
+   * @param {string} [k0]
+   * @param {Item} [v0]
+   */
+  constructor (k0, v0) {
+    if (arguments.length === 0) {
+      /** @type {any} */
+      this._k0 = SMALL_MAP_EMPTY
+      /** @type {any} */
+      this._v0 = SMALL_MAP_EMPTY
+    } else {
+      /** @type {any} */
+      this._k0 = typeof k0 === 'number' && k0 === 0 ? 0 : k0
+      /** @type {any} */
+      this._v0 = v0
+    }
+    /** @type {any} */
+    this._k1 = SMALL_MAP_EMPTY
+    /** @type {any} */
+    this._v1 = SMALL_MAP_EMPTY
+    /** @type {any} */
+    this._k2 = SMALL_MAP_EMPTY
+    /** @type {any} */
+    this._v2 = SMALL_MAP_EMPTY
+    /** @type {any} */
+    this._k3 = SMALL_MAP_EMPTY
+    /** @type {any} */
+    this._v3 = SMALL_MAP_EMPTY
+  }
+
+  /**
+   * @return {number}
+   */
+  get size () {
+    const k0 = this._k0
+    if (k0 === SMALL_MAP_EMPTY) return 0
+    if (k0 === SMALL_MAP_OVERFLOW) return /** @type {Map<string, Item>} */ (this._v0).size
+    if (this._k1 === SMALL_MAP_EMPTY) return 1
+    if (this._k2 === SMALL_MAP_EMPTY) return 2
+    if (this._k3 === SMALL_MAP_EMPTY) return 3
+    return 4
+  }
+
+  /**
+   * @return {string}
+   */
+  get [Symbol.toStringTag] () {
+    return 'Map'
+  }
+
+  /**
+   * @param {string} key
+   * @return {Item | undefined}
+   */
+  get (key) {
+    const k0 = this._k0
+    if (k0 === key) return this._v0
+    if (this._k1 === key) return this._v1
+    if (this._k2 === key) return this._v2
+    if (this._k3 === key) return this._v3
+    if (k0 === SMALL_MAP_OVERFLOW) return /** @type {Map<string, Item>} */ (this._v0).get(key)
+    if (typeof key === 'number' && Number.isNaN(key)) return _getSmallMapNaN(this)
+    return undefined
+  }
+
+  /**
+   * @param {string} key
+   * @return {boolean}
+   */
+  has (key) {
+    const k0 = this._k0
+    if (k0 === key || this._k1 === key || this._k2 === key || this._k3 === key) return true
+    if (k0 === SMALL_MAP_OVERFLOW) return /** @type {Map<string, Item>} */ (this._v0).has(key)
+    if (typeof key === 'number' && Number.isNaN(key)) return _hasSmallMapNaN(this)
+    return false
+  }
+
+  /**
+   * Update an existing inline slot or append into the first free slot (`<= 4` keys).
+   * Returns `false` if already in `SMALL_MAP_OVERFLOW` mode or if all 4 slots are
+   * occupied by distinct keys (signaling `setNodeMap` to promote to a native `Map`).
+   *
+   * @param {string} key
+   * @param {Item} value
+   * @return {boolean}
+   */
+  _setInline (key, value) {
+    const k0 = this._k0
+    if (k0 === SMALL_MAP_OVERFLOW) return false
+    if (typeof key === 'number') {
+      if (key === 0) {
+        key = /** @type {any} */ (0)
+      } else if (Number.isNaN(key)) {
+        return _setInlineNaN(this, value)
+      }
+    }
+    if (k0 === SMALL_MAP_EMPTY) {
+      this._k0 = key
+      this._v0 = value
+      return true
+    }
+    if (k0 === key) {
+      this._v0 = value
+      return true
+    }
+    const k1 = this._k1
+    if (k1 === SMALL_MAP_EMPTY) {
+      this._k1 = key
+      this._v1 = value
+      return true
+    }
+    if (k1 === key) {
+      this._v1 = value
+      return true
+    }
+    const k2 = this._k2
+    if (k2 === SMALL_MAP_EMPTY) {
+      this._k2 = key
+      this._v2 = value
+      return true
+    }
+    if (k2 === key) {
+      this._v2 = value
+      return true
+    }
+    const k3 = this._k3
+    if (k3 === SMALL_MAP_EMPTY) {
+      this._k3 = key
+      this._v3 = value
+      return true
+    }
+    if (k3 === key) {
+      this._v3 = value
+      return true
+    }
+    return false
+  }
+
+  /**
+   * Build a native `Map` containing all existing entries plus `(key, value)` in exact
+   * insertion order (or update and return the backing `Map` if already overflowed).
+   *
+   * @param {string} key
+   * @param {Item} value
+   * @return {Map<string, Item>}
+   */
+  _toNativeMap (key, value) {
+    const k = /** @type {any} */ (key) === 0 ? /** @type {any} */ (0) : key
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      const m = /** @type {Map<string, Item>} */ (this._v0)
+      m.set(k, value)
+      return m
+    }
+    /** @type {Map<string, Item>} */
+    const m = new Map()
+    if (this._k0 !== SMALL_MAP_EMPTY) {
+      m.set(this._k0, this._v0)
+      if (this._k1 !== SMALL_MAP_EMPTY) {
+        m.set(this._k1, this._v1)
+        if (this._k2 !== SMALL_MAP_EMPTY) {
+          m.set(this._k2, this._v2)
+          if (this._k3 !== SMALL_MAP_EMPTY) {
+            m.set(this._k3, this._v3)
+          }
+        }
+      }
+    }
+    m.set(k, value)
+    return m
+  }
+
+  /**
+   * @param {string} key
+   * @param {Item} value
+   * @return {this}
+   */
+  set (key, value) {
+    if (this._setInline(key, value)) return this
+    const k = /** @type {any} */ (key) === 0 ? /** @type {any} */ (0) : key
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      /** @type {Map<string, Item>} */ (this._v0).set(k, value)
+      return this
+    }
+    const m = this._toNativeMap(key, value)
+    this._k0 = SMALL_MAP_OVERFLOW
+    this._v0 = m
+    this._k1 = SMALL_MAP_EMPTY
+    this._v1 = SMALL_MAP_EMPTY
+    this._k2 = SMALL_MAP_EMPTY
+    this._v2 = SMALL_MAP_EMPTY
+    this._k3 = SMALL_MAP_EMPTY
+    this._v3 = SMALL_MAP_EMPTY
+    if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) {
+      _notifySmallMapOverflow(this, m)
+    }
+    return this
+  }
+
+  /**
+   * @param {string} key
+   * @return {boolean}
+   */
+  delete (key) {
+    const k0 = this._k0
+    if (k0 === SMALL_MAP_EMPTY) return false
+    if (k0 === SMALL_MAP_OVERFLOW) return /** @type {Map<string, Item>} */ (this._v0).delete(key)
+    const isNaNKey = typeof key === 'number' && Number.isNaN(key)
+    if (k0 === key || (isNaNKey && Number.isNaN(k0))) {
+      this._k0 = this._k1
+      this._v0 = this._v1
+      this._k1 = this._k2
+      this._v1 = this._v2
+      this._k2 = this._k3
+      this._v2 = this._v3
+      this._k3 = SMALL_MAP_EMPTY
+      this._v3 = SMALL_MAP_EMPTY
+      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 0)
+      return true
+    }
+    const k1 = this._k1
+    if (k1 === SMALL_MAP_EMPTY) return false
+    if (k1 === key || (isNaNKey && Number.isNaN(k1))) {
+      this._k1 = this._k2
+      this._v1 = this._v2
+      this._k2 = this._k3
+      this._v2 = this._v3
+      this._k3 = SMALL_MAP_EMPTY
+      this._v3 = SMALL_MAP_EMPTY
+      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 1)
+      return true
+    }
+    const k2 = this._k2
+    if (k2 === SMALL_MAP_EMPTY) return false
+    if (k2 === key || (isNaNKey && Number.isNaN(k2))) {
+      this._k2 = this._k3
+      this._v2 = this._v3
+      this._k3 = SMALL_MAP_EMPTY
+      this._v3 = SMALL_MAP_EMPTY
+      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 2)
+      return true
+    }
+    const k3 = this._k3
+    if (k3 === SMALL_MAP_EMPTY) return false
+    if (k3 === key || (isNaNKey && Number.isNaN(k3))) {
+      this._k3 = SMALL_MAP_EMPTY
+      this._v3 = SMALL_MAP_EMPTY
+      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 3)
+      return true
+    }
+    return false
+  }
+
+  clear () {
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      /** @type {Map<string, Item>} */ (this._v0).clear()
+      return
+    }
+    this._k0 = SMALL_MAP_EMPTY
+    this._v0 = SMALL_MAP_EMPTY
+    this._k1 = SMALL_MAP_EMPTY
+    this._v1 = SMALL_MAP_EMPTY
+    this._k2 = SMALL_MAP_EMPTY
+    this._v2 = SMALL_MAP_EMPTY
+    this._k3 = SMALL_MAP_EMPTY
+    this._v3 = SMALL_MAP_EMPTY
+    if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapClear(this)
+  }
+
+  /**
+   * @param {(value: Item, key: string, map: Map<string, Item>) => void} callbackFn
+   * @param {any} [thisArg]
+   */
+  forEach (callbackFn, thisArg = undefined) {
+    if (typeof callbackFn !== 'function') {
+      throw new TypeError(`${String(callbackFn)} is not a function`)
+    }
+    const k0 = this._k0
+    if (k0 === SMALL_MAP_EMPTY) return
+    if (k0 === SMALL_MAP_OVERFLOW) {
+      _forEachSmallMapOverflow(this, callbackFn, thisArg)
+      return
+    }
+    if (_fe0Map !== null) {
+      _forEachSmallMapNested(this, callbackFn, thisArg)
+      return
+    }
+    _fe0Map = this
+    _fe0Iter = null
+    try {
+      if (thisArg === undefined) {
+        _fe0Cursor = 1
+        callbackFn(this._v0, k0, this)
+        if (_fe0Cursor === 1 && _fe0Iter === null) {
+          const k1 = this._k1
+          if (k1 === SMALL_MAP_EMPTY) return
+          _fe0Cursor = 2
+          callbackFn(this._v1, k1, this)
+          if (_fe0Cursor === 2 && _fe0Iter === null) {
+            const k2 = this._k2
+            if (k2 === SMALL_MAP_EMPTY) return
+            _fe0Cursor = 3
+            callbackFn(this._v2, k2, this)
+            if (_fe0Cursor === 3 && _fe0Iter === null) {
+              const k3 = this._k3
+              if (k3 === SMALL_MAP_EMPTY) return
+              _fe0Cursor = 4
+              callbackFn(this._v3, k3, this)
+              if (_fe0Cursor === 4 && _fe0Iter === null) return
+            }
+          }
+        }
+      } else {
+        _fe0Cursor = 0
+      }
+      _forEachSmallMapSlow0(this, callbackFn, thisArg)
+    } finally {
+      _fe0Map = null
+      _fe0Iter = null
+    }
+  }
+
+  /**
+   * @return {MapIterator<[string, Item]>}
+   */
+  entries () {
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      return /** @type {Map<string, Item>} */ (this._v0).entries()
+    }
+    return /** @type {any} */ (new SmallYMapIterator(this, 0))
+  }
+
+  /**
+   * @return {MapIterator<string>}
+   */
+  keys () {
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      return /** @type {Map<string, Item>} */ (this._v0).keys()
+    }
+    return /** @type {any} */ (new SmallYMapIterator(this, 1))
+  }
+
+  /**
+   * @return {MapIterator<Item>}
+   */
+  values () {
+    if (this._k0 === SMALL_MAP_OVERFLOW) {
+      return /** @type {Map<string, Item>} */ (this._v0).values()
+    }
+    return /** @type {any} */ (new SmallYMapIterator(this, 2))
+  }
+
+  /**
+   * @return {MapIterator<[string, Item]>}
+   */
+  [Symbol.iterator] () {
+    return this.entries()
+  }
+}
+Object.defineProperty(SmallYMap.prototype, Symbol.iterator, {
+  value: SmallYMap.prototype.entries,
+  writable: true,
+  configurable: true
+})
+
+/**
+ * Read `parentNode._map.get(key)` with monomorphic `EMPTY_YMAP` / `SmallYMap` fast paths.
+ *
+ * @param {YNode} parentNode
+ * @param {string} key
+ * @return {Item | null}
+ */
+const getNodeMap = (parentNode, key) => {
+  const map = parentNode._map
+  if (map.constructor === SmallYMap) {
+    return /** @type {SmallYMap} */ (map).get(key) || null
+  }
+  return map === EMPTY_YMAP ? null : (map.get(key) || null)
+}
+
+/**
+ * Store `item` under `key` on `parentNode._map`, lazily materializing a 4-slot inline
+ * `SmallYMap` on first attribute write and promoting directly to a native `Map` on the
+ * 5th distinct key so large maps incur zero wrapper overhead.
+ *
+ * @param {YNode} parentNode
+ * @param {string} key
+ * @param {Item} item
+ */
+const setNodeMap = (parentNode, key, item) => {
+  const map = parentNode._map
+  if (map === EMPTY_YMAP) {
+    parentNode._map = new SmallYMap(key, item)
+  } else if (map.constructor === SmallYMap) {
+    const sm = /** @type {SmallYMap} */ (map)
+    if (!sm._setInline(key, item)) {
+      parentNode._map = sm._toNativeMap(key, item)
+    }
+  } else {
+    map.set(key, item)
+  }
 }
 
 /**
@@ -1237,6 +2165,9 @@ export class Item extends AbstractStruct {
 
     if (this.parent) {
       const parentSub = (this.info & binary.BIT10) !== 0 ? (_parentSubMap.get(this) ?? null) : null
+      let hasCachedMapLeft = false
+      /** @type {Item | null} */
+      let cachedMapLeft = null
       if ((!this.left && (!this.right || this.right.left !== null)) || (this.left && this.left.right !== this.right)) {
         /**
          * @type {Item|null}
@@ -1251,10 +2182,12 @@ export class Item extends AbstractStruct {
         if (left !== null) {
           o = left.right
         } else if (parentSub !== null) {
-          o = /** @type {YNode} */ (this.parent)._map.get(parentSub) || null
+          o = getNodeMap(/** @type {YNode} */ (this.parent), parentSub)
           while (o !== null && o.left !== null) {
             o = o.left
           }
+          hasCachedMapLeft = true
+          cachedMapLeft = o
         } else {
           o = /** @type {YNode} */ (this.parent)._start
         }
@@ -1336,9 +2269,13 @@ export class Item extends AbstractStruct {
       } else {
         let r
         if (parentSub !== null) {
-          r = /** @type {YNode} */ (this.parent)._map.get(parentSub) || null
-          while (r !== null && r.left !== null) {
-            r = r.left
+          if (hasCachedMapLeft) {
+            r = cachedMapLeft
+          } else {
+            r = getNodeMap(/** @type {YNode} */ (this.parent), parentSub)
+            while (r !== null && r.left !== null) {
+              r = r.left
+            }
           }
         } else {
           r = /** @type {YNode} */ (this.parent)._start
@@ -1353,11 +2290,7 @@ export class Item extends AbstractStruct {
         this.right.left = this
       } else if (parentSub !== null) {
         // set as current parent value if right === null and this is parentSub
-        const parentNode = /** @type {YNode} */ (this.parent)
-        if (parentNode._map === EMPTY_YMAP) {
-          parentNode._map = new Map()
-        }
-        parentNode._map.set(parentSub, this)
+        setNodeMap(/** @type {YNode} */ (this.parent), parentSub, this)
         if (this.left !== null) {
           // this is the current attribute value of parent. delete the previous value
           this.left.delete(transaction)
@@ -1652,11 +2585,7 @@ export class Item extends AbstractStruct {
       transaction._mergeStructs.push(rightItem)
       // update parent._map
       if (parentSub !== null && rightItem.right === null) {
-        const parentNode = /** @type {YNode} */ (rightItem.parent)
-        if (parentNode._map === EMPTY_YMAP) {
-          parentNode._map = new Map()
-        }
-        parentNode._map.set(parentSub, rightItem)
+        setNodeMap(/** @type {YNode} */ (rightItem.parent), parentSub, rightItem)
       }
       this.length = diff
       compactIntegratedOrigins(rightItem)
@@ -3346,15 +4275,47 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null, i
         }
         item = item.right
       }
-      if (type._map.size > 0) {
-        for (const mapHead of type._map.values()) {
-          /** @type {Item | null} */
-          let mItem = mapHead
-          while (mItem !== null) {
-            if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
-              hasProtected = true
+      const tMap = type._map
+      if (tMap !== EMPTY_YMAP) {
+        if (tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW) {
+          const sm = /** @type {SmallYMap} */ (tMap)
+          let si = 0
+          for (;;) {
+            /** @type {Item | null} */
+            let mItem
+            if (si === 0) {
+              if (sm._k0 === SMALL_MAP_EMPTY) break
+              mItem = sm._v0
+            } else if (si === 1) {
+              if (sm._k1 === SMALL_MAP_EMPTY) break
+              mItem = sm._v1
+            } else if (si === 2) {
+              if (sm._k2 === SMALL_MAP_EMPTY) break
+              mItem = sm._v2
+            } else if (si === 3) {
+              if (sm._k3 === SMALL_MAP_EMPTY) break
+              mItem = sm._v3
+            } else {
+              break
             }
-            mItem = mItem.left
+            si++
+            while (mItem !== null) {
+              if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
+                hasProtected = true
+              }
+              mItem = mItem.left
+            }
+          }
+        } else if (tMap.size > 0) {
+          for (const mapHead of tMap.values()) {
+            /** @type {Item | null} */
+            let mItem = mapHead
+            while (mItem !== null) {
+              if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
+                hasProtected = true
+              }
+              mItem = mItem.left
+            }
           }
         }
       }
@@ -3499,10 +4460,38 @@ export class ContentType {
           }
           item = item.right
         }
-        if (type._map.size > 0) {
-          for (const head of type._map.values()) {
+        const tMap = type._map
+        if (tMap !== EMPTY_YMAP) {
+          const isSmall = tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW
+          /** @type {MapIterator<Item> | null} */
+          let mapIter = null
+          let si = 0
+          for (;;) {
+            /** @type {Item} */
+            let head
+            /** @type {string | null} */
+            let headKey = null
+            if (isSmall) {
+              if (si >= 4) break
+              const sm = /** @type {SmallYMap} */ (tMap)
+              const sk = si === 0 ? sm._k0 : si === 1 ? sm._k1 : si === 2 ? sm._k2 : sm._k3
+              if (sk === SMALL_MAP_EMPTY) break
+              headKey = typeof sk === 'string' ? sk : null
+              head = si === 0 ? sm._v0 : si === 1 ? sm._v1 : si === 2 ? sm._v2 : sm._v3
+              si++
+            } else {
+              if (mapIter === null) {
+                if (tMap.size === 0) break
+                mapIter = tMap.values()
+              }
+              const step = mapIter.next()
+              if (step.done) break
+              head = step.value
+            }
             if ((head.info & binary.BIT3) === 0) {
-              const itemParentSub = (head.info & binary.BIT10) !== 0 ? (_parentSubMap.get(head) ?? null) : null
+              const itemParentSub = (head.info & binary.BIT10) !== 0
+                ? (headKey !== null ? headKey : (_parentSubMap.get(head) ?? null))
+                : null
               head.markDeleted()
               const client = head._client
               if (client === lastDsClient && lastDsRanges !== null) {
@@ -3530,7 +4519,9 @@ export class ContentType {
             let mItem = head.left
             while (mItem !== null) {
               if ((mItem.info & binary.BIT3) === 0) {
-                const itemParentSub = (mItem.info & binary.BIT10) !== 0 ? (_parentSubMap.get(mItem) ?? null) : null
+                const itemParentSub = (mItem.info & binary.BIT10) !== 0
+                  ? (headKey !== null ? headKey : (_parentSubMap.get(mItem) ?? null))
+                  : null
                 mItem.markDeleted()
                 const client = mItem._client
                 if (client === lastDsClient && lastDsRanges !== null) {
@@ -3616,10 +4607,31 @@ export class ContentType {
           }
           type._start = null
           clearParentSearchMarkers(type)
-          if (type._map.size > 0) {
-            for (const head of type._map.values()) {
+          const tMap = type._map
+          if (tMap !== EMPTY_YMAP) {
+            const isSmall = tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW
+            /** @type {MapIterator<Item> | null} */
+            let mapIter = null
+            let si = 0
+            for (;;) {
               /** @type {Item | null} */
-              let mItem = head
+              let mItem
+              if (isSmall) {
+                if (si >= 4) break
+                const sm = /** @type {SmallYMap} */ (tMap)
+                const sk = si === 0 ? sm._k0 : si === 1 ? sm._k1 : si === 2 ? sm._k2 : sm._k3
+                if (sk === SMALL_MAP_EMPTY) break
+                mItem = si === 0 ? sm._v0 : si === 1 ? sm._v1 : si === 2 ? sm._v2 : sm._v3
+                si++
+              } else {
+                if (mapIter === null) {
+                  if (tMap.size === 0) break
+                  mapIter = tMap.values()
+                }
+                const step = mapIter.next()
+                if (step.done) break
+                mItem = step.value
+              }
               while (mItem !== null) {
                 if ((mItem.info & binary.BIT3) === 0) {
                   throw error.unexpectedCase()
@@ -3726,10 +4738,31 @@ export class ContentType {
         }
         type._start = null
         clearParentSearchMarkers(type)
-        if (type._map.size > 0) {
-          for (const head of type._map.values()) {
+        const tMap = type._map
+        if (tMap !== EMPTY_YMAP) {
+          const isSmall = tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW
+          /** @type {MapIterator<Item> | null} */
+          let mapIter = null
+          let si = 0
+          for (;;) {
             /** @type {Item | null} */
-            let mItem = head
+            let mItem
+            if (isSmall) {
+              if (si >= 4) break
+              const sm = /** @type {SmallYMap} */ (tMap)
+              const sk = si === 0 ? sm._k0 : si === 1 ? sm._k1 : si === 2 ? sm._k2 : sm._k3
+              if (sk === SMALL_MAP_EMPTY) break
+              mItem = si === 0 ? sm._v0 : si === 1 ? sm._v1 : si === 2 ? sm._v2 : sm._v3
+              si++
+            } else {
+              if (mapIter === null) {
+                if (tMap.size === 0) break
+                mapIter = tMap.values()
+              }
+              const step = mapIter.next()
+              if (step.done) break
+              mItem = step.value
+            }
             while (mItem !== null) {
               if ((mItem.info & binary.BIT3) === 0) {
                 throw error.unexpectedCase()

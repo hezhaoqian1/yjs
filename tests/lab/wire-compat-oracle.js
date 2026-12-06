@@ -5,6 +5,7 @@ import {
   createContentAny1,
   createContentDeleted,
   EMPTY_YMAP,
+  SmallYMap,
   OriginPair,
   getItemOriginClient,
   getItemOriginClock,
@@ -29811,6 +29812,187 @@ const runMemAny1CompactOracle = () => {
 }
 
 /**
+ * Suite 9bv: MEM-MAP-1 SmallYMap (88 B 4-slot inline map -> native Map at >4 keys) & Audit R59 regressions.
+ * Covers full Map spec polish, SameValueZero, weird keys ('', '__proto__', 'constructor'), direct overflow,
+ * exact live-mutation iteration parity vs native Map across all 5 iteration modes (delete+reinsert,
+ * clear+reinsert, mid-iteration overflow, nested forEach, early return), YNode 0->1..4->5 promotion,
+ * __proto__ toJSON safety, forEachAttr live promotion, multi-peer LWW conflicts, UndoManager + GC reset,
+ * and V1/V2 wire roundtrip.
+ */
+const runMemMap1SmallYMapOracle = () => {
+  /** @param {any} a @param {any} b */
+  const eqv = (a, b) => deepEqualValues(a, b).equal
+
+  // 9bv.1: Spec polish, SameValueZero, weird keys, direct .set overflow, insertion order
+  {
+    assertInvariant(EMPTY_YMAP instanceof Map, '9bv.1: EMPTY_YMAP instanceof Map')
+    assertInvariant(SmallYMap.prototype[Symbol.iterator] === SmallYMap.prototype.entries, '9bv.1: iterator === entries')
+    assertInvariant(SmallYMap.prototype.forEach.length === 1, '9bv.1: forEach.length === 1')
+    const sm = /** @type {any} */ (new SmallYMap())
+    assertInvariant(Object.prototype.toString.call(sm) === '[object Map]' && sm.size === 0, '9bv.1: tag & empty size')
+    for (const bad of [null, undefined, 123, Symbol('x')]) {
+      let threw = false
+      try { sm.forEach(bad) } catch (e) { threw = e instanceof TypeError }
+      assertInvariant(threw, '9bv.1: forEach non-callable throws TypeError even when empty')
+    }
+    sm.set('', 'empty').set('__proto__', 'proto').set(Number.NaN, 'nan').set(-0, 'zero')
+    assertInvariant(sm.size === 4 && sm.get('') === 'empty' && sm.get('__proto__') === 'proto' && sm.get(Number.NaN) === 'nan' && sm.get(0) === 'zero', '9bv.1: 4-slot gets')
+    assertInvariant(Object.is(Array.from(sm.keys())[3], 0), '9bv.1: -0 canonicalized to +0')
+    assertInvariant(sm.delete('__proto__') === true && sm.delete('missing') === false && sm.size === 3, '9bv.1: delete')
+    sm.set('__proto__', 'proto2')
+    assertInvariant(eqv(Array.from(sm.keys()), ['', Number.NaN, 0, '__proto__']), '9bv.1: delete+reinsert moves to tail')
+    // 5th key via direct .set triggers internal overflow seamlessly
+    sm.set('fifth', 5)
+    assertInvariant(sm.size === 5 && sm.get('fifth') === 5 && sm.get('__proto__') === 'proto2', '9bv.1: direct overflow')
+    sm.clear()
+    assertInvariant(sm.size === 0 && !sm.has('fifth'), '9bv.1: clear after overflow')
+  }
+
+  // 9bv.2: Audit R59 live-mutation iteration parity vs native Map across all 5 modes
+  {
+    /** @type {Array<{ name: string, init: Array<[string, number]>, onKey: (m: any, k: string) => boolean }>} */
+    const cases = [
+      {
+        name: 'del-prev-and-cur-reinsert',
+        init: [['a', 1], ['b', 2], ['c', 3]],
+        onKey: (m, k) => { if (k === 'b') { m.delete('a'); m.delete('b'); m.set('b', 200); m.set('d', 4); return true } return false }
+      },
+      {
+        name: 'del-cur-reinsert-overflow',
+        init: [['a', 1], ['b', 2], ['c', 3], ['d', 4]],
+        onKey: (m, k) => { if (k === 'b') { m.delete('b'); m.set('e', 5); m.set('b', 200); return true } return false }
+      },
+      {
+        name: 'single-del-reinsert',
+        init: [['a', 1]],
+        onKey: (m, k) => { if (k === 'a') { m.delete('a'); m.set('a', 2); return true } return false }
+      },
+      {
+        name: 'clear-reinsert-first',
+        init: [['a', 1], ['b', 2]],
+        onKey: (m, k) => { if (k === 'a') { m.clear(); m.set('a', 99); return true } return false }
+      },
+      {
+        name: 'clear-reinsert-earlier',
+        init: [['a', 1], ['b', 2], ['c', 3]],
+        onKey: (m, k) => { if (k === 'b') { m.clear(); m.set('a', 99); return true } return false }
+      },
+      {
+        name: 'clear-all-reinsert-overflow',
+        init: [['a', 1], ['b', 2], ['c', 3], ['d', 4]],
+        onKey: (m, k) => { if (k === 'c') { m.delete('a'); m.delete('b'); m.delete('c'); m.delete('d'); m.set('b', 200).set('e', 5).set('f', 6).set('g', 7).set('h', 8); return true } return false }
+      }
+    ]
+    /** @param {boolean} useSmall @param {Array<[string, number]>} init */
+    const makeMap = (useSmall, init) => {
+      const m = /** @type {any} */ (useSmall ? new SmallYMap() : new Map())
+      for (let i = 0; i < init.length; i++) m.set(init[i][0], init[i][1])
+      return m
+    }
+    for (let ci = 0; ci < cases.length; ci++) {
+      const tc = cases[ci]
+      // forEach
+      const expFe = /** @type {Array<any>} */ ([])
+      const actFe = /** @type {Array<any>} */ ([])
+      const mRef0 = makeMap(false, tc.init)
+      const mAct0 = makeMap(true, tc.init)
+      let firedR0 = false
+      let firedA0 = false
+      mRef0.forEach((/** @type {number} */ v, /** @type {string} */ k) => { expFe.push([k, v]); assertInvariant(expFe.length <= 16, '9bv.2: ref loop bound'); if (!firedR0 && tc.onKey(mRef0, k)) firedR0 = true })
+      mAct0.forEach((/** @type {number} */ v, /** @type {string} */ k) => { actFe.push([k, v]); assertInvariant(actFe.length <= 16, '9bv.2: act loop bound'); if (!firedA0 && tc.onKey(mAct0, k)) firedA0 = true })
+      assertInvariant(eqv(actFe, expFe), `9bv.2(${tc.name}:forEach)`)
+      // entries / keys / values / Symbol.iterator
+      for (const mode of ['entries', 'keys', 'values', 'iter']) {
+        const exp = /** @type {Array<any>} */ ([])
+        const act = /** @type {Array<any>} */ ([])
+        const mr = makeMap(false, tc.init)
+        const ma = makeMap(true, tc.init)
+        const ir = mode === 'iter' ? mr[Symbol.iterator]() : mr[mode]()
+        const ia = mode === 'iter' ? ma[Symbol.iterator]() : ma[mode]()
+        let firedR = false
+        let firedA = false
+        for (const item of ir) {
+          exp.push(item)
+          assertInvariant(exp.length <= 16, '9bv.2: ref iter bound')
+          const k = (mode === 'entries' || mode === 'iter') ? item[0] : (mode === 'keys' ? item : String.fromCharCode(96 + item))
+          if (!firedR && (mode !== 'values' || (item >= 1 && item <= 4)) && tc.onKey(mr, k)) firedR = true
+        }
+        for (const item of ia) {
+          act.push(item)
+          assertInvariant(act.length <= 16, '9bv.2: act iter bound')
+          const k = (mode === 'entries' || mode === 'iter') ? item[0] : (mode === 'keys' ? item : String.fromCharCode(96 + item))
+          if (!firedA && (mode !== 'values' || (item >= 1 && item <= 4)) && tc.onKey(ma, k)) firedA = true
+        }
+        assertInvariant(eqv(act, exp), `9bv.2(${tc.name}:${mode})`)
+      }
+    }
+  }
+
+  // 9bv.3: YNode lifecycle (0 -> SmallYMap 1..4 -> native Map 5+), __proto__ toJSON, forEachAttr live promotion, Undo+GC, V1/V2 wire
+  {
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    try {
+      d1.clientID = 10
+      d2.clientID = 20
+      const r1 = d1.get('r')
+      const p = new Y.Node('p')
+      r1.insert(0, [p])
+      assertInvariant(p._map === EMPTY_YMAP, '9bv.3: 0 attrs uses EMPTY_YMAP')
+      p.setAttr('a', 1)
+      d1.transact(tr => {
+        const it = new Y.Item(Y.createID(99, 0), null, null, null, null, p, '__proto__', createContentAny1('safe'))
+        it.integrate(tr, 0)
+      })
+      p.setAttr('', 'blank')
+      p.setAttr('d', 'four')
+      assertInvariant(p._map instanceof SmallYMap && p.attrSize === 4, '9bv.3: 1..4 attrs uses SmallYMap')
+      const pj = p.toJSON()
+      assertInvariant(Object.getPrototypeOf(pj.attrs) === Object.prototype && Object.prototype.hasOwnProperty.call(pj.attrs, '__proto__') && Object.getOwnPropertyDescriptor(pj.attrs, '__proto__')?.value === 'safe', '9bv.3: __proto__ own prop safe')
+      assertInvariant(/** @type {any} */ ({}).polluted === undefined, '9bv.3: no prototype pollution')
+
+      // Live 4 -> 5 promotion during forEachAttr
+      const seen = /** @type {Array<string | number>} */ ([])
+      p.forEachAttr((_v, k) => {
+        seen.push(k)
+        if (k === '__proto__') p.setAttr('e', 5)
+      })
+      assertInvariant(p._map instanceof Map && !(p._map instanceof SmallYMap) && p.attrSize === 5, '9bv.3: 5th attr promotes to native Map')
+      assertInvariant(eqv(seen, ['a', '__proto__', '', 'd', 'e']), '9bv.3: forEachAttr visits promoted 5th attr')
+
+      // Concurrent LWW & V1/V2 parity on 3-attr SmallYMap + UndoManager + GC reset
+      const q = new Y.Node('q')
+      q.setAttr('k1', 'v1')
+      q.setAttr('k2', 'v2')
+      q.setAttr('k3', 'v3')
+      r1.insert(1, [q])
+      const u1 = Y.encodeStateAsUpdate(d1)
+      const u2 = Y.encodeStateAsUpdateV2(d1)
+      Y.applyUpdateV2(d2, u2)
+      assertInvariant(d2.get('r').get(1)._map instanceof SmallYMap, '9bv.3: decoded 3-attr node uses SmallYMap')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d2), u1) && equalBytes(Y.encodeStateAsUpdateV2(d2), u2), '9bv.3: V1/V2 wire roundtrip')
+      assertInvariant(eqv(d2.get('r').toJSON(), r1.toJSON()) && d2.get('r').toString() === r1.toString(), '9bv.3: toJSON/toString parity')
+
+      // Concurrent edits + convergence
+      d1.transact(() => { q.setAttr('k2', 'd1'); q.setAttr('k4', 'd1-4') })
+      d2.transact(() => { const q2 = d2.get('r').get(1); q2.setAttr('k2', 'd2'); q2.setAttr('k4', 'd2-4') })
+      const diff1 = Y.encodeStateAsUpdateV2(d1, Y.encodeStateVector(d2))
+      const diff2 = Y.encodeStateAsUpdateV2(d2, Y.encodeStateVector(d1))
+      Y.applyUpdateV2(d1, diff2)
+      Y.applyUpdateV2(d2, diff1)
+      assertInvariant(eqv(d1.get('r').toJSON(), d2.get('r').toJSON()), '9bv.3: multi-peer LWW convergence')
+
+      // Delete + GC resets type._map back to EMPTY_YMAP
+      const qRef = d1.get('r').get(1)
+      d1.transact(() => { r1.delete(1, 1) })
+      assertInvariant(qRef._map === EMPTY_YMAP, '9bv.3: gc resets _map to EMPTY_YMAP')
+    } finally {
+      d1.destroy(); d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -29922,7 +30104,8 @@ if (isMain) {
     { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() },
     { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() },
     { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() },
-    { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() }
+    { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() },
+    { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
