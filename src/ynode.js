@@ -4646,24 +4646,22 @@ const nodeToJSONPlain = node => {
   const name = node.name
   const hasLen = node._length > 0
   const hasMap = node._map.size > 0
-  // Fast leaf path: single live string item (e.g. prose paragraphs) with no attrs -> zero loop,
-  // zero intermediate array push, single boilerplate object literal.
-  if (hasLen && !hasMap) {
-    const first = node._start
-    if (first !== null && first.right === null && (first.info & 4) === 0 && typeof first._content === 'string') {
-      return name != null
-        ? { name, children: [first._content] }
-        : { children: [first._content] }
-    }
-  }
   /** @type {Array<any> | null} */
   let children = null
   if (hasLen) {
-    if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
+    const first = node._start
+    if (first !== null && first.right === null && (first.info & 4) === 0 && typeof first._content === 'string') {
+      if (!hasMap) {
+        return name != null
+          ? { name, children: [first._content] }
+          : { children: [first._content] }
+      }
+      children = [first._content]
+    } else if ((node._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
       /** @type {Array<any>} */
       const out = []
       let pendingStr = ''
-      for (let item = /** @type {Item | null} */ (node._start); item !== null; item = item.right) {
+      for (let item = /** @type {Item | null} */ (first); item !== null; item = item.right) {
         if ((item.info & 6) !== 2) continue
         const c = item._content
         if (typeof c === 'string') {
@@ -4717,26 +4715,29 @@ const nodeToJSONPlain = node => {
   /** @type {{ [K:string]: any } | null} */
   let attrs = null
   if (hasMap) {
-    node._map.forEach((item, key) => {
-      if ((item.info & 4) !== 0) return
+    for (const [key, item] of node._map) {
+      if ((item.info & 4) !== 0) continue
       const attr = getContentLastValue(item._content)
       if (attrs === null) attrs = {}
-      attrs[key] = attr instanceof YNode
-        ? (canUsePlainToJSON(attr) ? nodeToJSONPlain(attr) : attr.toJSON())
-        : attr
-    })
+      setOwnProp(
+        attrs,
+        key,
+        attr instanceof YNode
+          ? (canUsePlainToJSON(attr) ? nodeToJSONPlain(attr) : attr.toJSON())
+          : attr
+      )
+    }
   }
-  const attrObj = /** @type {{ [K:string]: any } | null} */ (attrs)
   if (name != null) {
     if (children !== null) {
-      return attrObj !== null ? { name, children, attrs: attrObj } : { name, children }
+      return attrs !== null ? { name, children, attrs } : { name, children }
     }
-    return attrObj !== null ? { name, attrs: attrObj } : { name }
+    return attrs !== null ? { name, attrs } : { name }
   }
   if (children !== null) {
-    return attrObj !== null ? { children, attrs: attrObj } : { children }
+    return attrs !== null ? { children, attrs } : { children }
   }
-  return attrObj !== null ? { attrs: attrObj } : {}
+  return attrs !== null ? { attrs } : {}
 }
 
 /**

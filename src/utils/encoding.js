@@ -344,7 +344,27 @@ const integrateStructs = (transaction, store, clientsStructRefs, integratedClien
    * @type {Item | GC | null}
    */
   let stackHead = nextMainStruct()
-  const startedBatch = !store._batchActive
+  if (stackHead === null) {
+    return null
+  }
+  let startedBatch = false
+  if (!store._batchActive) {
+    if (store.skips.clients.size > 0) {
+      startedBatch = true
+    } else {
+      let totalIncoming = 0
+      for (let i = 0; i < clientsStructRefsIds.length; i++) {
+        const br = clientsStructRefs.clients.get(clientsStructRefsIds[i])
+        if (br !== undefined) {
+          totalIncoming += br.refs.length - br.i
+          if (totalIncoming >= 16) {
+            startedBatch = true
+            break
+          }
+        }
+      }
+    }
+  }
   if (startedBatch) {
     store.beginBatch(clientsStructRefs.clients)
   }
@@ -724,7 +744,7 @@ const applyDecodedUpdate = (ydoc, decoded, ds, transactionOrigin) => {
               }
               let localClock = store.getClock(client)
               let fallbackIdx = -1
-              const startedBatch = !store._batchActive
+              const startedBatch = !store._batchActive && (singleRefs.length >= 16 || store.skips.clients.size > 0)
               if (startedBatch) {
                 store.beginBatch(null, client, singleRefs.length)
               }

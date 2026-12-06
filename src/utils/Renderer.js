@@ -917,31 +917,37 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
       }
     }
     if (!item.deleted) {
-      const slice = renderer.inserts.slice(item._client, item._clock, item.length)
-      if (slice.some(s => s.attrs === null)) {
-        for (let i = slice.length - 1; i >= 0; i--) {
-          const s = slice[i]
-          if (s.attrs == null) break
-          inserts.add(item._client, s.clock, s.len)
-          if (typeof ic !== 'string' && ic instanceof ContentType) {
-            if (collectAll) {
-              collectSubtree(ic.type, inserts, deletes)
-            } else if (rejectedInsertSubtrees !== null) {
-              const subInserts = createIdSet()
-              const subDeletes = createIdSet()
-              collectSubtree(ic.type, subInserts, subDeletes)
-              rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
-            }
-          }
-        }
+      const singleIns = getSingleIdMapAttrs(renderer.inserts, item._client, item._clock, item.length, ATTR_STRADDLE)
+      if (singleIns === null) {
         item = item.right
         break
+      }
+      if (singleIns === ATTR_STRADDLE) {
+        const slice = renderer.inserts.slice(item._client, item._clock, item.length)
+        if (slice.some(s => s.attrs === null)) {
+          for (let i = slice.length - 1; i >= 0; i--) {
+            const s = slice[i]
+            if (s.attrs == null) break
+            inserts.add(item._client, s.clock, s.len)
+            if (typeof ic !== 'string' && ic instanceof ContentType) {
+              if (collectAll) {
+                collectSubtree(ic.type, inserts, deletes)
+              } else if (rejectedInsertSubtrees !== null) {
+                const subInserts = createIdSet()
+                const subDeletes = createIdSet()
+                collectSubtree(ic.type, subInserts, subDeletes)
+                rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
+              }
+            }
+          }
+          item = item.right
+          break
+        }
       }
     }
   }
   let foundEndItem = false
-  // eslint-disable-next-line
-  itemLoop: while (item != null) {
+  while (item != null) {
     const itemClient = item._client
     const nextRight = item.right
     const ic = item._content
@@ -984,23 +990,42 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
       if (tr != null && !collectAll) {
         processDeletedItemForReject(tr, renderer, item, inserts, deletes, deletedTypesStack, rehydratedTypes, rejectedDeletedInserts, rehydratedDeletes)
       } else {
-        const slice = renderer.deletes.slice(itemClient, item._clock, item.length)
-        // item probably gc'd content. Need to split item and fill with content again
-        for (let i = slice.length - 1; i >= 0; i--) {
-          const s = slice[i]
-          if (s.attrs != null || collectAll) {
-            deletes.add(itemClient, s.clock, s.len)
+        const singleDel = getSingleIdMapAttrs(renderer.deletes, itemClient, item._clock, item.length, ATTR_STRADDLE)
+        if (singleDel !== ATTR_STRADDLE) {
+          if (singleDel !== null || collectAll) {
+            deletes.add(itemClient, item._clock, item.length)
             if (collectAll) {
               // in case item has been added and deleted this might be necessary. the forked document
               // will automatically filter this if it doesn't have it already.
-              inserts.add(itemClient, s.clock, s.len)
+              inserts.add(itemClient, item._clock, item.length)
             }
           }
           if (tr != null) {
-            if (s.attrs != null) {
-              rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes, rehydratedDeletes)
+            if (singleDel !== null) {
+              rehydrateDeletedSlice(tr, renderer, itemClient, item._clock, item.length, deletedTypesStack, rehydratedTypes, rehydratedDeletes)
             } else {
-              getItemCleanStartRaw(tr, itemClient, s.clock)
+              getItemCleanStartRaw(tr, itemClient, item._clock)
+            }
+          }
+        } else {
+          const slice = renderer.deletes.slice(itemClient, item._clock, item.length)
+          // item probably gc'd content. Need to split item and fill with content again
+          for (let i = slice.length - 1; i >= 0; i--) {
+            const s = slice[i]
+            if (s.attrs != null || collectAll) {
+              deletes.add(itemClient, s.clock, s.len)
+              if (collectAll) {
+                // in case item has been added and deleted this might be necessary. the forked document
+                // will automatically filter this if it doesn't have it already.
+                inserts.add(itemClient, s.clock, s.len)
+              }
+            }
+            if (tr != null) {
+              if (s.attrs != null) {
+                rehydrateDeletedSlice(tr, renderer, itemClient, s.clock, s.len, deletedTypesStack, rehydratedTypes, rehydratedDeletes)
+              } else {
+                getItemCleanStartRaw(tr, itemClient, s.clock)
+              }
             }
           }
         }
@@ -1009,10 +1034,10 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
         }
       }
     } else {
-      const slice = renderer.inserts.slice(itemClient, item._clock, item.length)
+      const singleIns = getSingleIdMapAttrs(renderer.inserts, itemClient, item._clock, item.length, ATTR_STRADDLE)
       if (typeof ic !== 'string' && ic instanceof ContentFormat) {
         const { key, value } = ic
-        if (renderer.inserts.has(itemClient, item._clock)) {
+        if (singleIns !== null) {
           if (baselineFormats === null) {
             baselineFormats = new Map()
           }
@@ -1042,25 +1067,46 @@ const collectSuggestedChanges = (tr, renderer, start, end, collectAll, rehydrate
           openedCollectedFormats.delete(key)
         }
       }
-      for (let i = 0; i < slice.length; i++) {
-        const s = slice[i]
-        if (s.attrs != null) {
-          inserts.add(itemClient, s.clock, s.len)
-          if (typeof ic !== 'string' && ic instanceof ContentType) {
-            if (collectAll) {
-              collectSubtree(ic.type, inserts, deletes)
-            } else if (rejectedInsertSubtrees !== null) {
-              const subInserts = createIdSet()
-              const subDeletes = createIdSet()
-              collectSubtree(ic.type, subInserts, subDeletes)
-              rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
-            }
+      let stop = false
+      if (singleIns === null) {
+        if (foundEndItem && openedCollectedFormats.size === 0) {
+          stop = true
+        }
+      } else if (singleIns !== ATTR_STRADDLE) {
+        inserts.add(itemClient, item._clock, item.length)
+        if (typeof ic !== 'string' && ic instanceof ContentType) {
+          if (collectAll) {
+            collectSubtree(ic.type, inserts, deletes)
+          } else if (rejectedInsertSubtrees !== null) {
+            const subInserts = createIdSet()
+            const subDeletes = createIdSet()
+            collectSubtree(ic.type, subInserts, subDeletes)
+            rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
           }
-        } else if (foundEndItem && openedCollectedFormats.size === 0) {
-          // eslint-disable-next-line
-          break itemLoop
+        }
+      } else {
+        const slice = renderer.inserts.slice(itemClient, item._clock, item.length)
+        for (let i = 0; i < slice.length; i++) {
+          const s = slice[i]
+          if (s.attrs != null) {
+            inserts.add(itemClient, s.clock, s.len)
+            if (typeof ic !== 'string' && ic instanceof ContentType) {
+              if (collectAll) {
+                collectSubtree(ic.type, inserts, deletes)
+              } else if (rejectedInsertSubtrees !== null) {
+                const subInserts = createIdSet()
+                const subDeletes = createIdSet()
+                collectSubtree(ic.type, subInserts, subDeletes)
+                rejectedInsertSubtrees.push({ item, inserts: subInserts, deletes: subDeletes })
+              }
+            }
+          } else if (foundEndItem && openedCollectedFormats.size === 0) {
+            stop = true
+            break
+          }
         }
       }
+      if (stop) break
     }
     item = nextRight
   }
