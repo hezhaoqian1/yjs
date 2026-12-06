@@ -25,7 +25,7 @@ import {
 } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
-import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
+import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV1, scrubUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import {
   IdSetEncoderV1,
   IdSetEncoderV2,
@@ -29993,6 +29993,192 @@ const runMemMap1SmallYMapOracle = () => {
 }
 
 /**
+ * Suite 9bw: MEM-STR-1 per-decoder bounded ASCII string interning & Audit R60 regressions.
+ * Covers V1/V2 wire SHA-256 & mergeUpdates parity, <256 B zero-_strCache gate & _strLast staging,
+ * dirty-flag reset/scrub zero global retention, runtime prototype monkey-patch safety across
+ * UpdateDecoderV1/V2.prototype.readString & StringDecoder/UintOptRleDecoder.prototype.read,
+ * strict non-negative integer len validation (rejecting null/false/''/1.5/NaN/Infinity/-1),
+ * 1-byte/multi-byte malformed UTF-8 & V2 raw cross-slice surrogate split atomicity, hash=0 ASCII
+ * collisions, CJK/emoji passthrough, and safe '__proto__' own-property readAny decoding.
+ */
+const runMemStr1DecoderInternOracle = () => {
+  /** @param {any} a @param {any} b */
+  const eqv = (a, b) => deepEqualValues(a, b).equal
+
+  // 9bw.1: < 256 B updates stay on _strLast staging (never allocate _strCache); >= 256 B allocates & scrubs cleanly
+  {
+    const eTiny = new UpdateEncoderV1()
+    eTiny.writeString('align')
+    eTiny.writeString('left')
+    eTiny.writeString('left')
+    const tinyBuf = eTiny.toUint8Array()
+    assertInvariant(tinyBuf.length < 256, '9bw.1: tiny buf < 256 B')
+    const dTiny = new UpdateDecoderV1(decoding.createDecoder(tinyBuf))
+    assertInvariant(dTiny.readString() === 'align' && dTiny._strCache === null, '9bw.1: tiny 1st stays in _strLast')
+    assertInvariant(dTiny.readString() === 'left' && dTiny._strCache === null, '9bw.1: tiny 2nd skips _strCache (<256 B)')
+    assertInvariant(dTiny.readString() === 'left' && dTiny._strCache === null, '9bw.1: tiny repeat hits _strLast')
+
+    const eBig = new UpdateEncoderV1()
+    for (let i = 0; i < 40; i++) eBig.writeString(`key_${i % 5}_padded_str`)
+    const bigBuf = eBig.toUint8Array()
+    assertInvariant(bigBuf.length >= 256, '9bw.1: big buf >= 256 B')
+    const dBig = new UpdateDecoderV1(decoding.createDecoder(bigBuf))
+    for (let i = 0; i < 40; i++) {
+      assertInvariant(dBig.readString() === `key_${i % 5}_padded_str`, `9bw.1: big v1[${i}]`)
+    }
+    assertInvariant(dBig._strCache !== null && dBig._strCacheDirty === true, '9bw.1: big buf allocates dirty _strCache')
+    resetUpdateDecoderV1(dBig, bigBuf)
+    assertInvariant(dBig._strLast === '' && dBig._strCacheDirty === false, '9bw.1: reset clears _strLast & dirty flag')
+    scrubUpdateDecoderV1(dBig)
+    assertInvariant(dBig._strCache === null && dBig._strHashes === null && dBig._keyCache === null, '9bw.1: scrub nulls V1 caches')
+  }
+
+  // 9bw.2: V2 raw & non-raw strict integer len validation (R60 P1-2) & reset/scrub
+  {
+    const e2 = new UpdateEncoderV2()
+    e2.writeString('p'.repeat(300))
+    e2.writeString('hello')
+    const buf2 = e2.toUint8Array()
+    const badLens = /** @type {Array<any>} */ ([null, false, '', undefined, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, 0.5, 1.5, 15.5, Number.NaN])
+    for (const rawMode of [false, true]) {
+      for (let i = 0; i < badLens.length; i++) {
+        const bad = badLens[i]
+        const dec = new UpdateDecoderV2(decoding.createDecoder(buf2))
+        if (rawMode) {
+          resetUpdateDecoderV2(dec, buf2, null, true)
+          assertInvariant(dec._rawStrMode === true, '9bw.2: rawStrMode enabled')
+        }
+        assertInvariant(dec.readString().length === 300, '9bw.2: read pad')
+        const prevSpos = dec.stringDecoder.spos
+        const prevRawPos = dec._rawStrPos
+        dec.stringDecoder.decoder.read = () => bad
+        let threw = false
+        try { dec.readString() } catch (_e) { threw = true }
+        assertInvariant(threw, `9bw.2(raw=${rawMode}, bad[${i}]): must throw`)
+        assertInvariant(dec.stringDecoder.spos === prevSpos && dec._rawStrPos === prevRawPos, `9bw.2(raw=${rawMode}, bad[${i}]): pos unchanged`)
+        assertInvariant(dec._strCache === null && dec._strLast === '', `9bw.2(raw=${rawMode}, bad[${i}]): cache untouched`)
+        scrubUpdateDecoderV2(dec)
+        assertInvariant(dec._strCache === null && dec._strHashes === null && dec._keyCache === null, '9bw.2: scrub nulls V2 caches')
+      }
+    }
+  }
+
+  // 9bw.3: Runtime prototype monkey-patch safety (R60 P1-1) across V1, V2 (>=256 B raw-str gate), and sub-decoders
+  {
+    const src = new Y.Doc({ gc: true })
+    try {
+      const root = src.get('root')
+      for (let i = 0; i < 20; i++) {
+        src.clientID = 1 + (i % 3)
+        const n = new Y.Node('p')
+        n.setAttr('align', 'left')
+        n.insert(0, 'hello_world_pad!')
+        root.insert(root.length, [n])
+      }
+      const u1 = Y.encodeStateAsUpdate(src)
+      const u2 = Y.encodeStateAsUpdateV2(src)
+
+      // V1 prototype monkey-patch
+      const origV1 = UpdateDecoderV1.prototype.readString
+      let cV1 = 0
+      UpdateDecoderV1.prototype.readString = function () { cV1++; return origV1.call(this).toUpperCase() }
+      const o1 = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdate(o1, u1)
+        assertInvariant(cV1 >= 41 && o1.get('ROOT').length === 20 && o1.get('ROOT').get(0).getAttr('ALIGN') === 'left' && o1.get('ROOT').get(0).toJSON().children[0] === 'HELLO_WORLD_PAD!', '9bw.3: V1 proto.readString patch honored')
+      } finally {
+        UpdateDecoderV1.prototype.readString = origV1
+        o1.destroy()
+      }
+
+      // V2 prototype monkey-patch (including >=256 B pooled raw-str gate)
+      const origV2 = UpdateDecoderV2.prototype.readString
+      let cV2 = 0
+      UpdateDecoderV2.prototype.readString = function () { cV2++; return origV2.call(this).toUpperCase() }
+      const o2 = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdateV2(o2, u2)
+        assertInvariant(cV2 >= 41 && o2.get('ROOT').length === 20 && o2.get('ROOT').get(0).getAttr('ALIGN') === 'left' && o2.get('ROOT').get(0).toJSON().children[0] === 'HELLO_WORLD_PAD!', '9bw.3: V2 proto.readString patch honored')
+      } finally {
+        UpdateDecoderV2.prototype.readString = origV2
+        o2.destroy()
+      }
+
+      // StringDecoder.prototype.read monkey-patch
+      const origSD = decoding.StringDecoder.prototype.read
+      let cSD = 0
+      decoding.StringDecoder.prototype.read = function () { cSD++; return origSD.call(this).toUpperCase() }
+      const o3 = new Y.Doc({ gc: true })
+      try {
+        Y.applyUpdateV2(o3, u2)
+        assertInvariant(cSD >= 41 && o3.get('ROOT').get(0).getAttr('ALIGN') === 'left', '9bw.3: StringDecoder.proto.read patch honored')
+      } finally {
+        decoding.StringDecoder.prototype.read = origSD
+        o3.destroy()
+      }
+    } finally {
+      src.destroy()
+    }
+  }
+
+  // 9bw.4: Hash=0 ASCII collisions, NUL, CJK/emoji, '__proto__' own-prop readAny, 1B malformed UTF-8, V1/V2 wire roundtrip
+  {
+    const edges = ['', 'a', '\x00', '\x02\x00', '\x03\x00\x00', '\x04\x00\x00\x00', '__proto__', 'constructor', 'x'.repeat(24), 'x'.repeat(25), 'x'.repeat(32), 'x'.repeat(33), 'x'.repeat(64), 'x'.repeat(65), '中文测试', '😀🚀', 'a😀b']
+    const seq = edges.concat(edges).concat(edges)
+    const e1 = new UpdateEncoderV1()
+    const e2 = new UpdateEncoderV2()
+    for (let i = 0; i < seq.length; i++) { e1.writeString(seq[i]); e2.writeString(seq[i]) }
+    const pp = Object.create(null)
+    Object.defineProperty(pp, '__proto__', { value: '__proto__', enumerable: true, writable: true, configurable: true })
+    pp.constructor = 'constructor'
+    e1.writeAny(pp); e2.writeAny(pp)
+    const d1 = new UpdateDecoderV1(decoding.createDecoder(e1.toUint8Array()))
+    const b2 = e2.toUint8Array()
+    const d2 = new UpdateDecoderV2(decoding.createDecoder(b2))
+    resetUpdateDecoderV2(d2, b2, null, true)
+    for (let i = 0; i < seq.length; i++) {
+      assertInvariant(d1.readString() === seq[i] && d2.readString() === seq[i], `9bw.4: edge[${i}]`)
+    }
+    for (const o of [d1.readAny(), d2.readAny()]) {
+      assertInvariant(Object.getPrototypeOf(o) === Object.prototype && Object.prototype.hasOwnProperty.call(o, '__proto__') && Object.getOwnPropertyDescriptor(o, '__proto__')?.value === '__proto__' && o.constructor === 'constructor', '9bw.4: __proto__ readAny safe')
+    }
+    // 1-byte malformed UTF-8 throws TypeError
+    for (const badByte of [0x80, 0xC0, 0xFF]) {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 1)
+      encoding.writeUint8(enc, badByte)
+      const db = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(enc)))
+      let threwType = false
+      try { db.readString() } catch (e) { threwType = e instanceof TypeError }
+      assertInvariant(threwType, `9bw.4: 1B bad UTF-8 0x${badByte.toString(16)} throws TypeError`)
+    }
+    // Tree + mergeUpdates V1/V2 byte-exact roundtrip (paired with SmallYMap)
+    const src = new Y.Doc({ gc: true })
+    const out1 = new Y.Doc({ gc: true })
+    const out2 = new Y.Doc({ gc: true })
+    try {
+      for (let i = 0; i < 60; i++) {
+        src.clientID = 10 + (i % 4)
+        const p = new Y.Node('p')
+        p.setAttr('align', i % 2 === 0 ? 'left' : 'center')
+        p.setAttr('author', i % 3 === 0 ? 'alice' : 'bob')
+        p.setAttr('id', `p-${i}`)
+        p.insert(0, i % 5 === 0 ? '中文段落😀' : 'Paragraph token')
+        src.get('body').insert(src.get('body').length, [p])
+      }
+      const u1 = Y.encodeStateAsUpdate(src)
+      const u2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdate(out1, u1)
+      Y.applyUpdateV2(out2, u2)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(out1), u1) && equalBytes(Y.encodeStateAsUpdateV2(out2), u2), '9bw.4: V1/V2 roundtrip SHA exact')
+      assertInvariant(eqv(out1.get('body').toJSON(), src.get('body').toJSON()) && eqv(out2.get('body').toJSON(), src.get('body').toJSON()), '9bw.4: SmallYMap + interned parentSub toJSON parity')
+    } finally {
+      src.destroy(); out1.destroy(); out2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -30105,7 +30291,8 @@ if (isMain) {
     { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() },
     { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() },
     { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() },
-    { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() }
+    { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() },
+    { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

@@ -7,6 +7,9 @@ import * as string from 'lib0/string'
 
 import { ID, createID } from './ID.js'
 
+const _defaultStringDecoderRead = decoding.StringDecoder.prototype.read
+const _defaultUintOptRleDecoderRead = decoding.UintOptRleDecoder.prototype.read
+
 /**
  * Read a varUint in `[0, MAX_SAFE_INTEGER]` with an inline single-byte fast path,
  * rejecting IEEE-754 overflow `NaN` (e.g. 148-byte overlong zero varUints) and out-of-range values.
@@ -543,10 +546,13 @@ const decodeAsciiSlice = (arr, pos, len) => {
  * allocations and V8 `StringTable` re-internalization on recurring object/format keys.
  *
  * @param {decoding.Decoder} decoder
- * @param {{ _keyCache: Array<string> | null }} owner
+ * @param {{ _keyCache: Array<string> | null, _keyCacheDirty: boolean }} owner
  * @return {string}
  */
 const readInternedVarKey = (decoder, owner) => {
+  if (decoder.arr.length < 256) {
+    return readFastVarString(decoder)
+  }
   const startPos = decoder.pos
   const len = readSafeVarUint(decoder)
   if (len === 0) {
@@ -590,8 +596,569 @@ const readInternedVarKey = (decoder, owner) => {
       }
       const str = decodeAsciiSlice(arr, pos, len)
       cache[slot] = str
+      owner._keyCacheDirty = true
       decoder.pos = pos + len
       return str
+    }
+  }
+  decoder.pos = startPos
+  return decoding.readVarString(decoder)
+}
+
+/**
+ * @typedef {{
+ *   restDecoder: decoding.Decoder,
+ *   _keyCache: Array<string> | null,
+ *   _keyCacheDirty: boolean,
+ *   _strCache: Array<string> | null,
+ *   _strHashes: Int32Array | null,
+ *   _strCacheSetMask: number,
+ *   _strCacheDirty: boolean,
+ *   _strLast: string,
+ *   _strLastHash: number
+ * }} StringInternOwner
+ */
+
+/**
+ * Maximum pure-ASCII byte/code-unit length interned by `UpdateDecoderV1/V2.readString()`
+ * (`0` disables `readString()` interning while keeping `parentSub` & `_readSafeAny` active).
+ */
+const CONTENT_STR_INTERN_MAX = 24
+
+/**
+ * Maximum pure-ASCII byte length interned for `_readSafeAny` string values (tag 119).
+ */
+const ANY_STR_INTERN_MAX = 32
+
+/**
+ * Maximum pure-ASCII byte/code-unit length interned for `BlockSet.js` structural identifiers
+ * (`parentSub` and root `parent` key).
+ */
+const PARENT_SUB_INTERN_MAX = 64
+
+/**
+ * Choose a strictly bounded power-of-2 2-way Hot/Probation table size (`0` for `< 256 B` tiny
+ * incremental updates so they stay zero-allocation on `_strLast`, or `128..8192` slots, i.e.
+ * `64..4096` sets x 2 ways) proportional to input update byte length.
+ *
+ * @param {number} byteLen
+ * @return {number}
+ */
+const getStrCacheSlots = byteLen => {
+  if (byteLen < 256) return 0
+  if (byteLen < 4096) return 128
+  if (byteLen < 65536) return 512
+  if (byteLen < 524288) return 1024
+  if (byteLen < 2097152) return 2048
+  if (byteLen < 4194304) return 4096
+  return 8192
+}
+
+/**
+ * Wipe all cached strings on `dec` for reuse on a new update of length `nextByteLen`
+ * (reusing small `<= 256`-slot tables in place via dirty-gated `.fill('')` to avoid nursery churn
+ * in streaming `mergeUpdates`, and dropping larger or mismatched tables).
+ *
+ * @param {StringInternOwner} dec
+ * @param {number} nextByteLen
+ */
+const resetInternCaches = (dec, nextByteLen) => {
+  if (dec._keyCacheDirty) {
+    if (dec._keyCache !== null) {
+      dec._keyCache.fill('')
+    }
+    dec._keyCacheDirty = false
+  }
+  const sc = dec._strCache
+  if (sc !== null) {
+    if (sc.length <= 256 && sc.length === getStrCacheSlots(nextByteLen)) {
+      if (dec._strCacheDirty) {
+        sc.fill('')
+        if (dec._strHashes !== null) {
+          dec._strHashes.fill(0)
+        }
+        dec._strCacheDirty = false
+      }
+    } else {
+      dec._strCache = null
+      dec._strHashes = null
+      dec._strCacheSetMask = 0
+      dec._strCacheDirty = false
+    }
+  }
+  dec._strLast = ''
+  dec._strLastHash = 0
+}
+
+/**
+ * Release all interning cache references on a pooled decoder so idle decoders retain zero
+ * decoded strings and zero cache arrays.
+ *
+ * @param {StringInternOwner} dec
+ */
+const scrubInternCaches = dec => {
+  if (dec._keyCache !== null) {
+    dec._keyCache = null
+  }
+  dec._keyCacheDirty = false
+  if (dec._strCache !== null) {
+    dec._strCache = null
+    dec._strHashes = null
+    dec._strCacheSetMask = 0
+  }
+  dec._strCacheDirty = false
+  dec._strLast = ''
+  dec._strLastHash = 0
+}
+
+/**
+ * Fast single-pass ASCII decode + verification for `2 <= len <= 64` bytes in `arr[pos..pos+len)`:
+ * returns a flat unpinned ASCII string if every byte is `< 0x80`, or `null` if any byte is
+ * non-ASCII (`>= 0x80`) so the caller can fall back to full UTF-8 decoding.
+ *
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {string | null}
+ */
+const tryDecodeAsciiBytes = (arr, pos, len) => {
+  if (len <= 4) {
+    if (len === 2) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      return (b0 | b1) < 0x80 ? String.fromCharCode(b0, b1) : null
+    }
+    if (len === 3) {
+      const b0 = arr[pos]
+      const b1 = arr[pos + 1]
+      const b2 = arr[pos + 2]
+      return (b0 | b1 | b2) < 0x80 ? String.fromCharCode(b0, b1, b2) : null
+    }
+    const b0 = arr[pos]
+    const b1 = arr[pos + 1]
+    const b2 = arr[pos + 2]
+    const b3 = arr[pos + 3]
+    return (b0 | b1 | b2 | b3) < 0x80 ? String.fromCharCode(b0, b1, b2, b3) : null
+  }
+  let buf = _charCodePool[len]
+  if (buf === undefined) {
+    buf = []
+    for (let i = 0; i < len; i++) buf.push(0)
+    _charCodePool[len] = buf
+  }
+  let mask = 0
+  for (let i = 0; i < len; i++) {
+    const b = arr[pos + i]
+    buf[i] = b
+    mask |= b
+  }
+  return mask < 0x80 ? String.fromCharCode.apply(null, buf) : null
+}
+
+/**
+ * Cold initialization path for byte-backed 2-way Hot/Probation ASCII string interning:
+ * avoids allocating `_strCache` on single-string or 2-identical-string updates by staging the
+ * first seen string in `_strLast`, then lazily allocating a packed `PACKED_ELEMENTS` table and
+ * parallel `Int32Array` hash-tag table on the second distinct eligible string.
+ * Returns `null` if `arr[pos..pos+len)` contains any non-ASCII byte (`>= 0x80`).
+ *
+ * @param {StringInternOwner} owner
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {string | null}
+ */
+const internAsciiBytesCold = (owner, arr, pos, len) => {
+  const first = owner._strLast
+  if (first.length === 0) {
+    const str = tryDecodeAsciiBytes(arr, pos, len)
+    if (str === null) return null
+    owner._strLast = str
+    return str
+  }
+  if (first.length === len && first.charCodeAt(0) === arr[pos]) {
+    let match = true
+    for (let i = 1; i < len; i++) {
+      if (first.charCodeAt(i) !== arr[pos + i]) {
+        match = false
+        break
+      }
+    }
+    if (match) {
+      return first
+    }
+  }
+  const str = tryDecodeAsciiBytes(arr, pos, len)
+  if (str === null) return null
+  const restArr = owner.restDecoder !== null && owner.restDecoder !== undefined ? owner.restDecoder.arr : null
+  const slots = getStrCacheSlots(restArr !== null && restArr !== undefined ? restArr.length : 0)
+  if (slots === 0) {
+    owner._strLast = str
+    return str
+  }
+  /** @type {Array<string>} */
+  const cache = []
+  for (let i = 0; i < slots; i++) cache.push('')
+  const hashes = new Int32Array(slots)
+  const setMask = (slots >>> 1) - 1
+  owner._strCache = cache
+  owner._strHashes = hashes
+  owner._strCacheSetMask = setMask
+  owner._strCacheDirty = true
+  const fh = hashStr32(first, 0, first.length)
+  const fIdx = ((fh ^ (fh >>> 10)) & setMask) << 1
+  cache[fIdx] = first
+  hashes[fIdx] = fh
+  owner._strLast = ''
+  owner._strLastHash = 0
+  const h = hashBytes32(arr, pos, len)
+  const idx = ((h ^ (h >>> 10)) & setMask) << 1
+  if (cache[idx].length === 0) {
+    cache[idx] = str
+    hashes[idx] = h
+  } else {
+    cache[idx | 1] = str
+    hashes[idx | 1] = h
+  }
+  return str
+}
+
+/**
+ * Compute a fast 32-bit full-content hash over `len` (`>= 2`) bytes in `arr[pos..pos+len)`
+ * processing 4 bytes per step so every byte contributes with minimal serial dependency.
+ *
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {number}
+ */
+const hashBytes32 = (arr, pos, len) => {
+  let h = len
+  let p = pos
+  const end4 = pos + (len & ~3)
+  while (p < end4) {
+    h = Math.imul(h ^ (arr[p] | (arr[p + 1] << 8) | (arr[p + 2] << 16) | (arr[p + 3] << 24)), 0x9e3779b1)
+    p += 4
+  }
+  const rem = len & 3
+  if (rem > 0) {
+    let tail = arr[p]
+    if (rem > 1) {
+      tail |= arr[p + 1] << 8
+      if (rem > 2) tail |= arr[p + 2] << 16
+    }
+    h = Math.imul(h ^ tail, 0x9e3779b1)
+  }
+  return Math.imul(h ^ (h >>> 16), 0x85ebca6b)
+}
+
+/**
+ * Compute the identical 32-bit full-content hash over `len` (`>= 2`) ASCII code units in
+ * `str[spos..spos+len)` (matches `hashBytes32` bit-for-bit on all pure-ASCII strings).
+ *
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {number}
+ */
+const hashStr32 = (str, spos, len) => {
+  let h = len
+  let p = spos
+  const end4 = spos + (len & ~3)
+  while (p < end4) {
+    h = Math.imul(h ^ (str.charCodeAt(p) | (str.charCodeAt(p + 1) << 8) | (str.charCodeAt(p + 2) << 16) | (str.charCodeAt(p + 3) << 24)), 0x9e3779b1)
+    p += 4
+  }
+  const rem = len & 3
+  if (rem > 0) {
+    let tail = str.charCodeAt(p)
+    if (rem > 1) {
+      tail |= str.charCodeAt(p + 1) << 8
+      if (rem > 2) tail |= str.charCodeAt(p + 2) << 16
+    }
+    h = Math.imul(h ^ tail, 0x9e3779b1)
+  }
+  return Math.imul(h ^ (h >>> 16), 0x85ebca6b)
+}
+
+/**
+ * Look up or decode-and-insert `len` (`2 <= len <= 64`) bytes `arr[pos..pos+len)` in `owner`'s
+ * 2-way Hot/Probation (SLRU-2) ASCII interning cache using a 4-byte-chunk 32-bit hash +
+ * `Int32Array` hash-tag guard:
+ * - On HIT: single byte-equality pass against the already-verified ASCII cached string (zero
+ *   ASCII pre-scan, zero `_charCodePool` copy, zero string allocation).
+ * - On MISS: two integer compares reject immediately, then `tryDecodeAsciiBytes` does a single
+ *   pass (copy + `< 0x80` check) and returns `null` if any byte is `>= 0x80`.
+ *
+ * @param {StringInternOwner} owner
+ * @param {Uint8Array} arr
+ * @param {number} pos
+ * @param {number} len
+ * @return {string | null}
+ */
+const tryInternAsciiBytes = (owner, arr, pos, len) => {
+  const cache = owner._strCache
+  if (cache !== null) {
+    const h = hashBytes32(arr, pos, len)
+    const hashes = /** @type {Int32Array} */ (owner._strHashes)
+    const idx = ((h ^ (h >>> 10)) & owner._strCacheSetMask) << 1
+    if (hashes[idx] === h) {
+      const c0 = cache[idx]
+      if (c0.length === len) {
+        let match = true
+        for (let i = 0; i < len; i++) {
+          if (c0.charCodeAt(i) !== arr[pos + i]) {
+            match = false
+            break
+          }
+        }
+        if (match) {
+          return c0
+        }
+      }
+    }
+    const idx1 = idx | 1
+    if (hashes[idx1] === h) {
+      const c1 = cache[idx1]
+      if (c1.length === len) {
+        let match = true
+        for (let i = 0; i < len; i++) {
+          if (c1.charCodeAt(i) !== arr[pos + i]) {
+            match = false
+            break
+          }
+        }
+        if (match) {
+          cache[idx1] = cache[idx]
+          hashes[idx1] = hashes[idx]
+          cache[idx] = c1
+          hashes[idx] = h
+          return c1
+        }
+      }
+    }
+    const str = tryDecodeAsciiBytes(arr, pos, len)
+    if (str === null) return null
+    if (cache[idx].length === 0) {
+      cache[idx] = str
+      hashes[idx] = h
+    } else {
+      cache[idx1] = str
+      hashes[idx1] = h
+    }
+    owner._strCacheDirty = true
+    return str
+  }
+  return internAsciiBytesCold(owner, arr, pos, len)
+}
+
+/**
+ * Single-pass ASCII verification + unpinned flat slice materialization for `str[spos..spos+len)`
+ * (`2 <= len <= 64`). Returns `null` if any code unit is `>= 0x80`.
+ *
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {string | null}
+ */
+const tryFlatAsciiSlice = (str, spos, len) => {
+  if (len < 13) {
+    let mask = 0
+    for (let i = 0; i < len; i++) {
+      mask |= str.charCodeAt(spos + i)
+    }
+    return mask < 0x80 ? str.slice(spos, spos + len) : null
+  }
+  let buf = _charCodePool[len]
+  if (buf === undefined) {
+    buf = []
+    for (let i = 0; i < len; i++) buf.push(0)
+    _charCodePool[len] = buf
+  }
+  let mask = 0
+  for (let i = 0; i < len; i++) {
+    const c = str.charCodeAt(spos + i)
+    buf[i] = c
+    mask |= c
+  }
+  return mask < 0x80 ? String.fromCharCode.apply(null, buf) : null
+}
+
+/**
+ * Cold initialization path for string-backed (`UpdateDecoderV2` non-raw mode) 2-way
+ * Hot/Probation ASCII interning. Returns `null` if any code unit is `>= 0x80`.
+ *
+ * @param {StringInternOwner} owner
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {string | null}
+ */
+const internAsciiStrCold = (owner, str, spos, len) => {
+  const first = owner._strLast
+  if (first.length === 0) {
+    const out = tryFlatAsciiSlice(str, spos, len)
+    if (out === null) return null
+    owner._strLast = out
+    return out
+  }
+  if (first.length === len && first.charCodeAt(0) === str.charCodeAt(spos)) {
+    let match = true
+    for (let i = 1; i < len; i++) {
+      if (first.charCodeAt(i) !== str.charCodeAt(spos + i)) {
+        match = false
+        break
+      }
+    }
+    if (match) {
+      return first
+    }
+  }
+  const out = tryFlatAsciiSlice(str, spos, len)
+  if (out === null) return null
+  const restArr = owner.restDecoder !== null && owner.restDecoder !== undefined ? owner.restDecoder.arr : null
+  const slots = getStrCacheSlots(restArr !== null && restArr !== undefined ? restArr.length : 0)
+  if (slots === 0) {
+    owner._strLast = out
+    return out
+  }
+  /** @type {Array<string>} */
+  const cache = []
+  for (let i = 0; i < slots; i++) cache.push('')
+  const hashes = new Int32Array(slots)
+  const setMask = (slots >>> 1) - 1
+  owner._strCache = cache
+  owner._strHashes = hashes
+  owner._strCacheSetMask = setMask
+  owner._strCacheDirty = true
+  const fh = hashStr32(first, 0, first.length)
+  const fIdx = ((fh ^ (fh >>> 10)) & setMask) << 1
+  cache[fIdx] = first
+  hashes[fIdx] = fh
+  owner._strLast = ''
+  owner._strLastHash = 0
+  const h = hashStr32(str, spos, len)
+  const idx = ((h ^ (h >>> 10)) & setMask) << 1
+  if (cache[idx].length === 0) {
+    cache[idx] = out
+    hashes[idx] = h
+  } else {
+    cache[idx | 1] = out
+    hashes[idx | 1] = h
+  }
+  return out
+}
+
+/**
+ * Look up or materialize-and-insert `len` (`2 <= len <= 64`) code units `str[spos..spos+len)`
+ * in `owner`'s 2-way Hot/Probation ASCII interning cache. Returns `null` if any code unit is
+ * `>= 0x80` (non-ASCII / lone surrogate) so the caller delegates to the exact non-ASCII path.
+ *
+ * @param {StringInternOwner} owner
+ * @param {string} str
+ * @param {number} spos
+ * @param {number} len
+ * @return {string | null}
+ */
+const tryInternAsciiStr = (owner, str, spos, len) => {
+  const cache = owner._strCache
+  if (cache !== null) {
+    const h = hashStr32(str, spos, len)
+    const hashes = /** @type {Int32Array} */ (owner._strHashes)
+    const idx = ((h ^ (h >>> 10)) & owner._strCacheSetMask) << 1
+    if (hashes[idx] === h) {
+      const c0 = cache[idx]
+      if (c0.length === len) {
+        let match = true
+        for (let i = 0; i < len; i++) {
+          if (c0.charCodeAt(i) !== str.charCodeAt(spos + i)) {
+            match = false
+            break
+          }
+        }
+        if (match) {
+          return c0
+        }
+      }
+    }
+    const idx1 = idx | 1
+    if (hashes[idx1] === h) {
+      const c1 = cache[idx1]
+      if (c1.length === len) {
+        let match = true
+        for (let i = 0; i < len; i++) {
+          if (c1.charCodeAt(i) !== str.charCodeAt(spos + i)) {
+            match = false
+            break
+          }
+        }
+        if (match) {
+          cache[idx1] = cache[idx]
+          hashes[idx1] = hashes[idx]
+          cache[idx] = c1
+          hashes[idx] = h
+          return c1
+        }
+      }
+    }
+    const out = tryFlatAsciiSlice(str, spos, len)
+    if (out === null) return null
+    if (cache[idx].length === 0) {
+      cache[idx] = out
+      hashes[idx] = h
+    } else {
+      cache[idx1] = out
+      hashes[idx1] = h
+    }
+    owner._strCacheDirty = true
+    return out
+  }
+  return internAsciiStrCold(owner, str, spos, len)
+}
+
+/**
+ * Read a length-prefixed UTF-8 string from `decoder`, interning verified pure-ASCII strings of
+ * length `2..maxLen` (`maxLen <= 64`) in `owner`'s bounded 2-way Hot/Probation cache and
+ * returning flat strings with zero `Uint8Array` pinning. Single-byte ASCII (`len === 1`) uses
+ * V8's built-in single-char table without polluting the cache.
+ *
+ * @param {decoding.Decoder} decoder
+ * @param {StringInternOwner} owner
+ * @param {number} maxLen
+ * @return {string}
+ */
+const readInternedVarString = (decoder, owner, maxLen) => {
+  const startPos = decoder.pos
+  const len = readSafeVarUint(decoder)
+  if (len === 0) {
+    return ''
+  }
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (len > arr.length - pos) {
+    throw error.create('Unexpected end of array')
+  }
+  if (len === 1) {
+    const b0 = arr[pos]
+    if (b0 < 0x80) {
+      decoder.pos = pos + 1
+      return String.fromCharCode(b0)
+    }
+  } else if (maxLen >= 2 && len >= 2 && len <= maxLen) {
+    if (arr[pos] < 0x80) {
+      const res = owner._strCache !== null
+        ? tryInternAsciiBytes(owner, arr, pos, len)
+        : internAsciiBytesCold(owner, arr, pos, len)
+      if (res !== null) {
+        decoder.pos = pos + len
+        return res
+      }
+    }
+  } else if (len <= 64 && arr[pos] < 0x80) {
+    const res = tryDecodeAsciiBytes(arr, pos, len)
+    if (res !== null) {
+      decoder.pos = pos + len
+      return res
     }
   }
   decoder.pos = startPos
@@ -605,7 +1172,7 @@ const readInternedVarKey = (decoder, owner) => {
  * @param {decoding.Decoder} decoder
  * @param {number} maxDepth
  * @param {number} depth
- * @param {{ _keyCache: Array<string> | null } | null} owner
+ * @param {StringInternOwner | null} owner
  * @return {any}
  */
 const _readSafeAny = (decoder, maxDepth, depth, owner) => {
@@ -634,7 +1201,7 @@ const _readSafeAny = (decoder, maxDepth, depth, owner) => {
     case 120:
       return true
     case 119:
-      return readFastVarString(decoder)
+      return owner !== null ? readInternedVarString(decoder, owner, ANY_STR_INTERN_MAX) : readFastVarString(decoder)
     case 118: {
       if (depth >= maxDepth) {
         throw error.unexpectedCase()
@@ -1131,6 +1698,42 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
      */
     this._keyCache = null
     /**
+     * Whether `_keyCache` has received writes since the last reset/scrub.
+     * @type {boolean}
+     */
+    this._keyCacheDirty = false
+    /**
+     * Lazily allocated 2-way Hot/Probation (SLRU-2) packed ASCII string interning cache
+     * (`''`-sentinel, even = hot way 0, odd = probation way 1), cleared on reset/scrub.
+     * @type {Array<string> | null}
+     */
+    this._strCache = null
+    /**
+     * Parallel 32-bit hash tags for `_strCache` enabling 2-compare miss short-circuiting.
+     * @type {Int32Array | null}
+     */
+    this._strHashes = null
+    /**
+     * Bitmask `(numSets - 1)` for `_strCache` (`0` when `_strCache === null`).
+     * @type {number}
+     */
+    this._strCacheSetMask = 0
+    /**
+     * Whether `_strCache` has received writes since the last reset/scrub.
+     * @type {boolean}
+     */
+    this._strCacheDirty = false
+    /**
+     * 1-slot staging string avoiding `_strCache` array allocation on 1-string / 2-identical updates.
+     * @type {string}
+     */
+    this._strLast = ''
+    /**
+     * Cached 32-bit hash of `_strLast`.
+     * @type {number}
+     */
+    this._strLastHash = 0
+    /**
      * Lazy per-decoder byte-slice cache for frozen plain-object `ContentFormat` flyweights
      * (keyed by format key -> flat `[start0, len0, cf0, ...]` into `restDecoder.arr`,
      * capped at 64 entries total and invalidated if `restDecoder.arr` changes).
@@ -1185,7 +1788,9 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {string}
    */
   readString () {
-    return readFastVarString(this.restDecoder)
+    return (CONTENT_STR_INTERN_MAX > 0 && isStandardRestDecoder(this))
+      ? readInternedVarString(this.restDecoder, this, CONTENT_STR_INTERN_MAX)
+      : readFastVarString(this.restDecoder)
   }
 
   /**
@@ -1219,7 +1824,7 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {any}
    */
   readAny () {
-    return _readSafeAny(this.restDecoder, 128, 0, this)
+    return _readSafeAny(this.restDecoder, 128, 0, isStandardRestDecoder(this) ? this : null)
   }
 
   /**
@@ -1242,9 +1847,11 @@ export class UpdateDecoderV1 extends IdSetDecoderV1 {
    * @return {string}
    */
   readKey () {
-    return readInternedVarKey(this.restDecoder, this)
+    return isStandardRestDecoder(this) ? readInternedVarKey(this.restDecoder, this) : readFastVarString(this.restDecoder)
   }
 }
+
+const _defaultReadStringV1 = UpdateDecoderV1.prototype.readString
 
 export class IdSetDecoderV2 {
   /**
@@ -1381,9 +1988,9 @@ export const readRawStringSlice = (dec, len) => {
   let rem = len
   if (dec._rawPendingLowSurr !== 0) {
     prefix = String.fromCharCode(dec._rawPendingLowSurr)
-    dec._rawPendingLowSurr = 0
     rem--
     if (rem === 0) {
+      dec._rawPendingLowSurr = 0
       return prefix
     }
   }
@@ -1474,12 +2081,13 @@ export const readRawStringSlice = (dec, len) => {
       }
     }
   }
-  dec._rawStrPos = bPos
   // Because every non-ASCII branch advances >= 2 bytes per code unit (or 4 per 2),
   // bPos - bStart === sliceUnits holds iff every byte in [bStart, bPos) was verified < 0x80.
   const body = (bPos - bStart === sliceUnits && sliceUnits <= 64)
     ? decodeAsciiSlice(arr, bStart, sliceUnits)
     : string.decodeUtf8(arr.subarray(bStart, bPos))
+  dec._rawPendingLowSurr = 0
+  dec._rawStrPos = bPos
   return prefix.length === 0 ? body : (prefix + body)
 }
 
@@ -1633,6 +2241,78 @@ export const validateRemainingRawUtf8 = dec => {
   }
 }
 
+/**
+ * Read `len` UTF-16 code units from `dec`'s V2 string stream (`_rawStrMode` or `stringDecoder.str`),
+ * interning verified pure-ASCII slices of length `2..maxLen` (`maxLen <= 64`) in `dec`'s bounded
+ * 2-way Hot/Probation cache while guaranteeing flat, unpinned strings and exact UTF-8/EOF/surrogate
+ * parity.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @param {decoding.StringDecoder} strDec
+ * @param {number} len
+ * @param {number} maxLen
+ * @return {string}
+ */
+const readV2StringSlice = (dec, strDec, len, maxLen) => {
+  const spos = strDec.spos
+  if (dec._rawStrMode) {
+    if (typeof len !== 'number' || !(len >= 0) || (len <= 0x7fffffff ? (len | 0) !== len : !Number.isInteger(len))) {
+      throw error.create('Unexpected end of array')
+    }
+    if (len === 0) {
+      return ''
+    }
+    if (dec._rawPendingLowSurr === 0) {
+      const bPos = dec._rawStrPos
+      const arr = dec._rawStrArr
+      if (len === 1) {
+        if (bPos < dec._rawStrEnd) {
+          const b0 = arr[bPos]
+          if (b0 < 0x80) {
+            dec._rawStrPos = bPos + 1
+            strDec.spos = spos + 1
+            return String.fromCharCode(b0)
+          }
+        }
+      } else if (maxLen >= 2 && len >= 2 && len <= maxLen && bPos + len <= dec._rawStrEnd && arr[bPos] < 0x80) {
+        const res = tryInternAsciiBytes(dec, arr, bPos, len)
+        if (res !== null) {
+          dec._rawStrPos = bPos + len
+          strDec.spos = spos + len
+          return res
+        }
+      }
+    }
+    const res = readRawStringSlice(dec, len)
+    strDec.spos = spos + len
+    return res
+  }
+  const str = strDec.str
+  if (typeof len !== 'number' || !(len >= 0 && len <= str.length - spos) || (len | 0) !== len) {
+    throw error.create('Unexpected end of array')
+  }
+  const end = spos + len
+  strDec.spos = end
+  if (len === 0) {
+    return ''
+  }
+  if (len === 1) {
+    return str.slice(spos, end)
+  }
+  if (maxLen >= 2 && len >= 2 && len <= maxLen && str.charCodeAt(spos) < 0x80) {
+    const res = dec._strCache !== null
+      ? tryInternAsciiStr(dec, str, spos, len)
+      : internAsciiStrCold(dec, str, spos, len)
+    if (res !== null) {
+      return res
+    }
+  }
+  if (len < 13 || (spos === 0 && end === str.length)) {
+    return str.slice(spos, end)
+  }
+  return copyFlatStringSlice(str, spos, len)
+}
+
 export class UpdateDecoderV2 extends IdSetDecoderV2 {
   /**
    * @param {decoding.Decoder} decoder
@@ -1652,6 +2332,42 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
      * @type {Array<string> | null}
      */
     this._keyCache = null
+    /**
+     * Whether `_keyCache` has received writes since the last reset/scrub.
+     * @type {boolean}
+     */
+    this._keyCacheDirty = false
+    /**
+     * Lazily allocated 2-way Hot/Probation (SLRU-2) packed ASCII string interning cache
+     * (`''`-sentinel, even = hot way 0, odd = probation way 1), cleared on reset/scrub.
+     * @type {Array<string> | null}
+     */
+    this._strCache = null
+    /**
+     * Parallel 32-bit hash tags for `_strCache` enabling 2-compare miss short-circuiting.
+     * @type {Int32Array | null}
+     */
+    this._strHashes = null
+    /**
+     * Bitmask `(numSets - 1)` for `_strCache` (`0` when `_strCache === null`).
+     * @type {number}
+     */
+    this._strCacheSetMask = 0
+    /**
+     * Whether `_strCache` has received writes since the last reset/scrub.
+     * @type {boolean}
+     */
+    this._strCacheDirty = false
+    /**
+     * 1-slot staging string avoiding `_strCache` array allocation on 1-string / 2-identical updates.
+     * @type {string}
+     */
+    this._strLast = ''
+    /**
+     * Cached 32-bit hash of `_strLast`.
+     * @type {number}
+     */
+    this._strLastHash = 0
     /**
      * Logical key count read so far (`>= this.keys.length` when `_discardKeys` is enabled on
      * internally owned decoders whose `keyClockDecoder` is provably strictly monotonic).
@@ -1765,33 +2481,23 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    */
   readString () {
     const strDec = this.stringDecoder
-    if (strDec.read !== decoding.StringDecoder.prototype.read) {
+    if (strDec.read !== _defaultStringDecoderRead) {
       return strDec.read()
     }
-    const len = strDec.decoder.read === decoding.UintOptRleDecoder.prototype.read
+    const stdLenDec = strDec.decoder.read === _defaultUintOptRleDecoderRead
+    const len = stdLenDec
       ? readUintOptRle(strDec.decoder)
       : strDec.decoder.read()
-    const spos = strDec.spos
-    if (this._rawStrMode) {
-      if (len < 0) {
-        throw error.create('Unexpected end of array')
-      }
-      if (len === 0) {
-        return ''
-      }
-      const res = readRawStringSlice(this, len)
-      strDec.spos = spos + len
-      return res
-    }
-    const end = spos + len
-    if (len < 0 || len > strDec.str.length - spos) {
-      throw error.create('Unexpected end of array')
-    }
-    strDec.spos = end
-    if (len < 13 || (spos === 0 && end === strDec.str.length)) {
-      return strDec.str.slice(spos, end)
-    }
-    return copyFlatStringSlice(strDec.str, spos, len)
+    const maxLen = (
+      stdLenDec &&
+      strDec instanceof decoding.StringDecoder &&
+      strDec.constructor === decoding.StringDecoder &&
+      strDec.decoder instanceof decoding.UintOptRleDecoder &&
+      strDec.decoder.constructor === decoding.UintOptRleDecoder
+    )
+      ? CONTENT_STR_INTERN_MAX
+      : 0
+    return readV2StringSlice(this, strDec, len, maxLen)
   }
 
   /**
@@ -1831,7 +2537,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {any}
    */
   readAny () {
-    return _readSafeAny(this.restDecoder, 128, 0, this)
+    return _readSafeAny(this.restDecoder, 128, 0, isStandardRestDecoder(this) ? this : null)
   }
 
   /**
@@ -1849,7 +2555,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {any}
    */
   readJSON () {
-    return _readSafeAny(this.restDecoder, 128, 0, this)
+    return _readSafeAny(this.restDecoder, 128, 0, isStandardRestDecoder(this) ? this : null)
   }
 
   /**
@@ -1866,9 +2572,8 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
       /** @type {string | undefined} */
       let key
       if (
-        this.readString === UpdateDecoderV2.prototype.readString &&
-        this.stringDecoder.read === decoding.StringDecoder.prototype.read &&
-        this.stringDecoder.decoder.read === decoding.UintOptRleDecoder.prototype.read
+        this.readString === _defaultReadStringV2 &&
+        hasStandardStringSubDecoderV2(this)
       ) {
         const strDec = this.stringDecoder
         const len = readUintOptRle(strDec.decoder)
@@ -1915,6 +2620,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
               if (key === undefined) {
                 key = decodeAsciiSlice(arr, bPos, len)
                 cache[slot] = key
+                this._keyCacheDirty = true
               }
             } else {
               key = readRawStringSlice(this, len)
@@ -1932,7 +2638,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
           strDec.spos = end
           if (len === 0) {
             key = ''
-          } else if (len <= 64) {
+          } else if (len <= 64 && isStandardRestDecoder(this) && this.restDecoder.arr.length >= 256) {
             let h = 0
             for (let i = 0; i < len; i++) {
               h = ((h << 5) - h + str.charCodeAt(spos + i)) | 0
@@ -1961,9 +2667,10 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
             if (key === undefined) {
               key = (len < 13 || (spos === 0 && end === str.length)) ? str.slice(spos, end) : copyFlatStringSlice(str, spos, len)
               cache[slot] = key
+              this._keyCacheDirty = true
             }
           } else {
-            key = (spos === 0 && end === str.length) ? str.slice(spos, end) : copyFlatStringSlice(str, spos, len)
+            key = (len < 13 || (spos === 0 && end === str.length)) ? str.slice(spos, end) : copyFlatStringSlice(str, spos, len)
           }
         }
       } else {
@@ -1979,6 +2686,26 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
     }
   }
 }
+
+const _defaultReadStringV2 = UpdateDecoderV2.prototype.readString
+
+/**
+ * Whether `d.readString` is the unmodified module-load-time `UpdateDecoderV1.prototype.readString`.
+ *
+ * @param {UpdateDecoderV1} d
+ * @return {boolean}
+ * @private
+ */
+export const isDefaultReadStringV1 = d => d.readString === _defaultReadStringV1
+
+/**
+ * Whether `d.readString` is the unmodified module-load-time `UpdateDecoderV2.prototype.readString`.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ * @private
+ */
+export const isDefaultReadStringV2 = d => d.readString === _defaultReadStringV2
 
 /**
  * Whether `d.restDecoder` is an un-subclassed `lib0/decoding.Decoder`.
@@ -2011,6 +2738,47 @@ export const hasStandardRightIdSubDecodersV2 = d =>
   d.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
 
 /**
+ * Whether `d`'s V2 string sub-decoder (`stringDecoder` and its `UintOptRleDecoder`) are
+ * un-subclassed with un-overridden `.read` implementations.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const hasStandardStringSubDecoderV2 = d =>
+  d.stringDecoder instanceof decoding.StringDecoder &&
+  d.stringDecoder.constructor === decoding.StringDecoder &&
+  d.stringDecoder.read === _defaultStringDecoderRead &&
+  d.stringDecoder.decoder instanceof decoding.UintOptRleDecoder &&
+  d.stringDecoder.decoder.constructor === decoding.UintOptRleDecoder &&
+  d.stringDecoder.decoder.read === _defaultUintOptRleDecoderRead
+
+/**
+ * Fast override-guarded interned string read (`<= 64 B` pure ASCII) for `UpdateDecoderV1`
+ * structural identifiers (`parentSub`, root `parent` key). Caller MUST verify
+ * `isStandardRestDecoder(dec) && isDefaultReadStringV1(dec)`.
+ *
+ * @param {UpdateDecoderV1} dec
+ * @return {string}
+ * @private
+ */
+export const readInternedStringV1 = dec => readInternedVarString(dec.restDecoder, dec, PARENT_SUB_INTERN_MAX)
+
+/**
+ * Fast override-guarded interned string read (`<= 64 B` pure ASCII) for `UpdateDecoderV2`
+ * structural identifiers (`parentSub`, root `parent` key). Caller MUST verify
+ * `isDefaultReadStringV2(dec) && hasStandardStringSubDecoderV2(dec)`.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @return {string}
+ * @private
+ */
+export const readInternedStringV2 = dec => {
+  const strDec = dec.stringDecoder
+  const len = readUintOptRle(strDec.decoder)
+  return readV2StringSlice(dec, strDec, len, PARENT_SUB_INTERN_MAX)
+}
+
+/**
  * Whether all V2 sub-decoders and `restDecoder` on `d` have un-overridden `.read` implementations.
  *
  * @param {UpdateDecoderV2} d
@@ -2019,17 +2787,17 @@ export const hasStandardRightIdSubDecodersV2 = d =>
 export const hasStandardSubDecodersV2 = d =>
   isStandardRestDecoder(d) &&
   d.keyClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
-  d.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.clientDecoder.read === _defaultUintOptRleDecoderRead &&
   d.leftClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
   d.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
   d.infoDecoder.read === decoding.RleDecoder.prototype.read &&
   d.infoDecoder.reader === decoding.readUint8 &&
-  d.stringDecoder.read === decoding.StringDecoder.prototype.read &&
-  d.stringDecoder.decoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.stringDecoder.read === _defaultStringDecoderRead &&
+  d.stringDecoder.decoder.read === _defaultUintOptRleDecoderRead &&
   d.parentInfoDecoder.read === decoding.RleDecoder.prototype.read &&
   d.parentInfoDecoder.reader === decoding.readUint8 &&
-  d.typeRefDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
-  d.lenDecoder.read === decoding.UintOptRleDecoder.prototype.read
+  d.typeRefDecoder.read === _defaultUintOptRleDecoderRead &&
+  d.lenDecoder.read === _defaultUintOptRleDecoderRead
 
 /**
  * Enable sequential-key array discard on an internally-owned `UpdateDecoderV2` instance that is
@@ -2045,8 +2813,8 @@ export const enableV2KeyDiscard = decoder => {
 
 /**
  * Reset an internally-owned `UpdateDecoderV1` instance in place to decode the next `Uint8Array`
- * in a streaming batch without reallocating `Decoder` / `UpdateDecoderV1` wrappers. Preserves
- * `_keyCache` across updates (entries are content-verified before reuse).
+ * in a streaming batch without reallocating `Decoder` / `UpdateDecoderV1` wrappers. Clears
+ * `_keyCache` and `_strCache` so zero decoded strings are retained across updates.
  *
  * @param {UpdateDecoderV1} dec
  * @param {Uint8Array} update
@@ -2058,11 +2826,13 @@ export const resetUpdateDecoderV1 = (dec, update) => {
   dec._cfObjCache = null
   dec._cfObjCacheSize = 0
   dec._cfObjArr = null
+  resetInternCaches(dec, update.length)
 }
 
 /**
- * Scrub all input-buffer references from a pooled `UpdateDecoderV1` before returning it to
- * the module pool so incoming `Uint8Array.buffer`s can be reclaimed immediately by GC.
+ * Scrub all input-buffer and string-cache references from a pooled `UpdateDecoderV1` before
+ * returning it to the module pool so incoming `Uint8Array.buffer`s and decoded strings can be
+ * reclaimed immediately by GC.
  *
  * @param {UpdateDecoderV1} dec
  * @private
@@ -2073,6 +2843,7 @@ export const scrubUpdateDecoderV1 = dec => {
   dec._cfObjCache = null
   dec._cfObjCacheSize = 0
   dec._cfObjArr = null
+  scrubInternCaches(dec)
 }
 
 const SUBSTREAM_POOL_SLOTS = 9
@@ -2169,7 +2940,7 @@ const readPooledSubStream = (decoder, pool, slot) => {
 /**
  * Reset an internally-owned `UpdateDecoderV2` instance in place to decode the next `Uint8Array`
  * in a streaming batch without reallocating its 9 sub-decoder objects or `keys` array.
- * Preserves `_keyCache` across updates (entries are content-verified before reuse).
+ * Clears `_keyCache` and `_strCache` so zero decoded strings are retained across updates.
  * When `subPool` is provided (streaming `mergeUpdatesV2`), small sub-streams (`<= 64` bytes)
  * reuse exact-length pooled views instead of allocating per-update `Uint8Array.subarray` wrappers.
  * When `allowRawStr` is true and the V2 string table is `>= 256` UTF-8 bytes, defers decoding
@@ -2194,6 +2965,7 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null, allowRawStr = 
   dec._cfObjCache = null
   dec._cfObjCacheSize = 0
   dec._cfObjArr = null
+  resetInternCaches(dec, update.length)
   dec._rawStrMode = false
   dec._rawStrAscii = false
   dec._rawStrArr = EMPTY_UINT8ARRAY
@@ -2230,7 +3002,7 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null, allowRawStr = 
     sdec.pos = 0
     sdec.s = 0
     sdec.count = 0
-    if (allowRawStr) {
+    if (allowRawStr && dec.readString === _defaultReadStringV2 && sd.read === _defaultStringDecoderRead) {
       const strByteLen = readSafeVarUint(sdec)
       const bStart = sdec.pos
       if (strByteLen > sub.length - bStart) {
@@ -2293,6 +3065,7 @@ export const scrubUpdateDecoderV2 = dec => {
   dec._cfObjCache = null
   dec._cfObjCacheSize = 0
   dec._cfObjArr = null
+  scrubInternCaches(dec)
   dec._rawStrMode = false
   dec._rawStrAscii = false
   dec._rawStrArr = EMPTY_UINT8ARRAY

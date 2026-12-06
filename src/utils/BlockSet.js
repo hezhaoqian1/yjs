@@ -26,7 +26,7 @@ import {
 } from './updates.js'
 import { createGCRaw } from '../structs/GC.js'
 import { writeStructs } from './encoding-helpers.js'
-import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder, hasStandardLeftIdSubDecodersV2, hasStandardRightIdSubDecodersV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder, hasStandardLeftIdSubDecodersV2, hasStandardRightIdSubDecodersV2, hasStandardStringSubDecoderV2, isDefaultReadStringV1, isDefaultReadStringV2, readInternedStringV1, readInternedStringV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
 
 /**
  * Strip leading and trailing `Skip` blocks from `blockRange.refs`; delete `client` from `clients`
@@ -68,6 +68,7 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
   const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
   const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
   const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
+  let fastStrMode = -1
   /** @type {Map<number, number> | null} */
   let clientCache = null
   /** @param {number} c */
@@ -198,6 +199,21 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
           // If parent = null and neither left nor right are defined, then we know that `parent` is child of `y`
           // and we read the next string as parentYKey.
           // It indicates how we store/retrieve parent from `y.share`
+          let parent = null
+          let parentSub = null
+          if (cantCopyParentInfo) {
+            if (fastStrMode === -1) {
+              fastStrMode = (stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
+                ? 1
+                : ((isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
+            }
+            parent = decoder.readParentInfo()
+              ? (fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
+              : decoder.readLeftID()
+            if ((info & binary.BIT6) === binary.BIT6) {
+              parentSub = fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString())
+            }
+          }
           block = createItemRaw(
             client,
             clock,
@@ -209,8 +225,8 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
             rightOriginClient,
             rightOriginClock,
             hasRightOrigin,
-            cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
-            cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
+            parent, // parent
+            parentSub, // parentSub
             readItemContentRaw(decoder, info) // item content
           )
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
@@ -353,6 +369,18 @@ export const readUpdateStructs = decoder => {
         }
       }
     }
+    let parent = null
+    let parentSub = null
+    if (cantCopyParentInfo) {
+      const fastStrV1 = stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder))
+      const fastStrV2 = isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))
+      parent = decoder.readParentInfo()
+        ? (fastStrV1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrV2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
+        : decoder.readLeftID()
+      if ((info & binary.BIT6) === binary.BIT6) {
+        parentSub = fastStrV1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrV2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString())
+      }
+    }
     const block = createItemRaw(
       client,
       clock,
@@ -364,8 +392,8 @@ export const readUpdateStructs = decoder => {
       rightOriginClient,
       rightOriginClock,
       hasRightOrigin,
-      cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null,
-      cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null,
+      parent,
+      parentSub,
       readItemContentRaw(decoder, info)
     )
     if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
@@ -373,6 +401,8 @@ export const readUpdateStructs = decoder => {
     }
     return block
   }
+  const fastStrV1 = stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder))
+  const fastStrV2 = isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))
   /** @type {Map<number, number> | null} */
   let clientCache = null
   /** @type {Array<GC | Item | Skip>} */
@@ -471,8 +501,14 @@ export const readUpdateStructs = decoder => {
         rightOriginClient,
         rightOriginClock,
         hasRightOrigin,
-        cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null,
-        cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null,
+        cantCopyParentInfo
+          ? (decoder.readParentInfo()
+              ? (fastStrV1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrV2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
+              : decoder.readLeftID())
+          : null,
+        cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6
+          ? (fastStrV1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrV2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
+          : null,
         readItemContentRaw(decoder, info)
       )
       if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
@@ -564,6 +600,7 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
   const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
   const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
   const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
+  let fastStrMode = -1
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxBlocks = enforceV2Limit
@@ -737,6 +774,21 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
               }
             }
           }
+          let parent = null
+          let parentSub = null
+          if (cantCopyParentInfo) {
+            if (fastStrMode === -1) {
+              fastStrMode = (stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
+                ? 1
+                : ((isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
+            }
+            parent = decoder.readParentInfo()
+              ? (fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
+              : decoder.readLeftID()
+            if ((info & binary.BIT6) === binary.BIT6) {
+              parentSub = fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString())
+            }
+          }
           block = createItemRaw(
             client,
             clock,
@@ -748,8 +800,8 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
             rightOriginClient,
             rightOriginClock,
             hasRightOrigin,
-            cantCopyParentInfo ? (decoder.readParentInfo() ? decoder.readString() : decoder.readLeftID()) : null, // parent
-            cantCopyParentInfo && (info & binary.BIT6) === binary.BIT6 ? decoder.readString() : null, // parentSub
+            parent, // parent
+            parentSub, // parentSub
             readItemContentRaw(decoder, info) // item content
           )
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
