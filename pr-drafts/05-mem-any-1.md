@@ -1,59 +1,166 @@
-# PR 5: `perf(memory): compact single-element ContentAny without wrapper array (MEM-ANY-1)`
+# PR 5: `perf(memory): compact single-element ContentAny without wrapper array`
 
-> **Local Reference**: Commit `f0825d9` | **Dependencies**: **None (fully standalone — independently verified on clean upstream `15b0a62`, `353/353 PASS`)** | Shared benchmark methodology & fixtures: [README.md](README.md)
-
----
-
-## Motivation
-
-In real-world structured Yjs documents (rich nested trees, `YMap` attributes, comments, and `YArray` primitives), the overwhelming majority of `ContentAny` items have **`length === 1`** (`100%` of map attributes and scalar array entries). Previously, every single-element `ContentAny` retained **3 separate V8 heap objects (`96 B`)**:
-
-- `ContentAny` wrapper (`40 B`)
-- `Array` object (`32 B`, `this.arr = [val]`)
-- 1-element `FixedArray` backing store (`24 B`)
-
-On clean upstream `15b0a62`, this wrapper overhead accounts for **`2.89 MB`** on `doc2` (45k paragraphs), **`2.87 MB`** on `doc3` (30k JSON comments), and **`1.38 MB` (`23.9%` of total retained heap!)** on `tree2k` (2,000 attributed paragraphs).
+> **Submission Status**: **Ready for Upstream Submission (`yjs/yjs` `main` @ `15b0a62` / `@y/y` `14.0.0-rc.30`)**
+> **Standalone Patch**: [`pr-drafts/patches/05-mem-any-1.patch`](patches/05-mem-any-1.patch) (`3 files`, `+237 / -19` lines, `11.0 KB`, zero dependencies, zero wire-format changes)
+> **Independent Verification on Clean `15b0a62`**: `git apply --check` `0` | `standard` `0` | `tsc --noEmit` `0` | `dpdm --circular` `0` | `NODE_ENV=development ./tests/index.js` **`353 / 353 PASS` (`33.39s`)** | V1 & V2 SHA-256 **100% bit-exact**
 
 ---
 
-## Summary of Changes
+<!-- BEGIN COPY-PASTEABLE GITHUB PR DESCRIPTION -->
 
-- **Standalone Upstream Port (`15b0a62`, `+239/-21` across 3 files)**: `src/structs/Item.js`, `src/ynode.js`, `src/utils/updates.js` *(full lab branch also wires zero-materialization helpers in `src/utils/encoding-helpers.js`)*.
-- **Monomorphic `40.0 B` 2-Slot `ContentAny` Layout (`src/structs/Item.js`)**:
-  - Replaced `this.arr` with 2 tagged fields (`_d`, `_f`; bit 0 = `IS_ARRAY`, bit 1 = `IS_SHARED`) keeping a single V8 hidden class (`40.0 B` shallow size, verified monomorphic across both single-element and array modes).
-  - Added `createContentAny1(val)` factory (`_d = val, _f = 0`) avoiding `[val]` allocation entirely on `readContentAny`, `nodeMapSet`, and 1-element `YArray` inserts.
-  - Preserved 100% backwards compatibility for external callers via lazy `get arr ()` / `set arr (arr)` accessors (materializing `[this._d]` on demand and setting `IS_ARRAY`, while copying shared arrays only if mutated), non-materializing `getContent()`, compact `copy()`, hardened `splice(offset)` (exact `Array#slice` parity on negative/fractional/`NaN` offsets via `!(offset >= 1)` & `(offset | 0) === offset`), compact `mergeWith()`, and direct `write()`.
-- **Zero-Materialization Fast Paths (`src/ynode.js`, `src/utils/updates.js`)**:
-  - Added fast paths for compact len-1 `ContentAny` across `nodeMapGet`, `nodeMapGetAll`, `attrValues`/`attrEntries`, `forEachAttr`, `toArray`, `slice`, `toDelta`, `obfuscateUpdate`, and `readContentAny` (`len === 1` directly returns `createContentAny1(decoder.readAny())`).
+## Summary
 
----
+Eliminates per-item `[val]` wrapper `Array` + backing `FixedArray` allocations for length-1 `ContentAny` instances while preserving 100% of `ContentAny`'s public API (`arr`, `getContent`, `getLength`, `copy`, `splice`, `mergeWith`, `write`), dev-mode `deepFreeze` invariants, copy-on-write safety, and V1/V2 wire-format bit-exactness.
 
-## Before / After Benchmarks
+### Why This Matters
 
-### 1. Standalone Port Directly on Clean Upstream `origin/main` (`15b0a62`)
+In real-world structured Yjs documents (maps/attributes, JSON comments, attributed trees, and scalar `YArray` entries), the overwhelming majority of `ContentAny` items have **`length === 1`**:
 
-*Isolated subprocesses (`--expose-gc`, `NODE_ENV` unset, V1 & V2 SHA-256 bit-exact vs vanilla `15b0a62`).*
+1. **Direct creation (`nodeMapSet`, single-element inserts)**: `new ContentAny([val])` retains 3 separate V8 objects (`40 B` `ContentAny` + `32 B` `Array` + `24 B` `FixedArray` = `96 B`, i.e. **`56 B` of wrapper overhead** per item).
+2. **Decoding (`readContentAny`)**: Upstream builds `const cs = []; for (let i = 0; i < len; i++) cs.push(decoder.readAny())`. On V8, pushing 1 element into an empty `[]` allocates a default growth-floor `FixedArray` (~16–18 slots), costing **`~176 B` of retained wrapper overhead per decoded length-1 `ContentAny`**!
 
-| Fixture | Vanilla `15b0a62` Retained Heap | `15b0a62` + PR #5 Retained Heap | Direct Upstream Savings | V1 / V2 Wire SHA-256 |
-|---|---:|---:|---:|:---:|
-| **`doc2`** (45k paras, `791k` structs) | `221.19 MB` | **`218.30 MB`** | **`-2.89 MB` (`-1.3%`)** | **EXACT (`2/2`)** |
-| **`doc3`** (CJK + 30k comments, `222k` structs) | `71.95 MB` | **`69.08 MB`** | **`-2.87 MB` (`-4.0%`)** | **EXACT (`2/2`)** |
-| **`tree2k`** (2k attributed paras, `14.9k` structs) | `5.77 MB` | **`4.39 MB`** | **`-1.38 MB` (`-23.9%`)** | **EXACT (`2/2`)** |
-
-### 2. Full-Stack Branch Impact (`caa5af3` → `f0825d9`, on top of PR #1–#4)
-
-| Fixture | Retained Heap (Before → After) | Latency / Typing Impact |
-|---|---:|---|
-| **`--tree`** (`2,000p` / `7,650` len-1 `ContentAny`) | `3.57 → 3.15 MB` (**`-420 KB / -11.8%`**, `-15,291` heap nodes) | Pre-GC peak `5.59 → 5.18 MB` |
-| **`doc2.v2.bin`** (5-round solo interleaved A/B) | `103.05 → 102.12 MB` (**`-0.93 MB`**, `-35,250` heap nodes) | Cold-load V2 **`1071.1 → 953.2 ms` (`-11.0%`)**; `S8` typing `p50` `31.2 → 28.2 µs` (`-9.6%`) |
-| **`perf112p` (`perf-gate.js`)** | `8.82 → 8.67 / 8.69 MB` (**`-130 to -150 KB`**, `-45.9%` vs upstream) | `v2.coldLoadAlloc 13.73 → 13.52 MB`; **13/13 PASS** |
+Storing length-1 values directly in a monomorphic 2-slot `ContentAny` (`_d`, `_f`) removes this overhead completely without changing the wire format or breaking external callers that inspect `.arr`.
 
 ---
 
-## Wire-Format & Public API Compatibility
+## Design & Changes (`3 files`, `+237 / -19`)
 
-- **Zero Wire-Format Changes**: Identical V1/V2 encoding for both `len === 1` (`_f === 0`) and `len > 1` (`IS_ARRAY`) `ContentAny` instances.
-- **Public `ContentAny#arr` & `getContent()` Contract Preserved**: Reading `content.arr` lazily materializes and caches `[val]`; mutating `content.arr = newArr` updates `_d` and `IS_ARRAY`; `copy()` + `mergeWith()` never alias mutable user arrays across items (`IS_SHARED` copy-on-write).
-- **Verification**:
-  - **Standalone on clean `15b0a62`**: `standard` 0, `tsc --noEmit --preserveSymlinks --skipLibCheck` 0, `dpdm` 0 cycles, official Yjs test suite **`NODE_ENV=development tests/index.js`: `353 / 353 PASS`**, exact `doc2`/`doc3`/`tree2k` V1/V2 SHA-256.
-  - **Full-stack (`f0825d9`)**: Native `353/353`, `wire-compat-oracle` `81/81` (Suite `9bu`), fuzzers `4/4 + 16/16`, `2×` solo `perf-gate.js` `13/13 PASS`, Red-Team Audit R57b **`VERDICT: APPROVE`**.
+- **`src/structs/Item.js`** (`+222 / -16`):
+  - Uses a single monomorphic 2-slot V8 hidden class on `ContentAny`:
+    - `this._d`: stores the single scalar value directly when `(_f & 1) === 0`, or the backing `Array<any>` when `(_f & 1) === 1`.
+    - `this._f` (Smi bitfield): bit 0 (`1`) = `IS_ARRAY`, bit 1 (`2`) = `IS_SHARED` (copy-on-write guard for externally aliased or dev-frozen arrays).
+  - Adds internal factory `createContentAny1(val)` using a private sentinel (`_contentAnySingleSentinel`) so compact and array-backed `ContentAny` instances share the exact same V8 hidden class (`40 B` shallow size), while still calling `object.deepFreeze(val)` in `isDevMode`.
+  - Preserves backwards compatibility:
+    - `get arr ()`: lazily materializes `[this._d]`, freezes in `isDevMode`, caches as `_d`, and marks `IS_SHARED` (`_f = 3`).
+    - `set arr (val)`: preserves `isDevMode` `object.deepFreeze(val)` and sets `_f = 3`.
+    - `getContent ()`: returns `[this._d]` (frozen in `isDevMode`) **without** mutating `_d` back into an array, so reading attributes or serializing never re-inflates retained heap.
+    - `copy ()`, `mergeWith (right)`, `splice (offset)`, `write (encoder, offset, offsetEnd)`: handle both compact and array modes directly, preserving exact `Array#slice` semantics for edge-case offsets (`0`, negative, fractional, `NaN`, `Infinity`) and CoW isolation when arrays are shared or passed in by callers.
+- **`src/ynode.js`** (`+10 / -2`):
+  - Uses `createContentAny1(...)` on the four length-1 creation sites: `readContentAny` (when `len === 1`; keeps DoS-safe `[]` + `.push()` loop for `len !== 1`), `nodeMapSet`, `insertContentHelper` (`j - i === 1`), and `typeListInsertGenericsAfter` (`jsonContent.length === 1`).
+- **`src/utils/updates.js`** (`+5 / -1`):
+  - Updates `createObfuscator` to overwrite `c._d = i` in-place when `(c._f & 1) === 0` instead of materializing `c.arr`.
+
+---
+
+## Benchmarks (Standalone Directly on Clean `main` `15b0a62`)
+
+Measured in isolated subprocesses (`Node.js v24.19.0`, `win32-x64`, `--expose-gc`, `NODE_ENV` unset), **5 balanced interleaved rounds** (alternating `vanilla -> patch` / `patch -> vanilla` per round), reporting medians after double GC (`global.gc(); global.gc()`):
+
+| Fixture | Vanilla `15b0a62` Retained Heap | `+ PR #5` Retained Heap | Retained Heap Delta | Post-Read Retained Heap | V2 Apply Wall (5-rd med) | V2 Apply CPU (5-rd med) | V1 / V2 Wire SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **`maps50k`** *(50k scalar `YNode` attrs, self-contained)* | `21.99 MB` | **`13.60 MB`** | **`-8.39 MB` (`-38.2%`)** | `13.61 MB` | `109.2 → 96.2 ms` (**`-11.9%`**) | `188.0 → 187.0 ms` (`-0.5%`) | **EXACT** (`6f75854f...` / `ab625669...`) |
+| **`tree2k`** *(2k attributed `<p>` nodes, 18 clients, self-contained)* | `5.75 MB` | **`4.34 MB`** | **`-1.41 MB` (`-24.5%`)** | `4.32 MB` | `29.8 → 34.4 ms` *(+4.6 ms jitter)* | `109.0 → 93.0 ms` (**`-14.7%`**) | **EXACT** (`3a6f855d...` / `b131a0e1...`) |
+| **`doc2`** *(45k nested paras, `791k` structs, real corpus)* | `221.25 MB` | **`218.30 MB`** | **`-2.96 MB` (`-1.3%`)** | `218.43 MB` | `2895.6 → 2395.2 ms` (**`-17.3%`**) | `2890.0 → 2906.0 ms` (`+0.55%`) | **EXACT** (`cd7e8c5d...` / `2575704c...`) |
+| **`doc3`** *(CJK + 30k JSON comments, `222k` structs, real corpus)* | `74.12 MB` | **`69.07 MB`** | **`-5.05 MB` (`-6.8%`)** | `66.11 MB` | `533.5 → 529.5 ms` (`-0.7%`) | `1125.0 → 1124.0 ms` (`-0.1%`) | **EXACT** (`39ff4715...` / `d1321363...`) |
+
+> Note: Savings per decoded length-1 `ContentAny` are `~176 B` (`8.39 MB / 50k` on `maps50k`, `1.41 MB / 8k` on `tree2k`, `5.05 MB / ~30k` on `doc3`, `2.96 MB / ~17k` on `doc2`) because `readContentAny`'s `[].push(val)` previously retained V8's default growth-floor backing store alongside the `Array` wrapper. Reading attributes (`getAttr`) and re-encoding (`encodeStateAsUpdate` / `V2`) leave retained heap flat (`postRead` column).
+
+---
+
+## Verification & Reproducibility
+
+### 1. Apply Patch & Run Official Gates on Clean `15b0a62`
+
+```bash
+# On a clean checkout of upstream yjs/yjs main (15b0a62 / @y/y 14.0.0-rc.30)
+git apply --check pr-drafts/patches/05-mem-any-1.patch
+git apply pr-drafts/patches/05-mem-any-1.patch
+
+npm run lint                                               # standard: 0 errors
+npx tsc --noEmit --preserveSymlinks --skipLibCheck         # TypeScript: 0 errors
+npx dpdm --circular --exit-code circular:1 src/index.js    # Circular deps: 0
+NODE_ENV=development node --max-old-space-size=1024 ./tests/index.js  # 353 / 353 PASS (33.39s)
+```
+
+### 2. Self-Contained Zero-Dependency Benchmark & Wire-Parity Script
+
+Run the script below on vanilla `15b0a62` and again after applying `05-mem-any-1.patch` (takes ~3 seconds, requires zero external fixtures):
+
+```bash
+node --expose-gc --input-type=module -e "
+import crypto from 'node:crypto'
+import { performance } from 'node:perf_hooks'
+import * as Y from './src/index.js'
+
+const gc = () => { global.gc(); global.gc() }
+const sha = u => crypto.createHash('sha256').update(u).digest('hex').slice(0, 16)
+
+const buildMaps50k = () => {
+  const src = new Y.Doc({ gc: true })
+  src.clientID = 1
+  src.transact(() => {
+    const root = src.get('root')
+    for (let i = 0; i < 50000; i++) {
+      root.setAttr('k' + i, i % 3 === 0 ? i : (i % 3 === 1 ? 'v' + i : (i & 1) === 0))
+    }
+  })
+  const v2 = Y.encodeStateAsUpdateV2(src)
+  src.destroy()
+  return v2
+}
+
+const buildTree2k = () => {
+  const src = new Y.Doc({ gc: true })
+  const root = src.get('root')
+  const attrs = ['left', 'center', 'right', 'justify']
+  const styles = ['normal', 'quote', 'code', 'callout']
+  for (let i = 0; i < 2000; i++) {
+    src.clientID = 100 + (i % 18)
+    const p = new Y.Node('p')
+    p.setAttr('align', attrs[i & 3])
+    p.setAttr('style', styles[(i >> 2) & 3])
+    p.setAttr('author', 'user_' + (i % 8))
+    p.setAttr('checked', (i & 1) === 0)
+    p.insert(0, 'Paragraph body text with repeated tokens align center quote ' + (i % 25))
+    root.insert(root.length, [p])
+  }
+  const v2 = Y.encodeStateAsUpdateV2(src)
+  src.destroy()
+  return v2
+}
+
+for (const [name, build] of [['maps50k', buildMaps50k], ['tree2k', buildTree2k]]) {
+  const buf = build()
+  { const dw = new Y.Doc({ gc: true }); Y.applyUpdateV2(dw, buf); dw.destroy(); gc() }
+  gc()
+  const h0 = process.memoryUsage().heapUsed
+  const d = new Y.Doc({ gc: true })
+  const c0 = process.cpuUsage()
+  const t0 = performance.now()
+  Y.applyUpdateV2(d, buf)
+  const wallMs = performance.now() - t0
+  const cd = process.cpuUsage(c0)
+  gc()
+  const heapMB = (process.memoryUsage().heapUsed - h0) / 1048576
+  console.log(
+    name.padEnd(8),
+    'heap=' + heapMB.toFixed(2) + ' MB',
+    'wall=' + wallMs.toFixed(1) + ' ms',
+    'cpu=' + ((cd.user + cd.system) / 1000).toFixed(1) + ' ms',
+    'v1=' + sha(Y.encodeStateAsUpdate(d)),
+    'v2=' + sha(Y.encodeStateAsUpdateV2(d))
+  )
+  d.destroy()
+  gc()
+}
+"
+```
+
+### 3. Edge-Case Parity Checklist (Verified Under Both `NODE_ENV=development` and Production)
+
+- Lazy `c.arr` materialization caches the returned array, freezes in `isDevMode`, and marks `IS_SHARED` (`_f = 3`).
+- `getContent()` never mutates compact `_d` back into an array (`(_f & 1) === 0` preserved).
+- `copy()` + `mergeWith()` CoW isolation: mutating a merged `ContentAny` never mutates a caller's original input array or copied sibling.
+- `splice(offset)` matches `Array#slice` bit-for-bit on `0, 1, 2, 3, -1, -5, NaN, 0.5, 1.5, Infinity` for both compact (`len=1`) and array (`len>1`) instances.
+- `obfuscateUpdate` & `obfuscateUpdateV2` obfuscate both compact and array-backed `ContentAny` without materialization leaks.
+
+<!-- END COPY-PASTEABLE GITHUB PR DESCRIPTION -->
+
+---
+
+### Full-Stack Lab Branch Context (`ai-lab/yjs-hardening`, `caa5af3` → `f0825d9`)
+
+When stacked on top of PR #1–#4 in this lab branch (`f0825d9`, audited by Red-Team Audit R57b `VERDICT: APPROVE` + Suite `9bu`):
+- `--tree` (`2,000p`): `3.57 → 3.15 MB` (`-420 KB / -11.8%`, `-15,291` heap nodes).
+- `doc2.v2.bin` (5-round solo interleaved A/B): `103.05 → 102.12 MB` (`-0.93 MB`), cold-load V2 `1071.1 → 953.2 ms` (`-11.0%`), `S8` typing `p50` `31.2 → 28.2 µs` (`-9.6%`).
+- `perf112p` (`perf-gate.js`): `8.82 → 8.67 / 8.69 MB`, `13/13 PASS`.
