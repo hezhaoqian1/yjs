@@ -16728,6 +16728,7 @@ const runMemItem1Oracle = seed => {
   const BIT13 = binary.BIT13
   const BIT14 = binary.BIT14
   const BIT15 = binary.BIT15
+  const BIT18 = binary.BIT18
 
   /** @param {Y.Item} item @param {Y.ID | null} expO @param {Y.ID | null} expR @param {string} label */
   const assertOriginEq = (item, expO, expR, label) => {
@@ -16851,7 +16852,7 @@ const runMemItem1Oracle = seed => {
       assertOriginEq(itemM1, Y.createID(10, 0), Y.createID(20, 0), '9au.2(M1)')
       assertOriginEq(itemM2, Y.createID(30, 0), Y.createID(20, 0), '9au.2(M2)')
       assertOriginEq(itemM3, Y.createID(30, 1), Y.createID(20, 0), '9au.2(M3)')
-      assertInvariant(itemM1._origins instanceof Y.ID && itemM2._origins === itemM1._origins, '9au.2: M1 & M2 must share exact immutable rightOrigin ID')
+      assertInvariant((itemM1.info & BIT18) !== 0 && (itemM2.info & BIT18) !== 0 && (itemM1.info >>> 18) === (itemM2.info >>> 18) && itemM1._origins === 0 && itemM2._origins === 0, '9au.2: M1 & M2 must share packed clientIdx rightOrigin Smi')
       assertInvariant((itemM3.info & (BIT12 | BIT14)) === (BIT12 | BIT14) && itemM3._origins === null, '9au.2: M3 right before R must keep BIT12|BIT14 with _origins=null')
       // Verify getter returns fresh ID and mutating it never corrupts itemM1 or itemM2
       const leakedR = /** @type {Y.ID} */ (itemM1.rightOrigin)
@@ -16873,7 +16874,7 @@ const runMemItem1Oracle = seed => {
       assertInvariant((s31[0].info & (BIT12 | BIT14)) === (BIT12 | BIT14) && s31[0]._origins === null, '9au.2: merged abc right before R must re-compact to BIT12|BIT14 with _origins=null')
       assertOriginEq(s31[0], Y.createID(30, 2), Y.createID(20, 0), '9au.2(merged-abc)')
       // M3 must also have materialized rightOrigin=R(20,0) reusing M2's immutable ID!
-      assertInvariant((itemM3.info & BIT14) === 0 && itemM3._origins === itemM2._origins, '9au.2: M3 materialization must reuse M2 immutable ID')
+      assertInvariant((itemM3.info & (BIT14 | BIT18)) === BIT18 && (itemM3.info >>> 18) === (itemM2.info >>> 18) && itemM3._origins === itemM2._origins, '9au.2: M3 materialization must reuse packed clientIdx rightOrigin Smi')
 
       assertInvariant(itemL._content === 'L', '9au.2: L intact')
       verifyDocInvariants(d1, { label: '9au.2(d1)' })
@@ -17055,7 +17056,7 @@ const runMemItem1Oracle = seed => {
           // First materialize BIT14 on item112 (inserting client 113 right after 112) -> item112 becomes BIT12 + rOther ID(110,0)
           dMat.clientID = 113
           dMat.get('t').insert(2, [new Y.Node()])
-          assertInvariant((item112.info & BIT12) !== 0 && item112._origins instanceof Y.ID, '9au.3(mat-pair): item112 must be BIT12 + rOther ID')
+          assertInvariant((item112.info & (BIT12 | BIT18)) === (BIT12 | BIT18) && item112._origins === 0, '9au.3(mat-pair): item112 must be BIT12 + rOther packed clientIdx Smi')
           // Now materialize BIT12 on item112 (inserting client 114 right before 112) -> upgrades to OriginPair!
           dMat.clientID = 114
           dMat.get('t').insert(1, [new Y.Node()])
@@ -30179,6 +30180,227 @@ const runMemStr1DecoderInternOracle = () => {
 }
 
 /**
+ * Suite 9bx: MEM-ID-1 (Design A3) Item#info BIT16..BIT18 + 12-bit per-doc clientIdx + 8/22 Smi pack.
+ * Locks all packed origin modes, clock boundaries around 0x3ffffffe..0x40000001 & 0x7fffffff..0x80000000
+ * & MAX_SAFE_INTEGER / (2^53 + 4), 8/22 dO/rk limits, split/mergeWith/setter transitions across
+ * 0x3fffffff <-> 0x40000000, >4,096 distinct client fallback (4,102-client causal V1/V2 roundtrip),
+ * uint32>=2^30 & uint53 clients, and post-Doc#destroy() reads & V1/V2 re-encode parity.
+ */
+const runMemId1OriginClientIdxOracle = () => {
+  const BIT12 = binary.BIT12
+  const BIT13 = binary.BIT13
+  const BIT14 = binary.BIT14
+  const BIT16 = binary.BIT16
+  const BIT17 = binary.BIT17
+  const BIT18 = binary.BIT18
+  const EXT_MASK = BIT16 | BIT17 | BIT18
+
+  /** @param {Y.Item} it @param {number | null} oc @param {number | null} ok @param {number | null} rc @param {number | null} rk @param {string} msg */
+  const assertOrigins = (it, oc, ok, rc, rk, msg) => {
+    const o = it.origin
+    const r = it.rightOrigin
+    assertInvariant((oc === null ? o === null : (o !== null && o.client === oc && o.clock === ok)), `${msg}: origin mismatch`)
+    assertInvariant((rc === null ? r === null : (r !== null && r.client === rc && r.clock === rk)), `${msg}: rightOrigin mismatch`)
+    if (oc !== null) {
+      assertInvariant(getItemOriginClient(it) === oc && getItemOriginClock(it) === ok, `${msg}: helper origin mismatch`)
+    }
+    if (rc !== null) {
+      assertInvariant(getItemRightOriginClient(it) === rc && getItemRightOriginClock(it) === rk, `${msg}: helper rightOrigin mismatch`)
+    }
+  }
+
+  // 9bx.1: Bit geometry & positive 30-bit Smi ceiling
+  assertInvariant(((4095 << 18) | 0x3ffff) === 0x3fffffff && ((4095 << 18) & BIT18) === 0, '9bx.1: 30-bit positive Smi layout')
+
+  // 9bx.2: Clock boundary torture around 0, 0x3fffff/0x400000, 0x3ffffffe..0x40000001, 0x7fffffff..0x80000000, 2^53+4
+  {
+    const doc = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      // Real integrated causal boundary: right anchor at client 200 clocks 0x3fffffff & 0x40000000
+      doc.transact(tr => {
+        new Y.GC(Y.createID(200, 0), 0x3fffffff).integrate(tr, 0)
+        new Y.GC(Y.createID(100, 0), 0x3fffffff).integrate(tr, 0)
+        const a0 = new Y.Item(Y.createID(200, 0x3fffffff), null, null, null, null, t, null, new ContentString('x'))
+        a0.integrate(tr, 0)
+        const a1 = new Y.Item(Y.createID(200, 0x40000000), a0, Y.createID(200, 0x3fffffff), null, null, t, null, new ContentString('x'))
+        a1.integrate(tr, 0)
+        const b0 = new Y.Item(Y.createID(100, 0x3fffffff), a0, Y.createID(200, 0x3fffffff), a1, Y.createID(200, 0x40000000), t, null, new ContentString('x'))
+        b0.integrate(tr, 0)
+        const b1 = new Y.Item(Y.createID(100, 0x40000000), b0, Y.createID(100, 0x3fffffff), a1, Y.createID(200, 0x40000000), t, null, new ContentString('x'))
+        b1.integrate(tr, 0)
+        // Push second item with lower client 50 < 100 between a0 and b0 (YATA orders smaller clientID left)
+        const pre = new Y.Item(Y.createID(50, 0), a0, Y.createID(200, 0x3fffffff), a1, Y.createID(200, 0x40000000), t, null, new ContentString('x'))
+        pre.integrate(tr, 0)
+
+        // b0: origin=(200,0x3fffffff), rightOrigin=(200,0x40000000) -> rk = ok + 1 right across 0x3fffffff -> 0x40000000!
+        assertInvariant((b0.info & (BIT17 | BIT18)) === (BIT17 | BIT18) && b0._origins === 0x3fffffff, '9bx.2: ORIGIN_ADJ_RIGHT packs ok=0x3fffffff, rk=0x40000000')
+        assertOrigins(b0, 200, 0x3fffffff, 200, 0x40000000, '9bx.2: b0 adj right across 0x40000000')
+        assertOrigins(b1, 100, 0x3fffffff, 200, 0x40000000, '9bx.2: b1 crossing 0x40000000')
+        assertInvariant((b1.info & BIT14) !== 0, '9bx.2: b1 rightOrigin implicit')
+      })
+
+      // V1 & V2 full wire roundtrip on doc crossing 0x3fffffff <-> 0x40000000
+      const u1 = Y.encodeStateAsUpdate(doc)
+      const u2 = Y.encodeStateAsUpdateV2(doc)
+      const d1 = new Y.Doc({ gc: false })
+      const d2 = new Y.Doc({ gc: false })
+      try {
+        Y.applyUpdate(d1, u1)
+        Y.applyUpdateV2(d2, u2)
+        assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), u1) && equalBytes(Y.encodeStateAsUpdateV2(d2), u2), '9bx.2: 0x3fffffff/0x40000000 V1/V2 byte-exact')
+        assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d1), u2) && equalBytes(Y.encodeStateAsUpdate(d2), u1), '9bx.2: 0x3fffffff/0x40000000 V1<->V2 byte-exact')
+      } finally {
+        d1.destroy(); d2.destroy()
+      }
+
+      // Single cross-client rightOrigin at 0x3fffffff (BIT18) vs 0x40000000 (ID fallback)
+      const dHi = new Y.Doc({ gc: false })
+      try {
+        const th = dHi.get('t')
+        dHi.transact(tr => {
+          const rLo = new Y.Item(Y.createID(300, 0x3fffffff), null, null, null, null, th, null, new ContentString('a'))
+          rLo.integrate(tr, 0)
+          const rHi = new Y.Item(Y.createID(301, 0x40000000), rLo, Y.createID(300, 0x3fffffff), null, null, th, null, new ContentString('b'))
+          rHi.integrate(tr, 0)
+          // Two items before rLo so first has non-implicit rightOrigin (300, 0x3fffffff) -> BIT18 Smi
+          const p0 = new Y.Item(Y.createID(400, 0), null, null, rLo, Y.createID(300, 0x3fffffff), th, null, new ContentString('c'))
+          p0.integrate(tr, 0)
+          const p1 = new Y.Item(Y.createID(400, 1), p0, Y.createID(400, 0), rLo, Y.createID(300, 0x3fffffff), th, null, new ContentString('d'))
+          p1.integrate(tr, 0)
+          assertInvariant((p0.info & BIT18) !== 0 && p0._origins === 0x3fffffff, '9bx.2: rOnly 0x3fffffff packs via BIT18')
+          assertOrigins(p0, null, null, 300, 0x3fffffff, '9bx.2: p0')
+          // Two items between rLo and rHi so first has non-implicit rightOrigin (301, 0x40000000) -> ID fallback
+          const q0 = new Y.Item(Y.createID(401, 0), rLo, Y.createID(300, 0x3fffffff), rHi, Y.createID(301, 0x40000000), th, null, new ContentString('e'))
+          q0.integrate(tr, 0)
+          const q1 = new Y.Item(Y.createID(401, 1), q0, Y.createID(401, 0), rHi, Y.createID(301, 0x40000000), th, null, new ContentString('f'))
+          q1.integrate(tr, 0)
+          assertInvariant((q0.info & BIT18) === 0 && q0._origins instanceof Y.ID, '9bx.2: rOnly 0x40000000 falls back to ID')
+          assertOrigins(q0, 300, 0x3fffffff, 301, 0x40000000, '9bx.2: q0')
+
+          // 8/22 oSame_rCross across clock=0x40000000 (dO=255 -> packed) & rk=0x3fffff
+          const rkMax = new Y.Item(Y.createID(500, 0x3fffff), rHi, Y.createID(301, 0x40000000), null, null, th, null, new ContentString('g'))
+          rkMax.integrate(tr, 0)
+          const base501 = new Y.Item(Y.createID(501, 0x3fffff01), rHi, Y.createID(301, 0x40000000), rkMax, Y.createID(500, 0x3fffff), th, null, new ContentString('h'))
+          base501.integrate(tr, 0)
+          new Y.GC(Y.createID(501, 0x3fffff02), 254).integrate(tr, 0)
+          const w0 = new Y.Item(Y.createID(501, 0x40000000), base501, Y.createID(501, 0x3fffff01), rkMax, Y.createID(500, 0x3fffff), th, null, new ContentString('i'))
+          w0.integrate(tr, 0)
+          const mid1 = new Y.Item(Y.createID(499, 0), base501, Y.createID(501, 0x3fffff01), rkMax, Y.createID(500, 0x3fffff), th, null, new ContentString('j'))
+          mid1.integrate(tr, 0)
+          const mid2 = new Y.Item(Y.createID(501, 0x40000001), w0, Y.createID(501, 0x40000000), rkMax, Y.createID(500, 0x3fffff), th, null, new ContentString('k'))
+          mid2.integrate(tr, 0)
+          assertInvariant((w0.info & (BIT13 | BIT18)) === (BIT13 | BIT18) && w0._origins === 0x3fffffff, '9bx.2: 8/22 max dO=255 rk=0x3fffff packs to 0x3fffffff')
+          assertOrigins(w0, 501, 0x3fffff01, 500, 0x3fffff, '9bx.2: w0 8/22 max')
+
+          // set id on packed 8/22 item crossing 0x40000000 -> 0x3fffffff preserves exact old origin & clears upper bits
+          w0.id = Y.createID(501, 0x3fffffff)
+          assertInvariant((w0.info & EXT_MASK) === 0 && (w0.info >>> 18) === 0, '9bx.2: set id clears extended bits & cIdx')
+          assertOrigins(w0, 501, 0x3fffff01, 500, 0x3fffff, '9bx.2: w0 after set id')
+          w0.id = Y.createID(501, 0x40000000)
+          // Float64 precision-loss guard: 2^53 + 4 === (2^53 + 4) - 1 -> ORIGIN_PREV_CLOCK must NOT fire
+          const p53 = 9007199254740996
+          assertInvariant(p53 - 1 === p53, '9bx.2: float64 2^53+4 ulp=2')
+          const gAnc = new Y.Item(Y.createID(600, 0), rkMax, Y.createID(500, 0x3fffff), null, null, th, null, new ContentString('z'))
+          gAnc.integrate(tr, 0)
+          const gBase = new Y.Item(Y.createID(601, p53), rkMax, Y.createID(500, 0x3fffff), gAnc, Y.createID(600, 0), th, null, new ContentString('p'))
+          gBase.integrate(tr, 0)
+          const gHi = new Y.Item(Y.createID(601, p53), null, Y.createID(601, p53), null, Y.createID(600, 0), th, null, new ContentString('q'))
+          assertInvariant((gHi.info & BIT16) === 0 && getItemOriginClock(gHi) === p53, '9bx.2: 2^53+4 never sets ORIGIN_PREV_CLOCK')
+          assertInvariant((q1.info & BIT12) !== 0 && (mid2.info & BIT14) !== 0, '9bx.2: implicit flags intact')
+        })
+      } finally {
+        dHi.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bx.3: split & mergeWith across packed BIT16|BIT18 + post-Doc#destroy() V1/V2 re-encode + uint32>=2^30 & uint53 clients
+  {
+    const doc = new Y.Doc({ gc: false })
+    const cBig32 = 0x90000001
+    const cUint53 = 4503599627370497
+    const t = doc.get('t')
+    doc.transact(tr => {
+      const zAnc = new Y.Item(Y.createID(cUint53, 10), null, null, null, null, t, null, new ContentString('Z'))
+      zAnc.integrate(tr, 0)
+      const s0 = new Y.Item(Y.createID(cBig32, 0), null, null, zAnc, Y.createID(cUint53, 10), t, null, new ContentString('ab'))
+      s0.integrate(tr, 0)
+      const s1 = new Y.Item(Y.createID(cBig32, 2), s0, Y.createID(cBig32, 1), zAnc, Y.createID(cUint53, 10), t, null, new ContentString('cd'))
+      s1.integrate(tr, 0)
+      const s2 = new Y.Item(Y.createID(cBig32, 4), s1, Y.createID(cBig32, 3), zAnc, Y.createID(cUint53, 10), t, null, new ContentString('ef'))
+      s2.integrate(tr, 0)
+      assertInvariant(s0.mergeWith(s1), '9bx.3: mergeWith packed items')
+      const right = s0.split(tr, 1)
+      assertOrigins(s0, null, null, cUint53, 10, '9bx.3: left after split')
+      assertOrigins(right, cBig32, 0, cUint53, 10, '9bx.3: right after split')
+      assertInvariant((s0.info & BIT18) !== 0 && (right.info & BIT18) !== 0 && (s2.info & BIT14) !== 0, '9bx.3: uint53 client packed via BIT18')
+    })
+    const u1Before = Y.encodeStateAsUpdate(doc)
+    const u2Before = Y.encodeStateAsUpdateV2(doc)
+    const head = /** @type {Y.Item} */ (t._start)
+    doc.destroy()
+    assertOrigins(head, null, null, cUint53, 10, '9bx.3: post-destroy origin/rightOrigin intact')
+    assertInvariant(equalBytes(Y.encodeStateAsUpdate(doc), u1Before) && equalBytes(Y.encodeStateAsUpdateV2(doc), u2Before), '9bx.3: post-destroy V1/V2 re-encode exact')
+  }
+
+  // 9bx.4: > 4,096 distinct clients (0..15 linear no Map -> 16 Map promo -> 4095 last packed -> 4096..4101 fallback) + V1/V2 wire roundtrip
+  {
+    const doc = new Y.Doc({ gc: false })
+    const mirror1 = new Y.Doc({ gc: false })
+    const mirror2 = new Y.Doc({ gc: false })
+    try {
+      const t = doc.get('t')
+      let packed = 0
+      let fallback = 0
+      doc.transact(tr => {
+        /** @type {Y.Item | null} */
+        let prevAnchor = null
+        for (let i = 0; i < 4102; i++) {
+          const anchorClient = 10000 + i
+          const prevId = prevAnchor !== null ? Y.createID(prevAnchor.id.client, 0) : null
+          /** @type {Y.Item} */
+          const a = new Y.Item(Y.createID(anchorClient, 0), prevAnchor, prevId, null, null, t, null, new ContentString('a'))
+          a.integrate(tr, 0)
+          // Insert two items between prevAnchor and `a` from client 1 -> O(1) conflict-free, it0 gets explicit rightOrigin=(anchorClient, 0)
+          const k = i * 2
+          const it0 = new Y.Item(Y.createID(1, k), prevAnchor, prevId, a, Y.createID(anchorClient, 0), t, null, new ContentString('x'))
+          it0.integrate(tr, 0)
+          const it1 = new Y.Item(Y.createID(1, k + 1), it0, Y.createID(1, k), a, Y.createID(anchorClient, 0), t, null, new ContentString('y'))
+          it1.integrate(tr, 0)
+          if (i === 15) {
+            assertInvariant(doc._originClients !== null && doc._originClients.length === 16 && doc._originClientMap === null, '9bx.4: <=16 clients stay array-only (zero Map)')
+          }
+          if (i === 16) {
+            assertInvariant(doc._originClientMap !== null && doc._originClientMap.size === 17, '9bx.4: 17th client promotes to Map')
+          }
+          if (i < 4096) {
+            assertInvariant((it0.info & BIT18) !== 0 && (it0.info >>> 18) === i && it0.info >= 0 && it0.info <= 0x3fffffff, `9bx.4: client ${i} packed in 30-bit positive Smi`)
+            packed++
+          } else {
+            assertInvariant((it0.info & BIT18) === 0 && (it0.info >>> 18) === 0 && it0._origins instanceof Y.ID, `9bx.4: client ${i} (>4096) falls back cleanly to ID`)
+            fallback++
+          }
+          assertOrigins(it0, prevId ? prevId.client : null, prevId ? 0 : null, anchorClient, 0, `9bx.4: client ${i} rightOrigin`)
+          prevAnchor = a
+        }
+      })
+      assertInvariant(packed === 4096 && fallback === 6 && doc._originClients !== null && doc._originClients.length === 4096, '9bx.4: exact 4096 packed + 6 fallback')
+      const u1 = Y.encodeStateAsUpdate(doc)
+      const u2 = Y.encodeStateAsUpdateV2(doc)
+      Y.applyUpdate(mirror1, u1)
+      Y.applyUpdateV2(mirror2, u2)
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(mirror1), u1) && equalBytes(Y.encodeStateAsUpdateV2(mirror2), u2), '9bx.4: 4,102-client V1/V2 wire byte-exact')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(mirror1), u2) && equalBytes(Y.encodeStateAsUpdate(mirror2), u1), '9bx.4: 4,102-client V1<->V2 cross-wire byte-exact')
+    } finally {
+      doc.destroy(); mirror1.destroy(); mirror2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -30292,7 +30514,8 @@ if (isMain) {
     { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() },
     { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() },
     { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() },
-    { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() }
+    { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() },
+    { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

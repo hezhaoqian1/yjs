@@ -87,6 +87,19 @@ export class Doc extends ObservableV2 {
      */
     this._txSeq = 0
     /**
+     * Lazily allocated per-Doc cross-client `clientID` intern table (`<= 4096` entries) indexed by
+     * `Item#info >>> 18` when `HAS_CLIENT_IDX` (`BIT18`) is set. Intentionally NOT cleared in
+     * `Doc#destroy()` so post-destroy `item.origin` / `item.rightOrigin` reads stay exact.
+     * @type {Array<number> | null}
+     */
+    this._originClients = null
+    /**
+     * Lazily allocated reverse lookup `clientID -> index` for `_originClients`, created only when
+     * a `Doc` exceeds 16 distinct cross-client origin `clientID`s.
+     * @type {Map<number, number> | null}
+     */
+    this._originClientMap = null
+    /**
      * @type {Set<Doc>}
      */
     this.subdocs = new Set()

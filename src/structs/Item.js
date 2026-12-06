@@ -1387,34 +1387,156 @@ export const sliceStringSafe = (str, offset, offsetEnd) => {
 }
 
 /**
- * Origin / rightOrigin compact storage mode bits in `Item#info` (within 30-bit positive V8 Smi).
+ * Origin / rightOrigin compact storage mode bits in `Item#info` (within 30-bit positive V8 Smi,
+ * `0..0x3fffffff`; `(4095 << 18) | 0x3ffff === 0x3fffffff`).
  *
  * When `(info & BIT8) !== 0` (`hasOrigin`):
  *  - `ORIGIN_IMPLICIT` (`BIT12`): `origin === (left._client, left._clock + left.length - 1)`.
- *  - `ORIGIN_SAME_CLIENT` (`BIT13`, only if `!ORIGIN_IMPLICIT`): `originClient === _client`,
- *    `originClock` stored as Smi in `_origins` (or 11-bit unsigned `clock - originClock` when
- *    `RIGHT_SAME_CLIENT` is also set).
- *  - Neither bit set: explicit `ID` (if rightOrigin is not explicit) or `OriginPair` (if both are).
+ *  - `ORIGIN_SAME_CLIENT` (`BIT13`, only if `!ORIGIN_IMPLICIT`): `originClient === _client`.
+ *    - Alone (`!RIGHT_SAME_CLIENT && !HAS_CLIENT_IDX`): `_origins` is `originClock` Smi (incl. when
+ *      `ORIGIN_ADJ_RIGHT` is set, giving `rightOrigin = (_client, originClock + 1)`).
+ *    - With `RIGHT_SAME_CLIENT`: `_origins = dO | (dR << 11)` (11-bit `clock - ok`, 19-bit `clock - rk`).
+ *    - With `HAS_CLIENT_IDX` (Design A3 `8/22` `oSame_rCross` pack, `oExp && rExp`):
+ *      `_origins = dO | (rk << 8)` (8-bit `clock - ok` in `0..255`, 22-bit `rk` in `0..0x3fffff`),
+ *      `rightOriginClient = doc._originClients[info >>> 18]`.
+ *  - `ORIGIN_PREV_CLOCK` (`BIT16`, only when `oExp && rExp`): `origin === (_client, _clock - 1)`;
+ *    `_origins` holds `rightOriginClock` Smi, paired with `RIGHT_SAME_CLIENT` or `HAS_CLIENT_IDX`.
+ *  - `HAS_CLIENT_IDX` (`BIT18`, integrated items with owning `Doc` only): `cIdx = info >>> 18`
+ *    (`0..4095`) indexes `doc._originClients[cIdx]` for the cross-client origin (or both origins
+ *    when `ORIGIN_ADJ_RIGHT` is set without `ORIGIN_SAME_CLIENT`).
+ *  - `ORIGIN_ADJ_RIGHT` (`BIT17`, only when `oExp && rExp`): `rightOrigin === (originClient, originClock + 1)`;
+ *    `_origins` holds `originClock` Smi (`0..0x3fffffff`), paired with `ORIGIN_SAME_CLIENT` or `HAS_CLIENT_IDX`.
+ *  - Fallback (none of the explicit Smi mode bits set): immutable `ID` (single explicit) or `OriginPair` (both explicit).
  *
  * Symmetrically when `(info & BIT7) !== 0` (`hasRightOrigin`):
  *  - `RIGHT_IMPLICIT` (`BIT14`): `rightOrigin === (right._client, right._clock)`.
  *  - `RIGHT_SAME_CLIENT` (`BIT15`, only if `!RIGHT_IMPLICIT`): `rightOriginClient === _client`,
  *    `rightOriginClock` stored as Smi in `_origins` (or 19-bit unsigned `clock - rightOriginClock`
  *    when `ORIGIN_SAME_CLIENT` is also set).
- *  - Neither bit set: explicit `ID` or `OriginPair`.
  */
 const ORIGIN_IMPLICIT = binary.BIT12
 const ORIGIN_SAME_CLIENT = binary.BIT13
 const RIGHT_IMPLICIT = binary.BIT14
 const RIGHT_SAME_CLIENT = binary.BIT15
-const ORIGIN_MODE_MASK = ORIGIN_IMPLICIT | ORIGIN_SAME_CLIENT | RIGHT_IMPLICIT | RIGHT_SAME_CLIENT
+const ORIGIN_PREV_CLOCK = binary.BIT16
+const ORIGIN_ADJ_RIGHT = binary.BIT17
+const HAS_CLIENT_IDX = binary.BIT18
+const ORIGIN_EXT_MASK = ORIGIN_PREV_CLOCK | ORIGIN_ADJ_RIGHT | HAS_CLIENT_IDX
+const CLIENT_IDX_SHIFT = 18
+const MAX_ORIGIN_CLIENTS = 4096
+const ORIGIN_CLIENT_MAP_THRESHOLD = 16
+const ORIGIN_MODE_MASK = 0x3ffff800
+const CLEAR_ORIGIN_MODE_KEEP_RIMP = ~(ORIGIN_MODE_MASK & ~RIGHT_IMPLICIT)
+const CLEAR_ORIGIN_MODE_KEEP_OIMP = ~(ORIGIN_MODE_MASK & ~ORIGIN_IMPLICIT)
 const MAX_SMI_CLOCK = 0x3fffffff
 const PACK_DO_LIMIT = 2048 // 11 bits unsigned (0..2047)
 const PACK_DR_LIMIT = 524288 // 19 bits unsigned (0..524287)
+const PACK_CROSS_DO_LIMIT = 256 // 8 bits unsigned (0..255)
+const PACK_CROSS_RK_LIMIT = 0x400000 // 22 bits unsigned (0..4194303)
+
+/**
+ * Intern a cross-client `clientID` into `doc._originClients` (`0..4095`). Uses linear scan for
+ * `<= 16` distinct clients (zero `Map` allocation) and lazily promotes to `doc._originClientMap`
+ * on the 17th distinct client. Returns `-1` when the 12-bit table is full, `client` is `NaN`, or
+ * `doc` lacks `_originClients`.
+ *
+ * @param {Doc} doc
+ * @param {number} client
+ * @return {number}
+ */
+const internOriginClient = (doc, client) => {
+  const arr = doc._originClients
+  if (arr === null) {
+    if (Number.isNaN(client)) return -1
+    const c = client === 0 ? 0 : client
+    doc._originClients = [c]
+    return 0
+  }
+  if (!Array.isArray(arr)) {
+    return -1
+  }
+  const len = arr.length
+  const cmap = doc._originClientMap
+  if (cmap != null) {
+    const existing = cmap.get(client)
+    if (existing !== undefined) {
+      return existing
+    }
+    if (len >= MAX_ORIGIN_CLIENTS || Number.isNaN(client)) {
+      return -1
+    }
+    const c = client === 0 ? 0 : client
+    arr.push(c)
+    cmap.set(c, len)
+    return len
+  }
+  for (let i = 0; i < len; i++) {
+    if (arr[i] === client) {
+      return i
+    }
+  }
+  if (len >= MAX_ORIGIN_CLIENTS || Number.isNaN(client)) {
+    return -1
+  }
+  const c = client === 0 ? 0 : client
+  if (len < ORIGIN_CLIENT_MAP_THRESHOLD) {
+    arr.push(c)
+    return len
+  }
+  /** @type {Map<number, number>} */
+  const m = new Map()
+  for (let i = 0; i < len; i++) {
+    m.set(arr[i], i)
+  }
+  arr.push(c)
+  m.set(c, len)
+  doc._originClientMap = m
+  return len
+}
+
+/**
+ * Intern `client` into `item`'s owning `Doc._originClients` table, or return `-1` if `item` is
+ * unintegrated / detached from a real `Doc`.
+ *
+ * @param {Item} item
+ * @param {number} client
+ * @return {number}
+ */
+const internItemOriginClient = (item, client) => {
+  const p = item.parent
+  if (p === null || typeof p !== 'object') return -1
+  const doc = /** @type {any} */ (p).doc
+  if (doc === null || doc === undefined) return -1
+  return internOriginClient(/** @type {Doc} */ (doc), client)
+}
+
+/**
+ * Resolve a packed 12-bit cross-client index (`info >>> 18`) against `item.parent.doc._originClients`.
+ * Precondition: `(item.info & HAS_CLIENT_IDX) !== 0`.
+ *
+ * @param {Item} item
+ * @param {number} cIdx
+ * @return {number}
+ *
+ * @private
+ */
+export const resolveItemOriginClient = (item, cIdx) => {
+  const p = item.parent
+  if (p !== null && typeof p === 'object') {
+    const doc = /** @type {any} */ (p).doc
+    if (doc !== null && doc !== undefined) {
+      const clients = doc._originClients
+      if (Array.isArray(clients) && cIdx < clients.length) {
+        return clients[cIdx]
+      }
+    }
+  }
+  throw error.unexpectedCase()
+}
 
 /**
  * Immutable 4-field fallback container when both `origin` and `rightOrigin` must be stored
- * explicitly and cannot be packed into a single 30-bit Smi delta pair.
+ * explicitly and cannot be packed into a single 30-bit Smi.
  */
 export class OriginPair {
   /**
@@ -1443,8 +1565,11 @@ export const getItemOriginClient = item => {
   if ((info & ORIGIN_IMPLICIT) !== 0) {
     return /** @type {Item} */ (item.left)._client
   }
-  if ((info & ORIGIN_SAME_CLIENT) !== 0) {
+  if ((info & (ORIGIN_SAME_CLIENT | ORIGIN_PREV_CLOCK)) !== 0) {
     return item._client
+  }
+  if ((info & HAS_CLIENT_IDX) !== 0) {
+    return resolveItemOriginClient(item, info >>> CLIENT_IDX_SHIFT)
   }
   if ((info & (binary.BIT7 | RIGHT_IMPLICIT)) === binary.BIT7) {
     return /** @type {OriginPair} */ (item._origins).oc
@@ -1465,9 +1590,21 @@ export const getItemOriginClock = item => {
     const l = /** @type {Item} */ (item.left)
     return l._clock + l.length - 1
   }
+  if ((info & ORIGIN_PREV_CLOCK) !== 0) {
+    return item._clock - 1
+  }
   if ((info & ORIGIN_SAME_CLIENT) !== 0) {
     const v = /** @type {number} */ (item._origins)
-    return (info & RIGHT_SAME_CLIENT) !== 0 ? item._clock - (v & 0x7ff) : v
+    if ((info & RIGHT_SAME_CLIENT) !== 0) {
+      return item._clock - (v & 0x7ff)
+    }
+    if ((info & HAS_CLIENT_IDX) !== 0) {
+      return item._clock - (v & 0xff)
+    }
+    return v
+  }
+  if ((info & HAS_CLIENT_IDX) !== 0) {
+    return /** @type {number} */ (item._origins)
   }
   if ((info & (binary.BIT7 | RIGHT_IMPLICIT)) === binary.BIT7) {
     return /** @type {OriginPair} */ (item._origins).ok
@@ -1490,6 +1627,12 @@ export const getItemRightOriginClient = item => {
   if ((info & RIGHT_SAME_CLIENT) !== 0) {
     return item._client
   }
+  if ((info & HAS_CLIENT_IDX) !== 0) {
+    return resolveItemOriginClient(item, info >>> CLIENT_IDX_SHIFT)
+  }
+  if ((info & ORIGIN_ADJ_RIGHT) !== 0) {
+    return item._client
+  }
   if ((info & (binary.BIT8 | ORIGIN_IMPLICIT)) === binary.BIT8) {
     return /** @type {OriginPair} */ (item._origins).rc
   }
@@ -1508,9 +1651,16 @@ export const getItemRightOriginClock = item => {
   if ((info & RIGHT_IMPLICIT) !== 0) {
     return /** @type {Item} */ (item.right)._clock
   }
+  if ((info & ORIGIN_ADJ_RIGHT) !== 0) {
+    return /** @type {number} */ (item._origins) + 1
+  }
   if ((info & RIGHT_SAME_CLIENT) !== 0) {
     const v = /** @type {number} */ (item._origins)
     return (info & ORIGIN_SAME_CLIENT) !== 0 ? item._clock - (v >>> 11) : v
+  }
+  if ((info & HAS_CLIENT_IDX) !== 0) {
+    const v = /** @type {number} */ (item._origins)
+    return (info & ORIGIN_SAME_CLIENT) !== 0 ? (v >>> 8) : v
   }
   if ((info & (binary.BIT8 | ORIGIN_IMPLICIT)) === binary.BIT8) {
     return /** @type {OriginPair} */ (item._origins).rk
@@ -1531,7 +1681,7 @@ const tryShareNeighborId = (neighbor, c, k) => {
   const nInfo = neighbor.info
   const oExp = (nInfo & (binary.BIT8 | ORIGIN_IMPLICIT)) === binary.BIT8
   const rExp = (nInfo & (binary.BIT7 | RIGHT_IMPLICIT)) === binary.BIT7
-  if (oExp !== rExp && (nInfo & (oExp ? ORIGIN_SAME_CLIENT : RIGHT_SAME_CLIENT)) === 0) {
+  if (oExp !== rExp && (nInfo & (ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT | ORIGIN_EXT_MASK)) === 0) {
     const id = /** @type {ID} */ (neighbor._origins)
     if (id.client === c && id.clock === k) {
       return id
@@ -1541,8 +1691,9 @@ const tryShareNeighborId = (neighbor, c, k) => {
 }
 
 /**
- * Store `(origin, rightOrigin)` strictly in explicit mode (never setting `ORIGIN_IMPLICIT` or
- * `RIGHT_IMPLICIT`). Safe for unintegrated items, setters, and `offset > 0`.
+ * Store `(origin, rightOrigin)` strictly in explicit mode (never setting `ORIGIN_IMPLICIT`,
+ * `RIGHT_IMPLICIT`, `ORIGIN_PREV_CLOCK`, `ORIGIN_ADJ_RIGHT`, or `HAS_CLIENT_IDX`). Safe for
+ * unintegrated items (including `encoding.js#getMissing`), setters, and `offset > 0`.
  *
  * @param {Item} item
  * @param {boolean} hasO
@@ -1565,7 +1716,7 @@ const setItemOriginsExplicit = (item, hasO, oc, ok, hasR, rc, rk) => {
   if (hasO && !hasR) {
     if (oc === client && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
       info |= ORIGIN_SAME_CLIENT
-      item._origins = ok
+      item._origins = ok | 0
     } else {
       item._origins = createID(oc, ok)
     }
@@ -1575,7 +1726,7 @@ const setItemOriginsExplicit = (item, hasO, oc, ok, hasR, rc, rk) => {
   if (!hasO && hasR) {
     if (rc === client && rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
       info |= RIGHT_SAME_CLIENT
-      item._origins = rk
+      item._origins = rk | 0
     } else {
       item._origins = createID(rc, rk)
     }
@@ -1598,9 +1749,79 @@ const setItemOriginsExplicit = (item, hasO, oc, ok, hasR, rc, rk) => {
 }
 
 /**
- * Compact an integrated `Item`'s origin storage using its linked `left`/`right` neighbors:
- * promotes matching neighbors to zero-byte `ORIGIN_IMPLICIT`/`RIGHT_IMPLICIT`, packs same-client
- * clocks/deltas into Smis, and shares identical immutable neighbor `ID`s.
+ * Pack a pair of explicit `(origin, rightOrigin)` coordinates on an integrated `Item` into a
+ * single positive 30-bit V8 Smi (`11/19`, `ORIGIN_PREV_CLOCK`, `ORIGIN_ADJ_RIGHT`, or Design A3
+ * `8/22` `oSame_rCross`), falling back to `OriginPair` (reusing existing when `canReusePair`).
+ *
+ * @param {Item} item
+ * @param {number} baseInfo `item.info & ~ORIGIN_MODE_MASK` (with `BIT8 | BIT7` set)
+ * @param {number} oc
+ * @param {number} ok
+ * @param {number} rc
+ * @param {number} rk
+ * @param {boolean} canReusePair
+ */
+const packDualOriginsIntegrated = (item, baseInfo, oc, ok, rc, rk, canReusePair) => {
+  const client = item._client
+  const clock = item._clock
+  if (oc === client) {
+    if (rc === client) {
+      const dO = clock - ok
+      const dR = clock - rk
+      if (dO >= 0 && dO < PACK_DO_LIMIT && dR >= 0 && dR < PACK_DR_LIMIT && (dO | 0) === dO && (dR | 0) === dR) {
+        item._origins = dO | (dR << 11)
+        item.info = baseInfo | ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT
+        return
+      }
+      if (ok >= 0 && ok < clock && ok === clock - 1 && rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
+        item._origins = rk | 0
+        item.info = baseInfo | ORIGIN_PREV_CLOCK | RIGHT_SAME_CLIENT
+        return
+      }
+      if (rk === ok + 1 && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
+        item._origins = ok | 0
+        item.info = baseInfo | ORIGIN_ADJ_RIGHT | ORIGIN_SAME_CLIENT
+        return
+      }
+    } else if (ok >= 0 && ok < clock && ok === clock - 1) {
+      if (rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
+        const cIdx = internItemOriginClient(item, rc)
+        if (cIdx >= 0) {
+          item._origins = rk | 0
+          item.info = baseInfo | ORIGIN_PREV_CLOCK | HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+          return
+        }
+      }
+    } else {
+      const dO = clock - ok
+      if (dO >= 0 && dO < PACK_CROSS_DO_LIMIT && (dO | 0) === dO && rk >= 0 && rk < PACK_CROSS_RK_LIMIT && (rk | 0) === rk) {
+        const cIdx = internItemOriginClient(item, rc)
+        if (cIdx >= 0) {
+          item._origins = dO | (rk << 8)
+          item.info = baseInfo | ORIGIN_SAME_CLIENT | HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+          return
+        }
+      }
+    }
+  } else if (rc === oc && rk === ok + 1 && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
+    const cIdx = internItemOriginClient(item, oc)
+    if (cIdx >= 0) {
+      item._origins = ok | 0
+      item.info = baseInfo | ORIGIN_ADJ_RIGHT | HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+      return
+    }
+  }
+  if (!canReusePair) {
+    item._origins = new OriginPair(oc, ok, rc, rk)
+  }
+  item.info = baseInfo
+}
+
+/**
+ * Compact an integrated `Item`'s origin storage using its linked `left`/`right` neighbors and
+ * owning `Doc._originClients` intern table: promotes matching neighbors to zero-byte
+ * `ORIGIN_IMPLICIT`/`RIGHT_IMPLICIT`, packs same-client and cross-client clocks/deltas into
+ * positive 30-bit Smis, and shares identical immutable neighbor `ID`s on overflow fallback.
  *
  * @param {Item} item
  */
@@ -1616,7 +1837,7 @@ const compactIntegratedOrigins = item => {
   let rc = 0
   let rk = 0
   const orig = item._origins
-  if (!oImp && !rImp) {
+  if ((info & (ORIGIN_IMPLICIT | RIGHT_IMPLICIT | ORIGIN_EXT_MASK)) === 0) {
     // Fast path (100% of Item#integrate): decode both origins in a single dispatch
     if (hasO) {
       if (hasR) {
@@ -1694,15 +1915,26 @@ const compactIntegratedOrigins = item => {
   if (oExp && !rExp) {
     if (oc === client && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
       newInfo |= ORIGIN_SAME_CLIENT
-      item._origins = ok
+      item._origins = ok | 0
     } else {
-      const shared = tryShareNeighborId(item.left, oc, ok) ?? tryShareNeighborId(item.right, oc, ok)
-      if (shared !== null) {
-        item._origins = shared
-      } else if (orig !== null && typeof orig === 'object' && orig.constructor === ID && /** @type {ID} */ (orig).client === oc && /** @type {ID} */ (orig).clock === ok) {
-        // keep existing standalone ID
-      } else {
-        item._origins = createID(oc, ok)
+      let packed = false
+      if (ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
+        const cIdx = internItemOriginClient(item, oc)
+        if (cIdx >= 0) {
+          newInfo |= HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+          item._origins = ok | 0
+          packed = true
+        }
+      }
+      if (!packed) {
+        const shared = tryShareNeighborId(item.left, oc, ok) ?? tryShareNeighborId(item.right, oc, ok)
+        if (shared !== null) {
+          item._origins = shared
+        } else if (orig !== null && typeof orig === 'object' && orig.constructor === ID && /** @type {ID} */ (orig).client === oc && /** @type {ID} */ (orig).clock === ok) {
+          // keep existing standalone ID
+        } else {
+          item._origins = createID(oc, ok)
+        }
       }
     }
     item.info = newInfo
@@ -1711,37 +1943,33 @@ const compactIntegratedOrigins = item => {
   if (!oExp && rExp) {
     if (rc === client && rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
       newInfo |= RIGHT_SAME_CLIENT
-      item._origins = rk
+      item._origins = rk | 0
     } else {
-      const shared = tryShareNeighborId(item.left, rc, rk) ?? tryShareNeighborId(item.right, rc, rk)
-      if (shared !== null) {
-        item._origins = shared
-      } else if (orig !== null && typeof orig === 'object' && orig.constructor === ID && /** @type {ID} */ (orig).client === rc && /** @type {ID} */ (orig).clock === rk) {
-        // keep existing standalone ID
-      } else {
-        item._origins = createID(rc, rk)
+      let packed = false
+      if (rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
+        const cIdx = internItemOriginClient(item, rc)
+        if (cIdx >= 0) {
+          newInfo |= HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+          item._origins = rk | 0
+          packed = true
+        }
+      }
+      if (!packed) {
+        const shared = tryShareNeighborId(item.left, rc, rk) ?? tryShareNeighborId(item.right, rc, rk)
+        if (shared !== null) {
+          item._origins = shared
+        } else if (orig !== null && typeof orig === 'object' && orig.constructor === ID && /** @type {ID} */ (orig).client === rc && /** @type {ID} */ (orig).clock === rk) {
+          // keep existing standalone ID
+        } else {
+          item._origins = createID(rc, rk)
+        }
       }
     }
     item.info = newInfo
     return
   }
-  if (oc === client && rc === client) {
-    const clock = item._clock
-    const dO = clock - ok
-    const dR = clock - rk
-    if (dO >= 0 && dO < PACK_DO_LIMIT && dR >= 0 && dR < PACK_DR_LIMIT && (dO | 0) === dO && (dR | 0) === dR) {
-      newInfo |= ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT
-      item._origins = dO | (dR << 11)
-      item.info = newInfo
-      return
-    }
-  }
-  if ((info & (binary.BIT8 | ORIGIN_IMPLICIT | ORIGIN_SAME_CLIENT | binary.BIT7 | RIGHT_IMPLICIT | RIGHT_SAME_CLIENT)) === (binary.BIT8 | binary.BIT7)) {
-    item.info = newInfo
-    return
-  }
-  item._origins = new OriginPair(oc, ok, rc, rk)
-  item.info = newInfo
+  const canReusePair = (info & (binary.BIT8 | binary.BIT7 | ORIGIN_MODE_MASK)) === (binary.BIT8 | binary.BIT7)
+  packDualOriginsIntegrated(item, newInfo, oc, ok, rc, rk, canReusePair)
 }
 
 /**
@@ -1755,13 +1983,20 @@ const materializeOrigin = item => {
   const l = /** @type {Item} */ (item.left)
   const oc = l._client
   const ok = l._clock + l.length - 1
-  const client = item._client
   const rExp = (info & (binary.BIT7 | RIGHT_IMPLICIT)) === binary.BIT7
   if (!rExp) {
-    let newInfo = info & ~(ORIGIN_IMPLICIT | ORIGIN_SAME_CLIENT)
-    if (oc === client && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
+    let newInfo = info & CLEAR_ORIGIN_MODE_KEEP_RIMP
+    if (oc === item._client && ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
       newInfo |= ORIGIN_SAME_CLIENT
-      item._origins = ok
+      item._origins = ok | 0
+    } else if (ok >= 0 && ok <= MAX_SMI_CLOCK && (ok | 0) === ok) {
+      const cIdx = internItemOriginClient(item, oc)
+      if (cIdx >= 0) {
+        newInfo |= HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+        item._origins = ok | 0
+      } else {
+        item._origins = tryShareNeighborId(item.right, oc, ok) ?? createID(oc, ok)
+      }
     } else {
       item._origins = tryShareNeighborId(item.right, oc, ok) ?? createID(oc, ok)
     }
@@ -1770,20 +2005,7 @@ const materializeOrigin = item => {
   }
   const rc = getItemRightOriginClient(item)
   const rk = getItemRightOriginClock(item)
-  let newInfo = info & ~(ORIGIN_IMPLICIT | ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT)
-  if (oc === client && rc === client) {
-    const clock = item._clock
-    const dO = clock - ok
-    const dR = clock - rk
-    if (dO >= 0 && dO < PACK_DO_LIMIT && dR >= 0 && dR < PACK_DR_LIMIT && (dO | 0) === dO && (dR | 0) === dR) {
-      newInfo |= ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT
-      item._origins = dO | (dR << 11)
-      item.info = newInfo
-      return
-    }
-  }
-  item._origins = new OriginPair(oc, ok, rc, rk)
-  item.info = newInfo
+  packDualOriginsIntegrated(item, info & ~ORIGIN_MODE_MASK, oc, ok, rc, rk, false)
 }
 
 /**
@@ -1797,13 +2019,20 @@ const materializeRightOrigin = item => {
   const r = /** @type {Item} */ (item.right)
   const rc = r._client
   const rk = r._clock
-  const client = item._client
   const oExp = (info & (binary.BIT8 | ORIGIN_IMPLICIT)) === binary.BIT8
   if (!oExp) {
-    let newInfo = info & ~(RIGHT_IMPLICIT | RIGHT_SAME_CLIENT)
-    if (rc === client && rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
+    let newInfo = info & CLEAR_ORIGIN_MODE_KEEP_OIMP
+    if (rc === item._client && rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
       newInfo |= RIGHT_SAME_CLIENT
-      item._origins = rk
+      item._origins = rk | 0
+    } else if (rk >= 0 && rk <= MAX_SMI_CLOCK && (rk | 0) === rk) {
+      const cIdx = internItemOriginClient(item, rc)
+      if (cIdx >= 0) {
+        newInfo |= HAS_CLIENT_IDX | (cIdx << CLIENT_IDX_SHIFT)
+        item._origins = rk | 0
+      } else {
+        item._origins = tryShareNeighborId(item.left, rc, rk) ?? createID(rc, rk)
+      }
     } else {
       item._origins = tryShareNeighborId(item.left, rc, rk) ?? createID(rc, rk)
     }
@@ -1812,20 +2041,7 @@ const materializeRightOrigin = item => {
   }
   const oc = getItemOriginClient(item)
   const ok = getItemOriginClock(item)
-  let newInfo = info & ~(RIGHT_IMPLICIT | ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT)
-  if (oc === client && rc === client) {
-    const clock = item._clock
-    const dO = clock - ok
-    const dR = clock - rk
-    if (dO >= 0 && dO < PACK_DO_LIMIT && dR >= 0 && dR < PACK_DR_LIMIT && (dO | 0) === dO && (dR | 0) === dR) {
-      newInfo |= ORIGIN_SAME_CLIENT | RIGHT_SAME_CLIENT
-      item._origins = dO | (dR << 11)
-      item.info = newInfo
-      return
-    }
-  }
-  item._origins = new OriginPair(oc, ok, rc, rk)
-  item.info = newInfo
+  packDualOriginsIntegrated(item, info & ~ORIGIN_MODE_MASK, oc, ok, rc, rk, false)
 }
 
 /**
@@ -1870,9 +2086,10 @@ export class Item extends AbstractStruct {
      */
     this._content = rawContent
     /**
-     * Compact origin/rightOrigin backing slot (Tagged: `null` | Smi clock or packed 11/19-bit
-     * same-client deltas | immutable `ID` | immutable `OriginPair`), governed by `BIT7`, `BIT8`,
-     * and `BIT12..BIT15` in `this.info`.
+     * Compact origin/rightOrigin backing slot (Tagged: `null` | positive 30-bit Smi clock,
+     * packed 11/19-bit same-client deltas, or packed 8/22-bit `oSame_rCross` `(dO, rk)` |
+     * immutable `ID` | immutable `OriginPair`), governed by `BIT7`, `BIT8`, `BIT12..BIT18`, and
+     * 12-bit `info >>> 18` cross-client index into `parent.doc._originClients`.
      * @type {null | number | ID | OriginPair}
      */
     this._origins = null
@@ -1892,6 +2109,9 @@ export class Item extends AbstractStruct {
      * bit13: originSameClient - explicit `origin` belongs to `this._client` (clock/delta in `_origins` Smi)
      * bit14: rightOriginImplicit - `rightOrigin` equals `right`'s first ID (zero extra storage)
      * bit15: rightOriginSameClient - explicit `rightOrigin` belongs to `this._client` (clock/delta in `_origins` Smi)
+     * bit16: originPrevClock - explicit `origin` equals `(this._client, this._clock - 1)` when both origins are explicit
+     * bit17: originAdjRight - explicit `rightOrigin` equals `(originClient, originClock + 1)` when both origins are explicit
+     * bit18: hasClientIdx - `info >>> 18` (bits 19..30, `0..4095`) indexes `parent.doc._originClients`
      * @type {number}
      */
     this.info = ((isStr || rawContent.isCountable()) ? binary.BIT2 : 0) |
@@ -2654,10 +2874,22 @@ const writeItemHeader = (item, encoder, offset, ref) => {
       const l = /** @type {Item} */ (item.left)
       oCli = l._client
       oClk = l._clock + l.length - 1
+    } else if ((itemInfo & ORIGIN_PREV_CLOCK) !== 0) {
+      oCli = item._client
+      oClk = item._clock - 1
     } else if ((itemInfo & ORIGIN_SAME_CLIENT) !== 0) {
       const v = /** @type {number} */ (item._origins)
       oCli = item._client
-      oClk = (itemInfo & RIGHT_SAME_CLIENT) !== 0 ? item._clock - (v & 0x7ff) : v
+      if ((itemInfo & RIGHT_SAME_CLIENT) !== 0) {
+        oClk = item._clock - (v & 0x7ff)
+      } else if ((itemInfo & HAS_CLIENT_IDX) !== 0) {
+        oClk = item._clock - (v & 0xff)
+      } else {
+        oClk = v
+      }
+    } else if ((itemInfo & HAS_CLIENT_IDX) !== 0) {
+      oCli = resolveItemOriginClient(item, itemInfo >>> CLIENT_IDX_SHIFT)
+      oClk = /** @type {number} */ (item._origins)
     } else {
       oCli = getItemOriginClient(item)
       oClk = getItemOriginClock(item)
@@ -2675,6 +2907,19 @@ const writeItemHeader = (item, encoder, offset, ref) => {
       const v = /** @type {number} */ (item._origins)
       rCli = item._client
       rClk = (itemInfo & ORIGIN_SAME_CLIENT) !== 0 ? item._clock - (v >>> 11) : v
+    } else if ((itemInfo & HAS_CLIENT_IDX) !== 0) {
+      const v = /** @type {number} */ (item._origins)
+      rCli = resolveItemOriginClient(item, itemInfo >>> CLIENT_IDX_SHIFT)
+      if ((itemInfo & ORIGIN_ADJ_RIGHT) !== 0) {
+        rClk = v + 1
+      } else if ((itemInfo & ORIGIN_SAME_CLIENT) !== 0) {
+        rClk = v >>> 8
+      } else {
+        rClk = v
+      }
+    } else if ((itemInfo & ORIGIN_ADJ_RIGHT) !== 0) {
+      rCli = item._client
+      rClk = /** @type {number} */ (item._origins) + 1
     } else {
       rCli = getItemRightOriginClient(item)
       rClk = getItemRightOriginClock(item)

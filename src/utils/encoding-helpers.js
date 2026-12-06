@@ -24,6 +24,7 @@ import {
   getItemOriginClock,
   getItemRightOriginClient,
   getItemRightOriginClock,
+  resolveItemOriginClient,
   getParentSubRaw,
   sliceStringSafe,
   writeItemWithStringOverride
@@ -39,6 +40,23 @@ import {
   writeVarUintFast
 } from './UpdateEncoder.js'
 import { writeIdSet } from './ids.js'
+
+/**
+ * Extract `doc._originClients` from an integrated `Item`, or `null` if unavailable.
+ *
+ * @param {Item} item
+ * @return {Array<number> | null}
+ */
+const getItemOriginClients = item => {
+  const p = item.parent
+  if (p !== null && typeof p === 'object') {
+    const doc = /** @type {any} */ (p).doc
+    if (doc !== null && doc !== undefined && Array.isArray(doc._originClients)) {
+      return doc._originClients
+    }
+  }
+  return null
+}
 
 /**
  * Write a single `Item | GC | Skip` struct (with optional `offset`/`offsetEnd` slicing or
@@ -97,10 +115,22 @@ export const writeStructV2Fast = (encoder, struct, offset, offsetEnd, strOverrid
         const l = /** @type {Item} */ (item.left)
         oCli = l._client
         oClk = l._clock + l.length - 1
+      } else if ((itemInfo & 32768) !== 0) {
+        oCli = item._client
+        oClk = item._clock - 1
       } else if ((itemInfo & 4096) !== 0) {
         const v = /** @type {number} */ (item._origins)
         oCli = item._client
-        oClk = (itemInfo & 16384) !== 0 ? item._clock - (v & 0x7ff) : v
+        if ((itemInfo & 16384) !== 0) {
+          oClk = item._clock - (v & 0x7ff)
+        } else if ((itemInfo & 131072) !== 0) {
+          oClk = item._clock - (v & 0xff)
+        } else {
+          oClk = v
+        }
+      } else if ((itemInfo & 131072) !== 0) {
+        oCli = resolveItemOriginClient(item, itemInfo >>> 18)
+        oClk = /** @type {number} */ (item._origins)
       } else {
         oCli = getItemOriginClient(item)
         oClk = getItemOriginClock(item)
@@ -119,6 +149,19 @@ export const writeStructV2Fast = (encoder, struct, offset, offsetEnd, strOverrid
         const v = /** @type {number} */ (item._origins)
         rCli = item._client
         rClk = (itemInfo & 4096) !== 0 ? item._clock - (v >>> 11) : v
+      } else if ((itemInfo & 131072) !== 0) {
+        const v = /** @type {number} */ (item._origins)
+        rCli = resolveItemOriginClient(item, itemInfo >>> 18)
+        if ((itemInfo & 65536) !== 0) {
+          rClk = v + 1
+        } else if ((itemInfo & 4096) !== 0) {
+          rClk = v >>> 8
+        } else {
+          rClk = v
+        }
+      } else if ((itemInfo & 65536) !== 0) {
+        rCli = item._client
+        rClk = /** @type {number} */ (item._origins) + 1
       } else {
         rCli = getItemRightOriginClient(item)
         rClk = getItemRightOriginClock(item)
@@ -282,6 +325,9 @@ export const writeFullClientStructsV2 = (encoder, structs, client) => {
   /** @type {YNode | null} */
   let lastRootNode = null
   let lastRootKey = ''
+  // Single-client StructStore arrays belong to one Doc; _originClients is monotonically grown in place.
+  /** @type {Array<number> | null} */
+  let originClients = null
 
   for (let i = 0; i < len; i++) {
     const struct = structs[i]
@@ -317,10 +363,24 @@ export const writeFullClientStructsV2 = (encoder, structs, client) => {
           const l = /** @type {Item} */ (item.left)
           oCli = l._client
           oClk = l._clock + l.length - 1
+        } else if ((itemInfo & 32768) !== 0) {
+          oCli = item._client
+          oClk = item._clock - 1
         } else if ((itemInfo & 4096) !== 0) {
           const v = /** @type {number} */ (item._origins)
           oCli = item._client
-          oClk = (itemInfo & 16384) !== 0 ? item._clock - (v & 0x7ff) : v
+          if ((itemInfo & 16384) !== 0) {
+            oClk = item._clock - (v & 0x7ff)
+          } else if ((itemInfo & 131072) !== 0) {
+            oClk = item._clock - (v & 0xff)
+          } else {
+            oClk = v
+          }
+        } else if ((itemInfo & 131072) !== 0) {
+          const cIdx = itemInfo >>> 18
+          if (originClients === null) originClients = getItemOriginClients(item)
+          oCli = (originClients !== null && cIdx < originClients.length) ? originClients[cIdx] : resolveItemOriginClient(item, cIdx)
+          oClk = /** @type {number} */ (item._origins)
         } else {
           oCli = getItemOriginClient(item)
           oClk = getItemOriginClock(item)
@@ -339,6 +399,15 @@ export const writeFullClientStructsV2 = (encoder, structs, client) => {
           const v = /** @type {number} */ (item._origins)
           rCli = item._client
           rClk = (itemInfo & 4096) !== 0 ? item._clock - (v >>> 11) : v
+        } else if ((itemInfo & 131072) !== 0) {
+          const v = /** @type {number} */ (item._origins)
+          const cIdx = itemInfo >>> 18
+          if (originClients === null) originClients = getItemOriginClients(item)
+          rCli = (originClients !== null && cIdx < originClients.length) ? originClients[cIdx] : resolveItemOriginClient(item, cIdx)
+          rClk = (itemInfo & 65536) !== 0 ? v + 1 : ((itemInfo & 4096) !== 0 ? (v >>> 8) : v)
+        } else if ((itemInfo & 65536) !== 0) {
+          rCli = item._client
+          rClk = /** @type {number} */ (item._origins) + 1
         } else {
           rCli = getItemRightOriginClient(item)
           rClk = getItemRightOriginClock(item)
