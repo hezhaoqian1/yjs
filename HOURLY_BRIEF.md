@@ -1,8 +1,8 @@
-# Yjs Hardening Lab — Milestone Brief (249 Commits | Audit R56c APPROVE, INTERACTIVE-15abc Ready)
+# Yjs Hardening Lab — Milestone Brief (253 Commits | R56c + INTERACTIVE-15a/b/c Landed, MEM-ANY-1 Next)
 
-- **Updated**: 2026-12-06 21:36 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`249` commits through Audit R55/R56c closure; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Updated**: 2026-12-06 21:52 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`253` commits through `INTERACTIVE-15a/b/c`; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
 - **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed to upstream).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..060` (**Quality Audit Wave**: `9bn`–`9bt`, R56c APPROVE)
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..061` (**Audit Wave `9bn`–`9bt` + `INTERACTIVE-15a/b/c`**)
 
 ---
 
@@ -22,6 +22,7 @@
 
 | Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Memory / Alloc Delta |
 |---|---|---:|---:|---:|
+| **`INTERACTIVE-15a/b/c`** `de44248`..`15c` (R58) | `DiffRenderer` echo/evict, `diffDocsToDelta`, `collectSuggestedChanges`, `<16` batch, `toJSON` | Atomic `S1..S6` split (`S7` held) | **3× R58 APPROVE** | `v1/v2.alloc 13.60/13.73 MB` |
 | **`INTERACTIVE-14`** `4e8d84f` (R49b) | `R6` 5k `toString` / `R5` AttrR / `R1..R4` DiffR | `214→20.9` / `790→132` / `2320→469 ms` | **`3.27×–10.22×`** | `v1/v2.alloc 13.32 MB` |
 | **`INTERACTIVE-13`** `2745751` (R48b) | `U6` 160k BS undo/redo / `U7` dual-UM / `U4b` / `U1..5` | `22.0→4.9` / `22.8→6.6` / `28.2→8.4 ms` | **`1.09×–4.51×`** | `v1/v2.alloc 13.19 MB` |
 | **`INTERACTIVE-12`** `9c4890d` (R47) | `DM1` multi-deep / `BS3` richText BS / `BS2/1` / `GP1` | `25.6→6.4` / `16.3→5.8` / `2.3→1.2` / `6.4→5.1 ms` | **`1.27×–4.04×`** | `v1/v2.alloc 13.34 MB` |
@@ -45,16 +46,16 @@
 
 ---
 
-## 3. Quiet Solo `perf-gate.js` & Quality Gates (Audit R56c)
+## 3. Quiet Solo `perf-gate.js` & Quality Gates (`INTERACTIVE-15c`)
 
-| Metric | Upstream (`15b0a62`) | `0996f11` (Suite `9bs`) | **R56c (Suite `9bt`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `77c4303` (R56c) | **`INTERACTIVE-15c` (R58)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`3/3`) | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `25.50 / 27.25 ms` | **`27.50 / 31.38 ms`** | **`-36.05% / -40.66%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `266.0 / 297.0 ms` | **`312.0 / 250.0 ms`** | **`-13.33% / -33.33%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.63 / 13.77 MB` | **`13.55 / 13.83 MB`** | **`-76.45% / -73.38%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.78 / 8.82 MB` | **`8.82 / 8.81 MB`** | **`-44.74% / -45.17%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `27.50 / 31.38 ms` | **`25.38 / 27.38 ms`** | **`-40.98% / -48.22%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `312.0 / 250.0 ms` | **`312.0 / 327.0 ms`** | **`-13.33% / -12.80%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.55 / 13.83 MB` | **`13.60 / 13.73 MB`** | **`-76.36% / -73.58%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.82 / 8.81 MB` | **`8.82 / 8.82 MB`** | **`-44.75% / -45.13%`** | PASS |
 
-- **All Verification Gates (R56c)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **80 / 80** (Suites `9bn`–`9bt`, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | `perf-gate.js` **13 / 13 PASS** ✅.
-- **Next Steps**: Land already-`APPROVE`d (R58) atomic `INTERACTIVE-15a` (`S1+S2`), `15b` (`S4`), `15c` (`S3+S5+S6`) commits one by one through `perf-gate.js` (`<= 5%`), fix R57's 3 P1s on `MEM-ANY-1` (`-11.5% / -420 KB` tree doc retained heap) for `APPROVE` + push, then start heap retainer #2 (`MEM-MAP-1`).
+- **All Verification Gates (`15a/b/c`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream) ✅ | `wire-compat-oracle` **80 / 80** (`10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | `perf-gate.js` **13 / 13 PASS** ✅.
+- **Next Steps**: (1) Apply `MEM-ANY-1` (heap-snapshot retainer #1: compact 40 B len-1 `ContentAny`, `-11.5% / -420 KB` tree doc & `-1.70% / -153.6 KB` realistic doc), fix R57's 3 P1s, get R57 `APPROVE`, pass `perf-gate.js`, commit & push; (2) Launch heap-snapshot retainer #2 (`MEM-MAP-1`: tiny 1–3 key `YNode._map`, `230 KB / 10.1%` tree doc).
 - **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `gc:true` `y-xml:210` vs `attribution:227` (`D-058`, ready patch `r51_with_finding2a.patch` awaiting user Option A/B sign-off), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
