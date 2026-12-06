@@ -72,61 +72,63 @@ const _feCursor = [0, 0, 0, 0, 0, 0, 0, 0]
 const _feIter = [null, null, null, null, null, null, null, null]
 let _feLen = 0
 
-// Active `SmallYMapIterator` registry for exact live-mutation tracking (`delete`/`clear`/overflow).
-// Uses an O(1) swap-remove array in normal usage (`< 32` concurrent iterators, length 0 when idle)
-// and automatically demotes to `WeakRef` storage under pathological abandoned-iterator churn so
-// un-exhausted manual iterators never cause unbounded retention.
-/** @type {Array<SmallYMapIterator<any>>} */
-const _activeIters = []
-/** @type {Array<WeakRef<SmallYMapIterator<any>>>} */
-const _weakIters = []
-let _weakSweepThreshold = 64
+// Per-`SmallYMap` active `SmallYMapIterator` registry for exact live-mutation tracking
+// (`delete`/`clear`/overflow). Keyed weakly by `SmallYMap` and storing only `WeakRef`s to
+// iterators so early-exited or abandoned iterators NEVER pin `SmallYMap`, `YNode`, or `Doc`
+// heaps in module-global state, while keeping mutation notifications O(iterators on this map).
+/** @type {WeakMap<SmallYMap, Array<WeakRef<SmallYMapIterator<any>>>>} */
+const _smallMapIters = new WeakMap()
+let _smallMapIterEverUsed = false
 
 /**
  * @param {SmallYMapIterator<any>} iter
+ * @param {SmallYMap} map
  */
-const _registerSmallMapIter = iter => {
-  if (_activeIters.length < 32) {
-    iter._regIdx = _activeIters.length
-    _activeIters.push(iter)
+const _registerSmallMapIter = (iter, map) => {
+  _smallMapIterEverUsed = true
+  const ref = new WeakRef(iter)
+  iter._regRef = ref
+  const list = _smallMapIters.get(map)
+  if (list === undefined) {
+    _smallMapIters.set(map, [ref])
     return
   }
-  if (_weakIters.length >= _weakSweepThreshold) {
+  if (list.length >= 16) {
     let w = 0
-    for (let i = 0; i < _weakIters.length; i++) {
-      const ref = _weakIters[i]
-      const it = ref.deref()
-      if (it !== undefined && it._map !== null && it._overflowIter === null) {
-        _weakIters[w++] = ref
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i]
+      const it = r.deref()
+      if (it !== undefined && it._map === map && it._overflowIter === null) {
+        list[w++] = r
       }
     }
-    _weakIters.length = w
-    _weakSweepThreshold = w >= 32 ? w * 2 : 64
+    list.length = w
   }
-  for (let i = 0; i < _activeIters.length; i++) {
-    const existing = _activeIters[i]
-    existing._regIdx = -2
-    _weakIters.push(new WeakRef(existing))
-  }
-  _activeIters.length = 0
-  iter._regIdx = -2
-  _weakIters.push(new WeakRef(iter))
+  list.push(ref)
 }
 
 /**
  * @param {SmallYMapIterator<any>} iter
  */
 const _unregisterSmallMapIter = iter => {
-  const idx = iter._regIdx
-  if (idx >= 0) {
-    const last = /** @type {SmallYMapIterator<any>} */ (_activeIters.pop())
-    if (idx < _activeIters.length) {
-      _activeIters[idx] = last
-      last._regIdx = idx
+  const ref = iter._regRef
+  if (ref === null) return
+  iter._regRef = null
+  const map = iter._map
+  if (map === null) return
+  const list = _smallMapIters.get(map)
+  if (list === undefined) return
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i] === ref) {
+      const last = /** @type {WeakRef<SmallYMapIterator<any>>} */ (list.pop())
+      if (i < list.length) {
+        list[i] = last
+      }
+      break
     }
-    iter._regIdx = -1
-  } else if (idx === -2) {
-    iter._regIdx = -1
+  }
+  if (list.length === 0) {
+    _smallMapIters.delete(map)
   }
 }
 
@@ -143,25 +145,26 @@ const _notifySmallMapDelete = (map, pos) => {
       _feCursor[i]--
     }
   }
-  for (let i = 0; i < _activeIters.length; i++) {
-    const it = _activeIters[i]
-    if (it._map === map && it._overflowIter === null && pos < it._cursor) {
-      it._cursor--
-    }
-  }
-  if (_weakIters.length > 0) {
-    let w = 0
-    for (let i = 0; i < _weakIters.length; i++) {
-      const ref = _weakIters[i]
-      const it = ref.deref()
-      if (it !== undefined && it._map !== null && it._overflowIter === null) {
-        if (it._map === map && pos < it._cursor) {
-          it._cursor--
+  if (_smallMapIterEverUsed) {
+    const list = _smallMapIters.get(map)
+    if (list !== undefined) {
+      let w = 0
+      for (let i = 0; i < list.length; i++) {
+        const ref = list[i]
+        const it = ref.deref()
+        if (it !== undefined && it._map === map && it._overflowIter === null) {
+          if (pos < it._cursor) {
+            it._cursor--
+          }
+          list[w++] = ref
         }
-        _weakIters[w++] = ref
+      }
+      if (w === 0) {
+        _smallMapIters.delete(map)
+      } else {
+        list.length = w
       }
     }
-    _weakIters.length = w
   }
 }
 
@@ -177,25 +180,24 @@ const _notifySmallMapClear = map => {
       _feCursor[i] = 0
     }
   }
-  for (let i = 0; i < _activeIters.length; i++) {
-    const it = _activeIters[i]
-    if (it._map === map && it._overflowIter === null) {
-      it._cursor = 0
-    }
-  }
-  if (_weakIters.length > 0) {
-    let w = 0
-    for (let i = 0; i < _weakIters.length; i++) {
-      const ref = _weakIters[i]
-      const it = ref.deref()
-      if (it !== undefined && it._map !== null && it._overflowIter === null) {
-        if (it._map === map) {
+  if (_smallMapIterEverUsed) {
+    const list = _smallMapIters.get(map)
+    if (list !== undefined) {
+      let w = 0
+      for (let i = 0; i < list.length; i++) {
+        const ref = list[i]
+        const it = ref.deref()
+        if (it !== undefined && it._map === map && it._overflowIter === null) {
           it._cursor = 0
+          list[w++] = ref
         }
-        _weakIters[w++] = ref
+      }
+      if (w === 0) {
+        _smallMapIters.delete(map)
+      } else {
+        list.length = w
       }
     }
-    _weakIters.length = w
   }
 }
 
@@ -220,28 +222,12 @@ const _notifySmallMapOverflow = (map, nativeMap) => {
       _feIter[i] = iter
     }
   }
-  for (let i = _activeIters.length - 1; i >= 0; i--) {
-    const it = _activeIters[i]
-    if (it._map === map && it._overflowIter === null) {
-      const iter = it._kind === 0
-        ? nativeMap.entries()
-        : it._kind === 1
-          ? nativeMap.keys()
-          : nativeMap.values()
-      for (let s = it._cursor; s > 0; s--) {
-        iter.next()
-      }
-      it._overflowIter = iter
-      _unregisterSmallMapIter(it)
-    }
-  }
-  if (_weakIters.length > 0) {
-    let w = 0
-    for (let i = 0; i < _weakIters.length; i++) {
-      const ref = _weakIters[i]
-      const it = ref.deref()
-      if (it !== undefined && it._map !== null && it._overflowIter === null) {
-        if (it._map === map) {
+  if (_smallMapIterEverUsed) {
+    const list = _smallMapIters.get(map)
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i].deref()
+        if (it !== undefined && it._map === map && it._overflowIter === null) {
           const iter = it._kind === 0
             ? nativeMap.entries()
             : it._kind === 1
@@ -251,13 +237,11 @@ const _notifySmallMapOverflow = (map, nativeMap) => {
             iter.next()
           }
           it._overflowIter = iter
-          it._regIdx = -1
-          continue
+          it._regRef = null
         }
-        _weakIters[w++] = ref
       }
+      _smallMapIters.delete(map)
     }
-    _weakIters.length = w
   }
 }
 
@@ -284,8 +268,8 @@ class SmallYMapIterator {
     this._kind = kind
     /** @type {MapIterator<any> | null} */
     this._overflowIter = null
-    /** @type {number} */
-    this._regIdx = -1
+    /** @type {WeakRef<SmallYMapIterator<any>> | null} */
+    this._regRef = null
   }
 
   /**
@@ -306,6 +290,7 @@ class SmallYMapIterator {
       return { value: undefined, done: true }
     }
     if (map._k0 === SMALL_MAP_OVERFLOW) {
+      _unregisterSmallMapIter(this)
       const backing = /** @type {Map<string, Item>} */ (map._v0)
       const iter = this._kind === 0
         ? backing.entries()
@@ -333,8 +318,8 @@ class SmallYMapIterator {
       return { value: undefined, done: true }
     }
     this._cursor = c + 1
-    if (this._regIdx === -1) {
-      _registerSmallMapIter(this)
+    if (this._regRef === null) {
+      _registerSmallMapIter(this, map)
     }
     if (this._kind === 1) {
       return { value: /** @type {any} */ (k), done: false }
@@ -755,7 +740,7 @@ export class SmallYMap {
     this._v2 = SMALL_MAP_EMPTY
     this._k3 = SMALL_MAP_EMPTY
     this._v3 = SMALL_MAP_EMPTY
-    if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) {
+    if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) {
       _notifySmallMapOverflow(this, m)
     }
     return this
@@ -779,7 +764,7 @@ export class SmallYMap {
       this._v2 = this._v3
       this._k3 = SMALL_MAP_EMPTY
       this._v3 = SMALL_MAP_EMPTY
-      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 0)
+      if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) _notifySmallMapDelete(this, 0)
       return true
     }
     const k1 = this._k1
@@ -791,7 +776,7 @@ export class SmallYMap {
       this._v2 = this._v3
       this._k3 = SMALL_MAP_EMPTY
       this._v3 = SMALL_MAP_EMPTY
-      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 1)
+      if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) _notifySmallMapDelete(this, 1)
       return true
     }
     const k2 = this._k2
@@ -801,7 +786,7 @@ export class SmallYMap {
       this._v2 = this._v3
       this._k3 = SMALL_MAP_EMPTY
       this._v3 = SMALL_MAP_EMPTY
-      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 2)
+      if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) _notifySmallMapDelete(this, 2)
       return true
     }
     const k3 = this._k3
@@ -809,7 +794,7 @@ export class SmallYMap {
     if (k3 === key || (isNaNKey && Number.isNaN(k3))) {
       this._k3 = SMALL_MAP_EMPTY
       this._v3 = SMALL_MAP_EMPTY
-      if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapDelete(this, 3)
+      if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) _notifySmallMapDelete(this, 3)
       return true
     }
     return false
@@ -828,7 +813,7 @@ export class SmallYMap {
     this._v2 = SMALL_MAP_EMPTY
     this._k3 = SMALL_MAP_EMPTY
     this._v3 = SMALL_MAP_EMPTY
-    if (_fe0Map !== null || (_feLen | _activeIters.length | _weakIters.length) !== 0) _notifySmallMapClear(this)
+    if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) _notifySmallMapClear(this)
   }
 
   /**
@@ -958,7 +943,19 @@ const setNodeMap = (parentNode, key, item) => {
   } else if (map.constructor === SmallYMap) {
     const sm = /** @type {SmallYMap} */ (map)
     if (!sm._setInline(key, item)) {
-      parentNode._map = sm._toNativeMap(key, item)
+      const m = sm._toNativeMap(key, item)
+      parentNode._map = m
+      sm._k0 = SMALL_MAP_OVERFLOW
+      sm._v0 = m
+      sm._k1 = SMALL_MAP_EMPTY
+      sm._v1 = SMALL_MAP_EMPTY
+      sm._k2 = SMALL_MAP_EMPTY
+      sm._v2 = SMALL_MAP_EMPTY
+      sm._k3 = SMALL_MAP_EMPTY
+      sm._v3 = SMALL_MAP_EMPTY
+      if (_fe0Map !== null || _feLen !== 0 || _smallMapIterEverUsed) {
+        _notifySmallMapOverflow(sm, m)
+      }
     }
   } else {
     map.set(key, item)

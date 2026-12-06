@@ -52,7 +52,7 @@ import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeI
 import { AttributedContent, rendererContentLength, rendererMode } from '../../src/utils/renderer-helpers.js'
 import { preparePlainRendererCursorContext, createRelativePosition } from '../../src/utils/RelativePosition.js'
 import * as dpos from 'lib0/delta/position'
-import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete } from '../../src/ynode.js'
+import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete, createMapIterator } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -30498,6 +30498,7 @@ const runMemStr2ExtendedAsciiInternOracle = () => {
       const e = new UpdateEncoderV2()
       e.writeString('alpha_ascii_28_byte_token_ok')
       e.writeString('beta__ascii_28_byte_token_ok')
+      e.writeString('P'.repeat(260))
       const d = new UpdateDecoderV2(decoding.createDecoder(e.toUint8Array()))
       d.restDecoder = /** @type {any} */ ({ arr: { length: badLens[i] } })
       assertInvariant(d.readString() === 'alpha_ascii_28_byte_token_ok', `9by.2: badLen[${i}] first`)
@@ -30515,13 +30516,17 @@ const runMemStr2ExtendedAsciiInternOracle = () => {
     ]
     for (let i = 0; i < tiers.length; i++) {
       const [fakeLen, expectedSlots] = tiers[i]
-      const e = new UpdateEncoderV2()
+      const e = new UpdateEncoderV1()
       e.writeString('tier_token_a_0123456789abcdef')
       e.writeString('tier_token_b_0123456789abcdef')
       e.writeString('tier_token_a_0123456789abcdef')
       const buf = e.toUint8Array()
-      const d = new UpdateDecoderV2(decoding.createDecoder(buf))
-      d.restDecoder = /** @type {any} */ ({ arr: { length: fakeLen } })
+      const proxyArr = new Proxy(buf, {
+        get (target, prop) {
+          return prop === 'length' ? fakeLen + 31 : Reflect.get(target, prop)
+        }
+      })
+      const d = new UpdateDecoderV1(decoding.createDecoder(proxyArr))
       assertInvariant(d.readString() === 'tier_token_a_0123456789abcdef', `9by.2: tier ${fakeLen} s0`)
       assertInvariant(d.readString() === 'tier_token_b_0123456789abcdef', `9by.2: tier ${fakeLen} s1`)
       assertInvariant(d.readString() === 'tier_token_a_0123456789abcdef', `9by.2: tier ${fakeLen} s2 hit`)
@@ -30529,10 +30534,10 @@ const runMemStr2ExtendedAsciiInternOracle = () => {
       assertInvariant(d._strHashes !== null && d._strHashes.length === expectedSlots, `9by.2: byteLen=${fakeLen} hashes match`)
       assertInvariant(d._strCacheSetMask === (expectedSlots >>> 1) - 1, `9by.2: byteLen=${fakeLen} setMask exact`)
       if (expectedSlots > 256) {
-        resetUpdateDecoderV2(d, buf, null, false)
+        resetUpdateDecoderV1(d, buf)
         assertInvariant(d._strCache === null && d._strHashes === null, `9by.2: ${expectedSlots}-slot table dropped on reset`)
       } else {
-        scrubUpdateDecoderV2(d)
+        scrubUpdateDecoderV1(d)
         assertInvariant(d._strCache === null && d._strHashes === null, `9by.2: ${expectedSlots}-slot table scrubbed`)
       }
     }
@@ -30639,6 +30644,252 @@ const runMemStr2ExtendedAsciiInternOracle = () => {
     } finally {
       src.destroy(); d1.destroy(); d2.destroy(); dm1.destroy(); dm2.destroy()
     }
+  }
+}
+
+/**
+ * Suite 9bz: Adversarial Red-Team Audit R63 regressions (Findings 1-4):
+ * - 9bz.1 (F1 P0): attrKeys/attrValues/attrEntries/createMapIterator .return() forwarding & zero leak
+ * - 9bz.2 (F2 P1): setNodeMap 4->5 overflow notification & 0->1 lazy EMPTY_YMAP binding during live iteration
+ * - 9bz.3 (F3 P1): re-entrant toString (plain toJSON), toJSON (0->1 & 4->5), toDelta plain/AttrR/DiffR across 4->5
+ * - 9bz.4 (F4 P2): binary-blob V2/V1 non-over-allocation & resetInternCaches <=1024 reuse
+ */
+const runAuditR63FindingsOracle = () => {
+  /** @param {any} a @param {any} b */
+  const eqv = (a, b) => deepEqualValues(a, b).equal
+
+  // 9bz.1: attrKeys / attrValues / attrEntries / createMapIterator forward .return() & release cleanly
+  {
+    const doc = new Y.Doc({ gc: true })
+    try {
+      const m = doc.get('m')
+      m.setAttr('a', 1)
+      m.setAttr('b', 2)
+      for (const it of [m.attrKeys(), m.attrValues(), m.attrEntries(), createMapIterator(m)]) {
+        assertInvariant(typeof it.return === 'function', '9bz.1: iterator must implement .return()')
+        const s0 = it.next()
+        assertInvariant(!s0.done, '9bz.1: first step yields')
+        const retFn = /** @type {(v?: any) => IteratorResult<any, any>} */ (it.return)
+        const r0 = retFn.call(it, 'closed')
+        assertInvariant(r0.done === true && r0.value === 'closed', '9bz.1: .return() returns closed result')
+        assertInvariant(it.next().done === true, '9bz.1: post-return .next() is done')
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bz.2: setNodeMap 4->5 overflow notification + 0->1 lazy binding + un-started 4->5 promotion
+  {
+    /** @param {Array<string>} init */
+    const runLiveIter = init => {
+      const doc = new Y.Doc({ gc: true })
+      try {
+        const node = doc.get('m')
+        for (let i = 0; i < init.length; i++) node.setAttr(init[i], i + 1)
+        /** @type {Array<[string, any]>} */
+        const seen = []
+        for (const [k, v] of node.attrEntries()) {
+          const ks = /** @type {string} */ (/** @type {any} */ (k))
+          seen.push([ks, v])
+          if (ks === 'a') {
+            node.setAttr('e', 5)
+            node.setAttr('b', 99)
+          }
+        }
+        return seen
+      } finally {
+        doc.destroy()
+      }
+    }
+    const r4 = runLiveIter(['a', 'b', 'c', 'd'])
+    const r5 = runLiveIter(['a', 'b', 'c', 'd', 'f'])
+    assertInvariant(eqv(r4, [['a', 1], ['b', 99], ['c', 3], ['d', 4], ['e', 5]]), `9bz.2: 4->5 live attrEntries keeps live b=99 & e=5, got ${JSON.stringify(r4)}`)
+    assertInvariant(eqv(r5, [['a', 1], ['b', 99], ['c', 3], ['d', 4], ['f', 5], ['e', 5]]), '9bz.2: 5-key native control')
+
+    // Also attrKeys & attrValues on 4->5 live mutation + UndoManager undo/redo
+    const du = new Y.Doc({ gc: true })
+    try {
+      const nm = du.get('m')
+      const um = new Y.UndoManager(nm)
+      nm.setAttr('a', 1); nm.setAttr('b', 2); nm.setAttr('c', 3); nm.setAttr('d', 4)
+      um.stopCapturing()
+      /** @type {Array<string>} */
+      const ks = []
+      for (const k of nm.attrKeys()) {
+        ks.push(/** @type {string} */ (k))
+        if (k === 'a') { nm.setAttr('e', 5); nm.setAttr('b', 99) }
+      }
+      assertInvariant(eqv(ks, ['a', 'b', 'c', 'd', 'e']), '9bz.2: 4->5 live attrKeys')
+      um.undo()
+      assertInvariant(eqv(nm.getAttrs(), { a: 1, b: 2, c: 3, d: 4 }), '9bz.2: undo after 4->5 restores exact 4 attrs')
+      um.redo()
+      assertInvariant(eqv(nm.getAttrs(), { a: 1, b: 99, c: 3, d: 4, e: 5 }), '9bz.2: redo restores promoted 5 attrs')
+      um.destroy()
+    } finally {
+      du.destroy()
+    }
+
+    // 0 -> 1 EMPTY_YMAP lazy binding & exhausted empty iterator parity
+    const d0 = new Y.Doc({ gc: true })
+    try {
+      const n0 = d0.get('m')
+      const itPending = n0.attrEntries()
+      const itDone = n0.attrEntries()
+      assertInvariant(itDone.next().done === true, '9bz.2: empty iter exhausts')
+      n0.setAttr('a', 1)
+      assertInvariant(eqv(Array.from(itPending), [['a', 1]]), '9bz.2: 0->1 lazy attrEntries yields added key')
+      assertInvariant(itDone.next().done === true, '9bz.2: exhausted empty iter stays done after 0->1')
+    } finally {
+      d0.destroy()
+    }
+
+    // Un-started 4-key iterator promoted 4->5 before first .next()
+    const d4 = new Y.Doc({ gc: true })
+    try {
+      const n4 = d4.get('m')
+      n4.setAttr('a', 1); n4.setAttr('b', 2); n4.setAttr('c', 3); n4.setAttr('d', 4)
+      const it4 = n4.attrEntries()
+      n4.setAttr('e', 5)
+      n4.setAttr('b', 99)
+      assertInvariant(eqv(Array.from(it4), [['a', 1], ['b', 99], ['c', 3], ['d', 4], ['e', 5]]), '9bz.2: un-started 4->5 iter sees promoted map')
+    } finally {
+      d4.destroy()
+    }
+  }
+
+  // 9bz.3: Re-entrant toString (plain toJSON, slots 0 & 3), toJSON (0->1 & 4->5 child & attr), toDelta plain/AttrR/DiffR
+  {
+    // (a) toString slot 0 & slot 3 plain JS object with toJSON() (zero YNode subclassing)
+    const d1 = new Y.Doc({ gc: true })
+    try {
+      const n1 = d1.get('el1', 'div')
+      n1.setAttr('a', { toJSON () { n1.setAttr('e', 5); n1.setAttr('b', 99); return 'A' } })
+      n1.setAttr('b', 1); n1.setAttr('c', 2); n1.setAttr('d', 3)
+      assertInvariant(n1.toString() === '<div a="A" b=99 c=2 d=3 e=5 />', `9bz.3a slot0: got ${n1.toString()}`)
+
+      const n2 = d1.get('el2', 'div')
+      n2.setAttr('a', 1); n2.setAttr('b', 2); n2.setAttr('c', 3)
+      n2.setAttr('d', { toJSON () { n2.setAttr('e', 5); return 'D' } })
+      assertInvariant(n2.toString() === '<div a=1 b=2 c=3 d="D" e=5 />', `9bz.3a slot3: got ${n2.toString()}`)
+    } finally {
+      d1.destroy()
+    }
+
+    // (b) toJSON: child.toJSON() mutates parent 0->1 and 4->5; attr YNode.toJSON() mutates parent 4->5 (slot 0 & slot 3)
+    const d2 = new Y.Doc({ gc: true })
+    try {
+      const p0 = d2.get('p0', 'p')
+      const ch0 = new Y.Node('span')
+      ch0.toJSON = () => { p0.setAttr('added', 1); return { name: 'span' } }
+      p0.insert(0, [ch0])
+      assertInvariant(eqv(p0.toJSON(), { name: 'p', children: [{ name: 'span' }], attrs: { added: 1 } }), '9bz.3b: toJSON 0->1 via child')
+
+      const p4 = d2.get('p4', 'p')
+      p4.setAttr('a', 1); p4.setAttr('b', 2); p4.setAttr('c', 3); p4.setAttr('d', 4)
+      const ch4 = new Y.Node('span')
+      ch4.toJSON = () => { p4.setAttr('e', 5); p4.setAttr('b', 99); return { name: 'span' } }
+      p4.insert(0, [ch4])
+      assertInvariant(eqv(p4.toJSON(), { name: 'p', children: [{ name: 'span' }], attrs: { a: 1, b: 99, c: 3, d: 4, e: 5 } }), '9bz.3b: toJSON 4->5 via child')
+
+      const pa = d2.get('pa', 'p')
+      const subA = new Y.Node('sub')
+      subA.toJSON = () => { pa.setAttr('e', 5); pa.setAttr('b', 99); return { name: 'sub' } }
+      pa.setAttr('a', subA); pa.setAttr('b', 2); pa.setAttr('c', 3); pa.setAttr('d', 4)
+      assertInvariant(eqv(pa.toJSON(), { name: 'p', attrs: { a: { name: 'sub' }, b: 99, c: 3, d: 4, e: 5 } }), '9bz.3b: toJSON 4->5 via attr slot 0')
+
+      const pb = d2.get('pb', 'p')
+      const subB = new Y.Node('sub')
+      subB.toJSON = () => { pb.setAttr('e', 5); return { name: 'sub' } }
+      pb.setAttr('a', 1); pb.setAttr('b', 2); pb.setAttr('c', 3); pb.setAttr('d', subB)
+      assertInvariant(eqv(pb.toJSON(), { name: 'p', attrs: { a: 1, b: 2, c: 3, d: { name: 'sub' }, e: 5 } }), '9bz.3b: toJSON 4->5 via attr slot 3')
+    } finally {
+      d2.destroy()
+    }
+
+    // (c) toDelta plain, AttributionsRenderer, and DiffRenderer across attr YNode.toDelta() 4->5 (slots 0 & 3)
+    for (const mode of ['plain', 'attr', 'diff']) {
+      for (const slot of [0, 3]) {
+        const prev = new Y.Doc({ gc: false })
+        const next = new Y.Doc({ gc: false })
+        try {
+          const p = next.get('root', 'p')
+          const sub = new Y.Node('sub')
+          const origToDelta = sub.toDelta.bind(sub)
+          sub.toDelta = /** @param {any} opts */ opts => {
+            p.setAttr('e', 5)
+            if (slot === 0) p.setAttr('b', 99)
+            return origToDelta(opts)
+          }
+          if (slot === 0) {
+            p.setAttr('a', sub); p.setAttr('b', 2); p.setAttr('c', 3); p.setAttr('d', 4)
+          } else {
+            p.setAttr('a', 1); p.setAttr('b', 2); p.setAttr('c', 3); p.setAttr('d', sub)
+          }
+          const renderer = mode === 'plain'
+            ? undefined
+            : (mode === 'attr'
+                ? Y.createAttributionsRenderer(Y.createContentMapFromContentIds(Y.createContentIdsFromDoc(next, true), [Y.createContentAttribute('author', 'alice')]))
+                : Y.createDiffRenderer(prev, next))
+          const out = /** @type {any} */ (p.toDelta(renderer ? { renderer, deep: true } : { deep: true }).toJSON())
+          assertInvariant(out.attrs && out.attrs.e && out.attrs.e.value === 5, `9bz.3c(${mode},slot=${slot}): missing promoted attr e`)
+          assertInvariant(out.attrs && out.attrs.b && out.attrs.b.value === (slot === 0 ? 99 : 2), `9bz.3c(${mode},slot=${slot}): wrong attr b`)
+          if (mode === 'diff' && renderer) /** @type {any} */ (renderer).destroy()
+        } finally {
+          prev.destroy(); next.destroy()
+        }
+      }
+    }
+  }
+
+  // 9bz.4: Binary-blob V2 non-over-allocation (non-raw & raw) + resetInternCaches <=1024 tier reuse
+  {
+    let lastDec = /** @type {any} */ (null)
+    class ProbeV2 extends UpdateDecoderV2 {
+      /** @param {decoding.Decoder} d */
+      constructor (d) { super(d); lastDec = this }
+    }
+    const src = new Y.Doc({ gc: true })
+    const dst = new Y.Doc({ gc: true })
+    try {
+      const root = src.get('r')
+      root.setAttr('aa', new Uint8Array(64 * 1024))
+      root.setAttr('bb', 'cc')
+      const uV2 = Y.encodeStateAsUpdateV2(src)
+      Y.applyUpdateV2(dst, uV2, null, ProbeV2)
+      assertInvariant(lastDec !== null && lastDec.stringDecoder.str.length <= 16 && lastDec._strCache === null, `9bz.4: V2 non-raw binary blob must not over-allocate _strCache (got ${lastDec?._strCache?.length})`)
+
+      // V2 raw mode with same binary blob
+      const dRaw = new UpdateDecoderV2(decoding.createDecoder(new UpdateEncoderV2().toUint8Array()))
+      resetUpdateDecoderV2(dRaw, uV2, null, true)
+      const dstRaw = new Y.Doc({ gc: true })
+      try {
+        Y.readUpdateV2(dRaw.restDecoder, dstRaw, null, dRaw)
+        assertInvariant(dRaw._strCache === null, `9bz.4: V2 raw binary blob must not over-allocate _strCache (got ${dRaw._strCache?.length})`)
+      } finally {
+        scrubUpdateDecoderV2(dRaw)
+        dstRaw.destroy()
+      }
+    } finally {
+      src.destroy(); dst.destroy()
+    }
+
+    // resetInternCaches reuses 512-slot (8 KB) tables in place and drops >=2048-slot tables
+    const mkV1 = /** @param {number} n */ n => {
+      const e = new UpdateEncoderV1()
+      for (let i = 0; i < n; i++) e.writeString(`tok_${i % 7}_0123456789`)
+      return e.toUint8Array()
+    }
+    const b8k = mkV1(500) // ~8.5 KB -> 512 slots
+    assertInvariant(b8k.length >= 4096 && b8k.length < 65536, '9bz.4: b8k in 512-slot tier')
+    const d1 = new UpdateDecoderV1(decoding.createDecoder(b8k))
+    assertInvariant(d1.readString() === 'tok_0_0123456789' && d1.readString() === 'tok_1_0123456789', '9bz.4: read first 2')
+    const saved = d1._strCache
+    assertInvariant(saved !== null && saved.length === 512, '9bz.4: allocated 512-slot cache')
+    resetUpdateDecoderV1(d1, b8k)
+    assertInvariant(d1._strCache === saved && d1._strCacheDirty === false, '9bz.4: 512-slot cache reused in place on reset')
+    scrubUpdateDecoderV1(d1)
+    assertInvariant(d1._strCache === null && d1._strHashes === null, '9bz.4: scrub releases 512-slot cache')
   }
 }
 
@@ -30758,7 +31009,8 @@ if (isMain) {
     { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() },
     { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() },
     { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() },
-    { name: 'mem-str-2-extended-ascii-intern-oracle', fn: () => runMemStr2ExtendedAsciiInternOracle() }
+    { name: 'mem-str-2-extended-ascii-intern-oracle', fn: () => runMemStr2ExtendedAsciiInternOracle() },
+    { name: 'audit-r63-smallmap-leak-reentrancy-and-decoder-oracle', fn: () => runAuditR63FindingsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

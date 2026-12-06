@@ -659,7 +659,7 @@ const getStrCacheSlots = byteLen => {
 
 /**
  * Wipe all cached strings on `dec` for reuse on a new update of length `nextByteLen`
- * (reusing small `<= 256`-slot tables in place via dirty-gated `.fill('')` to avoid nursery churn
+ * (reusing `<= 1024`-slot tables in place via dirty-gated `.fill('')` to avoid nursery churn
  * in streaming `mergeUpdates`, and dropping larger or mismatched tables).
  *
  * @param {StringInternOwner} dec
@@ -674,7 +674,7 @@ const resetInternCaches = (dec, nextByteLen) => {
   }
   const sc = dec._strCache
   if (sc !== null) {
-    if (sc.length <= 256 && sc.length === getStrCacheSlots(nextByteLen)) {
+    if (sc.length <= 1024 && sc.length === getStrCacheSlots(nextByteLen)) {
       if (dec._strCacheDirty) {
         sc.fill('')
         if (dec._strHashes !== null) {
@@ -769,9 +769,10 @@ const tryDecodeAsciiBytes = (arr, pos, len) => {
  * @param {Uint8Array} arr
  * @param {number} pos
  * @param {number} len
+ * @param {number} budgetLen
  * @return {string | null}
  */
-const internAsciiBytesCold = (owner, arr, pos, len) => {
+const internAsciiBytesCold = (owner, arr, pos, len, budgetLen) => {
   const first = owner._strLast
   if (first.length === 0) {
     const str = tryDecodeAsciiBytes(arr, pos, len)
@@ -794,14 +795,14 @@ const internAsciiBytesCold = (owner, arr, pos, len) => {
   const str = tryDecodeAsciiBytes(arr, pos, len)
   if (str === null) return null
   const restArr = owner.restDecoder !== null && owner.restDecoder !== undefined ? owner.restDecoder.arr : null
-  const slots = getStrCacheSlots(restArr !== null && restArr !== undefined ? restArr.length : 0)
+  const restLen = restArr !== null && restArr !== undefined ? restArr.length : 0
+  const slots = getStrCacheSlots(Math.min(restLen, budgetLen))
   if (slots === 0) {
     owner._strLast = str
     return str
   }
   /** @type {Array<string>} */
-  const cache = []
-  for (let i = 0; i < slots; i++) cache.push('')
+  const cache = new Array(slots).fill('')
   const hashes = new Int32Array(slots)
   const setMask = (slots >>> 1) - 1
   owner._strCache = cache
@@ -897,9 +898,10 @@ const hashStr32 = (str, spos, len) => {
  * @param {Uint8Array} arr
  * @param {number} pos
  * @param {number} len
+ * @param {number} budgetLen
  * @return {string | null}
  */
-const tryInternAsciiBytes = (owner, arr, pos, len) => {
+const tryInternAsciiBytes = (owner, arr, pos, len, budgetLen) => {
   const cache = owner._strCache
   if (cache !== null) {
     const h = hashBytes32(arr, pos, len)
@@ -952,7 +954,7 @@ const tryInternAsciiBytes = (owner, arr, pos, len) => {
     owner._strCacheDirty = true
     return str
   }
-  return internAsciiBytesCold(owner, arr, pos, len)
+  return internAsciiBytesCold(owner, arr, pos, len, budgetLen)
 }
 
 /**
@@ -1020,14 +1022,15 @@ const internAsciiStrCold = (owner, str, spos, len) => {
   const out = tryFlatAsciiSlice(str, spos, len)
   if (out === null) return null
   const restArr = owner.restDecoder !== null && owner.restDecoder !== undefined ? owner.restDecoder.arr : null
-  const slots = getStrCacheSlots(restArr !== null && restArr !== undefined ? restArr.length : 0)
+  const restLen = restArr !== null && restArr !== undefined ? restArr.length : 0
+  const strBudget = (str.length - spos) * 2
+  const slots = getStrCacheSlots(Math.min(restLen, strBudget))
   if (slots === 0) {
     owner._strLast = out
     return out
   }
   /** @type {Array<string>} */
-  const cache = []
-  for (let i = 0; i < slots; i++) cache.push('')
+  const cache = new Array(slots).fill('')
   const hashes = new Int32Array(slots)
   const setMask = (slots >>> 1) - 1
   owner._strCache = cache
@@ -1150,8 +1153,8 @@ const readInternedVarString = (decoder, owner, maxLen) => {
   } else if (maxLen >= 2 && len >= 2 && len <= maxLen) {
     if (arr[pos] < 0x80) {
       const res = owner._strCache !== null
-        ? tryInternAsciiBytes(owner, arr, pos, len)
-        : internAsciiBytesCold(owner, arr, pos, len)
+        ? tryInternAsciiBytes(owner, arr, pos, len, arr.length - pos)
+        : internAsciiBytesCold(owner, arr, pos, len, arr.length - pos)
       if (res !== null) {
         decoder.pos = pos + len
         return res
@@ -2278,7 +2281,7 @@ const readV2StringSlice = (dec, strDec, len, maxLen) => {
           }
         }
       } else if (maxLen >= 2 && len >= 2 && len <= maxLen && bPos + len <= dec._rawStrEnd && arr[bPos] < 0x80) {
-        const res = tryInternAsciiBytes(dec, arr, bPos, len)
+        const res = tryInternAsciiBytes(dec, arr, bPos, len, (dec._rawStrEnd - bPos) * 2)
         if (res !== null) {
           dec._rawStrPos = bPos + len
           strDec.spos = spos + len

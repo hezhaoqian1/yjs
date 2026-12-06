@@ -1363,7 +1363,7 @@ const getMissing = (struct, transaction, store, missingOut) => {
         if ((sInfo & 4096) !== 0) {
           originClient = struct._client
           originClock = /** @type {number} */ (struct._origins)
-        } else if ((sInfo & 2048) === 0) {
+        } else if ((sInfo & 0x38800) === 0) {
           const oid = /** @type {ID} */ (struct._origins)
           originClient = oid.client
           originClock = oid.clock
@@ -1394,8 +1394,8 @@ const getMissing = (struct, transaction, store, missingOut) => {
       let originClock
       let rightOriginClient
       let rightOriginClock
-      if ((sInfo & 10240) === 0) {
-        // Neither ORIGIN_IMPLICIT (2048) nor RIGHT_IMPLICIT (8192) — 100% of unintegrated items
+      if ((sInfo & 0x3a800) === 0) {
+        // Neither ORIGIN_IMPLICIT (2048), RIGHT_IMPLICIT (8192), nor BIT16..BIT18 (0x38000) — 100% of unintegrated items
         if ((sInfo & 4096) !== 0) {
           const v = /** @type {number} */ (struct._origins)
           const clk = struct._clock
