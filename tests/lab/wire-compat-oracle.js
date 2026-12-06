@@ -9081,12 +9081,12 @@ const runFastTxGuardedEmitAndCleanupOracle = () => {
           pStrSet.add(732, sItem._clock + 1, 2) // splits surrogate pair on both sides!
           const pStrFast = na._toDeltaSingleInsert(732, sItem._clock + 1, 2, false)
           const pStrRef = na.toDelta({ itemsToRender: pStrSet })
-          assertInvariant(pStrFast.equals(pStrRef), '9ah.8(C): _toDeltaSingleInsert surrogate split diverged')
+          assertInvariant(pStrFast !== null && pStrFast.equals(pStrRef), '9ah.8(C): _toDeltaSingleInsert surrogate split diverged')
           const pAnySet = Y.createIdSet()
           pAnySet.add(732, aItem._clock + 1, 2)
           const pAnyFast = na._toDeltaSingleInsert(732, aItem._clock + 1, 2, false)
           const pAnyRef = na.toDelta({ itemsToRender: pAnySet })
-          assertInvariant(pAnyFast.equals(pAnyRef), '9ah.8(C): _toDeltaSingleInsert partial ContentAny diverged')
+          assertInvariant(pAnyFast !== null && pAnyFast.equals(pAnyRef), '9ah.8(C): _toDeltaSingleInsert partial ContentAny diverged')
           assertInvariant(
             JSON.stringify(/** @type {Y.ContentAny} */ (aItem._content).arr) === snapArr,
             '9ah.8(C): _toDeltaSingleInsert mutated ContentAny backing array!'
@@ -28822,6 +28822,245 @@ export const runAuditR51FindingsOracle = () => {
 }
 
 /**
+ * Suite 9bs: Adversarial Red-Team Audit (R52 / R52b) regression suite covering all 4 verified findings:
+ * - 9bs.1 (P1 Class A): Instance-overridden `renderer.hasItem` / `readContent` / `contentLength` on
+ *   `DiffRenderer` and `AttributionsRenderer` must not be bypassed by `_plainUnattributed` /
+ *   `_isPlainAttributions` fast paths in `renderer-helpers.js`, `ynode.js`, `RelativePosition.js`,
+ *   and `position-helpers.js`.
+ * - 9bs.2 (P1/P2 Class A): `YEvent#getDelta` single-insert direct & nested fast paths must honor
+ *   `YNode` subclass `toDelta` overrides (on target, leaf, and intermediate ancestors).
+ * - 9bs.3 (P1 Class A): `YNode#toArray`, `YNode#toJSON`, `YNode#toString`, and recursive plain
+ *   serializers must honor `YNode` subclass `toDelta` and `toArray` overrides (formatted & unformatted).
+ * - 9bs.4 (P1/P2 Class C): Custom `UpdateDecoderV2` sub-decoder `.read()` overrides (and custom V1
+ *   `restDecoder`) must be honored across `diffUpdateV2`, `encodeStateVectorFromUpdateV2`,
+ *   `createContentIdsFromUpdateV2`, `intersectUpdateWithContentIdsV2`, `convertUpdateFormat`,
+ *   `mergeUpdatesV2`, `applyUpdateV2`, and `readBlockSet`.
+ */
+export const runAuditR52FindingsOracle = () => {
+  // 9bs.1: Instance-overridden renderer.hasItem / contentLength / readContent on DiffRenderer & AttributionsRenderer
+  {
+    const d1 = new Y.Doc(); d1.clientID = 1
+    d1.get('t').insert(0, 'hello world')
+    const d2 = new Y.Doc(); d2.clientID = 2
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+    d2.get('t').delete(0, 6) // 'hello ' deleted in d2
+    const r = Y.createDiffRenderer(d1, d2)
+    try {
+      r.hasItem = () => /** @type {any} */ (false)
+      const t2 = d2.get('t')
+      assertInvariant(JSON.stringify(t2.toDelta({ renderer: r }).toJSON()) === JSON.stringify(delta.create().insert('world').toJSON()), '9bs.1(diff): toDelta mismatch')
+      assertInvariant(rendererContentLength(r, /** @type {Y.Item} */ (t2._start)) === 0, '9bs.1(diff): rendererContentLength bypassed overridden r.hasItem')
+      const rpos = Y.createRelativePositionFromTypeIndex(t2, 2, 0, r)
+      const apos = Y.createAbsolutePositionFromRelativePosition(rpos, d2, true, r)
+      assertInvariant(rpos.item !== null && rpos.item.clock === 8, `9bs.1(diff): rpos bypassed r.hasItem (got clock=${rpos.item?.clock}, expected 8)`)
+      assertInvariant(apos !== null && apos.index === 2, `9bs.1(diff): apos bypassed r.hasItem (got index=${apos?.index}, expected 2)`)
+      const batchedR = Y.createRelativePositionsFromDeltaPositions(t2, [dpos.create([2])], { renderer: r })
+      const batchedD = Y.createDeltaPositionsFromRelativePositions(t2, batchedR, { renderer: r })
+      assertInvariant(batchedR[0] !== null && batchedR[0].item !== null && batchedR[0].item.clock === 8, `9bs.1(diff): batched position-helpers bypassed r.hasItem (got clock=${batchedR[0]?.item?.clock})`)
+      assertInvariant(batchedD[0] !== null && batchedD[0].path[0] === 2, `9bs.1(diff): batched deltaPos bypassed r.hasItem (got path=${JSON.stringify(batchedD[0]?.path)})`)
+      t2.applyDelta(delta.create().retain(1).insert('X'), null, { renderer: r })
+      assertInvariant(t2.toString() === 'wXorld', `9bs.1(diff): applyDelta corrupted text on r.hasItem override (got=${JSON.stringify(t2.toString())}, expected="wXorld")`)
+    } finally {
+      r.destroy(); d1.destroy(); d2.destroy()
+    }
+
+    // AttributionsRenderer instance override on hasItem & readContent
+    const d3 = new Y.Doc({ gc: false }); d3.clientID = 3
+    const t3 = d3.get('t')
+    t3.insert(0, 'hello world')
+    t3.delete(0, 6)
+    const delMap = Y.createIdMap()
+    delMap.add(3, 0, 6, [Y.createContentAttribute('delete', 'alice')])
+    const ar = new Y.AttributionsRenderer(Y.createContentMap(Y.createIdMap(), delMap))
+    try {
+      ar.hasItem = () => 0
+      const rp = Y.createRelativePositionFromTypeIndex(t3, 2, 0, ar)
+      const ap = Y.createAbsolutePositionFromRelativePosition(rp, d3, true, ar)
+      assertInvariant(rp.item !== null && rp.item.clock === 8 && ap !== null && ap.index === 2, `9bs.1(attr): AttributionsRenderer r.hasItem override bypassed (clock=${rp.item?.clock}, idx=${ap?.index})`)
+      const bR = Y.createRelativePositionsFromDeltaPositions(t3, [dpos.create([2])], { renderer: ar })
+      const bD = Y.createDeltaPositionsFromRelativePositions(t3, bR, { renderer: ar })
+      assertInvariant(bR[0]?.item?.clock === 8 && bD[0]?.path[0] === 2, '9bs.1(attr): batched position-helpers bypassed ar.hasItem')
+      t3.applyDelta(delta.create().retain(1).insert('Y'), null, { renderer: ar })
+      assertInvariant(t3.toString() === 'wYorld', `9bs.1(attr): applyDelta corrupted text on ar.hasItem override (got=${JSON.stringify(t3.toString())})`)
+    } finally {
+      d3.destroy()
+    }
+  }
+
+  // 9bs.2: YEvent#getDelta single-insert direct & nested paths honor YNode subclass toDelta overrides
+  {
+    class TaggedDeltaNode extends Y.Node {
+      /** @param {any} [opts] */
+      toDelta (opts) {
+        const res = /** @type {any} */ (super.toDelta(opts))
+        res._r52Tag = this.name ?? 'root'
+        return res
+      }
+    }
+    const doc = new Y.Doc(); doc.clientID = 10
+    try {
+      const wrap = doc.get('wrap')
+      const root = new TaggedDeltaNode('root')
+      wrap.insert(0, [root])
+      /** @type {any} */
+      let directDelta = null
+      root.observe(ev => { directDelta = ev.getDelta() })
+      root.insert(0, 'hi')
+      assertInvariant(directDelta !== null && directDelta._r52Tag === 'root', `9bs.2(direct): YEvent#getDelta bypassed subclass toDelta (_r52Tag=${directDelta?._r52Tag})`)
+
+      // Nested single-insert where parent is plain YNode and intermediate is TaggedDeltaNode
+      const parent = doc.get('parent')
+      const mid = new TaggedDeltaNode('mid')
+      const leaf = new Y.Node('leaf')
+      mid.insert(0, [leaf])
+      parent.insert(0, [mid])
+      /** @type {any} */
+      let nestedDelta = null
+      parent.observeDeep(ev => {
+        nestedDelta = ev.getDelta({ deep: true })
+      })
+      leaf.insert(0, 'abc')
+      assertInvariant(nestedDelta !== null, '9bs.2(nested): expected nested delta')
+      const modOp = /** @type {any} */ (nestedDelta.children.start)
+      assertInvariant(modOp?.value?._r52Tag === 'mid', `9bs.2(nested-mid): _toDeltaSingleInsertNested bypassed intermediate subclass toDelta (_r52Tag=${modOp?.value?._r52Tag})`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bs.3: YNode#toArray, toJSON, toString & recursive plain helpers honor subclass toDelta & toArray overrides
+  {
+    class TaggedNode extends Y.Node {
+      /** @param {any} [opts] */
+      toDelta (opts) {
+        const d = super.toDelta(opts)
+        const txt = (/** @type {any} */ (d.toJSON()).children || []).map(/** @param {any} c */ c => c.insert ?? '').join('')
+        return /** @type {any} */ (delta.create(this.name).insert('[' + txt + ']').done())
+      }
+    }
+    class CustomArrayNode extends Y.Node {
+      toArray () {
+        return /** @type {any} */ (['OVERRIDE'])
+      }
+    }
+    const doc = new Y.Doc(); doc.clientID = 11
+    try {
+      const root = doc.get('r')
+      const n = new TaggedNode('p')
+      root.insert(0, [n])
+      n.insert(0, 'abc')
+      assertInvariant(JSON.stringify(n.toArray()) === '["[abc]"]', `9bs.3: unformatted toArray bypassed toDelta: ${JSON.stringify(n.toArray())}`)
+      assertInvariant(JSON.stringify(n.toJSON()) === '{"name":"p","children":["[abc]"]}', `9bs.3: unformatted toJSON bypassed toDelta: ${JSON.stringify(n.toJSON())}`)
+      assertInvariant(n.toString() === '<p>[abc]</p>', `9bs.3: unformatted toString bypassed toDelta: ${n.toString()}`)
+      assertInvariant(JSON.stringify(root.toJSON()) === '{"children":[{"name":"p","children":["[abc]"]}]}', `9bs.3: parent toJSON bypassed child toDelta: ${JSON.stringify(root.toJSON())}`)
+      n.format(0, 1, { bold: true })
+      assertInvariant(JSON.stringify(n.toArray()) === '["[abc]"]', '9bs.3: formatted toArray mismatch')
+      assertInvariant(n.toString() === '<p>[abc]</p>', `9bs.3: formatted toString bypassed toDelta: ${n.toString()}`)
+
+      const n2 = new CustomArrayNode('q')
+      root.insert(1, [n2])
+      n2.insert(0, 'xyz')
+      assertInvariant(n2.toString() === '<q>OVERRIDE</q>', `9bs.3: toString bypassed toArray: ${n2.toString()}`)
+      assertInvariant(root.toString() === '<p>[abc]</p><q>OVERRIDE</q>', `9bs.3: parent toString bypassed child toDelta/toArray: ${root.toString()}`)
+
+      // Map attribute holding overridden child YNode
+      const attrNode = new CustomArrayNode('a')
+      root.setAttr('k', attrNode)
+      attrNode.insert(0, 'raw')
+      assertInvariant(root.toString().includes('k=<a') && root.toString().includes('OVERRIDE'), `9bs.3: attr child toString bypassed toArray: ${root.toString()}`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bs.4: Custom UpdateDecoderV2 sub-decoder .read() overrides honored across all V2 wire APIs
+  {
+    const d1 = new Y.Doc(); d1.clientID = 1
+    d1.get('t').insert(0, 'hello')
+    d1.get('t').insert(2, 'X')
+    d1.get('t').format(0, 3, { bold: true })
+    d1.get('t').setAttr('k', 'v')
+    d1.get('t').delete(1, 1)
+    const u2 = Y.encodeStateAsUpdateV2(d1)
+    const d2 = new Y.Doc(); d2.clientID = 2
+    d2.get('t').insert(0, 'yo')
+    const u2b = Y.encodeStateAsUpdateV2(d2)
+    const sv0 = Y.encodeStateVector(new Y.Doc())
+    const allIds = Y.createContentIdsFromDoc(d1, true)
+    try {
+      const counts = { info: 0, client: 0, leftClock: 0, rightClock: 0, string: 0, parentInfo: 0, len: 0, keyClock: 0 }
+      const resetCounts = () => {
+        counts.info = counts.client = counts.leftClock = counts.rightClock = counts.string = counts.parentInfo = counts.len = counts.keyClock = 0
+      }
+      class InstrumentDecoderV2 extends UpdateDecoderV2 {
+        /** @param {decoding.Decoder} dec */
+        constructor (dec) {
+          super(dec)
+          const oi = this.infoDecoder.read.bind(this.infoDecoder)
+          this.infoDecoder.read = () => { counts.info++; return oi() }
+          const oc = this.clientDecoder.read.bind(this.clientDecoder)
+          this.clientDecoder.read = () => { counts.client++; return oc() }
+          const ol = this.leftClockDecoder.read.bind(this.leftClockDecoder)
+          this.leftClockDecoder.read = () => { counts.leftClock++; return ol() }
+          const or = this.rightClockDecoder.read.bind(this.rightClockDecoder)
+          this.rightClockDecoder.read = () => { counts.rightClock++; return or() }
+          const os = this.stringDecoder.read.bind(this.stringDecoder)
+          this.stringDecoder.read = () => { counts.string++; return os() }
+          const op = this.parentInfoDecoder.read.bind(this.parentInfoDecoder)
+          this.parentInfoDecoder.read = () => { counts.parentInfo++; return op() }
+          const on = this.lenDecoder.read.bind(this.lenDecoder)
+          this.lenDecoder.read = () => { counts.len++; return on() }
+          const ok = this.keyClockDecoder.read.bind(this.keyClockDecoder)
+          this.keyClockDecoder.read = () => { counts.keyClock++; return ok() }
+        }
+      }
+      /** @param {string} label */
+      const assertReadCounts = label => {
+        assertInvariant(
+          counts.info > 0 && counts.client > 0 && counts.leftClock > 0 && counts.rightClock > 0 && counts.string > 0 && counts.parentInfo > 0 && counts.keyClock > 0,
+          `9bs.4(${label}): custom V2 sub-decoder .read() bypassed: ${JSON.stringify(counts)}`
+        )
+      }
+      resetCounts()
+      Y.diffUpdateV2(u2, sv0, InstrumentDecoderV2, UpdateEncoderV2)
+      assertReadCounts('diffUpdateV2')
+
+      resetCounts()
+      Y.encodeStateVectorFromUpdateV2(u2, IdSetEncoderV2, InstrumentDecoderV2)
+      assertReadCounts('encodeStateVectorFromUpdateV2')
+
+      resetCounts()
+      Y.createContentIdsFromUpdateV2(u2, InstrumentDecoderV2)
+      assertReadCounts('createContentIdsFromUpdateV2')
+
+      resetCounts()
+      Y.intersectUpdateWithContentIdsV2(u2, allIds, InstrumentDecoderV2, UpdateEncoderV2)
+      assertReadCounts('intersectUpdateWithContentIdsV2')
+
+      resetCounts()
+      convertUpdateFormat(u2, b => b, InstrumentDecoderV2, UpdateEncoderV2)
+      assertReadCounts('convertUpdateFormat')
+
+      resetCounts()
+      Y.mergeUpdatesV2([u2, u2b], InstrumentDecoderV2, UpdateEncoderV2)
+      assertReadCounts('mergeUpdatesV2')
+
+      resetCounts()
+      const dst = new Y.Doc()
+      Y.applyUpdateV2(dst, u2, null, InstrumentDecoderV2)
+      dst.destroy()
+      assertReadCounts('applyUpdateV2')
+
+      resetCounts()
+      readBlockSet(new InstrumentDecoderV2(decoding.createDecoder(u2)))
+      assertReadCounts('readBlockSet')
+    } finally {
+      d1.destroy(); d2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -28930,7 +29169,8 @@ if (isMain) {
     { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() },
     { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() },
     { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() },
-    { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() }
+    { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() },
+    { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

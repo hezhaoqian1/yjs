@@ -128,7 +128,10 @@ export class YEvent {
       !tr._hasFormatChange
     ) {
       if (tr._changedType === this.target) {
-        return /** @type {any} */ (this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep)))
+        const singleIns = this.target._toDeltaSingleInsert(tr._insClient, tr._insClock, tr._insLen, Boolean(deep))
+        if (singleIns !== null) {
+          return /** @type {any} */ (singleIns)
+        }
       }
       if (deep) {
         const nested = this.target._toDeltaSingleInsertNested(tr._changedType, tr._insClient, tr._insClock, tr._insLen)

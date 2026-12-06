@@ -26,7 +26,7 @@ import {
 } from './updates.js'
 import { createGCRaw } from '../structs/GC.js'
 import { writeStructs } from './encoding-helpers.js'
-import { UpdateDecoderV1, UpdateDecoderV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder, hasStandardLeftIdSubDecodersV2, hasStandardRightIdSubDecodersV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
 
 /**
  * Strip leading and trailing `Skip` blocks from `blockRange.refs`; delete `client` from `clients`
@@ -62,10 +62,12 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
   const clientRefs = new BlockSet()
   const restDecoder = decoder.restDecoder
   const isV1 = decoder instanceof UpdateDecoderV1
-  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
-  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
-  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
-  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  const stdRest = isV1 && isStandardRestDecoder(decoder)
+  const isV2 = !isV1 && decoder instanceof UpdateDecoderV2
+  const fastLeftV1 = stdRest && decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
+  const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
   /** @type {Map<number, number> | null} */
   let clientCache = null
   /** @param {number} c */
@@ -283,10 +285,12 @@ export const readUpdateStructs = decoder => {
   if (numberOfBlocks === 0) {
     return null
   }
-  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
-  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
-  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
-  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  const stdRest = isV1 && isStandardRestDecoder(decoder)
+  const isV2 = !isV1 && decoder instanceof UpdateDecoderV2
+  const fastLeftV1 = stdRest && decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
+  const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
   if (numberOfBlocks === 1) {
     const info = decoder.readInfo()
     const ref = binary.BITS5 & info
@@ -554,10 +558,12 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
     return clientCache
   }
   const isV1 = decoder instanceof UpdateDecoderV1
-  const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
-  const fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
-  const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
-  const fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+  const stdRest = isV1 && isStandardRestDecoder(decoder)
+  const isV2 = !isV1 && decoder instanceof UpdateDecoderV2
+  const fastLeftV1 = stdRest && decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+  const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
+  const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+  const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxBlocks = enforceV2Limit

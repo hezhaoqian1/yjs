@@ -35,7 +35,7 @@ import {
   ContentDoc,
   createContentDocFromDoc
 } from './structs/Item.js'
-import { AttributedContent, rendererContentLength, rendererMode } from './utils/renderer-helpers.js'
+import { AttributedContent, rendererContentLength, rendererMode, isPlainUnattributedRenderer, isPlainAttributionsRenderer, isPlainDiffRenderer } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
 import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits, mergeIdSets, lookupIdSetCoverageInRanges, lookupIdMapAttrsInRanges } from './utils/ids.js'
 import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
@@ -745,10 +745,7 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
   minimizeFormatChanges(currPos, formats)
   const deferRendererFormatMarkers =
     currPos.renderer !== null &&
-    (currPos.renderer._isPlainDiff || currPos.renderer._isPlainAttributions) &&
-    !object.hasProperty(currPos.renderer, 'hasItem') &&
-    !object.hasProperty(currPos.renderer, 'readContent') &&
-    !object.hasProperty(currPos.renderer, 'contentLength') &&
+    (isPlainDiffRenderer(currPos.renderer) || isPlainAttributionsRenderer(currPos.renderer)) &&
     !(typeof content !== 'string' && content.constructor === ContentType && (/** @type {ContentType} */ (content).type.constructor !== YNode || /** @type {ContentType} */ (content).type.applyDelta !== YNode.prototype.applyDelta || /** @type {ContentType} */ (content).type._integrate !== YNode.prototype._integrate)) &&
     (parent._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT)) === 0 &&
     parent._searchMarker !== null &&
@@ -846,10 +843,7 @@ const insertDeltaNode = (transaction, parent, currPos, deltaVal, formats) => {
   const deferRendererFormatMarkers =
     isDefaultApply &&
     currPos.renderer !== null &&
-    (currPos.renderer._isPlainDiff || currPos.renderer._isPlainAttributions) &&
-    !object.hasProperty(currPos.renderer, 'hasItem') &&
-    !object.hasProperty(currPos.renderer, 'readContent') &&
-    !object.hasProperty(currPos.renderer, 'contentLength') &&
+    (isPlainDiffRenderer(currPos.renderer) || isPlainAttributionsRenderer(currPos.renderer)) &&
     (parent._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT)) === 0 &&
     parent._searchMarker !== null &&
     parent._searchMarker.length > 0
@@ -1152,7 +1146,7 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
                 expectedIndex += op.length
                 continue
               }
-            } else if (renderer !== null && renderer._plainUnattributed) {
+            } else if (renderer !== null && isPlainUnattributedRenderer(renderer)) {
               if (findRenderedMarkerForPlainRenderer(node, renderer, op.retain)) {
                 const marker = /** @type {ArraySearchMarker} */ (_rmpMarker)
                 const rIdx = _rmpIndex
@@ -2572,9 +2566,7 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
     doc === null ||
     searchMarker === null ||
     delSet === null ||
-    object.hasProperty(renderer, 'hasItem') ||
-    object.hasProperty(renderer, 'readContent') ||
-    object.hasProperty(renderer, 'contentLength') ||
+    !isPlainUnattributedRenderer(renderer) ||
     (node._flags & (YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UPDATING_MARKERS)) !== 0
   ) {
     return false
@@ -2800,7 +2792,7 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
  */
 const collectPlainRendererNodeDeletes = (node, renderer, delItemsOut, delLensOut) => {
   const doc = node.doc
-  if (doc === null || renderer._renderedDeletes === null || object.hasProperty(renderer, 'hasItem') || object.hasProperty(renderer, 'readContent') || object.hasProperty(renderer, 'contentLength')) return false
+  if (doc === null || renderer._renderedDeletes === null || !isPlainUnattributedRenderer(renderer)) return false
   const storeClients = doc.store.clients
   let totalRanges = 0
   for (const [client, dr] of renderer.attributed.clients) {
@@ -4431,12 +4423,25 @@ const stringifySimpleAttr = val => {
     return 'null'
   }
   if (val instanceof YNode) {
-    return (val.toString === YNode.prototype.toString && (val._aux === null || val._aux.renderer === null) && val.forEachAttr === YNode.prototype.forEachAttr)
+    return canUsePlainToString(val)
       ? nodeToStringPlain(val, true)
       : val.toString({ forceTag: true })
   }
   return JSON.stringify(val)
 }
+
+/**
+ * Check whether `node` can safely take the direct `nodeToStringPlain` fast path.
+ *
+ * @param {YNode<any>} node
+ * @return {boolean}
+ */
+const canUsePlainToString = node =>
+  node.toString === YNode.prototype.toString &&
+  (node._aux === null || node._aux.renderer === null) &&
+  node.forEachAttr === YNode.prototype.forEachAttr &&
+  node.toArray === YNode.prototype.toArray &&
+  node.toDelta === YNode.prototype.toDelta
 
 /**
  * Serialize a plain (`renderer === null`) `YNode`'s non-deleted `_map` attributes for `toString()`,
@@ -4506,7 +4511,7 @@ const serializeNonTextContentToString = c => {
     if (typeof el === 'string') {
       out += el
     } else if (el instanceof YNode) {
-      out += (el.toString === YNode.prototype.toString && (el._aux === null || el._aux.renderer === null) && el.forEachAttr === YNode.prototype.forEachAttr)
+      out += canUsePlainToString(el)
         ? nodeToStringPlain(el, true)
         : el.toString({ forceTag: true })
     } else {
@@ -4545,7 +4550,7 @@ const nodeToStringPlain = (node, forceTag) => {
       children += c
     } else if (c.constructor === ContentType) {
       const child = /** @type {ContentType} */ (c).type
-      children += (child.toString === YNode.prototype.toString && (child._aux === null || child._aux.renderer === null) && child.forEachAttr === YNode.prototype.forEachAttr)
+      children += canUsePlainToString(child)
         ? nodeToStringPlain(child, true)
         : child.toString({ forceTag: true })
     } else if (c.constructor === ContentString) {
@@ -6630,7 +6635,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let singleEnd = 0
   const canEarlyExit = renderer === null && itemsToRender !== null && !retainInserts
   const plainRendererFast = renderer !== null && renderer._plainUnattributed === true && !object.hasProperty(renderer, 'hasItem')
-  const plainRendererDirect = plainRendererFast && !object.hasProperty(renderer, 'readContent') && !object.hasProperty(renderer, 'contentLength')
+  const plainRendererDirect = renderer !== null && isPlainUnattributedRenderer(renderer)
   const plainRendererEarlyExit = plainRendererFast && itemsToRender !== null && !retainInserts
   let attrEmpty = true
   let attrMulti = false
@@ -8940,10 +8945,10 @@ export class YNode extends ObservableV2 {
         return /** @type {any} */ (toDeltaFullPlain(this, deep))
       }
       if (!retainDeletes) {
-        if (renderer._isPlainAttributions === true && !object.hasProperty(renderer, 'readContent') && !object.hasProperty(renderer, 'hasItem')) {
+        if (isPlainAttributionsRenderer(renderer)) {
           return /** @type {any} */ (toDeltaFullAttributions(this, renderer, deep, new AttributionsRenderCtx(renderer)))
         }
-        if (renderer._isPlainDiff === true && !object.hasProperty(renderer, 'readContent') && !object.hasProperty(renderer, 'hasItem')) {
+        if (isPlainDiffRenderer(renderer)) {
           return /** @type {any} */ (toDeltaFullDiff(this, renderer, deep, new DiffRenderCtx(renderer)))
         }
       }
@@ -8992,9 +8997,12 @@ export class YNode extends ObservableV2 {
    * @param {number} clock
    * @param {number} len
    * @param {boolean} deep
-   * @return {delta.Delta<any>}
+   * @return {delta.Delta<any> | null}
    */
   _toDeltaSingleInsert (client, clock, len, deep) {
+    if (this.toDelta !== YNode.prototype.toDelta) {
+      return null
+    }
     /** @type {delta.DeltaBuilderAny} */
     const d = /** @type {any} */ (delta.create(this.name))
     let startItem = this._start
@@ -9177,6 +9185,9 @@ export class YNode extends ObservableV2 {
    * @return {delta.Delta<any> | null}
    */
   _toDeltaSingleInsertNested (leaf, client, clock, len) {
+    if (this.toDelta !== YNode.prototype.toDelta || leaf.toDelta !== YNode.prototype.toDelta) {
+      return null
+    }
     const singleEnd = clock + len
     if (this._item !== null && this._item._client === client && this._item._clock >= clock && this._item._clock < singleEnd) {
       return null
@@ -9194,6 +9205,7 @@ export class YNode extends ObservableV2 {
       const idx = findListItemIndex(this, leafItem)
       if (idx < 0) return null
       const childDelta = leaf._toDeltaSingleInsert(client, clock, len, true)
+      if (childDelta === null) return null
       /** @type {delta.DeltaBuilderAny} */
       const d = /** @type {any} */ (delta.create(this.name))
       if (idx > 0) d.retain(idx)
@@ -9204,7 +9216,7 @@ export class YNode extends ObservableV2 {
     const chain = [leafItem]
     let curParent = leafItem.parent
     while (curParent !== this) {
-      if (!(curParent instanceof YNode) || chain.length >= 16) {
+      if (!(curParent instanceof YNode) || curParent.toDelta !== YNode.prototype.toDelta || chain.length >= 16) {
         return null
       }
       const it = curParent._item
@@ -9229,6 +9241,7 @@ export class YNode extends ObservableV2 {
       indices[i] = idx
     }
     let childDelta = leaf._toDeltaSingleInsert(client, clock, len, true)
+    if (childDelta === null) return null
     for (let i = 0; i < chain.length; i++) {
       const anc = /** @type {YNode<any>} */ (chain[i].parent)
       /** @type {delta.DeltaBuilderAny} */
@@ -9957,7 +9970,7 @@ export class YNode extends ObservableV2 {
    * @return {Array<delta.DeltaConfGetChildren<DConf> | delta.DeltaConfGetText<DConf>>}
    */
   toArray () {
-    if (this._aux === null || this._aux.renderer === null) {
+    if ((this._aux === null || this._aux.renderer === null) && this.toDelta === YNode.prototype.toDelta) {
       if ((this._flags & YNODE_FLAG_HAS_FORMATTING) === 0) {
         /**
          * @type {Array<any>}
@@ -9998,9 +10011,7 @@ export class YNode extends ObservableV2 {
         }
         return children
       }
-      if (this.toDelta === YNode.prototype.toDelta) {
-        return toArrayFormattedPlain(this)
-      }
+      return toArrayFormattedPlain(this)
     }
     const dcontent = this.toDelta()
     /**
@@ -10063,7 +10074,12 @@ export class YNode extends ObservableV2 {
    * @param {boolean} [opts.forceTag] enforce creating a surrouning <name /> tag, even if it is null.
    */
   toString ({ forceTag = false } = {}) {
-    if ((this._aux === null || this._aux.renderer === null) && this.forEachAttr === YNode.prototype.forEachAttr) {
+    if (
+      (this._aux === null || this._aux.renderer === null) &&
+      this.forEachAttr === YNode.prototype.forEachAttr &&
+      this.toArray === YNode.prototype.toArray &&
+      this.toDelta === YNode.prototype.toDelta
+    ) {
       return nodeToStringPlain(this, forceTag)
     }
     let attrsString = ''
@@ -10082,7 +10098,11 @@ export class YNode extends ObservableV2 {
       }
     }
     const untagged = this.name == null && !forceTag && !hasAttrs
-    if (this._aux === null || this._aux.renderer === null) {
+    if (
+      (this._aux === null || this._aux.renderer === null) &&
+      this.toArray === YNode.prototype.toArray &&
+      this.toDelta === YNode.prototype.toDelta
+    ) {
       if (!untagged && this.length === 0) {
         return `<${this.name ?? ''}${attrsString} />`
       }

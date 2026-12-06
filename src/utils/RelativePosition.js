@@ -4,7 +4,7 @@ import * as error from 'lib0/error'
 
 import { Item, followRedone, ContentType } from '../structs/Item.js'
 import { writeID, readID, compareIDs, findRootTypeKey, createID } from './ID.js'
-import { rendererContentLength, rendererMode } from './renderer-helpers.js'
+import { rendererContentLength, rendererMode, isPlainUnattributedRenderer } from './renderer-helpers.js'
 import { findIndexSS } from './transaction-helpers.js'
 import { readSafeVarUint, readSafeVarInt, readFastVarString } from './UpdateDecoder.js'
 
@@ -196,7 +196,7 @@ const EMPTY_PLAIN_RENDERER_CURSOR_CTX = {
 export const preparePlainRendererCursorContext = (type, renderer, needBuckets = true) => {
   const doc = type.doc
   const delSet = renderer._renderedDeletes
-  if (!renderer._plainUnattributed || delSet === null || doc === null) {
+  if (!isPlainUnattributedRenderer(renderer) || delSet === null || doc === null) {
     return null
   }
   if (delSet.clients.size === 0) {
@@ -495,7 +495,7 @@ export const createRelativePositionFromTypeIndex = (type, index, assoc = 0, rend
     }
     return createRelativePosition(type, null, assoc)
   }
-  if (renderer !== null && renderer._plainUnattributed && !type._updatingMarkers && index >= 0) {
+  if (renderer !== null && isPlainUnattributedRenderer(renderer) && !type._updatingMarkers && index >= 0) {
     const ctx = preparePlainRendererCursorContext(type, renderer)
     if (ctx !== null) {
       if (ctx.delCount === 0) {
@@ -828,7 +828,7 @@ export const resolveItemLeftRenderedLen = (type, right, renderer, precomputedPla
     }
     return leftLen
   }
-  if (renderer !== null && renderer._plainUnattributed && right.parentSub === null && !type._updatingMarkers) {
+  if (renderer !== null && isPlainUnattributedRenderer(renderer) && right.parentSub === null && !type._updatingMarkers) {
     const ctx = precomputedPlainCtx !== undefined ? precomputedPlainCtx : preparePlainRendererCursorContext(type, renderer)
     if (ctx !== null) {
       const searchMarker = type._searchMarker
@@ -1029,7 +1029,7 @@ export const createAbsolutePositionFromRelativePosition = (rpos, doc, followUndo
       if (renderer === null) {
         index = type._length
       } else {
-        const ctx = (renderer._plainUnattributed && !type._updatingMarkers)
+        const ctx = (isPlainUnattributedRenderer(renderer) && !type._updatingMarkers)
           ? preparePlainRendererCursorContext(type, renderer, false)
           : null
         if (ctx !== null) {

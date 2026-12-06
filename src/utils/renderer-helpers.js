@@ -1,5 +1,6 @@
 import * as s from 'lib0/schema'
 import * as error from 'lib0/error'
+import * as object from 'lib0/object'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet } from './ids.js'
@@ -185,6 +186,43 @@ export class AbstractRenderer extends ObservableV2 {
 export const $renderer = AbstractRenderer.prototype.$type = s.$type('y:renderer', AbstractRenderer)
 
 /**
+ * Whether `renderer` has un-overridden plain unattributed behavior (`_plainUnattributed === true`
+ * and no own overrides on `hasItem`, `readContent`, or `contentLength`).
+ *
+ * @param {AbstractRenderer} renderer
+ * @return {boolean}
+ */
+export const isPlainUnattributedRenderer = renderer =>
+  renderer._plainUnattributed === true &&
+  !object.hasProperty(renderer, 'hasItem') &&
+  !object.hasProperty(renderer, 'readContent') &&
+  !object.hasProperty(renderer, 'contentLength')
+
+/**
+ * Whether `renderer` has un-overridden plain `AttributionsRenderer` behavior.
+ *
+ * @param {AbstractRenderer} renderer
+ * @return {boolean}
+ */
+export const isPlainAttributionsRenderer = renderer =>
+  renderer._isPlainAttributions === true &&
+  !object.hasProperty(renderer, 'hasItem') &&
+  !object.hasProperty(renderer, 'readContent') &&
+  !object.hasProperty(renderer, 'contentLength')
+
+/**
+ * Whether `renderer` has un-overridden plain `DiffRenderer` behavior.
+ *
+ * @param {AbstractRenderer} renderer
+ * @return {boolean}
+ */
+export const isPlainDiffRenderer = renderer =>
+  renderer._isPlainDiff === true &&
+  !object.hasProperty(renderer, 'hasItem') &&
+  !object.hasProperty(renderer, 'readContent') &&
+  !object.hasProperty(renderer, 'contentLength')
+
+/**
  * Rendered length of `item` under `renderer`: the generic rule — alive countable content renders
  * at full length, everything else at length `0` — unless the renderer claims the item (or ignores
  * it: length `0`).
@@ -197,7 +235,7 @@ export const rendererContentLength = (renderer, item) => {
   if (renderer === null) {
     return (item.deleted || !item.countable) ? 0 : item.length
   }
-  if (renderer._plainUnattributed) {
+  if (isPlainUnattributedRenderer(renderer)) {
     if (!item.deleted) {
       return item.countable ? item.length : 0
     }

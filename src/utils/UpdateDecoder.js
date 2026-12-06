@@ -1719,14 +1719,26 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {ID}
    */
   readLeftID () {
-    return new ID(readUintOptRle(this.clientDecoder), readIntDiffOptRle(this.leftClockDecoder))
+    const client = this.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(this.clientDecoder)
+      : this.clientDecoder.read()
+    const clock = this.leftClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
+      ? readIntDiffOptRle(this.leftClockDecoder)
+      : this.leftClockDecoder.read()
+    return new ID(client, clock)
   }
 
   /**
    * @return {ID}
    */
   readRightID () {
-    return new ID(readUintOptRle(this.clientDecoder), readIntDiffOptRle(this.rightClockDecoder))
+    const client = this.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(this.clientDecoder)
+      : this.clientDecoder.read()
+    const clock = this.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
+      ? readIntDiffOptRle(this.rightClockDecoder)
+      : this.rightClockDecoder.read()
+    return new ID(client, clock)
   }
 
   /**
@@ -1734,14 +1746,18 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * Use this in favor of readID whenever possible to reduce the number of objects created.
    */
   readClient () {
-    return readUintOptRle(this.clientDecoder)
+    return this.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(this.clientDecoder)
+      : this.clientDecoder.read()
   }
 
   /**
    * @return {number} info An unsigned 8-bit integer
    */
   readInfo () {
-    return readRleUint8(this.infoDecoder)
+    return (this.infoDecoder.read === decoding.RleDecoder.prototype.read && this.infoDecoder.reader === decoding.readUint8)
+      ? readRleUint8(this.infoDecoder)
+      : this.infoDecoder.read()
   }
 
   /**
@@ -1749,7 +1765,12 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    */
   readString () {
     const strDec = this.stringDecoder
-    const len = readUintOptRle(strDec.decoder)
+    if (strDec.read !== decoding.StringDecoder.prototype.read) {
+      return strDec.read()
+    }
+    const len = strDec.decoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(strDec.decoder)
+      : strDec.decoder.read()
     const spos = strDec.spos
     if (this._rawStrMode) {
       if (len < 0) {
@@ -1777,7 +1798,9 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {boolean}
    */
   readParentInfo () {
-    const info = readRleUint8(this.parentInfoDecoder)
+    const info = (this.parentInfoDecoder.read === decoding.RleDecoder.prototype.read && this.parentInfoDecoder.reader === decoding.readUint8)
+      ? readRleUint8(this.parentInfoDecoder)
+      : this.parentInfoDecoder.read()
     if (info !== 0 && info !== 1) {
       throw error.unexpectedCase()
     }
@@ -1788,7 +1811,9 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {number} An unsigned 8-bit integer
    */
   readTypeRef () {
-    return readUintOptRle(this.typeRefDecoder)
+    return this.typeRefDecoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(this.typeRefDecoder)
+      : this.typeRefDecoder.read()
   }
 
   /**
@@ -1797,7 +1822,9 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {number}
    */
   readLen () {
-    return readUintOptRle(this.lenDecoder)
+    return this.lenDecoder.read === decoding.UintOptRleDecoder.prototype.read
+      ? readUintOptRle(this.lenDecoder)
+      : this.lenDecoder.read()
   }
 
   /**
@@ -1829,14 +1856,20 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {string}
    */
   readKey () {
-    const keyClock = readIntDiffOptRle(this.keyClockDecoder)
+    const keyClock = this.keyClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
+      ? readIntDiffOptRle(this.keyClockDecoder)
+      : this.keyClockDecoder.read()
     const keyCount = this._discardKeys ? this._keyCount : this.keys.length
     if (keyClock < keyCount) {
       return this.keys[keyClock]
     } else if (keyClock === keyCount) {
       /** @type {string | undefined} */
       let key
-      if (this.readString === UpdateDecoderV2.prototype.readString) {
+      if (
+        this.readString === UpdateDecoderV2.prototype.readString &&
+        this.stringDecoder.read === decoding.StringDecoder.prototype.read &&
+        this.stringDecoder.decoder.read === decoding.UintOptRleDecoder.prototype.read
+      ) {
         const strDec = this.stringDecoder
         const len = readUintOptRle(strDec.decoder)
         const spos = strDec.spos
@@ -1946,6 +1979,57 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
     }
   }
 }
+
+/**
+ * Whether `d.restDecoder` is an un-subclassed `lib0/decoding.Decoder`.
+ *
+ * @param {UpdateDecoderV1 | UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const isStandardRestDecoder = d =>
+  d.restDecoder instanceof decoding.Decoder &&
+  d.restDecoder.constructor === decoding.Decoder
+
+/**
+ * Whether `d`'s V2 left-ID sub-decoders (`clientDecoder`, `leftClockDecoder`) have un-overridden `.read`.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const hasStandardLeftIdSubDecodersV2 = d =>
+  d.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.leftClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
+
+/**
+ * Whether `d`'s V2 right-ID sub-decoders (`clientDecoder`, `rightClockDecoder`) have un-overridden `.read`.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const hasStandardRightIdSubDecodersV2 = d =>
+  d.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read
+
+/**
+ * Whether all V2 sub-decoders and `restDecoder` on `d` have un-overridden `.read` implementations.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const hasStandardSubDecodersV2 = d =>
+  isStandardRestDecoder(d) &&
+  d.keyClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
+  d.clientDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.leftClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
+  d.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
+  d.infoDecoder.read === decoding.RleDecoder.prototype.read &&
+  d.infoDecoder.reader === decoding.readUint8 &&
+  d.stringDecoder.read === decoding.StringDecoder.prototype.read &&
+  d.stringDecoder.decoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.parentInfoDecoder.read === decoding.RleDecoder.prototype.read &&
+  d.parentInfoDecoder.reader === decoding.readUint8 &&
+  d.typeRefDecoder.read === decoding.UintOptRleDecoder.prototype.read &&
+  d.lenDecoder.read === decoding.UintOptRleDecoder.prototype.read
 
 /**
  * Enable sequential-key array discard on an internally-owned `UpdateDecoderV2` instance that is

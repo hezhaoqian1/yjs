@@ -3,13 +3,11 @@ import * as error from 'lib0/error'
 import * as map from 'lib0/map'
 
 import { createRelativePosition, resolveRenderedItemClock, resolveItemWithinOffset, resolveItemLeftRenderedLen, preparePlainRendererCursorContext, findBestPlainRendererMarker } from './RelativePosition.js'
-import { rendererContentLength, rendererMode } from './renderer-helpers.js'
+import { rendererContentLength, rendererMode, isPlainUnattributedRenderer, isPlainAttributionsRenderer } from './renderer-helpers.js'
 import { coveredLengthInRanges } from './ids.js'
 import { createID, findRootTypeKey } from './ID.js'
 import { $doc } from './schemas.js'
 import { Item, ContentDeleted, ContentType, followRedone } from '../structs/Item.js'
-
-const hasOwn = Object.prototype.hasOwnProperty
 
 /**
  * Transform lib0 delta positions ({@link DeltaPosition} — path-based, ephemeral, relative to a
@@ -157,12 +155,12 @@ export const createRelativePositionsFromDeltaPositions = (root, positions, opts 
         // `renderer === null` or `renderer._plainUnattributed === true`)
         walkTargets.sort((a, b) => a.eff - b.eff)
         const searchMarker = (!node._updatingMarkers && node._searchMarker !== null) ? node._searchMarker : null
-        const plainCtx = (renderer !== null && renderer._plainUnattributed && !node._updatingMarkers)
+        const plainCtx = (renderer !== null && isPlainUnattributedRenderer(renderer) && !node._updatingMarkers)
           ? preparePlainRendererCursorContext(node, renderer)
           : null
         const liveOnly = (renderer === null && !node._updatingMarkers) || (plainCtx !== null && plainCtx.delCount === 0)
         const usePlainBuckets = !liveOnly && plainCtx !== null && plainCtx.delBuckets !== null
-        const useFastAttrLen = !liveOnly && !usePlainBuckets && renderer !== null && renderer._isPlainAttributions && !hasOwn.call(renderer, 'contentLength')
+        const useFastAttrLen = !liveOnly && !usePlainBuckets && renderer !== null && isPlainAttributionsRenderer(renderer)
         const attrLenClients = useFastAttrLen
           ? (/** @type {import('./Renderer.js').AttributionsRenderer} */ (renderer).renderedContent === null
               ? /** @type {import('./Renderer.js').AttributionsRenderer} */ (renderer).renderAs.clients
@@ -350,7 +348,7 @@ const walkBatchNodeIndices = (node, itemSet, needTotal, renderer, resolvedIndice
     }
     return acc
   }
-  if (renderer._isPlainAttributions && !hasOwn.call(renderer, 'contentLength')) {
+  if (isPlainAttributionsRenderer(renderer)) {
     const ar = /** @type {import('./Renderer.js').AttributionsRenderer} */ (renderer)
     const defaultRc = ar.renderedContent === null
     const clients = defaultRc
@@ -401,7 +399,7 @@ const walkBatchNodeIndices = (node, itemSet, needTotal, renderer, resolvedIndice
     }
     return acc
   }
-  if (renderer._plainUnattributed && renderer._renderedDeletes !== null && !hasOwn.call(renderer, 'contentLength') && !hasOwn.call(renderer, 'readContent')) {
+  if (isPlainUnattributedRenderer(renderer) && renderer._renderedDeletes !== null) {
     const delClients = renderer._renderedDeletes.clients
     let cClient = NaN
     /** @type {Array<{ clock: number, len: number }> | null} */
@@ -450,7 +448,7 @@ const walkBatchNodeIndices = (node, itemSet, needTotal, renderer, resolvedIndice
  */
 const walkSingleItemLeftLen = (right, renderer) => {
   let acc = 0
-  if (renderer._isPlainAttributions && !hasOwn.call(renderer, 'contentLength')) {
+  if (isPlainAttributionsRenderer(renderer)) {
     const ar = /** @type {import('./Renderer.js').AttributionsRenderer} */ (renderer)
     const defaultRc = ar.renderedContent === null
     const clients = defaultRc
@@ -493,7 +491,7 @@ const walkSingleItemLeftLen = (right, renderer) => {
     }
     return acc
   }
-  if (renderer._plainUnattributed && renderer._renderedDeletes !== null && !hasOwn.call(renderer, 'contentLength') && !hasOwn.call(renderer, 'readContent')) {
+  if (isPlainUnattributedRenderer(renderer) && renderer._renderedDeletes !== null) {
     const delClients = renderer._renderedDeletes.clients
     let cClient = NaN
     /** @type {Array<{ clock: number, len: number }> | null} */
@@ -566,7 +564,7 @@ const resolveBatchNodeIndices = (node, targets, needTotal, renderer, resolvedInd
       resolvedIndices.set(single, walkSingleItemLeftLen(single, renderer))
       return
     }
-    if (renderer._plainUnattributed && !node._updatingMarkers) {
+    if (isPlainUnattributedRenderer(renderer) && !node._updatingMarkers) {
       const plainCtx = preparePlainRendererCursorContext(node, renderer, true)
       if (plainCtx !== null) {
         resolvedIndices.set(single, resolveItemLeftRenderedLen(node, single, renderer, plainCtx))
@@ -576,7 +574,7 @@ const resolveBatchNodeIndices = (node, targets, needTotal, renderer, resolvedInd
     resolvedIndices.set(single, walkSingleItemLeftLen(single, renderer))
     return
   }
-  if (renderer._plainUnattributed && !node._updatingMarkers && (k === 0 || k <= 8)) {
+  if (isPlainUnattributedRenderer(renderer) && !node._updatingMarkers && (k === 0 || k <= 8)) {
     const plainCtx = preparePlainRendererCursorContext(node, renderer, k > 0)
     if (plainCtx !== null) {
       if (needTotal && eofTotals !== null) {
@@ -680,7 +678,7 @@ const resolveSingleDeltaPosition = (root, isDocRoot, doc, rpos, followUndoneDele
     } else if (renderer === null) {
       terminal = node._length
     } else {
-      const ctx = (renderer._plainUnattributed && !node._updatingMarkers)
+      const ctx = (isPlainUnattributedRenderer(renderer) && !node._updatingMarkers)
         ? preparePlainRendererCursorContext(node, renderer, false)
         : null
       if (ctx !== null) {

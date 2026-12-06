@@ -37,6 +37,10 @@ import { writeStructV2Fast } from './encoding-helpers.js'
 import {
   UpdateDecoderV1,
   UpdateDecoderV2,
+  isStandardRestDecoder,
+  hasStandardLeftIdSubDecodersV2,
+  hasStandardRightIdSubDecodersV2,
+  hasStandardSubDecodersV2,
   enableV2KeyDiscard,
   resetUpdateDecoderV2,
   validateRemainingRawUtf8,
@@ -176,8 +180,10 @@ export class LazyStructReader {
       throw error.create('Unexpected end of array')
     }
     const isV1 = decoder instanceof UpdateDecoderV1
-    const fastLeftV1 = decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
-    const fastRightV1 = decoder.readRightID === UpdateDecoderV1.prototype.readRightID
+    const stdRest = isV1 && isStandardRestDecoder(decoder)
+    const isV2 = !isV1 && decoder instanceof UpdateDecoderV2
+    const fastLeftV1 = stdRest && decoder.readLeftID === UpdateDecoderV1.prototype.readLeftID
+    const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
     const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
     const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
     this._decoder = decoder
@@ -185,9 +191,9 @@ export class LazyStructReader {
     this._numOfStateUpdates = numOfStateUpdates
     this._isV1 = isV1
     this._fastLeftV1 = fastLeftV1
-    this._fastLeftV2 = !fastLeftV1 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID
+    this._fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
     this._fastRightV1 = fastRightV1
-    this._fastRightV2 = !fastRightV1 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID
+    this._fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
     /** @type {Map<number, number> | null} */
     this._clientCache = null
     this._enforceV2Limit = enforceV2Limit
@@ -465,6 +471,7 @@ export class LazyStructWriter {
  */
 const isStandardUpdateDecoderV1 = d =>
   d instanceof UpdateDecoderV1 &&
+  isStandardRestDecoder(d) &&
   d.readClient === UpdateDecoderV1.prototype.readClient &&
   d.readInfo === UpdateDecoderV1.prototype.readInfo &&
   d.readLeftID === UpdateDecoderV1.prototype.readLeftID &&
@@ -484,6 +491,7 @@ const isStandardUpdateDecoderV1 = d =>
  */
 const isStandardUpdateDecoderV2 = d =>
   d instanceof UpdateDecoderV2 &&
+  hasStandardSubDecodersV2(d) &&
   d.readClient === UpdateDecoderV2.prototype.readClient &&
   d.readInfo === UpdateDecoderV2.prototype.readInfo &&
   d.readLeftID === UpdateDecoderV2.prototype.readLeftID &&
