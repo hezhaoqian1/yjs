@@ -37,8 +37,11 @@ import {
   writeIntDiffOptRleFast,
   flushIntDiffOptRle,
   writeRleUint8Fast,
-  writeFastAny
+  writeFastAny,
+  writeFastJSONV1,
+  writeFastVarString
 } from '../../src/utils/UpdateEncoder.js'
+import { Skip } from '../../src/structs/Skip.js'
 import { writeStateAsUpdate } from '../../src/utils/encoding.js'
 import { StackItem } from '../../src/utils/UndoManager.js'
 import { writeStructs } from '../../src/utils/encoding-helpers.js'
@@ -27918,6 +27921,646 @@ const runPre151Commits1To132Oracle = () => {
 }
 
 /**
+ * Suite 9bq: Pre-151 early commits (#1–#132, `e6126fd..0a29dc4`) deep cross-commit invariant oracle.
+ *
+ * Uses true fallback subclasses (overriding `readClient`/`writeClient` so `isStandardUpdateDecoder`/
+ * `isStandardUpdateEncoder` return `false`) to verify byte-for-byte parity of `ENC-01`, `HEAP-09..13`,
+ * `UPDATES-01..08`, `_rawStrMode`, `_cfObjCache`, `V2 keyClock` back-refs & negative/OOB rejections,
+ * `BUG-WRITE-SURROGATE-SLICE`, `BUG-SKIP-WRITE`, `BUG-SV-SKIP0`, `AUDIT-04` `gcFilter`, `StructBTree`
+ * `>2^32` clocks/clientIDs & `resolveOriginsPair`, `TX-1/3`, `DOC-1/2`, `P-1/3`, `META-1`, `BUG-RT-1/3`,
+ * `BUG-DELTA-MODIFY-*`, `DiffRenderer` pending-suggestion rejection, `COLLAB-02/11/12`, and `73a4709`.
+ */
+export const runPre151EarlyDeepOracle = () => {
+  class RefDecV1 extends UpdateDecoderV1 {
+    readClient () { return super.readClient() }
+  }
+  class RefDecV2 extends UpdateDecoderV2 {
+    readClient () { return super.readClient() }
+  }
+  class RefEncV1 extends UpdateEncoderV1 {
+    /** @param {number} c */
+    writeClient (c) { return super.writeClient(c) }
+  }
+  class RefEncV2 extends UpdateEncoderV2 {
+    /** @param {number} c */
+    writeClient (c) { return super.writeClient(c) }
+  }
+
+  // 9bq.1: ENC-01 / HEAP-09 / HEAP-11 / e6126fd — writeFastAny, writeFastJSONV1, writeFastVarString, readJSONV1
+  {
+    const proto = { inherited: 1, shadowed: 99 }
+    const objWithShadow = Object.create(proto)
+    Object.defineProperty(objWithShadow, 'shadowed', { value: 2, enumerable: false })
+    objWithShadow.own = 3
+
+    const nullProto = Object.create(null)
+    nullProto.a = 1
+    Object.defineProperty(nullProto, '__proto__', { value: 'safe', enumerable: true, configurable: true, writable: true })
+
+    /** @type {Array<any>} */
+    const anyValues = [
+      0, -0, 1, -1, 63, -63, 64, -64, 8191, -8191, 8192, -8192,
+      2147483647, -2147483647, 2147483648, -2147483648,
+      Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
+      NaN, Infinity, -Infinity, 0.5, Math.PI, 1e-30,
+      0n, -1n, 1234567890123456789n,
+      null, undefined, true, false,
+      '', 'x'.repeat(127), 'x'.repeat(128), 'x'.repeat(16383), 'x'.repeat(16384),
+      '中文🎉', '🎉'.repeat(50), '\ud83d', '\ude00', '\ude00\ud83d',
+      '\x00\x1f\x20\x7f"\\\n\r\t\u2028\u2029',
+      new Uint8Array(0), new Uint8Array([0, 127, 128, 255]),
+      [1, 'a', null, undefined, -0, { k: [true, false] }],
+      objWithShadow, nullProto
+    ]
+    for (let i = 0; i < anyValues.length; i++) {
+      const v = anyValues[i]
+      const e1 = encoding.createEncoder()
+      const e2 = encoding.createEncoder()
+      encoding.writeAny(e1, v)
+      writeFastAny(e2, v)
+      const b1 = encoding.toUint8Array(e1)
+      const b2 = encoding.toUint8Array(e2)
+      assertInvariant(equalBytes(b1, b2), `9bq.1: writeFastAny[${i}] byte parity vs lib0`)
+      const decFast = new UpdateDecoderV1(decoding.createDecoder(b2)).readAny()
+      const decRef = decoding.readAny(decoding.createDecoder(b1))
+      if (v === nullProto) {
+        assertInvariant(Object.prototype.hasOwnProperty.call(decFast, '__proto__'), '9bq.1: _readSafeAny preserves safe own __proto__')
+      } else if (typeof v === 'number' && Number.isNaN(v)) {
+        assertInvariant(Number.isNaN(decFast), `9bq.1: readAny NaN[${i}]`)
+      } else if (Object.is(v, -0)) {
+        assertInvariant(Object.is(decFast, decRef), `9bq.1: readAny -0[${i}]`)
+      } else if (v instanceof Uint8Array) {
+        assertInvariant(equalBytes(decFast, decRef), `9bq.1: readAny Uint8Array[${i}]`)
+      } else if (typeof v === 'bigint') {
+        assertInvariant(decFast === decRef, `9bq.1: readAny bigint[${i}]`)
+      } else {
+        assertInvariant(JSON.stringify(decFast) === JSON.stringify(decRef), `9bq.1: readAny eq[${i}]`)
+      }
+    }
+
+    const makeMut = () => {
+      /** @type {Record<string, any>} */
+      const o = { a: 1 }
+      Object.defineProperty(o, 'b', {
+        enumerable: true,
+        get () { o.c = 999; return 'val-b' }
+      })
+      return o
+    }
+    const em1 = encoding.createEncoder()
+    const em2 = encoding.createEncoder()
+    encoding.writeAny(em1, makeMut())
+    writeFastAny(em2, makeMut())
+    assertInvariant(equalBytes(encoding.toUint8Array(em1), encoding.toUint8Array(em2)), '9bq.1: writeFastAny mutating-getter parity')
+
+    /** @type {Array<any>} */
+    const jsonValues = [
+      null, true, false, 0, -0, 1, 9, 10, 42, 99, 100, -1, 0.5, NaN, Infinity,
+      '', 'a', 'x'.repeat(32), 'x'.repeat(33), 'x'.repeat(125), 'x'.repeat(126),
+      ' ', '\x7f', '\x00', '\x1f', '"', '\\', '中文🎉', '\ud83d',
+      { toJSON () { return 'custom' } }, { a: 1, b: [true, null, -0] }, [1, undefined, null]
+    ]
+    for (let i = 0; i < jsonValues.length; i++) {
+      const v = jsonValues[i]
+      const e1 = encoding.createEncoder()
+      const e2 = encoding.createEncoder()
+      encoding.writeVarString(e1, JSON.stringify(v))
+      writeFastJSONV1(e2, v)
+      const b1 = encoding.toUint8Array(e1)
+      const b2 = encoding.toUint8Array(e2)
+      assertInvariant(equalBytes(b1, b2), `9bq.1: writeFastJSONV1[${i}] byte parity`)
+      const pFast = new UpdateDecoderV1(decoding.createDecoder(b2)).readJSON()
+      const pRef = JSON.parse(decoding.readVarString(decoding.createDecoder(b1)))
+      assertInvariant(JSON.stringify(pFast) === JSON.stringify(pRef), `9bq.1: readJSONV1[${i}] value parity`)
+    }
+    for (const bad of ['01', '00', '"\x00"', '"\x1f"', '""x', '"a', 'nul', '']) {
+      const e = encoding.createEncoder()
+      encoding.writeVarString(e, bad)
+      let threw = false
+      try {
+        new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(e))).readJSON()
+      } catch {
+        threw = true
+      }
+      assertInvariant(threw, `9bq.1: readJSONV1 rejects malformed ${JSON.stringify(bad)}`)
+    }
+    for (const s of ['', 'a'.repeat(127), 'a'.repeat(128), 'a'.repeat(16383), 'a'.repeat(16384), '€'.repeat(42), '€'.repeat(43), 'a'.repeat(126) + '€', '\ud83d', '\ude00\ud83d']) {
+      const e1 = encoding.createEncoder()
+      const e2 = encoding.createEncoder()
+      encoding.writeVarString(e1, s)
+      writeFastVarString(e2, s)
+      assertInvariant(equalBytes(encoding.toUint8Array(e1), encoding.toUint8Array(e2)), `9bq.1: writeFastVarString len=${s.length}`)
+    }
+  }
+
+  // 9bq.2: UPDATES-01..08 — all-content-type streaming V1<->V2 transcode, diffUpdate, SV, ContentIds, zero-client header, V2 keyClock back-refs & negative/OOB
+  {
+    const d1 = new Y.Doc({ gc: true }); d1.clientID = 1001
+    const d2 = new Y.Doc({ gc: false }); d2.clientID = 0x50000001
+    const d3 = new Y.Doc({ gc: true }); d3.clientID = 4294967295
+    const subDoc = new Y.Doc({ guid: 'sub-9bq-1', gc: false })
+    try {
+      const r1 = d1.get('root')
+      r1.insert(0, 'Hello 🎉🚀 world! ' + 'A'.repeat(200))
+      for (let i = 0; i < 72; i++) {
+        r1.format(i, 2, { [`fk_${i}_${i % 2 === 0 ? 'é' : 'z'}`]: i % 3 === 0 ? { nested: i, arr: [true, null, -0] } : (i % 3 === 1 ? i : `v${i}`) })
+      }
+      const childDiv = new Y.Node('div')
+      r1.insert(10, [childDiv, new Uint8Array(0), new Uint8Array([1, 2, 255]), new Uint8Array(300).fill(0xab), { k: [1, -1, -0, null, undefined, '€🎉'] }, subDoc])
+      childDiv.setAttr('a', 'hello')
+      childDiv.insert(0, 'inside 🎉')
+      r1.delete(0, 6)
+      d1.transact(tr => {
+        const emb = new Y.Item(Y.createID(1001, d1.store.getClock(1001)), null, null, null, null, r1, null, new ContentEmbed({ img: 'https://x.test/1.png', dims: [10, 20] }))
+        emb.integrate(tr, 0)
+      })
+
+      Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+      Y.applyUpdate(d3, Y.encodeStateAsUpdate(d1))
+      d2.get('root').insert(2, 'PEER2_🎉')
+      d2.get('root').format(0, 10, { bold: true, link: { href: 'https://example.com' } })
+      d2.get('root').delete(15, 5)
+      d3.get('root').setAttr('k_high', [1, 2, 3])
+      d3.get('root').insert(0, 'PEER3_')
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d2))
+      Y.applyUpdate(d1, Y.encodeStateAsUpdate(d3))
+
+      const encJ = new UpdateEncoderV1()
+      encoding.writeVarUint(encJ.restEncoder, 1)
+      encoding.writeVarUint(encJ.restEncoder, 1)
+      encJ.writeClient(7777777777)
+      encoding.writeVarUint(encJ.restEncoder, 0)
+      encJ.writeInfo(2)
+      encJ.writeParentInfo(true)
+      encJ.writeString('jsonRoot')
+      encJ.writeLen(4)
+      encJ.writeString('undefined')
+      encJ.writeString('0')
+      encJ.writeString('""')
+      encJ.writeString('{"x":[1,null,true]}')
+      encoding.writeVarUint(encJ.restEncoder, 0)
+      const u1Full = Y.mergeUpdates([Y.encodeStateAsUpdate(d1), encJ.toUint8Array()])
+      const u2Full = Y.convertUpdateFormatV1ToV2(u1Full)
+
+      assertInvariant(equalBytes(u2Full, convertUpdateFormat(u1Full, x => x, RefDecV1, RefEncV2)), '9bq.2: transcodeV1ToV2 == true fallback ref')
+      assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(u2Full), convertUpdateFormat(u2Full, x => x, RefDecV2, RefEncV1)), '9bq.2: transcodeV2ToV1 == true fallback ref')
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdate(u1Full), Y.encodeStateVectorFromUpdateV2(u1Full, IdSetEncoderV1, RefDecV1)), '9bq.2: encodeSV V1 == ref')
+      assertInvariant(equalBytes(Y.encodeStateVectorFromUpdateV2(u2Full), Y.encodeStateVectorFromUpdateV2(u2Full, IdSetEncoderV2, RefDecV2)), '9bq.2: encodeSV V2 == ref')
+
+      const c1f = Y.createContentIdsFromUpdate(u1Full)
+      const c1r = Y.createContentIdsFromUpdateV2(u1Full, RefDecV1)
+      assertInvariant(equalBytes(Y.encodeIdSet(c1f.inserts), Y.encodeIdSet(c1r.inserts)) && equalBytes(Y.encodeIdSet(c1f.deletes), Y.encodeIdSet(c1r.deletes)), '9bq.2: createContentIds V1 == ref')
+      const c2f = Y.createContentIdsFromUpdateV2(u2Full)
+      const c2r = Y.createContentIdsFromUpdateV2(u2Full, RefDecV2)
+      assertInvariant(equalBytes(Y.encodeIdSet(c2f.inserts), Y.encodeIdSet(c2r.inserts)) && equalBytes(Y.encodeIdSet(c2f.deletes), Y.encodeIdSet(c2r.deletes)), '9bq.2: createContentIds V2 == ref')
+
+      const svFull = Y.decodeStateVector(Y.encodeStateVectorFromUpdate(u1Full))
+      for (const frac of [0, 0.05, 0.33, 0.75, 1.0]) {
+        /** @type {Map<number, number>} */
+        const pm = new Map()
+        for (const [c, clk] of svFull) {
+          const cut = Math.floor(clk * frac)
+          if (cut > 0) pm.set(c, cut)
+        }
+        const sv = Y.encodeStateVector(pm)
+        assertInvariant(equalBytes(Y.diffUpdate(u1Full, sv), Y.diffUpdateV2(u1Full, sv, RefDecV1, RefEncV1)), `9bq.2: diffUpdate V1 == ref frac=${frac}`)
+        assertInvariant(equalBytes(Y.diffUpdateV2(u2Full, sv), Y.diffUpdateV2(u2Full, sv, RefDecV2, RefEncV2)), `9bq.2: diffUpdate V2 == ref frac=${frac}`)
+      }
+
+      // Zero-struct client header patching (single-buf and >200B multi-buf)
+      for (const big of [false, true]) {
+        const ez1 = new UpdateEncoderV1()
+        encoding.writeVarUint(ez1.restEncoder, 2)
+        encoding.writeVarUint(ez1.restEncoder, 0); ez1.writeClient(99); encoding.writeVarUint(ez1.restEncoder, 0)
+        encoding.writeVarUint(ez1.restEncoder, 1); ez1.writeClient(100); encoding.writeVarUint(ez1.restEncoder, 0)
+        ez1.writeInfo(3); ez1.writeParentInfo(true); ez1.writeString('bin'); ez1.writeBuf(new Uint8Array(big ? 400 : 4).fill(7))
+        encoding.writeVarUint(ez1.restEncoder, 0)
+        const bz1 = ez1.toUint8Array()
+        assertInvariant(equalBytes(Y.convertUpdateFormatV1ToV2(bz1), convertUpdateFormat(bz1, x => x, RefDecV1, RefEncV2)), `9bq.2: zero-client V1->V2 big=${big}`)
+
+        const ez2 = new UpdateEncoderV2()
+        encoding.writeVarUint(ez2.restEncoder, 2)
+        encoding.writeVarUint(ez2.restEncoder, 0); ez2.writeClient(99); encoding.writeVarUint(ez2.restEncoder, 0)
+        encoding.writeVarUint(ez2.restEncoder, 1); ez2.writeClient(100); encoding.writeVarUint(ez2.restEncoder, 0)
+        ez2.writeInfo(3); ez2.writeParentInfo(true); ez2.writeString('bin'); ez2.writeBuf(new Uint8Array(big ? 400 : 4).fill(7))
+        encoding.writeVarUint(ez2.restEncoder, 0)
+        const bz2 = ez2.toUint8Array()
+        assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(bz2), convertUpdateFormat(bz2, x => x, RefDecV2, RefEncV1)), `9bq.2: zero-client V2->V1 big=${big}`)
+      }
+
+      // Non-canonical V2 keyClock back-references + negative/OOB keyClock rejection across all 8 V2 APIs
+      const ebr = new UpdateEncoderV2()
+      encoding.writeVarUint(ebr.restEncoder, 1)
+      encoding.writeVarUint(ebr.restEncoder, 7)
+      ebr.writeClient(1)
+      encoding.writeVarUint(ebr.restEncoder, 0)
+      const brKeys = ['k0', 'k1', 'k0', 'k2', 'k1', 'k3', 'k4']
+      const brClks = [0, 1, 0, 2, 1, 3, 4]
+      for (let i = 0; i < 7; i++) {
+        ebr.writeInfo(6); ebr.writeParentInfo(true); ebr.writeString('r')
+        ebr.keyClockEncoder.write(brClks[i])
+        if (i === 0 || i === 1 || i === 3 || i === 5 || i === 6) ebr.stringEncoder.write(brKeys[i])
+        ebr.writeJSON(i)
+      }
+      encoding.writeVarUint(ebr.restEncoder, 0)
+      const v2BackRef = ebr.toUint8Array()
+      assertInvariant(equalBytes(Y.convertUpdateFormatV2ToV1(v2BackRef), convertUpdateFormat(v2BackRef, x => x, RefDecV2, RefEncV1)), '9bq.2: V2 back-ref transcode == ref')
+      for (let cut = 0; cut <= 7; cut++) {
+        const sv = Y.encodeStateVector(new Map([[1, cut]]))
+        const sFast = Y.decodeUpdateV2(Y.diffUpdateV2(v2BackRef, sv))
+        const sRef = Y.decodeUpdateV2(Y.diffUpdateV2(v2BackRef, sv, RefDecV2, RefEncV2))
+        assertInvariant(sFast.structs.length === sRef.structs.length, `9bq.2: V2 back-ref diff len cut=${cut}`)
+        for (let k = 0; k < sFast.structs.length; k++) {
+          const cfFast = /** @type {any} */ (sFast.structs[k]).content
+          const cfRef = /** @type {any} */ (sRef.structs[k]).content
+          assertInvariant(cfFast.key === cfRef.key && cfFast.value === cfRef.value, `9bq.2: V2 back-ref diff key[${k}] cut=${cut}`)
+        }
+      }
+      for (const kcVal of [-1, 1, 999]) {
+        const eb = new UpdateEncoderV2()
+        encoding.writeVarUint(eb.restEncoder, 1); encoding.writeVarUint(eb.restEncoder, 1)
+        eb.writeClient(1); encoding.writeVarUint(eb.restEncoder, 0)
+        eb.writeInfo(6); eb.writeParentInfo(true); eb.writeString('r')
+        eb.keyClockEncoder.write(kcVal); eb.writeJSON(true); encoding.writeVarUint(eb.restEncoder, 0)
+        const bad = eb.toUint8Array()
+        const emptySv = Y.encodeStateVector(new Map())
+        const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc())
+        /** @type {Array<[string, () => any]>} */
+        const apis = [
+          ['applyUpdateV2', () => Y.applyUpdateV2(new Y.Doc(), bad)],
+          ['decodeUpdateV2', () => Y.decodeUpdateV2(bad)],
+          ['diffUpdateV2', () => Y.diffUpdateV2(bad, emptySv)],
+          ['convertV2ToV1', () => Y.convertUpdateFormatV2ToV1(bad)],
+          ['encodeSVFromUpdateV2', () => Y.encodeStateVectorFromUpdateV2(bad)],
+          ['createContentIdsFromUpdateV2', () => Y.createContentIdsFromUpdateV2(bad)],
+          ['mergeUpdatesV2', () => Y.mergeUpdatesV2([bad, emptyV2])],
+          ['intersectV2', () => Y.intersectUpdateWithContentIdsV2(bad, { inserts: Y.createIdSet(), deletes: Y.createIdSet() })]
+        ]
+        for (const [apiName, fn] of apis) {
+          let threw = false
+          try { fn() } catch { threw = true }
+          assertInvariant(threw, `9bq.2: bad keyClock=${kcVal} rejected by ${apiName}`)
+        }
+      }
+    } finally {
+      subDoc.destroy(); d1.destroy(); d2.destroy(); d3.destroy()
+    }
+  }
+
+  // 9bq.3: _rawStrMode >=500B emoji straddle & bad UTF-8 tail + BUG-WRITE-SURROGATE-SLICE + BUG-SKIP-WRITE + Skip-only merge
+  {
+    const dRaw = new Y.Doc({ gc: false }); dRaw.clientID = 71
+    try {
+      const rRaw = dRaw.get('根_🎉_parent')
+      for (let i = 0; i < 36; i++) {
+        rRaw.insert(rRaw.length, `段${i}🎉🚀世界`)
+        rRaw.setAttr(`键_${i}_🔥`, `值_${i}_🌟`)
+        if (i % 6 === 0) rRaw.format(Math.max(0, rRaw.length - 4), 3, { [`标_${i}`]: { nested: `内_${i}_😀` } })
+      }
+      const u2Raw = Y.encodeStateAsUpdateV2(dRaw)
+      const clkMax = dRaw.store.getClock(71)
+      for (let cut = 1; cut < clkMax; cut += 19) {
+        const sv = Y.encodeStateVector(new Map([[71, cut]]))
+        assertInvariant(equalBytes(Y.diffUpdateV2(u2Raw, sv), Y.diffUpdateV2(u2Raw, sv, RefDecV2, RefEncV2)), `9bq.3: _rawStrMode diffUpdateV2 cut=${cut}`)
+      }
+      // Invalid trailing UTF-8 byte in unread tail of >=300B V2 string table must throw atomically
+      const dTmp = new Y.Doc(); dTmp.clientID = 1
+      dTmp.get('r').insert(0, 'é' + 'a'.repeat(300))
+      const uTmp = Y.encodeStateAsUpdateV2(dTmp)
+      dTmp.destroy()
+      const dec = decoding.createDecoder(uTmp)
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, decoding.readVarUint(dec))
+      for (let s = 0; s < 5; s++) encoding.writeVarUint8Array(enc, decoding.readVarUint8Array(dec))
+      const strSub = decoding.readVarUint8Array(dec)
+      const sDec = decoding.createDecoder(strSub)
+      const strByteLen = decoding.readVarUint(sDec)
+      const rawUtf8 = strSub.subarray(sDec.pos, sDec.pos + strByteLen)
+      const restLens = strSub.subarray(sDec.pos + strByteLen)
+      const badStrSub = encoding.createEncoder()
+      const badUtf8 = new Uint8Array(rawUtf8.length + 1)
+      badUtf8.set(rawUtf8, 0)
+      badUtf8[rawUtf8.length] = 0xff
+      encoding.writeVarUint8Array(badStrSub, badUtf8)
+      encoding.writeUint8Array(badStrSub, restLens)
+      encoding.writeVarUint8Array(enc, encoding.toUint8Array(badStrSub))
+      for (let s = 0; s < 3; s++) encoding.writeVarUint8Array(enc, decoding.readVarUint8Array(dec))
+      encoding.writeUint8Array(enc, decoding.readTailAsUint8Array(dec))
+      const badTailV2 = encoding.toUint8Array(enc)
+      const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc())
+      for (const [label, fn] of /** @type {Array<[string, () => any]>} */ ([
+        ['applyUpdateV2', () => Y.applyUpdateV2(new Y.Doc(), badTailV2)],
+        ['diffUpdateV2', () => Y.diffUpdateV2(badTailV2, Y.encodeStateVector(new Map()))],
+        ['mergeUpdatesV2', () => Y.mergeUpdatesV2([badTailV2, emptyV2])]
+      ])) {
+        let threw = false
+        try { fn() } catch { threw = true }
+        assertInvariant(threw, `9bq.3: bad tail UTF-8 rejected by ${label}`)
+      }
+    } finally {
+      dRaw.destroy()
+    }
+
+    // BUG-WRITE-SURROGATE-SLICE across encodeStateAsUpdate V1/V2 + intersect prefix/suffix
+    const dSur = new Y.Doc({ gc: false }); dSur.clientID = 17
+    try {
+      dSur.get('t').insert(0, 'A🎉B🚀C🔥D')
+      const fullSur = Y.encodeStateAsUpdate(dSur)
+      for (let cut = 0; cut <= 10; cut++) {
+        const sv = Y.encodeStateVector(new Map([[17, cut]]))
+        const u1 = Y.encodeStateAsUpdate(dSur, sv)
+        const u2 = Y.encodeStateAsUpdateV2(dSur, sv)
+        assertInvariant(equalBytes(u1, Y.convertUpdateFormatV2ToV1(u2)), `9bq.3: surrogate slice V1==V2 cut=${cut}`)
+        const dSplit = new Y.Doc({ gc: false })
+        try {
+          if (cut > 0) {
+            const prefSet = Y.createIdSet(); prefSet.add(17, 0, cut)
+            Y.applyUpdate(dSplit, Y.intersectUpdateWithContentIds(fullSur, { inserts: prefSet, deletes: Y.createIdSet() }))
+          }
+          Y.applyUpdate(dSplit, u1)
+          assertInvariant(dSplit.get('t').length === 10, `9bq.3: surrogate split prefix+suffix len==10 cut=${cut}`)
+        } finally {
+          dSplit.destroy()
+        }
+      }
+    } finally {
+      dSur.destroy()
+    }
+
+    // BUG-SKIP-WRITE + BUG-SV-SKIP0 + Skip-only mergeUpdates
+    const sk = new Skip(Y.createID(1, 0), 10)
+    const skEnc = new UpdateEncoderV1()
+    sk.write(skEnc, 2, 3)
+    const skDec = new UpdateDecoderV1(decoding.createDecoder(skEnc.toUint8Array()))
+    assertInvariant(skDec.readInfo() === 10 && decoding.readVarUint(skDec.restDecoder) === 5, '9bq.3: Skip.write honors offset + offsetEnd')
+    const skipOnly = new UpdateEncoderV1()
+    encoding.writeVarUint(skipOnly.restEncoder, 1); encoding.writeVarUint(skipOnly.restEncoder, 1)
+    skipOnly.writeClient(55); encoding.writeVarUint(skipOnly.restEncoder, 0)
+    skipOnly.writeInfo(10); encoding.writeVarUint(skipOnly.restEncoder, 10)
+    encoding.writeVarUint(skipOnly.restEncoder, 0)
+    const uSkipOnly = skipOnly.toUint8Array()
+    assertInvariant(Y.decodeStateVector(Y.encodeStateVectorFromUpdate(uSkipOnly)).size === 0, '9bq.3: BUG-SV-SKIP0 omits clock-0 Skip client')
+    const dReal = new Y.Doc(); dReal.clientID = 55
+    const dCheck = new Y.Doc()
+    try {
+      dReal.get('r').insert(0, 'hello')
+      Y.applyUpdate(dCheck, Y.mergeUpdates([uSkipOnly, Y.encodeStateAsUpdate(dReal)]))
+      assertInvariant(dCheck.get('r').toString() === 'hello', '9bq.3: mergeUpdates Skip-only + real')
+    } finally {
+      dReal.destroy(); dCheck.destroy()
+    }
+  }
+
+  // 9bq.4: AUDIT-04 gcFilter + StructBTree >2^32 clock/clientID & resolveOriginsPair reverse splits
+  {
+    /** @type {Set<string>} */
+    const protectedIds = new Set()
+    const dGcF = new Y.Doc({ gc: true, gcFilter: item => !protectedIds.has(`${item._client}:${item._clock}`) })
+    dGcF.clientID = 7
+    const um = new Y.UndoManager(dGcF.get('r'))
+    try {
+      const outer = new Y.Node('outer')
+      const inner = new Y.Node('inner')
+      dGcF.get('r').insert(0, [outer])
+      outer.insert(0, [inner])
+      inner.insert(0, 'secret')
+      const sItem = /** @type {Y.Item} */ (inner._start)
+      protectedIds.add(`${sItem._client}:${sItem._clock}`)
+      um.stopCapturing()
+      dGcF.get('r').delete(0, 1)
+      const oItem = /** @type {Y.Item} */ (dGcF.get('r')._start)
+      assertInvariant(oItem.content.constructor.name === 'ContentType' && sItem._content === 'secret', '9bq.4: AUDIT-04 gcFilter protects nested descendant')
+      um.undo()
+      assertInvariant(dGcF.get('r').toString() === '<outer><inner>secret</inner></outer>', '9bq.4: AUDIT-04 undo restores protected subtree')
+    } finally {
+      um.destroy(); dGcF.destroy()
+    }
+
+    // >2^32 clock + mid-item deletes (ClientBatchIndex Float64Array anchor upgrade)
+    const encBig = new UpdateEncoderV1()
+    const baseClk = 0x100000000
+    encoding.writeVarUint(encBig.restEncoder, 1); encoding.writeVarUint(encBig.restEncoder, 100)
+    encBig.writeClient(77); encoding.writeVarUint(encBig.restEncoder, baseClk)
+    for (let i = 0; i < 100; i++) {
+      encBig.writeInfo(4); encBig.writeParentInfo(true); encBig.writeString('big'); encBig.writeString('ab')
+    }
+    encoding.writeVarUint(encBig.restEncoder, 0)
+    const dBig = new Y.Doc({ gc: false })
+    try {
+      Y.applyUpdate(dBig, encBig.toUint8Array())
+      const encDel = new UpdateEncoderV1()
+      encoding.writeVarUint(encDel.restEncoder, 0)
+      const dsBig = Y.createIdSet()
+      for (let i = 0; i < 100; i += 2) dsBig.add(77, baseClk + i * 2 + 1, 1)
+      writeIdSet(encDel, dsBig)
+      Y.applyUpdate(dBig, encDel.toUint8Array())
+      assertInvariant(dBig.get('big').length === 150, '9bq.4: >2^32 clock mid-item deletes exact')
+    } finally {
+      dBig.destroy()
+    }
+
+    // StructBTree resolveOriginsPair 290 reverse mid-item splits
+    const dB1 = new Y.Doc({ gc: false }); dB1.clientID = 1
+    const dB2 = new Y.Doc({ gc: false }); dB2.clientID = 2
+    const dBT = new Y.Doc({ gc: false })
+    try {
+      dB1.get('r').insert(0, 'A'.repeat(300))
+      const uB0 = Y.encodeStateAsUpdate(dB1)
+      Y.applyUpdate(dB2, uB0)
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const p2Chunks = []
+      for (let i = 0; i < 290; i++) {
+        const sv = Y.encodeStateVector(dB2)
+        dB2.get('r').insert(i * 2 + 1, 'x')
+        p2Chunks.push(Y.encodeStateAsUpdate(dB2, sv))
+      }
+      Y.applyUpdate(dBT, uB0)
+      Y.applyUpdate(dBT, Y.mergeUpdates(p2Chunks.slice().reverse()))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(dBT), Y.encodeStateAsUpdate(dB2)), '9bq.4: StructBTree resolveOriginsPair 290 reverse splits wire-exact')
+    } finally {
+      dB1.destroy(); dB2.destroy(); dBT.destroy()
+    }
+  }
+
+  // 9bq.5: TX-1/3, DOC-1/2, BUG-RT-1/3, BUG-DELTA-MODIFY-*, P-3, 73a4709, DiffRenderer pending reject, COLLAB-02/11/12
+  {
+    // TX-1 observer throw recovery + BUG-RT-1 caller format immutability + BUG-RT-3 deep equalFormats
+    const dTx = new Y.Doc()
+    try {
+      const rTx = dTx.get('r')
+      let threwOnce = false
+      rTx.observe(() => { if (!threwOnce) { threwOnce = true; throw new Error('boom') } })
+      let caught = false
+      try { rTx.insert(0, 'a') } catch (e) { caught = e instanceof Error && e.message === 'boom' }
+      assertInvariant(caught && dTx._transaction === null && dTx._transactionCleanups.length === 0, '9bq.5: TX-1 recovers after observer throw')
+      rTx.insert(1, 'b')
+      assertInvariant(rTx.toString() === 'ab', '9bq.5: TX-1 subsequent edit succeeds')
+
+      const fmtObj = { bold: true, link: { href: 'https://a.test' } }
+      rTx.applyDelta(delta.create().insert('cd', fmtObj))
+      rTx.format(0, 4, { italic: true })
+      assertInvariant(Object.keys(fmtObj).length === 2 && !('italic' in fmtObj), '9bq.5: BUG-RT-1 caller format object untouched')
+      const rRt3 = dTx.get('rt3')
+      rRt3.insert(0, 'abcdef')
+      rRt3.format(0, 3, { mark: { nested: [1, 2] } })
+      rRt3.format(3, 3, { mark: { nested: [1, 2] } })
+      const rt3Ops = rRt3.toDelta().toJSON().children
+      assertInvariant(rt3Ops !== undefined && rt3Ops.length === 1, '9bq.5: BUG-RT-3 adjacent identical deep-object formats coalesce')
+    } finally {
+      dTx.destroy()
+    }
+
+    // TX-3 remote formatting cleanup isolated from local UndoManager
+    const pA = new Y.Doc(); pA.clientID = 1
+    const pB = new Y.Doc(); pB.clientID = 2
+    pA.get('r').insert(0, 'hello')
+    pA.get('r').format(0, 5, { bold: true })
+    Y.applyUpdate(pB, Y.encodeStateAsUpdate(pA))
+    const umA = new Y.UndoManager(pA.get('r'))
+    try {
+      pB.get('r').delete(0, 5)
+      Y.applyUpdate(pA, Y.encodeStateAsUpdate(pB), 'remote')
+      assertInvariant(umA.undoStack.length === 0, '9bq.5: TX-3 remote formatting cleanup not tracked by local UndoManager')
+    } finally {
+      umA.destroy(); pA.destroy(); pB.destroy()
+    }
+
+    // DOC-2 shouldLoad before transact + 73a4709 ContentType.delete clears _searchMarker
+    const dPar = new Y.Doc({ gc: true })
+    const sub = new Y.Doc({ guid: 'sub-9bq-2', shouldLoad: false })
+    try {
+      dPar.get('r').setAttr('sub', sub)
+      let seenLoad = false
+      dPar.on('subdocs', ({ loaded }) => { if (loaded.has(sub)) seenLoad = sub.shouldLoad })
+      sub.load()
+      assertInvariant(seenLoad, '9bq.5: DOC-2 shouldLoad true inside subdocs event')
+      const childM = new Y.Node('p')
+      dPar.get('r').insert(0, [childM])
+      for (let i = 0; i < 30; i++) childM.insert(childM.length, `word${i} `)
+      childM.insert(60, 'MID')
+      assertInvariant(childM._searchMarker !== null && childM._searchMarker.length > 0, '9bq.5: searchMarkers populated')
+      dPar.get('r').delete(0, 1)
+      assertInvariant(childM._searchMarker === null || childM._searchMarker.length === 0, '9bq.5: 73a4709 ContentType.delete clears _searchMarker')
+    } finally {
+      sub.destroy(); dPar.destroy()
+    }
+
+    // BUG-DELTA-MODIFY-FORMATS + BUG-DELTA-MODIFYATTR-FRESH-NODE + P-3 no doc.share pollution
+    const dpM = new Y.Doc({ gc: false }); dpM.clientID = 1
+    const dnM = new Y.Doc({ gc: false })
+    try {
+      const chM = new Y.Node('span')
+      dpM.get('r').insert(0, [chM])
+      chM.insert(0, 'hi')
+      Y.applyUpdate(dnM, Y.encodeStateAsUpdate(dpM))
+      dnM.clientID = 2
+      dnM.get('r').format(0, 1, { highlight: true })
+      const dnChild0 = /** @type {Y.Node<any>} */ (dnM.get('r').toArray()[0])
+      dnChild0.insert(2, '!')
+      const freshB = new Y.Node('badge')
+      freshB.insert(0, 'new')
+      dnM.get('r').setAttr('meta', freshB)
+      dnM.get('only_in_next').insert(0, 'solo')
+      const shareBefore = dpM.share.size
+      const diffD = Y.diffDocsToDelta(dpM, dnM)
+      const dj = /** @type {any} */ (diffD.toJSON()).attrs.r.value
+      assertInvariant(dj.attrs.meta.type === 'insert' && dj.attrs.meta.value.name === 'badge', '9bq.5: BUG-DELTA-MODIFYATTR-FRESH-NODE emits insert')
+      assertInvariant(dj.children[0].type === 'modify' && dj.children[0].format.highlight === true, '9bq.5: BUG-DELTA-MODIFY-FORMATS preserves format + modify')
+      assertInvariant(dpM.share.size === shareBefore && !dpM.share.has('only_in_next'), '9bq.5: P-3 diffDocsToDelta does not pollute prevDoc.share')
+    } finally {
+      dpM.destroy(); dnM.destroy()
+    }
+
+    // COLLAB-02 overlapping multi-peer formatting undo/redo (gc:false & gc:true) + COLLAB-11 deleteFilter + COLLAB-12 nested scope
+    for (const gc of [false, true]) {
+      const c1 = new Y.Doc({ gc }); c1.clientID = 1
+      const c2 = new Y.Doc({ gc }); c2.clientID = 2
+      c1.get('r').insert(0, 'The quick brown fox jumps over the lazy dog')
+      Y.applyUpdate(c2, Y.encodeStateAsUpdate(c1), 'remote')
+      const um1 = new Y.UndoManager(c1.get('r'), { captureTimeout: 0 })
+      const um2 = new Y.UndoManager(c2.get('r'), { captureTimeout: 0 })
+      try {
+        c1.get('r').format(4, 11, { bold: true })
+        c1.get('r').format(10, 9, { color: { rgb: '#ff0000' } })
+        c2.get('r').format(10, 15, { bold: true })
+        c2.get('r').format(16, 9, { color: { rgb: '#0000ff' } })
+        const u1 = Y.encodeStateAsUpdate(c1)
+        const u2 = Y.encodeStateAsUpdate(c2)
+        Y.applyUpdate(c1, u2, 'remote'); Y.applyUpdate(c2, u1, 'remote')
+        um1.undo(); um1.undo()
+        Y.applyUpdate(c2, Y.encodeStateAsUpdate(c1, Y.encodeStateVector(c2)), 'remote')
+        assertInvariant(JSON.stringify(c1.get('r').toDelta().toJSON()) === JSON.stringify(c2.get('r').toDelta().toJSON()), `9bq.5: COLLAB-02 gc=${gc} converge after p1 undo`)
+        um2.undo(); um2.undo()
+        Y.applyUpdate(c1, Y.encodeStateAsUpdate(c2, Y.encodeStateVector(c1)), 'remote')
+        const cleanOps = c1.get('r').toDelta().toJSON().children
+        const op0 = cleanOps !== undefined && cleanOps.length === 1 ? /** @type {any} */ (cleanOps[0]) : null
+        assertInvariant(op0 !== null && op0.insert === 'The quick brown fox jumps over the lazy dog' && !op0.format, `9bq.5: COLLAB-02 gc=${gc} restores plain text`)
+        um1.redo(); um1.redo(); um2.redo(); um2.redo()
+        Y.applyUpdate(c1, Y.encodeStateAsUpdate(c2, Y.encodeStateVector(c1)), 'remote')
+        Y.applyUpdate(c2, Y.encodeStateAsUpdate(c1, Y.encodeStateVector(c2)), 'remote')
+        assertInvariant(JSON.stringify(c1.get('r').toDelta().toJSON()) === JSON.stringify(c2.get('r').toDelta().toJSON()), `9bq.5: COLLAB-02 gc=${gc} converge after redo`)
+      } finally {
+        um1.destroy(); um2.destroy(); c1.destroy(); c2.destroy()
+      }
+    }
+
+    const dF = new Y.Doc({ gc: false }); dF.clientID = 1
+    dF.get('m').setAttr('k', 'v0')
+    const umF = new Y.UndoManager(dF.get('m'), { captureTimeout: 0, deleteFilter: item => item.content.getContent()[0] !== 'protected' })
+    try {
+      dF.get('m').setAttr('k', 'v1')
+      dF.get('m').setAttr('k', 'protected')
+      umF.undo()
+      assertInvariant(dF.get('m').getAttr('k') === 'protected', '9bq.5: COLLAB-11 deleteFilter protects live map head')
+    } finally {
+      umF.destroy(); dF.destroy()
+    }
+
+    const dN = new Y.Doc({ gc: true })
+    const outerN = dN.get('outer')
+    const innerN = new Y.Node('inner')
+    outerN.insert(0, [innerN])
+    const umN = new Y.UndoManager([outerN, innerN], { captureTimeout: 0 })
+    try {
+      innerN.insert(0, 'abc')
+      outerN.delete(0, 1)
+      umN.undo()
+      umN.undo()
+      const restored = /** @type {Y.Node<any>} */ (outerN.toArray()[0])
+      assertInvariant(outerN.length === 1 && restored.toString() === '<inner />', '9bq.5: COLLAB-12 nested scope undo across redone parent')
+      umN.redo()
+      assertInvariant(restored.toString() === '<inner>abc</inner>', '9bq.5: COLLAB-12 nested scope redo across redone parent')
+    } finally {
+      umN.destroy(); dN.destroy()
+    }
+
+    // DiffRenderer Audit Finding 1: rejectChanges removes only targeted suggestion & preserves others
+    for (const gc of [false, true]) {
+      const dp = new Y.Doc({ gc }); dp.clientID = 1
+      const dn = new Y.Doc({ gc })
+      dp.get('r').insert(0, 'hello world')
+      dp.get('r').setAttr('k', 'v0')
+      Y.applyUpdate(dn, Y.encodeStateAsUpdate(dp))
+      dn.clientID = 2
+      const dr = Y.createDiffRenderer(dp, dn)
+      try {
+        const clkA = dn.store.getClock(2)
+        dn.get('r').insert(5, ' AAA')
+        const clkB = dn.store.getClock(2)
+        dn.get('r').insert(15, ' BBB')
+        dn.get('r').setAttr('k', 'v1')
+        dr.rejectChanges(Y.createID(2, clkA), Y.createID(2, clkB - 1))
+        assertInvariant(dn.get('r').toString() === '< k="v1">hello world BBB</>' && dn.get('r').getAttr('k') === 'v1', `9bq.5: DiffRenderer gc=${gc} selective rejectChanges`)
+        dr.rejectAllChanges()
+        assertInvariant(dn.get('r').toString() === dp.get('r').toString() && dn.get('r').getAttr('k') === 'v0', `9bq.5: DiffRenderer gc=${gc} rejectAllChanges matches prevDoc`)
+      } finally {
+        dr.destroy(); dp.destroy(); dn.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -28024,7 +28667,8 @@ if (isMain) {
     { name: 'interactive-14-renderer-delta-markers-and-tostring-oracle', fn: () => runInteractive14Oracle() },
     { name: 'retro-audit-core-invariants-oracle', fn: () => runRetroAuditCoreInvariantsOracle() },
     { name: 'pre-sync-wave-cross-commit-invariants-oracle', fn: () => runPreSyncWaveCrossCommitInvariantsOracle() },
-    { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() }
+    { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() },
+    { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
