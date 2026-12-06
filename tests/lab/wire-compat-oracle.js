@@ -25,7 +25,7 @@ import {
 } from '../../src/structs/Item.js'
 import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
-import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, resetUpdateDecoderV1, scrubUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
+import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, readInternedStringV1, readInternedStringV2, resetUpdateDecoderV1, scrubUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import {
   IdSetEncoderV1,
   IdSetEncoderV2,
@@ -30401,6 +30401,248 @@ const runMemId1OriginClientIdxOracle = () => {
 }
 
 /**
+ * Suite 9by: MEM-STR-2 extended pure-ASCII per-decoder interning (readString <= 32,
+ * readAny <= 48, parentSub <= 64, 16K/32K upper tiers, NaN/undefined length guard,
+ * malformed ASCII-prefixed UTF-8 atomicity, and V1/V2 byte-exact roundtrip).
+ */
+const runMemStr2ExtendedAsciiInternOracle = () => {
+  const shellV2 = new UpdateEncoderV2().toUint8Array()
+
+  // 9by.1: Exact ASCII tier boundaries (32/33, 48/49, 64/65) across V1, V2 non-raw, and V2 raw + CJK non-pollution
+  {
+    const s24 = 'a'.repeat(24)
+    const s25 = 'b'.repeat(25)
+    const s32 = 'c'.repeat(32)
+    const s33 = 'd'.repeat(33)
+    const s36 = '550e8400-e29b-41d4-a716-446655440000'
+    const s40 = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d'
+    const s48 = 'e'.repeat(48)
+    const s49 = 'f'.repeat(49)
+    const s64 = 'g'.repeat(64)
+    const s65 = 'h'.repeat(65)
+    const cjk = '协同文档中文测试_non_ascii'
+    const mix = 'ascii_prefix_25_bytes_ok_中文'
+    const pad = 'W'.repeat(260)
+
+    // V1
+    const e1 = new UpdateEncoderV1()
+    e1.writeString('seed_a')
+    e1.writeString('seed_b')
+    e1.writeString(s24)
+    e1.writeString(s25)
+    e1.writeString(s32)
+    e1.writeString(s33)
+    e1.writeAny(s36)
+    e1.writeAny(s40)
+    e1.writeAny(s48)
+    e1.writeAny(s49)
+    e1.writeString(s64)
+    e1.writeString(s65)
+    e1.writeString(cjk)
+    e1.writeString(mix)
+    e1.writeString(pad)
+    const d1 = new UpdateDecoderV1(decoding.createDecoder(e1.toUint8Array()))
+    assertInvariant(d1.readString() === 'seed_a' && d1.readString() === 'seed_b', '9by.1: V1 seeds')
+    assertInvariant(d1.readString() === s24 && d1.readString() === s25 && d1.readString() === s32 && d1.readString() === s33, '9by.1: V1 readString vals')
+    assertInvariant(d1.readAny() === s36 && d1.readAny() === s40 && d1.readAny() === s48 && d1.readAny() === s49, '9by.1: V1 readAny vals')
+    assertInvariant(readInternedStringV1(d1) === s64 && readInternedStringV1(d1) === s65, '9by.1: V1 parentSub vals')
+    assertInvariant(d1.readString() === cjk && d1.readString() === mix && d1.readString() === pad, '9by.1: V1 non-ASCII/pad vals')
+    const c1 = d1._strCache
+    assertInvariant(c1 !== null && c1.includes(s24) && c1.includes(s25) && c1.includes(s32) && !c1.includes(s33), '9by.1: V1 readString 32/33 boundary')
+    assertInvariant(c1 !== null && c1.includes(s36) && c1.includes(s40) && c1.includes(s48) && !c1.includes(s49), '9by.1: V1 readAny 48/49 boundary')
+    assertInvariant(c1 !== null && c1.includes(s64) && !c1.includes(s65), '9by.1: V1 parentSub 64/65 boundary')
+    assertInvariant(c1 !== null && !c1.includes(cjk) && !c1.includes(mix), '9by.1: V1 non-ASCII excluded from _strCache')
+    scrubUpdateDecoderV1(d1)
+    assertInvariant(d1._strCache === null && d1._strHashes === null, '9by.1: V1 scrubbed')
+
+    // V2 non-raw & V2 raw
+    for (const allowRaw of [false, true]) {
+      const e2 = new UpdateEncoderV2()
+      e2.writeString('seed_a')
+      e2.writeString('seed_b')
+      e2.writeString(s24)
+      e2.writeString(s25)
+      e2.writeString(s32)
+      e2.writeString(s33)
+      e2.writeAny(s36)
+      e2.writeAny(s40)
+      e2.writeAny(s48)
+      e2.writeAny(s49)
+      e2.writeString(s64)
+      e2.writeString(s65)
+      e2.writeString(cjk)
+      e2.writeString(mix)
+      e2.writeString(pad)
+      const d2 = new UpdateDecoderV2(decoding.createDecoder(shellV2))
+      resetUpdateDecoderV2(d2, e2.toUint8Array(), null, allowRaw)
+      assertInvariant(d2._rawStrMode === allowRaw, `9by.1: V2 rawMode=${allowRaw}`)
+      assertInvariant(d2.readString() === 'seed_a' && d2.readString() === 'seed_b', `9by.1: V2(${allowRaw}) seeds`)
+      assertInvariant(d2.readString() === s24 && d2.readString() === s25 && d2.readString() === s32 && d2.readString() === s33, `9by.1: V2(${allowRaw}) readString vals`)
+      assertInvariant(d2.readAny() === s36 && d2.readAny() === s40 && d2.readAny() === s48 && d2.readAny() === s49, `9by.1: V2(${allowRaw}) readAny vals`)
+      assertInvariant(readInternedStringV2(d2) === s64 && readInternedStringV2(d2) === s65, `9by.1: V2(${allowRaw}) parentSub vals`)
+      assertInvariant(d2.readString() === cjk && d2.readString() === mix && d2.readString() === pad, `9by.1: V2(${allowRaw}) non-ASCII/pad vals`)
+      const c2 = d2._strCache
+      assertInvariant(c2 !== null && c2.includes(s24) && c2.includes(s25) && c2.includes(s32) && !c2.includes(s33), `9by.1: V2(${allowRaw}) readString 32/33 boundary`)
+      assertInvariant(c2 !== null && c2.includes(s36) && c2.includes(s40) && c2.includes(s48) && !c2.includes(s49), `9by.1: V2(${allowRaw}) readAny 48/49 boundary`)
+      assertInvariant(c2 !== null && c2.includes(s64) && !c2.includes(s65), `9by.1: V2(${allowRaw}) parentSub 64/65 boundary`)
+      assertInvariant(c2 !== null && !c2.includes(cjk) && !c2.includes(mix), `9by.1: V2(${allowRaw}) non-ASCII excluded from _strCache`)
+      scrubUpdateDecoderV2(d2)
+      assertInvariant(d2._strCache === null && d2._strHashes === null, `9by.1: V2(${allowRaw}) scrubbed`)
+    }
+  }
+
+  // 9by.2: getStrCacheSlots NaN/undefined/negative guard + 255/256 + 4M/8M/16M upper tiers (8192/16384/32768) & drop on reset
+  {
+    const badLens = /** @type {Array<any>} */ ([undefined, Number.NaN, -1, Number.NEGATIVE_INFINITY, 0, 255])
+    for (let i = 0; i < badLens.length; i++) {
+      const e = new UpdateEncoderV2()
+      e.writeString('alpha_ascii_28_byte_token_ok')
+      e.writeString('beta__ascii_28_byte_token_ok')
+      const d = new UpdateDecoderV2(decoding.createDecoder(e.toUint8Array()))
+      d.restDecoder = /** @type {any} */ ({ arr: { length: badLens[i] } })
+      assertInvariant(d.readString() === 'alpha_ascii_28_byte_token_ok', `9by.2: badLen[${i}] first`)
+      assertInvariant(d.readString() === 'beta__ascii_28_byte_token_ok', `9by.2: badLen[${i}] second`)
+      assertInvariant(d._strCache === null, `9by.2: badLen[${i}] must map to 0 slots (never 32768)`)
+    }
+
+    /** @type {Array<[number, number]>} */
+    const tiers = [
+      [256, 128],
+      [4096, 512],
+      [4 * 1024 * 1024, 8192],
+      [8 * 1024 * 1024, 16384],
+      [16 * 1024 * 1024, 32768]
+    ]
+    for (let i = 0; i < tiers.length; i++) {
+      const [fakeLen, expectedSlots] = tiers[i]
+      const e = new UpdateEncoderV2()
+      e.writeString('tier_token_a_0123456789abcdef')
+      e.writeString('tier_token_b_0123456789abcdef')
+      e.writeString('tier_token_a_0123456789abcdef')
+      const buf = e.toUint8Array()
+      const d = new UpdateDecoderV2(decoding.createDecoder(buf))
+      d.restDecoder = /** @type {any} */ ({ arr: { length: fakeLen } })
+      assertInvariant(d.readString() === 'tier_token_a_0123456789abcdef', `9by.2: tier ${fakeLen} s0`)
+      assertInvariant(d.readString() === 'tier_token_b_0123456789abcdef', `9by.2: tier ${fakeLen} s1`)
+      assertInvariant(d.readString() === 'tier_token_a_0123456789abcdef', `9by.2: tier ${fakeLen} s2 hit`)
+      assertInvariant(d._strCache !== null && d._strCache.length === expectedSlots, `9by.2: byteLen=${fakeLen} expected ${expectedSlots} slots`)
+      assertInvariant(d._strHashes !== null && d._strHashes.length === expectedSlots, `9by.2: byteLen=${fakeLen} hashes match`)
+      assertInvariant(d._strCacheSetMask === (expectedSlots >>> 1) - 1, `9by.2: byteLen=${fakeLen} setMask exact`)
+      if (expectedSlots > 256) {
+        resetUpdateDecoderV2(d, buf, null, false)
+        assertInvariant(d._strCache === null && d._strHashes === null, `9by.2: ${expectedSlots}-slot table dropped on reset`)
+      } else {
+        scrubUpdateDecoderV2(d)
+        assertInvariant(d._strCache === null && d._strHashes === null, `9by.2: ${expectedSlots}-slot table scrubbed`)
+      }
+    }
+  }
+
+  // 9by.3: Malformed UTF-8 after 25..40 B pure-ASCII prefix throws TypeError atomically without touching _strCache
+  {
+    const pfx25 = Array.from('ascii_prefix_25_bytes_ok_', ch => ch.charCodeAt(0))
+    const pfx36 = Array.from('550e8400-e29b-41d4-a716-446655440000', ch => ch.charCodeAt(0))
+    const bads = [
+      { bytes: new Uint8Array(pfx25.concat([0xC0, 0xAF])), units: 26 },
+      { bytes: new Uint8Array(pfx36.concat([0xED, 0xA0, 0x80])), units: 37 }
+    ]
+    for (let i = 0; i < bads.length; i++) {
+      const { bytes, units } = bads[i]
+      // V1 readString
+      const eStr = encoding.createEncoder()
+      encoding.writeVarUint(eStr, bytes.length)
+      encoding.writeUint8Array(eStr, bytes)
+      encoding.writeUint8Array(eStr, new Uint8Array(300).fill(0x61))
+      const dStr = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(eStr)))
+      let threwStr = false
+      try { dStr.readString() } catch (e) { threwStr = e instanceof TypeError }
+      assertInvariant(threwStr && dStr._strCache === null && dStr._strLast === '', `9by.3: V1 readString bad[${i}]`)
+
+      // V1 readAny (tag 119)
+      const eAny = encoding.createEncoder()
+      encoding.writeUint8(eAny, 119)
+      encoding.writeVarUint(eAny, bytes.length)
+      encoding.writeUint8Array(eAny, bytes)
+      encoding.writeUint8Array(eAny, new Uint8Array(300).fill(0x61))
+      const dAny = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(eAny)))
+      let threwAny = false
+      try { dAny.readAny() } catch (e) { threwAny = e instanceof TypeError }
+      assertInvariant(threwAny && dAny._strCache === null && dAny._strLast === '', `9by.3: V1 readAny bad[${i}]`)
+
+      // V2 raw mode
+      const raw = new Uint8Array(260 + bytes.length)
+      raw.fill(0x70, 0, 260)
+      raw.set(bytes, 260)
+      const strEnc = encoding.createEncoder()
+      encoding.writeVarUint(strEnc, raw.length)
+      encoding.writeUint8Array(strEnc, raw)
+      const lenEnc = new encoding.UintOptRleEncoder()
+      lenEnc.write(260)
+      lenEnc.write(units)
+      encoding.writeUint8Array(strEnc, lenEnc.toUint8Array())
+      const fullEnc = encoding.createEncoder()
+      encoding.writeVarUint(fullEnc, 0)
+      for (let k = 0; k < 5; k++) encoding.writeVarUint8Array(fullEnc, new Uint8Array(0))
+      encoding.writeVarUint8Array(fullEnc, encoding.toUint8Array(strEnc))
+      for (let k = 0; k < 3; k++) encoding.writeVarUint8Array(fullEnc, new Uint8Array(0))
+      const dRaw = new UpdateDecoderV2(decoding.createDecoder(shellV2))
+      resetUpdateDecoderV2(dRaw, encoding.toUint8Array(fullEnc), null, true)
+      assertInvariant(dRaw._rawStrMode === true && dRaw.readString().length === 260, `9by.3: V2 raw pad[${i}]`)
+      const pBefore = dRaw._rawStrPos
+      const sBefore = dRaw.stringDecoder.spos
+      let threwRaw = false
+      try { dRaw.readString() } catch (e) { threwRaw = e instanceof TypeError }
+      assertInvariant(threwRaw && dRaw._rawStrPos === pBefore && dRaw.stringDecoder.spos === sBefore && dRaw._strCache === null, `9by.3: V2 raw bad[${i}] atomic`)
+    }
+  }
+
+  // 9by.4: V1/V2 wire byte-exact roundtrip + mergeUpdates parity on 25..48B ASCII + 64B parentSub + CJK/emoji
+  {
+    const src = new Y.Doc({ gc: true })
+    const d1 = new Y.Doc({ gc: true })
+    const d2 = new Y.Doc({ gc: true })
+    const dm1 = new Y.Doc({ gc: true })
+    const dm2 = new Y.Doc({ gc: true })
+    try {
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const incV1 = []
+      /** @type {Array<Uint8Array<ArrayBuffer>>} */
+      const incV2 = []
+      src.on('update', u => incV1.push(/** @type {Uint8Array<ArrayBuffer>} */ (u)))
+      src.on('updateV2', u => incV2.push(/** @type {Uint8Array<ArrayBuffer>} */ (u)))
+      const root = src.get('root')
+      const key64 = 'attr_' + 'k'.repeat(59)
+      const cs28 = 'distributed synchronization '
+      const cs32 = 'synchronization_32_byte_token_ok'
+      const uuid36 = '550e8400-e29b-41d4-a716-446655440000'
+      const sha40 = 'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d'
+      const tag48 = 'comment_author_workspace_token_0123456789abcdef!'
+      for (let i = 0; i < 40; i++) {
+        src.clientID = 10 + (i % 4)
+        const n = new Y.Node('block')
+        n.setAttr(key64, i % 2 === 0 ? uuid36 : sha40)
+        n.setAttr('meta_tag', tag48)
+        n.insert(0, i % 3 === 0 ? cs28 : (i % 3 === 1 ? cs32 : '协同文档_café_😀🚀'))
+        root.insert(root.length, [n])
+      }
+      const u1 = Y.encodeStateAsUpdate(src)
+      const u2 = Y.encodeStateAsUpdateV2(src)
+      const expectedJson = JSON.stringify(root.toJSON())
+      Y.applyUpdate(d1, u1)
+      Y.applyUpdateV2(d2, u2)
+      Y.applyUpdate(dm1, Y.mergeUpdates(incV1))
+      Y.applyUpdateV2(dm2, Y.mergeUpdatesV2(incV2))
+      assertInvariant(equalBytes(Y.encodeStateAsUpdate(d1), u1), '9by.4: V1 roundtrip byte-exact')
+      assertInvariant(equalBytes(Y.encodeStateAsUpdateV2(d2), u2), '9by.4: V2 roundtrip byte-exact')
+      assertInvariant(JSON.stringify(d1.get('root').toJSON()) === expectedJson && JSON.stringify(d2.get('root').toJSON()) === expectedJson, '9by.4: V1/V2 JSON exact')
+      assertInvariant(JSON.stringify(dm1.get('root').toJSON()) === expectedJson && JSON.stringify(dm2.get('root').toJSON()) === expectedJson, '9by.4: mergeUpdates V1/V2 JSON exact')
+    } finally {
+      src.destroy(); d1.destroy(); d2.destroy(); dm1.destroy(); dm2.destroy()
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -30515,7 +30757,8 @@ if (isMain) {
     { name: 'mem-any-1-compact-len1-contentAny-oracle', fn: () => runMemAny1CompactOracle() },
     { name: 'mem-map-1-small-ymap-oracle', fn: () => runMemMap1SmallYMapOracle() },
     { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() },
-    { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() }
+    { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() },
+    { name: 'mem-str-2-extended-ascii-intern-oracle', fn: () => runMemStr2ExtendedAsciiInternOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

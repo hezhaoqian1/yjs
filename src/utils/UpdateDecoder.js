@@ -623,12 +623,13 @@ const readInternedVarKey = (decoder, owner) => {
  * Maximum pure-ASCII byte/code-unit length interned by `UpdateDecoderV1/V2.readString()`
  * (`0` disables `readString()` interning while keeping `parentSub` & `_readSafeAny` active).
  */
-const CONTENT_STR_INTERN_MAX = 24
+const CONTENT_STR_INTERN_MAX = 32
 
 /**
  * Maximum pure-ASCII byte length interned for `_readSafeAny` string values (tag 119).
+ * Covers 36-byte UUIDs, 40-byte SHA-1 hex strings, and short structured payload tags.
  */
-const ANY_STR_INTERN_MAX = 32
+const ANY_STR_INTERN_MAX = 48
 
 /**
  * Maximum pure-ASCII byte/code-unit length interned for `BlockSet.js` structural identifiers
@@ -638,20 +639,22 @@ const PARENT_SUB_INTERN_MAX = 64
 
 /**
  * Choose a strictly bounded power-of-2 2-way Hot/Probation table size (`0` for `< 256 B` tiny
- * incremental updates so they stay zero-allocation on `_strLast`, or `128..8192` slots, i.e.
- * `64..4096` sets x 2 ways) proportional to input update byte length.
+ * incremental updates so they stay zero-allocation on `_strLast`, or `128..32768` slots, i.e.
+ * `64..16384` sets x 2 ways) proportional to input update byte length.
  *
  * @param {number} byteLen
  * @return {number}
  */
 const getStrCacheSlots = byteLen => {
-  if (byteLen < 256) return 0
+  if (!(byteLen >= 256)) return 0
   if (byteLen < 4096) return 128
   if (byteLen < 65536) return 512
   if (byteLen < 524288) return 1024
   if (byteLen < 2097152) return 2048
   if (byteLen < 4194304) return 4096
-  return 8192
+  if (byteLen < 8388608) return 8192
+  if (byteLen < 16777216) return 16384
+  return 32768
 }
 
 /**
