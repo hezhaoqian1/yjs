@@ -1,6 +1,5 @@
 import * as s from 'lib0/schema'
 import * as error from 'lib0/error'
-import * as object from 'lib0/object'
 import { ObservableV2 } from 'lib0/observable'
 
 import { createIdSet } from './ids.js'
@@ -185,18 +184,74 @@ export class AbstractRenderer extends ObservableV2 {
 
 export const $renderer = AbstractRenderer.prototype.$type = s.$type('y:renderer', AbstractRenderer)
 
+/** @type {typeof AbstractRenderer.prototype.hasItem | null} */
+let _attrHasItem = null
+/** @type {typeof AbstractRenderer.prototype.readContent | null} */
+let _attrReadContent = null
+/** @type {typeof AbstractRenderer.prototype.contentLength | null} */
+let _attrContentLength = null
+/** @type {typeof AbstractRenderer.prototype.hasItem | null} */
+let _diffHasItem = null
+/** @type {typeof AbstractRenderer.prototype.readContent | null} */
+let _diffReadContent = null
+/** @type {typeof AbstractRenderer.prototype.contentLength | null} */
+let _diffContentLength = null
+
+/**
+ * Register `AttributionsRenderer.prototype` method references so plain-renderer fast paths can
+ * check full prototype-chain + own-property identity in O(1) without circular imports.
+ *
+ * @param {typeof AbstractRenderer.prototype.hasItem} hasItem
+ * @param {typeof AbstractRenderer.prototype.readContent} readContent
+ * @param {typeof AbstractRenderer.prototype.contentLength} contentLength
+ * @private
+ */
+export const registerDefaultAttributionsRendererMethods = (hasItem, readContent, contentLength) => {
+  _attrHasItem = hasItem
+  _attrReadContent = readContent
+  _attrContentLength = contentLength
+}
+
+/**
+ * Register `DiffRenderer.prototype` method references so plain-renderer fast paths can
+ * check full prototype-chain + own-property identity in O(1) without circular imports.
+ *
+ * @param {typeof AbstractRenderer.prototype.hasItem} hasItem
+ * @param {typeof AbstractRenderer.prototype.readContent} readContent
+ * @param {typeof AbstractRenderer.prototype.contentLength} contentLength
+ * @private
+ */
+export const registerDefaultDiffRendererMethods = (hasItem, readContent, contentLength) => {
+  _diffHasItem = hasItem
+  _diffReadContent = readContent
+  _diffContentLength = contentLength
+}
+
+/**
+ * Whether `renderer` has un-overridden `hasItem` (covering both own properties and prototype-chain
+ * overrides) alongside `_plainUnattributed === true`.
+ *
+ * @param {AbstractRenderer} renderer
+ * @return {boolean}
+ */
+export const hasDefaultPlainHasItem = renderer =>
+  renderer._plainUnattributed === true &&
+  (renderer._isPlainDiff
+    ? renderer.hasItem === _diffHasItem
+    : (renderer._isPlainAttributions && renderer.hasItem === _attrHasItem))
+
 /**
  * Whether `renderer` has un-overridden plain unattributed behavior (`_plainUnattributed === true`
- * and no own overrides on `hasItem`, `readContent`, or `contentLength`).
+ * and unmodified `hasItem`, `readContent`, and `contentLength` across own and prototype chain).
  *
  * @param {AbstractRenderer} renderer
  * @return {boolean}
  */
 export const isPlainUnattributedRenderer = renderer =>
   renderer._plainUnattributed === true &&
-  !object.hasProperty(renderer, 'hasItem') &&
-  !object.hasProperty(renderer, 'readContent') &&
-  !object.hasProperty(renderer, 'contentLength')
+  (renderer._isPlainDiff
+    ? (renderer.hasItem === _diffHasItem && renderer.readContent === _diffReadContent && renderer.contentLength === _diffContentLength)
+    : (renderer._isPlainAttributions && renderer.hasItem === _attrHasItem && renderer.readContent === _attrReadContent && renderer.contentLength === _attrContentLength))
 
 /**
  * Whether `renderer` has un-overridden plain `AttributionsRenderer` behavior.
@@ -206,9 +261,9 @@ export const isPlainUnattributedRenderer = renderer =>
  */
 export const isPlainAttributionsRenderer = renderer =>
   renderer._isPlainAttributions === true &&
-  !object.hasProperty(renderer, 'hasItem') &&
-  !object.hasProperty(renderer, 'readContent') &&
-  !object.hasProperty(renderer, 'contentLength')
+  renderer.hasItem === _attrHasItem &&
+  renderer.readContent === _attrReadContent &&
+  renderer.contentLength === _attrContentLength
 
 /**
  * Whether `renderer` has un-overridden plain `DiffRenderer` behavior.
@@ -218,9 +273,9 @@ export const isPlainAttributionsRenderer = renderer =>
  */
 export const isPlainDiffRenderer = renderer =>
   renderer._isPlainDiff === true &&
-  !object.hasProperty(renderer, 'hasItem') &&
-  !object.hasProperty(renderer, 'readContent') &&
-  !object.hasProperty(renderer, 'contentLength')
+  renderer.hasItem === _diffHasItem &&
+  renderer.readContent === _diffReadContent &&
+  renderer.contentLength === _diffContentLength
 
 /**
  * Rendered length of `item` under `renderer`: the generic rule — alive countable content renders

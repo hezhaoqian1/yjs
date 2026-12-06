@@ -29061,6 +29061,521 @@ export const runAuditR52FindingsOracle = () => {
 }
 
 /**
+ * Suite 9bt: Adversarial Audit R55 confirmed findings oracle.
+ *
+ * Covers:
+ *  9bt.1 - Re-entrant `findMarker` / `insertContent` / `insertDeltaNode` SearchMarker format-map poisoning
+ *          (both `renderer === null` and `DiffRenderer` / `AttributionsRenderer` `deferRendererFormatMarkers`)
+ *  9bt.2 - `UndoManager` subclass & instance `emit()` overrides with 0 registered listeners
+ *  9bt.3 - `YNode` subclass & instance `emit()` overrides on `destroy()` with 0 registered listeners
+ *  9bt.4 - Prototype-chain (`Object.create`) `DiffRenderer`/`AttributionsRenderer` overrides on
+ *          `hasItem`, `readContent`, `contentLength` + custom `restDecoder` in `readContentFormat`
+ */
+const runAuditR55FindingsOracle = () => {
+  // 9bt.1: SearchMarker format-map poisoning via re-entrant read/mutation while unclosed ContentFormat is live
+  {
+    /**
+     * Ground-truth SearchMarker verifier: every marker's index and active formats map must match
+     * a full linear scan from `node._start`.
+     *
+     * @param {Y.Node<any>} node
+     * @param {string} label
+     */
+    const verifySearchMarkers = (node, label) => {
+      const sm = node._searchMarker
+      if (!sm || sm.length === 0) return
+      const actualIdx = new Map()
+      const actualFmt = new Map()
+      let idx = 0
+      const fmts = new Map()
+      for (let p = node._start; p !== null; p = p.right) {
+        if (!p.deleted) {
+          if (p.countable) {
+            actualIdx.set(p, idx)
+            actualFmt.set(p, new Map(fmts))
+            idx += p.length
+          } else if (typeof p._content !== 'string' && p._content.constructor === Y.ContentFormat) {
+            const cf = /** @type {Y.ContentFormat} */ (p._content)
+            if (cf.value === null) fmts.delete(cf.key)
+            else fmts.set(cf.key, cf.value)
+          }
+        }
+      }
+      for (const m of sm) {
+        assertInvariant(m.p.marker, `${label}: marker.p.marker is false`)
+        assertInvariant(actualIdx.has(m.p), `${label}: marker points to deleted/uncountable item`)
+        assertInvariant(actualIdx.get(m.p) === m.index, `${label}: marker.index=${m.index} actual=${actualIdx.get(m.p)}`)
+        const expFmt = actualFmt.get(m.p)
+        const gotFmt = m.formats || new Map()
+        const expKeys = Array.from(expFmt.entries()).filter(([, v]) => v !== null && v !== undefined).sort()
+        const gotKeys = Array.from(gotFmt.entries()).filter(([, v]) => v !== null && v !== undefined).sort()
+        assertInvariant(
+          JSON.stringify(expKeys) === JSON.stringify(gotKeys),
+          `${label}: marker.formats=${JSON.stringify(gotKeys)} actual=${JSON.stringify(expKeys)}`
+        )
+      }
+    }
+
+    // 9bt.1a (Repro 3D): renderer === null, insertContent with YNode subclass _integrate calling nt.get(120)
+    {
+      const doc = new Y.Doc(); doc.clientID = 21
+      try {
+        const nt = doc.get('t')
+        doc.transact(() => {
+          for (let i = 0; i < 40; i++) nt.insert(nt.length, 'abcde')
+        })
+        nt.get(100)
+        class ReaderChild extends Y.Node {
+          /**
+           * @param {Y.Doc} d
+           * @param {Y.Item} item
+           */
+          _integrate (d, item) {
+            super._integrate(d, item)
+            nt.get(120)
+          }
+        }
+        nt.insert(40, [new ReaderChild('sub')], { bold: true })
+        verifySearchMarkers(nt, '9bt.1a(after-insertContent)')
+        nt.insert(130, 'PLAIN')
+        verifySearchMarkers(nt, '9bt.1a(after-plain)')
+        const ops = /** @type {any} */ (nt.toDelta({ deep: true }).toJSON()).children || []
+        const boldStr = ops.filter(/** @param {any} op */ op => op.format && op.format.bold === true && typeof op.insert === 'string')
+        assertInvariant(boldStr.length === 0, `9bt.1a(Repro3D): poisoned marker leaked bold onto plain text: ${JSON.stringify(boldStr)}`)
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // 9bt.1b (Repro 3C): renderer === null, insertDeltaNode with child._integrate calling nt.get(120)
+    {
+      const doc = new Y.Doc(); doc.clientID = 22
+      try {
+        const nt = doc.get('t')
+        doc.transact(() => {
+          for (let i = 0; i < 40; i++) nt.insert(nt.length, 'abcde')
+        })
+        nt.get(100)
+        class ReaderDeltaChild extends Y.Node {
+          /**
+           * @param {Y.Doc} d
+           * @param {Y.Item} item
+           */
+          _integrate (d, item) {
+            super._integrate(d, item)
+            nt.get(120)
+          }
+        }
+        const childDelta = delta.create('box').insert([new ReaderDeltaChild('sub')])
+        nt.applyDelta(delta.create().retain(40).insert([childDelta], { bold: true }))
+        verifySearchMarkers(nt, '9bt.1b(after-insertDeltaNode)')
+        nt.insert(130, 'PLAIN')
+        verifySearchMarkers(nt, '9bt.1b(after-plain)')
+        const ops = /** @type {any} */ (nt.toDelta({ deep: true }).toJSON()).children || []
+        const boldStr = ops.filter(/** @param {any} op */ op => op.format && op.format.bold === true && typeof op.insert === 'string')
+        assertInvariant(boldStr.length === 0, `9bt.1b(Repro3C): poisoned marker leaked bold onto plain text: ${JSON.stringify(boldStr)}`)
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    // 9bt.1c (Repro 3A/3B): DiffRenderer deferRendererFormatMarkers + insertDeltaNode re-entrant read & mutation
+    // Verified both via `verifySearchMarkers` AND 100% parity against an identical marker-free reference doc.
+    {
+      const runDiffReentry = (/** @type {boolean} */ disableMarkers, /** @type {'read' | 'mutate'} */ mode) => {
+        const prevDoc = new Y.Doc({ gc: false }); prevDoc.clientID = 22
+        const nextDoc = new Y.Doc({ gc: false }); nextDoc.clientID = 23
+        const pt = prevDoc.get('root')
+        prevDoc.transact(() => {
+          for (let i = 0; i < 40; i++) pt.insert(pt.length, 'abcde')
+        })
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const nt = nextDoc.get('root')
+        const dr = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nt.useRenderer(dr)
+          if (disableMarkers) {
+            nt._searchMarker = null
+          } else {
+            nt.get(100)
+            nt.get(150)
+          }
+          let reentered = false
+          class ReentrantChild extends Y.Node {
+            /**
+             * @param {Y.Doc} d
+             * @param {Y.Item} item
+             */
+            _integrate (d, item) {
+              super._integrate(d, item)
+              if (!reentered) {
+                reentered = true
+                if (mode === 'read') {
+                  nt.get(120)
+                } else {
+                  nt.insert(120, 'X')
+                }
+              }
+            }
+          }
+          const childDelta = delta.create('box').insert([new ReentrantChild('sub')])
+          nt.applyDelta(delta.create().retain(40).insert([childDelta], { bold: true }))
+          verifySearchMarkers(nt, `9bt.1c(${mode},markers=${!disableMarkers},after-apply)`)
+          nt.insert(130, 'PLAIN')
+          verifySearchMarkers(nt, `9bt.1c(${mode},markers=${!disableMarkers},after-plain)`)
+          return JSON.stringify(nt.toDelta({ renderer: null, deep: true }).toJSON())
+        } finally {
+          dr.destroy(); prevDoc.destroy(); nextDoc.destroy()
+        }
+      }
+      const readFast = runDiffReentry(false, 'read')
+      const readRef = runDiffReentry(true, 'read')
+      assertInvariant(readFast === readRef, '9bt.1c(read): DiffRenderer re-entrant read diverged from marker-free reference')
+      const mutFast = runDiffReentry(false, 'mutate')
+      const mutRef = runDiffReentry(true, 'mutate')
+      assertInvariant(mutFast === mutRef, '9bt.1c(mutate): DiffRenderer re-entrant mutation diverged from marker-free reference')
+    }
+
+    // 9bt.1d (R56 F1): formatText & multi-key insertFormats getter re-entrancy must not poison markers
+    {
+      // Multi-key insertFormats getter re-entrancy
+      const doc = new Y.Doc(); doc.clientID = 29
+      try {
+        const nt = doc.get('t')
+        doc.transact(() => {
+          for (let i = 0; i < 40; i++) nt.insert(nt.length, 'abcde')
+        })
+        nt.get(100)
+        let calls = 0
+        nt.insert(40, 'hi', {
+          bold: true,
+          get italic () {
+            if (++calls === 2) nt.get(120)
+            return true
+          }
+        })
+        verifySearchMarkers(nt, '9bt.1d(insertFormats-getter)')
+        nt.insert(130, 'PLAIN')
+        verifySearchMarkers(nt, '9bt.1d(insertFormats-getter-after-plain)')
+        const ops = /** @type {any} */ (nt.toDelta({ deep: true }).toJSON()).children || []
+        const leaked = ops.filter(/** @param {any} op */ op => typeof op.insert === 'string' && op.insert.includes('PLAIN') && op.format && op.format.bold)
+        assertInvariant(leaked.length === 0, `9bt.1d(insertFormats-getter): leaked bold onto PLAIN: ${JSON.stringify(leaked)}`)
+      } finally {
+        doc.destroy()
+      }
+
+      // formatText getter re-entrancy (distinct non-merging 5-char items via alternating clientIDs)
+      const doc2 = new Y.Doc(); doc2.clientID = 30
+      try {
+        const nt = doc2.get('t')
+        for (let i = 0; i < 40; i++) {
+          doc2.clientID = (i % 2 === 0) ? 30 : 300
+          nt.insert(nt.length, 'abcde')
+        }
+        doc2.clientID = 30
+        nt.format(42, 2, { bold: false })
+        nt.format(46, 2, { italic: true })
+        if (nt._searchMarker !== null) {
+          for (const m of nt._searchMarker) m.p.marker = false
+          nt._searchMarker.length = 0
+        }
+        nt.get(30)
+        let fCalls = 0
+        nt.format(40, 10, {
+          bold: true,
+          get italic () {
+            if (++fCalls === 3) nt.get(120)
+            return true
+          }
+        })
+        verifySearchMarkers(nt, '9bt.1d(formatText-getter)')
+        nt.insert(130, 'PLAIN')
+        verifySearchMarkers(nt, '9bt.1d(formatText-getter-after-plain)')
+        const ops = /** @type {any} */ (nt.toDelta({ deep: true }).toJSON()).children || []
+        const leaked = ops.filter(/** @param {any} op */ op => typeof op.insert === 'string' && op.insert.includes('PLAIN') && op.format && op.format.bold)
+        assertInvariant(leaked.length === 0, `9bt.1d(formatText-getter): leaked bold onto PLAIN: ${JSON.stringify(leaked)}`)
+      } finally {
+        doc2.destroy()
+      }
+    }
+
+    // 9bt.1e (R56 F2): findChangeRenderStart during deferRendererFormatMarkers must not trust stale marker.formats
+    {
+      const runNestedChangeRead = (/** @type {boolean} */ disableMarkers) => {
+        const prevDoc = new Y.Doc({ gc: false })
+        const nextDoc = new Y.Doc({ gc: false }); nextDoc.clientID = 32
+        const pt = prevDoc.get('root')
+        // Alternate clientIDs so each 5-char chunk is a distinct non-merging Item
+        for (let i = 0; i < 40; i++) {
+          prevDoc.clientID = (i % 2 === 0) ? 31 : 310
+          pt.insert(pt.length, 'abcde')
+        }
+        prevDoc.clientID = 31
+        Y.applyUpdate(nextDoc, Y.encodeStateAsUpdate(prevDoc))
+        const nt = nextDoc.get('root')
+        const dr = Y.createDiffRenderer(prevDoc, nextDoc)
+        try {
+          nt.useRenderer(dr)
+          if (disableMarkers) {
+            nt._searchMarker = null
+          } else {
+            nt.get(100)
+            nt.get(150)
+            assertInvariant(
+              nt._searchMarker !== null && nt._searchMarker.some(m => m.index >= 100),
+              `9bt.1e: expected marker at index >= 100, got ${JSON.stringify(nt._searchMarker?.map(m => m.index))}`
+            )
+          }
+          // Locate exact Item at index 120 so idAt120 targets it precisely
+          let targetItem = nt._start
+          let off = 0
+          while (targetItem !== null && off < 120) {
+            if (!targetItem.deleted && targetItem.countable) off += targetItem.length
+            targetItem = targetItem.right
+          }
+          if (targetItem === null) throw new Error('9bt.1e: missing targetItem at 120')
+          /** @type {string} */
+          let snap = ''
+          const idAt120 = Y.createIdSet()
+          idAt120.add(targetItem._client, targetItem._clock, targetItem.length)
+          class ChangeReaderChild extends Y.Node {
+            /**
+             * @param {Y.Doc} d
+             * @param {Y.Item} item
+             */
+            _integrate (d, item) {
+              super._integrate(d, item)
+              snap = JSON.stringify(nt.toDelta({ renderer: null, itemsToRender: idAt120 }).toJSON())
+            }
+          }
+          const childDelta = delta.create('box').insert([new ChangeReaderChild('sub')])
+          nt.applyDelta(delta.create().retain(40).insert([childDelta], { bold: true }))
+          return snap
+        } finally {
+          dr.destroy(); prevDoc.destroy(); nextDoc.destroy()
+        }
+      }
+      assertInvariant(
+        runNestedChangeRead(false) === runNestedChangeRead(true),
+        '9bt.1e(findChangeRenderStart): stale marker.formats diverged under deferRendererFormatMarkers'
+      )
+    }
+  }
+
+  // 9bt.2: UndoManager subclass & instance emit() overrides fire with 0 registered .on() listeners
+  {
+    const doc = new Y.Doc(); doc.clientID = 24
+    const t = doc.get('t')
+    /** @type {Array<string>} */
+    const subEvents = []
+    class CustomUM extends Y.UndoManager {
+      /**
+       * @param {any} name
+       * @param {any} args
+       */
+      emit (name, args) {
+        subEvents.push(String(name))
+        return super.emit(name, args)
+      }
+    }
+    const um = new CustomUM(t, { captureTimeout: 5000 })
+    try {
+      t.insert(0, 'a') // stack-item-added
+      t.insert(1, 'b') // stack-item-updated
+      um.undo() // stack-item-added (redo) + stack-item-popped (undo)
+      um.redo() // stack-item-added (undo) + stack-item-popped (redo)
+      um.clear() // stack-cleared
+      assertInvariant(subEvents.includes('stack-item-added'), `9bt.2(sub): missed stack-item-added: ${JSON.stringify(subEvents)}`)
+      assertInvariant(subEvents.includes('stack-item-updated'), `9bt.2(sub): missed stack-item-updated: ${JSON.stringify(subEvents)}`)
+      assertInvariant(subEvents.includes('stack-item-popped'), `9bt.2(sub): missed stack-item-popped: ${JSON.stringify(subEvents)}`)
+      assertInvariant(subEvents.includes('stack-cleared'), `9bt.2(sub): missed stack-cleared: ${JSON.stringify(subEvents)}`)
+
+      /** @type {Array<string>} */
+      const instEvents = []
+      const um2 = new Y.UndoManager(t, { captureTimeout: 5000 })
+      const origEmit = um2.emit.bind(um2)
+      /** @type {any} */
+      const um2Any = um2
+      um2Any.emit = (/** @type {any} */ name, /** @type {any} */ args) => {
+        instEvents.push(String(name))
+        return origEmit(name, args)
+      }
+      try {
+        t.insert(0, 'x')
+        um2.undo()
+        assertInvariant(instEvents.includes('stack-item-added') && instEvents.includes('stack-item-popped'), `9bt.2(inst): missed emit events: ${JSON.stringify(instEvents)}`)
+      } finally {
+        um2.destroy()
+      }
+    } finally {
+      um.destroy(); doc.destroy()
+    }
+  }
+
+  // 9bt.3: YNode subclass & instance emit() overrides fire on destroy() with 0 registered .on() listeners
+  {
+    const doc = new Y.Doc(); doc.clientID = 25
+    try {
+      /** @type {Array<string>} */
+      const subEvents = []
+      class CustomNode extends Y.Node {
+        /**
+         * @param {any} name
+         * @param {any} args
+         */
+        emit (name, args) {
+          subEvents.push(String(name))
+          return super.emit(name, args)
+        }
+      }
+      const root = doc.get('r')
+      const cn = new CustomNode('cn')
+      root.insert(0, [cn])
+      cn.destroy()
+      assertInvariant(subEvents.includes('destroy'), `9bt.3(sub): YNode#destroy bypassed subclass emit(): ${JSON.stringify(subEvents)}`)
+
+      /** @type {Array<string>} */
+      const instEvents = []
+      const plain = new Y.Node('p')
+      root.insert(1, [plain])
+      const origEmit = plain.emit.bind(plain)
+      /** @type {any} */
+      const plainAny = plain
+      plainAny.emit = (/** @type {any} */ name, /** @type {any} */ args) => {
+        instEvents.push(String(name))
+        return origEmit(name, args)
+      }
+      plain.destroy()
+      assertInvariant(instEvents.includes('destroy'), `9bt.3(inst): YNode#destroy bypassed instance emit(): ${JSON.stringify(instEvents)}`)
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  // 9bt.4: Prototype-chain overrides on DiffRenderer/AttributionsRenderer honored (not bypassed by hasOwnProperty)
+  {
+    const d1 = new Y.Doc(); d1.clientID = 26
+    d1.get('t').insert(0, 'hello world')
+    const d2 = new Y.Doc(); d2.clientID = 27
+    Y.applyUpdate(d2, Y.encodeStateAsUpdate(d1))
+    d2.get('t').delete(0, 6)
+    const baseDr = Y.createDiffRenderer(d1, d2)
+    try {
+      // Prototype-chain wrapper where overrides live on `proto` (NOT own properties of `wrappedDr`)
+      const protoDr = Object.create(baseDr)
+      let readContentCalls = 0
+      let contentLengthCalls = 0
+      protoDr.readContent = (/** @type {any} */ contents, /** @type {any} */ client, /** @type {any} */ clock, /** @type {any} */ deleted, /** @type {any} */ content, /** @type {any} */ shouldRender) => {
+        readContentCalls++
+        return baseDr.readContent(contents, client, clock, deleted, content, shouldRender)
+      }
+      protoDr.contentLength = (/** @type {any} */ item) => {
+        contentLengthCalls++
+        return baseDr.contentLength(item)
+      }
+      const wrappedDr = Object.create(protoDr)
+      const t2 = d2.get('t')
+      t2.toDelta({ renderer: wrappedDr })
+      assertInvariant(readContentCalls > 0, `9bt.4(diff-proto): toDelta bypassed prototype-chain readContent (calls=${readContentCalls})`)
+      rendererContentLength(wrappedDr, /** @type {Y.Item} */ (t2._start))
+      assertInvariant(contentLengthCalls > 0, `9bt.4(diff-proto): rendererContentLength bypassed prototype-chain contentLength (calls=${contentLengthCalls})`)
+
+      // Prototype-chain hasItem override returning 0
+      const protoHide = Object.create(baseDr)
+      protoHide.hasItem = () => 0
+      const hideDr = Object.create(protoHide)
+      assertInvariant(rendererContentLength(hideDr, /** @type {Y.Item} */ (t2._start)) === 0, '9bt.4(diff-proto-hide): rendererContentLength bypassed prototype-chain hasItem')
+      const rp = Y.createRelativePositionFromTypeIndex(t2, 2, 0, hideDr)
+      assertInvariant(rp.item !== null && rp.item.clock === 8, `9bt.4(diff-proto-hide): rpos bypassed prototype-chain hasItem (clock=${rp.item?.clock})`)
+    } finally {
+      baseDr.destroy(); d1.destroy(); d2.destroy()
+    }
+
+    // AttributionsRenderer prototype-chain override
+    const d3 = new Y.Doc({ gc: false }); d3.clientID = 28
+    const t3 = d3.get('t')
+    t3.insert(0, 'hello world')
+    t3.delete(0, 6)
+    const delMap = Y.createIdMap()
+    delMap.add(28, 0, 6, [Y.createContentAttribute('delete', 'alice')])
+    const baseAr = new Y.AttributionsRenderer(Y.createContentMap(Y.createIdMap(), delMap))
+    try {
+      const protoAr = Object.create(baseAr)
+      let arReadCalls = 0
+      protoAr.readContent = (/** @type {any} */ contents, /** @type {any} */ client, /** @type {any} */ clock, /** @type {any} */ deleted, /** @type {any} */ content, /** @type {any} */ shouldRender) => {
+        arReadCalls++
+        return baseAr.readContent(contents, client, clock, deleted, content, shouldRender)
+      }
+      const wrappedAr = Object.create(protoAr)
+      t3.toDelta({ renderer: wrappedAr })
+      assertInvariant(arReadCalls > 0, `9bt.4(attr-proto): toDelta bypassed prototype-chain readContent (calls=${arReadCalls})`)
+    } finally {
+      d3.destroy()
+    }
+
+    // 9bt.4b (R56 F3): Monkey-patching DiffRenderer.prototype.readContent must not be bypassed by contentLength
+    {
+      const dm1 = new Y.Doc({ gc: false }); dm1.clientID = 33
+      dm1.get('t').insert(0, 'hello world')
+      const dm2 = new Y.Doc({ gc: false }); dm2.clientID = 34
+      Y.applyUpdate(dm2, Y.encodeStateAsUpdate(dm1))
+      dm2.get('t').delete(0, 6)
+      const dr = Y.createDiffRenderer(dm1, dm2)
+      const origProtoRead = Y.DiffRenderer.prototype.readContent
+      let protoReadCalls = 0
+      try {
+        Y.DiffRenderer.prototype.readContent = function (/** @type {any} */ contents, /** @type {any} */ client, /** @type {any} */ clock, /** @type {any} */ deleted, /** @type {any} */ content, /** @type {any} */ shouldRender) {
+          protoReadCalls++
+          return origProtoRead.call(this, contents, client, clock, deleted, content, shouldRender)
+        }
+        rendererContentLength(dr, /** @type {Y.Item} */ (dm2.get('t')._start))
+        assertInvariant(protoReadCalls > 0, `9bt.4b(proto-patch): DiffRenderer#contentLength bypassed monkey-patched prototype.readContent (calls=${protoReadCalls})`)
+      } finally {
+        Y.DiffRenderer.prototype.readContent = origProtoRead
+        dr.destroy(); dm1.destroy(); dm2.destroy()
+      }
+    }
+
+    // 9bt.4c (R56 F5): Custom restDecoder subclass in readContentFormat bypasses byte-slice cache cleanly
+    {
+      const df = new Y.Doc(); df.clientID = 35
+      df.get('t').insert(0, 'bold', { link: { href: 'https://example.com' } })
+      const u1 = Y.encodeStateAsUpdate(df)
+      const u2 = Y.encodeStateAsUpdateV2(df)
+      class SubRestDecoder extends decoding.Decoder {}
+      class CustomRestV1 extends UpdateDecoderV1 {
+        /** @param {decoding.Decoder} d */
+        constructor (d) {
+          super(d)
+          this.restDecoder = new SubRestDecoder(d.arr)
+          this.restDecoder.pos = d.pos
+        }
+      }
+      class CustomRestV2 extends UpdateDecoderV2 {
+        /** @param {decoding.Decoder} d */
+        constructor (d) {
+          super(d)
+          const origRest = this.restDecoder
+          this.restDecoder = new SubRestDecoder(origRest.arr)
+          this.restDecoder.pos = origRest.pos
+        }
+      }
+      const out1 = new Y.Doc()
+      const out2 = new Y.Doc()
+      try {
+        Y.applyUpdateV2(out1, u1, null, CustomRestV1)
+        Y.applyUpdateV2(out2, u2, null, CustomRestV2)
+        const exp = JSON.stringify(df.get('t').toDelta().toJSON())
+        assertInvariant(JSON.stringify(out1.get('t').toDelta().toJSON()) === exp, '9bt.4c(v1): custom restDecoder ContentFormat mismatch')
+        assertInvariant(JSON.stringify(out2.get('t').toDelta().toJSON()) === exp, '9bt.4c(v2): custom restDecoder ContentFormat mismatch')
+      } finally {
+        df.destroy(); out1.destroy(); out2.destroy()
+      }
+    }
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -29170,7 +29685,8 @@ if (isMain) {
     { name: 'pre-151-commits-1-to-132-adversarial-oracle', fn: () => runPre151Commits1To132Oracle() },
     { name: 'pre-151-early-commits-1-to-132-deep-oracle', fn: () => runPre151EarlyDeepOracle() },
     { name: 'read-only-auditor-r51-findings-oracle', fn: () => runAuditR51FindingsOracle() },
-    { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() }
+    { name: 'read-only-auditor-r52-findings-oracle', fn: () => runAuditR52FindingsOracle() },
+    { name: 'read-only-auditor-r55-findings-oracle', fn: () => runAuditR55FindingsOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */

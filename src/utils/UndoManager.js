@@ -2183,7 +2183,7 @@ const recordStackItemFormatMeta = (doc, scope, transaction, targetStackItem, did
         }
         byParent.forEach((entry, parent) => {
           if (isFreshFormatMeta && !entry.hasMultiCloserForKey) {
-            const sm = (canTrustMarkers && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+            const sm = (canTrustMarkers && !parent._updatingMarkers && (parent._flags & (64 | 128)) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
               ? parent._searchMarker
               : null
             const parentTxFmt = txFmtByParent !== null ? (txFmtByParent.get(parent) || null) : null
@@ -2411,7 +2411,7 @@ const collectProtectedFormatDeletes = (transaction, itemsToDelete, stackItem, un
       // `postVal` right before `closer` equals the nearest surviving same-key `ContentFormat`
       // strictly to its left (or `m.formats` at a valid `ArraySearchMarker` once all other
       // entries in `st.deleteSet` have been passed).
-      const sm = (!parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+      const sm = (!parent._updatingMarkers && (parent._flags & (64 | 128)) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
         ? parent._searchMarker
         : null
       byKey.forEach((st, key) => {
@@ -2528,7 +2528,7 @@ const flushDeferredRedoneFormatMarkers = (transaction, deferredFormats) => {
           /** @type {any} */
           let prevVal = null
           let aborted = false
-          const canUseMarkers = (parent._flags & 64) === 0
+          const canUseMarkers = (parent._flags & (8 | 64 | 128)) === 0
           let p = closer.left
           while (p !== null) {
             if ((p.info & 4) === 0) {
@@ -2626,7 +2626,7 @@ const flushDeferredRedoneFormatMarkers = (transaction, deferredFormats) => {
         /** @type {any} */
         let prevVal = null
         let aborted = false
-        const canUseMarkers = (parent._flags & 64) === 0
+        const canUseMarkers = (parent._flags & (8 | 64 | 128)) === 0
         let p = closer.left
         while (p !== null) {
           if ((p.info & 4) === 0) {
@@ -3510,7 +3510,8 @@ export class UndoManager extends ObservableV2 {
                   }
                 }
               }
-              const hasStackObs = this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated'))
+              const customEmit = this.emit !== ObservableV2.prototype.emit
+              const hasStackObs = customEmit || (this._observers.size > 0 && (this._observers.has('stack-item-added') || this._observers.has('stack-item-updated')))
               const now = time.getUnixTime()
               let didAdd = false
               /** @type {IdSet | null} */
@@ -3643,7 +3644,7 @@ export class UndoManager extends ObservableV2 {
                 }
               }
               const eventName = didAdd ? 'stack-item-added' : 'stack-item-updated'
-              if (this._observers.size > 0 && this._observers.has(eventName)) {
+              if (customEmit || (this._observers.size > 0 && this._observers.has(eventName))) {
                 /**
                  * @type {[StackItemEvent, UndoManager]}
                  */
@@ -3663,7 +3664,7 @@ export class UndoManager extends ObservableV2 {
           recordEvictedRedoMapDeletes(transaction.doc, this.scope, /** @type {IdSet} */ (txDs), this._evictedRedoDeletes)
         }
         if (txOps !== undefined) {
-          const hasPopObs = this._observers.size > 0 && this._observers.has('stack-item-popped')
+          const hasPopObs = this.emit !== ObservableV2.prototype.emit || (this._observers.size > 0 && this._observers.has('stack-item-popped'))
           for (let i = 0; i < txOps.length; i++) {
             const op = txOps[i]
             this.undoing = op.mode === 'undo'

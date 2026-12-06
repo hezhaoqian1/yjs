@@ -35,14 +35,14 @@ import {
   ContentDoc,
   createContentDocFromDoc
 } from './structs/Item.js'
-import { AttributedContent, rendererContentLength, rendererMode, isPlainUnattributedRenderer, isPlainAttributionsRenderer, isPlainDiffRenderer } from './utils/renderer-helpers.js'
+import { AttributedContent, rendererContentLength, rendererMode, hasDefaultPlainHasItem, isPlainUnattributedRenderer, isPlainAttributionsRenderer, isPlainDiffRenderer } from './utils/renderer-helpers.js'
 import { removeEventHandlerListener, callEventHandlerListeners, addEventHandlerListener, createEventHandler } from './utils/EventHandler.js'
 import { createIdSet, findRangeStartInIdRanges, iterateStructsByIdSetWithoutSplits, mergeIdSets, lookupIdSetCoverageInRanges, lookupIdMapAttrsInRanges } from './utils/ids.js'
 import { findIndexSS, getItemCleanStartRaw, cleanupFormattingGap, equalFormats } from './utils/transaction-helpers.js'
 import { transact, registerDefaultYNodeCallObserver } from './utils/Transaction.js'
 import { YEvent } from './utils/YEvent.js'
 import { $doc } from './utils/schemas.js'
-import { UpdateDecoderV1, UpdateDecoderV2 } from './utils/UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder } from './utils/UpdateDecoder.js'
 
 /**
  * @typedef {Object<string,any>|Array<any>|number|null|string|Uint8Array|BigInt|YNode<any>} YValue
@@ -427,83 +427,93 @@ export class ItemTextListPosition {
     const formatStartIndex = this.index
     const formatLength = length
     minimizeFormatChanges(this, formats)
-    let negatedFormats = insertFormats(transaction, parent, this, formats)
-    // iterate until first non-format or null is found
-    // delete all formats with formats[format.key] != null
-    // also check the formats after the first non-format as we do not want to insert redundant negated formats there
-    // eslint-disable-next-line no-labels
-    iterationLoop: while (
-      this.right !== null &&
-      (length > 0 ||
-        (
-          negatedFormats !== null && negatedFormats.size > 0 &&
-          ((this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) || (typeof this.right._content !== 'string' && this.right._content.constructor === ContentFormat))
+    const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
+    try {
+      let negatedFormats = insertFormats(transaction, parent, this, formats)
+      // iterate until first non-format or null is found
+      // delete all formats with formats[format.key] != null
+      // also check the formats after the first non-format as we do not want to insert redundant negated formats there
+      // eslint-disable-next-line no-labels
+      iterationLoop: while (
+        this.right !== null &&
+        (length > 0 ||
+          (
+            negatedFormats !== null && negatedFormats.size > 0 &&
+            ((this.right.deleted && rendererContentLength(this.renderer, this.right) === 0) || (typeof this.right._content !== 'string' && this.right._content.constructor === ContentFormat))
+          )
         )
-      )
-    ) {
-      const rightContent = this.right._content
-      if (typeof rightContent !== 'string' && rightContent.constructor === ContentFormat) {
-        if (!this.right.deleted) {
-          const { key, value } = /** @type {ContentFormat} */ (rightContent)
-          const attr = object.hasProperty(formats, key) ? formats[key] : undefined
-          if (attr !== undefined) {
-            if (equalFormats(attr, value)) {
-              if (negatedFormats !== null) negatedFormats.delete(key)
+      ) {
+        const rightContent = this.right._content
+        if (typeof rightContent !== 'string' && rightContent.constructor === ContentFormat) {
+          if (!this.right.deleted) {
+            const { key, value } = /** @type {ContentFormat} */ (rightContent)
+            const attr = object.hasProperty(formats, key) ? formats[key] : undefined
+            if (attr !== undefined) {
+              if (equalFormats(attr, value)) {
+                if (negatedFormats !== null) negatedFormats.delete(key)
+              } else {
+                if (length === 0) {
+                  // no need to further extend negatedFormats
+                  // eslint-disable-next-line no-labels
+                  break iterationLoop
+                }
+                if (negatedFormats === null) {
+                  negatedFormats = new Map()
+                  parent._flags |= YNODE_FLAG_UNCLOSED_FORMAT
+                }
+                negatedFormats.set(key, value)
+              }
+              this.right.delete(transaction)
             } else {
-              if (length === 0) {
-                // no need to further extend negatedFormats
-                // eslint-disable-next-line no-labels
-                break iterationLoop
+              if (this.currentFormats === EMPTY_FORMAT_MAP) {
+                this.currentFormats = new Map()
               }
-              if (negatedFormats === null) negatedFormats = new Map()
-              negatedFormats.set(key, value)
+              this.currentFormats.set(key, value)
             }
-            this.right.delete(transaction)
-          } else {
-            if (this.currentFormats === EMPTY_FORMAT_MAP) {
-              this.currentFormats = new Map()
-            }
-            this.currentFormats.set(key, value)
-          }
-        }
-      } else {
-        const item = this.right
-        const rightLen = rendererContentLength(this.renderer, item)
-        if (length < rightLen) {
-          if (this.renderer !== null && rendererMode(this.renderer, item) === 1) {
-            /**
-             * @type {Array<AttributedContent<any>>}
-             */
-            const contents = []
-            this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
-            let i = 0
-            for (; i < contents.length && length > 0; i++) {
-              const c = contents[i]
-              if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
-                length -= c.content.getLength()
-              }
-            }
-            if (length < 0 || (length === 0 && i !== contents.length)) {
-              const c = contents[--i]
-              getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
-            }
-          } else {
-            // plain content: split directly at the offset
-            getItemCleanStartRaw(transaction, item._client, item._clock + length)
-            length = 0
           }
         } else {
-          length -= rightLen
+          const item = this.right
+          const rightLen = rendererContentLength(this.renderer, item)
+          if (length < rightLen) {
+            if (this.renderer !== null && rendererMode(this.renderer, item) === 1) {
+              /**
+               * @type {Array<AttributedContent<any>>}
+               */
+              const contents = []
+              this.renderer.readContent(contents, item._client, item._clock, item.deleted, item.content, 0)
+              let i = 0
+              for (; i < contents.length && length > 0; i++) {
+                const c = contents[i]
+                if ((!c.deleted || c.attrs != null) && c.content.isCountable()) {
+                  length -= c.content.getLength()
+                }
+              }
+              if (length < 0 || (length === 0 && i !== contents.length)) {
+                const c = contents[--i]
+                getItemCleanStartRaw(transaction, item._client, c.clock + c.content.getLength() + length)
+              }
+            } else {
+              // plain content: split directly at the offset
+              getItemCleanStartRaw(transaction, item._client, item._clock + length)
+              length = 0
+            }
+          } else {
+            length -= rightLen
+          }
         }
+        this.forward()
       }
-      this.forward()
-    }
-    if (length > 0) {
-      throw new Error('Exceeded content range')
-    }
-    insertNegatedFormats(transaction, parent, this, negatedFormats)
-    if (this.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
-      evictMarkersInRange(parent._searchMarker, formatStartIndex, formatStartIndex + formatLength)
+      if (length > 0) {
+        throw new Error('Exceeded content range')
+      }
+      insertNegatedFormats(transaction, parent, this, negatedFormats)
+      if (this.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+        evictMarkersInRange(parent._searchMarker, formatStartIndex, formatStartIndex + formatLength)
+      }
+    } finally {
+      if (!prevUnclosed) {
+        parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
+      }
     }
   }
 }
@@ -627,7 +637,10 @@ const insertFormats = (transaction, parent, currPos, formats) => {
     const currentVal = currPos.currentFormats.get(key) ?? null
     if (!equalFormats(currentVal, val)) {
       // save negated format (set null if currentVal undefined)
-      if (negatedFormats === null) negatedFormats = new Map()
+      if (negatedFormats === null) {
+        negatedFormats = new Map()
+        parent._flags |= YNODE_FLAG_UNCLOSED_FORMAT
+      }
       negatedFormats.set(key, currentVal)
       const { left, right } = currPos
       currPos.right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, createContentFormat(key, val))
@@ -709,13 +722,27 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
       const ownClientId = doc.clientID
       const openFmt = createLocalItem(ownClientId, doc.store.getClock(ownClientId), currPos.left, null, parent, null, createContentFormat(k0, v0))
       openFmt.integrate(transaction, 0)
-      if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
-        updateMarkerChanges(parent._searchMarker, currPos.index, typeof content === 'string' ? content.length : content.getLength())
+      const markUnclosed = typeof content !== 'string' && content.constructor === ContentType && (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) === 0
+      if (markUnclosed) {
+        parent._flags |= YNODE_FLAG_UNCLOSED_FORMAT
       }
-      const mid = createLocalItem(ownClientId, doc.store.getClock(ownClientId), openFmt, null, parent, null, content)
-      mid.integrate(transaction, 0)
-      const closeFmt = createLocalItem(ownClientId, doc.store.getClock(ownClientId), mid, null, parent, null, createContentFormat(k0, null))
-      closeFmt.integrate(transaction, 0)
+      /** @type {Item} */
+      let mid
+      /** @type {Item} */
+      let closeFmt
+      try {
+        if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
+          updateMarkerChanges(parent._searchMarker, currPos.index, typeof content === 'string' ? content.length : content.getLength())
+        }
+        mid = createLocalItem(ownClientId, doc.store.getClock(ownClientId), openFmt, null, parent, null, content)
+        mid.integrate(transaction, 0)
+        closeFmt = createLocalItem(ownClientId, doc.store.getClock(ownClientId), mid, null, parent, null, createContentFormat(k0, null))
+        closeFmt.integrate(transaction, 0)
+      } finally {
+        if (markUnclosed) {
+          parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
+        }
+      }
       if (transaction._closingFormats === null) {
         transaction._closingFormats = []
       }
@@ -752,6 +779,8 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
     parent._searchMarker.length > 0
   if (deferRendererFormatMarkers) {
     let completed = false
+    const reentrantEpochBefore = _reentrantMarkerEpoch
+    const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
     parent._flags |= YNODE_FLAG_UPDATING_MARKERS
     try {
       const negatedFormats = insertFormats(transaction, parent, currPos, formats)
@@ -767,23 +796,33 @@ export const insertContent = (transaction, parent, currPos, content, formats) =>
       completed = true
     } finally {
       parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
-      if (!completed && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      if (!prevUnclosed) {
+        parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
+      }
+      if ((!completed || _reentrantMarkerEpoch !== reentrantEpochBefore) && parent._searchMarker !== null && parent._searchMarker.length > 0) {
         clearSearchMarkers(parent._searchMarker)
       }
     }
     return
   }
-  const negatedFormats = insertFormats(transaction, parent, currPos, formats)
-  let { left, right, index } = currPos
-  if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
-    updateMarkerChanges(parent._searchMarker, currPos.index, typeof content === 'string' ? content.length : content.getLength())
+  const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
+  try {
+    const negatedFormats = insertFormats(transaction, parent, currPos, formats)
+    let { left, right, index } = currPos
+    if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      updateMarkerChanges(parent._searchMarker, currPos.index, typeof content === 'string' ? content.length : content.getLength())
+    }
+    right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, content)
+    right.integrate(transaction, 0)
+    currPos.right = right
+    currPos.index = index
+    currPos.forward()
+    insertNegatedFormats(transaction, parent, currPos, negatedFormats)
+  } finally {
+    if (!prevUnclosed) {
+      parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
+    }
   }
-  right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, content)
-  right.integrate(transaction, 0)
-  currPos.right = right
-  currPos.index = index
-  currPos.forward()
-  insertNegatedFormats(transaction, parent, currPos, negatedFormats)
 }
 
 /**
@@ -849,6 +888,8 @@ const insertDeltaNode = (transaction, parent, currPos, deltaVal, formats) => {
     parent._searchMarker.length > 0
   if (deferRendererFormatMarkers) {
     let completed = false
+    const reentrantEpochBefore = _reentrantMarkerEpoch
+    const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
     parent._flags |= YNODE_FLAG_UPDATING_MARKERS
     try {
       const negatedFormats = insertFormats(transaction, parent, currPos, formats)
@@ -867,30 +908,40 @@ const insertDeltaNode = (transaction, parent, currPos, deltaVal, formats) => {
       completed = true
     } finally {
       parent._flags &= ~YNODE_FLAG_UPDATING_MARKERS
-      if (!completed && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      if (!prevUnclosed) {
+        parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
+      }
+      if ((!completed || _reentrantMarkerEpoch !== reentrantEpochBefore) && parent._searchMarker !== null && parent._searchMarker.length > 0) {
         clearSearchMarkers(parent._searchMarker)
       }
     }
     return
   }
-  const negatedFormats = insertFormats(transaction, parent, currPos, formats)
-  let { left, right, index } = currPos
-  if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
-    updateMarkerChanges(parent._searchMarker, currPos.index, 1)
-  }
-  right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, new ContentType(child))
-  right.integrate(transaction, 0)
-  currPos.right = right
-  currPos.index = index
-  currPos.forward()
-  if ((right.info & 4) === 0 && !deltaIsEmpty(deltaVal)) {
-    if (isDefaultApply) {
-      applyDeltaInTransaction(transaction, child, deltaVal, null, null)
-    } else {
-      child.applyDelta(deltaVal)
+  const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
+  try {
+    const negatedFormats = insertFormats(transaction, parent, currPos, formats)
+    let { left, right, index } = currPos
+    if (currPos.renderer === null && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      updateMarkerChanges(parent._searchMarker, currPos.index, 1)
+    }
+    right = createLocalItem(ownClientId, doc.store.getClock(ownClientId), left, right, parent, null, new ContentType(child))
+    right.integrate(transaction, 0)
+    currPos.right = right
+    currPos.index = index
+    currPos.forward()
+    if ((right.info & 4) === 0 && !deltaIsEmpty(deltaVal)) {
+      if (isDefaultApply) {
+        applyDeltaInTransaction(transaction, child, deltaVal, null, null)
+      } else {
+        child.applyDelta(deltaVal)
+      }
+    }
+    insertNegatedFormats(transaction, parent, currPos, negatedFormats)
+  } finally {
+    if (!prevUnclosed) {
+      parent._flags &= ~YNODE_FLAG_UNCLOSED_FORMAT
     }
   }
-  insertNegatedFormats(transaction, parent, currPos, negatedFormats)
 }
 
 /**
@@ -1109,14 +1160,16 @@ const applyDeltaInTransaction = (transaction, node, d, origin, renderer) => {
   const firstChildOp = hasListChildren ? children.start : null
   if (firstChildOp !== null || !hasListChildren) {
     const prevUpdating = (node._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+    const prevUnclosed = (node._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
     const manageMarkers = renderer === null && node._searchMarker !== null
     const reentrantEpochBefore = _reentrantMarkerEpoch
-    if (prevUpdating) {
+    if (prevUpdating || prevUnclosed) {
       _reentrantMarkerEpoch++
       if (node._searchMarker !== null && node._searchMarker.length > 0) {
         clearSearchMarkers(node._searchMarker)
       }
-    } else if (renderer === null) {
+    }
+    if (!prevUpdating && renderer === null) {
       node._flags |= YNODE_FLAG_UPDATING_MARKERS
     }
     try {
@@ -1591,7 +1644,7 @@ const markPosition = (searchMarker, p, index, formats = null) => {
  */
 export const findMarker = (yarray, index) => {
   const searchMarker = yarray._searchMarker
-  if (yarray._start === null || index <= 0 || searchMarker === null) {
+  if (yarray._start === null || index <= 0 || searchMarker === null || (yarray._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0) {
     return null
   }
   const hasFormatting = (yarray._flags & YNODE_FLAG_HAS_FORMATTING) !== 0
@@ -2013,7 +2066,7 @@ const collectModifiedChildren = (node, modified, itemsToRender, singleClient, si
  */
 const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
   const searchMarker = node._searchMarker
-  if (node._updatingMarkers || (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
+  if ((node._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
     return
   }
   /** @type {Map<string, any> | null} */
@@ -2059,7 +2112,7 @@ const seedSearchMarkerInternal = (node, item, index, currentFormatsObj) => {
  */
 const seedSearchMarkerFromMap = (node, item, index, fmtMap) => {
   const searchMarker = node._searchMarker
-  if (node._updatingMarkers || (node._flags & YNODE_FLAG_HAS_UNDEF_FORMAT) !== 0 || searchMarker === null || (item.info & 4) !== 0 || !item.countable || item.marker) {
+  if ((node._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0 || searchMarker === null || (item.info & 4) !== 0 || !item.countable || item.marker) {
     return
   }
   const storeFormats = ((node._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 && fmtMap.size > 0)
@@ -2311,7 +2364,7 @@ const findChangeRenderStart = (node, itemsToRender, singleClient, singleRanges, 
     return false
   }
   const searchMarker = node._searchMarker
-  let hitStart = node._updatingMarkers || searchMarker === null || searchMarker.length === 0 || (modChildCount > 0 && (modChildItems === null || modChildCount > modChildItems.length))
+  let hitStart = (node._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0 || searchMarker === null || searchMarker.length === 0 || (modChildCount > 0 && (modChildItems === null || modChildCount > modChildItems.length))
   const storeClients = doc.store.clients
   /** @type {ArraySearchMarker | null} */
   let earliest = null
@@ -2460,7 +2513,7 @@ const findChangeRenderStartSingle = (node, client, rClock, rLen) => {
     return false
   }
   const searchMarker = node._searchMarker
-  let hitStart = node._updatingMarkers || searchMarker === null || searchMarker.length === 0
+  let hitStart = (node._flags & (YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0 || searchMarker === null || searchMarker.length === 0
   const structs = doc.store.clients.get(client)
   if (structs === undefined || structs.length === 0) {
     _crsMarker = null
@@ -2567,7 +2620,7 @@ const findRenderedMarkerForPlainRenderer = (node, renderer, targetRenderedIndex)
     searchMarker === null ||
     delSet === null ||
     !isPlainUnattributedRenderer(renderer) ||
-    (node._flags & (YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UPDATING_MARKERS)) !== 0
+    (node._flags & (YNODE_FLAG_HAS_UNDEF_FORMAT | YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0
   ) {
     return false
   }
@@ -6634,7 +6687,7 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
   let singleStart = 0
   let singleEnd = 0
   const canEarlyExit = renderer === null && itemsToRender !== null && !retainInserts
-  const plainRendererFast = renderer !== null && renderer._plainUnattributed === true && !object.hasProperty(renderer, 'hasItem')
+  const plainRendererFast = renderer !== null && hasDefaultPlainHasItem(renderer)
   const plainRendererDirect = renderer !== null && isPlainUnattributedRenderer(renderer)
   const plainRendererEarlyExit = plainRendererFast && itemsToRender !== null && !retainInserts
   let attrEmpty = true
@@ -8075,11 +8128,13 @@ export const getNodeChildren = t => {
  * - bit 4 (`YNODE_FLAG_HAS_FORMATTING = 16`): `_hasFormatting`
  * - bit 5 (`YNODE_FLAG_HAS_NONCOUNTABLE = 32`): live non-ContentFormat non-countable list child integrated
  * - bit 6 (`YNODE_FLAG_HAS_UNDEF_FORMAT = 64`): synthetic `ContentFormat(key, undefined)` integrated
+ * - bit 7 (`YNODE_FLAG_UNCLOSED_FORMAT = 128`): unpaired opener `ContentFormat` live in list until closer integrates
  */
 const YNODE_FLAG_TYPE_REF_MASK = 7
 const YNODE_FLAG_UPDATING_MARKERS = 8
 const YNODE_FLAG_HAS_FORMATTING = 16
 const YNODE_FLAG_HAS_UNDEF_FORMAT = 64
+const YNODE_FLAG_UNCLOSED_FORMAT = 128
 
 /**
  * Monotonic counter bumped whenever a mutation re-enters a `YNode` that already has
@@ -8686,7 +8741,7 @@ export class YNode extends ObservableV2 {
       aux.deltaSeq = 0
       maybeReleaseYNodeAux(this)
     }
-    if (this._observers !== EMPTY_OBSERVERS_MAP) {
+    if (this._observers !== EMPTY_OBSERVERS_MAP || this.emit !== _defaultYNodeEmit) {
       try {
         this.emit('destroy', [this])
       } finally {
@@ -8788,7 +8843,7 @@ export class YNode extends ObservableV2 {
    */
   _seedSearchMarker (item, index) {
     const searchMarker = this._searchMarker
-    if ((this._flags & YNODE_FLAG_HAS_FORMATTING) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
+    if ((this._flags & (YNODE_FLAG_HAS_FORMATTING | YNODE_FLAG_UPDATING_MARKERS | YNODE_FLAG_UNCLOSED_FORMAT)) !== 0 || searchMarker === null || item.deleted || !item.countable || item.marker) {
       return
     }
     if (searchMarker === EMPTY_SEARCH_MARKERS) {
@@ -9773,13 +9828,15 @@ export class YNode extends ObservableV2 {
       const fmt = format == null ? emptyFormats : normalizeInsertFormats(format)
       transact(this.doc, transaction => {
         const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+        const prevUnclosed = (this._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
         const reentrantEpochBefore = _reentrantMarkerEpoch
-        if (prevUpdating) {
+        if (prevUpdating || prevUnclosed) {
           _reentrantMarkerEpoch++
           if (this._searchMarker !== null && this._searchMarker.length > 0) {
             clearSearchMarkers(this._searchMarker)
           }
-        } else {
+        }
+        if (!prevUpdating) {
           this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
@@ -9838,13 +9895,15 @@ export class YNode extends ObservableV2 {
         if (fmt === emptyFormats) return
         transact(this.doc, transaction => {
           const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+          const prevUnclosed = (this._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
           const reentrantEpochBefore = _reentrantMarkerEpoch
-          if (prevUpdating) {
+          if (prevUpdating || prevUnclosed) {
             _reentrantMarkerEpoch++
             if (this._searchMarker !== null && this._searchMarker.length > 0) {
               clearSearchMarkers(this._searchMarker)
             }
-          } else {
+          }
+          if (!prevUpdating) {
             this._flags |= YNODE_FLAG_UPDATING_MARKERS
           }
           try {
@@ -9905,13 +9964,15 @@ export class YNode extends ObservableV2 {
       if (!(length > 0)) return
       transact(this.doc, transaction => {
         const prevUpdating = (this._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+        const prevUnclosed = (this._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
         const reentrantEpochBefore = _reentrantMarkerEpoch
-        if (prevUpdating) {
+        if (prevUpdating || prevUnclosed) {
           _reentrantMarkerEpoch++
           if (this._searchMarker !== null && this._searchMarker.length > 0) {
             clearSearchMarkers(this._searchMarker)
           }
-        } else {
+        }
+        if (!prevUpdating) {
           this._flags |= YNODE_FLAG_UPDATING_MARKERS
         }
         try {
@@ -10269,6 +10330,8 @@ export class YNode extends ObservableV2 {
   }
 }
 
+const _defaultYNodeEmit = YNode.prototype.emit
+
 /**
  * Schema of a {@link YNode} with any delta configuration. This is where the nominal `y:node` tag
  * lives - {@link $node} builds on it. Mirrors lib0's `$deltaAny` / `$delta` split.
@@ -10576,14 +10639,16 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
     throw lengthExceeded()
   }
   const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+  const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
   const reentrantEpochBefore = _reentrantMarkerEpoch
   if (index === 0) {
-    if (prevUpdating) {
+    if (prevUpdating || prevUnclosed) {
       _reentrantMarkerEpoch++
       if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
         clearSearchMarkers(parent._searchMarker)
       }
-    } else {
+    }
+    if (!prevUpdating) {
       parent._flags |= YNODE_FLAG_UPDATING_MARKERS
     }
     try {
@@ -10634,12 +10699,13 @@ export const typeListInsertGenerics = (transaction, parent, index, content) => {
       index -= n.length
     }
   }
-  if (prevUpdating) {
+  if (prevUpdating || prevUnclosed) {
     _reentrantMarkerEpoch++
     if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
       clearSearchMarkers(parent._searchMarker)
     }
-  } else {
+  }
+  if (!prevUpdating) {
     parent._flags |= YNODE_FLAG_UPDATING_MARKERS
   }
   try {
@@ -10729,13 +10795,15 @@ export const typeListDelete = (transaction, parent, index, length) => {
   }
   // delete all items until done
   const prevUpdating = (parent._flags & YNODE_FLAG_UPDATING_MARKERS) !== 0
+  const prevUnclosed = (parent._flags & YNODE_FLAG_UNCLOSED_FORMAT) !== 0
   const reentrantEpochBefore = _reentrantMarkerEpoch
-  if (prevUpdating) {
+  if (prevUpdating || prevUnclosed) {
     _reentrantMarkerEpoch++
     if (parent._searchMarker !== null && parent._searchMarker.length > 0) {
       clearSearchMarkers(parent._searchMarker)
     }
-  } else {
+  }
+  if (!prevUpdating) {
     parent._flags |= YNODE_FLAG_UPDATING_MARKERS
   }
   try {
@@ -11135,8 +11203,9 @@ export const readContentJSON = decoder => {
  */
 export const readContentFormat = decoder => {
   const key = decoder.readKey()
-  const isV1 = decoder.readJSON === UpdateDecoderV1.prototype.readJSON
-  const isV2 = !isV1 && decoder.readJSON === UpdateDecoderV2.prototype.readJSON
+  const stdRest = isStandardRestDecoder(decoder)
+  const isV1 = stdRest && decoder.readJSON === UpdateDecoderV1.prototype.readJSON
+  const isV2 = stdRest && !isV1 && decoder.readJSON === UpdateDecoderV2.prototype.readJSON
   if (isV1 || isV2) {
     const rest = decoder.restDecoder
     const startPos = rest.pos

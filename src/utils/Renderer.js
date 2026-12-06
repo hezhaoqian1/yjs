@@ -13,7 +13,7 @@ import { UpdateEncoderV1 } from './UpdateEncoder.js'
 import { transact } from './Transaction.js'
 import { UndoManager, StackItem } from './UndoManager.js'
 
-import { $renderer, AttributedContent } from './renderer-helpers.js'
+import { $renderer, AttributedContent, registerDefaultAttributionsRendererMethods, registerDefaultDiffRendererMethods } from './renderer-helpers.js'
 
 export { AbstractRenderer, rendererContentLength, $renderer } from './renderer-helpers.js'
 
@@ -584,7 +584,7 @@ const getBaselineFormatValue = (renderer, item, key) => {
       const parent = (rawParent !== null && typeof rawParent === 'object' && /** @type {import('../ynode.js').YNode} */ (rawParent)._searchMarker !== undefined)
         ? /** @type {import('../ynode.js').YNode} */ (rawParent)
         : null
-      if (parent !== null && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0) {
+      if (parent !== null && !parent._updatingMarkers && (parent._flags & (64 | 128)) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0) {
         sm = parent._searchMarker
         const nextStore = renderer._nextDoc.store
         canUseMarker = true
@@ -718,7 +718,7 @@ const getCurrentFormatValue = (item, key) => {
   const parent = (rawParent !== null && typeof rawParent === 'object' && /** @type {import('../ynode.js').YNode} */ (rawParent)._searchMarker !== undefined)
     ? /** @type {import('../ynode.js').YNode} */ (rawParent)
     : null
-  const sm = (parent !== null && !parent._updatingMarkers && (parent._flags & 64) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
+  const sm = (parent !== null && !parent._updatingMarkers && (parent._flags & (64 | 128)) === 0 && parent._searchMarker !== null && parent._searchMarker.length > 0)
     ? parent._searchMarker
     : null
   let cur = item.left
@@ -2486,7 +2486,7 @@ export class DiffRenderer extends ObservableV2 {
     if (!item.deleted) {
       return (typeof c === 'string' || c.isCountable()) ? item.length : 0
     }
-    if (this.readContent === DiffRenderer.prototype.readContent) {
+    if (this.readContent === _defaultDiffReadContent) {
       if (typeof c === 'string') {
         return this.deletes.coveredLength(item._client, item._clock, item.length)
       }
@@ -2544,3 +2544,15 @@ export const createOneShotDiffRenderer = (prevDoc, nextDoc, insertDiff, deleteDi
   r._isPlainDiff = true
   return r
 }
+
+const _defaultDiffReadContent = DiffRenderer.prototype.readContent
+registerDefaultAttributionsRendererMethods(
+  AttributionsRenderer.prototype.hasItem,
+  AttributionsRenderer.prototype.readContent,
+  AttributionsRenderer.prototype.contentLength
+)
+registerDefaultDiffRendererMethods(
+  DiffRenderer.prototype.hasItem,
+  _defaultDiffReadContent,
+  DiffRenderer.prototype.contentLength
+)
