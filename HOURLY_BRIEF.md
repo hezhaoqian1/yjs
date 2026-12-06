@@ -1,18 +1,20 @@
-# Yjs Hardening Lab — Milestone Brief (239 Commits | Audits R1–R50 + Pre-151 Audit CLEAN)
+# Yjs Hardening Lab — Milestone Brief (241 Commits | Audits R1–R50 + Pre-151 Audits CLEAN)
 
-- **Updated**: 2026-12-06 07:50 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`239` commits through `8a14dfa` + docs; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
+- **Updated**: 2026-12-06 08:20 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`241` commits through `d5d72db` + docs; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30`)
 - **Upstream PR Drafts**: 4 independent local drafts under [pr-drafts/README.md](pr-drafts/README.md) (`01-encode-v2-fast.md`, `02-diff-stream-1.md`, `03-gc-merge-1.md`, `04-mem-item-1.md`; local-only, not pushed to upstream).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054` (Post-151 12-commit audit `657488c`, `9bn`) | **`D-055` (Pre-151 adversarial audit & GC-rehydration `applyDelta` fix `8a14dfa`, `9bo`)**
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..035` (Cold/V2/GC/PR wave) | `D-036..039` (`TYPING/RECONNECT`) | `D-040..053` (`INTERACTIVE-1..14`) | `D-054..055` (Audits `9bn`/`9bo`) | **`D-056` (Pre-151 #1–#132 audit & subclass override fixes `d5d72db`, `9bp`)**
 
 ---
 
-## 1. Latest Quality Hardening Wave (`657488c` + `8a14dfa` — Suites `9bn` & `9bo`)
+## 1. Latest Quality Hardening Wave (`657488c` + `8a14dfa` + `d5d72db` — Suites `9bn`, `9bo`, `9bp`)
 
-- **Pre-Sync-Wave (≤`6b75ca3`) Adversarial Audit & Fix (`8a14dfa`, Suite `9bo`)**:
-  - Retired 75h-old `DiffReviewerV2` (`53617c51`) and directly stress-tested all pre-151 high-risk commit groups (`UndoManager` GC/`maxStackSize`/`BIT9`/`keptChildCounts`/COW, `FIX-LIVE-DELTA-DOUBLE-APPLY` × `COLD-4`, `HEAP-23..25`/`eb52132`, `MERGE-STREAM`/`SYNC-APPLY-1`/`COLD-1..3`/`Audit R10`/`FAST-TYPING-TAIL`, and all 7 V2/GC audit fixes × `INTERACTIVE-4..14`).
-  - **Caught & Fixed P1 Crash (`src/ynode.js`, `9bo.7`)**: Under default `gc: true` + `DiffRenderer`, `applyDelta` `$modifyOp` and `modifyAttr` threw `Error: Unexpected case` when reverting edits on GC'd `ContentDeleted` child `YNode`s (including merged multi-clock tombstones). Added `resolveDeletedRenderedType` + read-only `delta.inverse(op.value, rehydrated.toDeltaDeep({ renderer }))` revert (zero `prevDoc` mutation, zero hot-path overhead).
-- **Post-151 12-Commit Dual-Auditor Audit & Fixes (`657488c`, Suite `9bn`, R50 APPROVE)**:
-  - Fixed P1 re-entrant `YNode` subclass `YNODE_FLAG_UPDATING_MARKERS` / `_reentrantMarkerEpoch` marker protection (`src/ynode.js`), P2 `DiffRenderer#_pendingNextDeletes` leak under pre-registered external mirroring (`src/utils/Renderer.js`), and P2 `sliceStruct` stale `BIT6` (`src/utils/updates.js`).
+- **Pre-151 Commits #1–#132 (`e6126fd..0a29dc4`) Adversarial Audit & Fixes (`d5d72db`, Suite `9bp`)**:
+  - **Caught & Fixed 2 P1 API Override Regressions** (reproduced failing before editing `src/`):
+    1. `FAST-EDIT-1` (`cc81c2c`, `9bp.1`): `YNode#insert`/`format`/`delete` bypassed `YNode` subclass `applyDelta` overrides (`src/ynode.js`); guarded with `&& this.applyDelta === YNode.prototype.applyDelta` + verified 14 direct-vs-`applyDelta` edge cases.
+    2. `FAST-TX` (`b93763a`, `9bp.2`): `Transaction.js` dropped all 7 upstream-unconditional lifecycle events for `Doc` subclasses overriding `emit()` or instance-patched `doc.emit` with 0 listeners, and `encoding.js#canSkipChanged` lacked `ydoc.emit === Doc.prototype.emit`; guarded all 7 lifecycle hooks with `|| doc.emit !== ObservableV2.prototype.emit` (keeping `'update'`/`'updateV2'` observer-gated per upstream).
+  - Verified `HEAP-18..22`, `LIVE-DELTA-1/2a/2b`, `V2-MERGE-1`, `Audit R5`, `BUG-SV-SKIP0`, `ContentJSON`/`BigInt`, `COLLAB-01/03`, and `ID-COPY-2` (`9bp.3a..d`) clean.
+- **Pre-Sync-Wave (#133–#158) Audit & Fix (`8a14dfa`, Suite `9bo`)**: Fixed P1 `applyDelta` `$modifyOp`/`modifyAttr` crash (`Unexpected case`) on GC'd `ContentDeleted` child `YNode`s under `DiffRenderer` + default `gc: true` (`resolveDeletedRenderedType` + read-only inverse).
+- **Post-151 12-Commit Dual-Auditor Audit & Fixes (`657488c`, Suite `9bn`, R50 APPROVE)**: Fixed P1 re-entrant `YNode` subclass marker corruption (`src/ynode.js`), P2 `DiffRenderer#_pendingNextDeletes` leak (`src/utils/Renderer.js`), and P2 `sliceStruct` stale `BIT6` (`src/utils/updates.js`).
 
 ---
 
@@ -43,16 +45,16 @@
 
 ---
 
-## 3. Quiet Solo `perf-gate.js` & Quality Gates (`8a14dfa`)
+## 3. Quiet Solo `perf-gate.js` & Quality Gates (`d5d72db`)
 
-| Metric | Upstream (`15b0a62`) | `657488c` (Retro Audit) | **`8a14dfa` (Pre-151 Audit Fix)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | `8a14dfa` (Suite `9bo`) | **`d5d72db` (Suite `9bp`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | exact (`3/3`) | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `23.50 / 25.38 ms` | **`25.38 / 27.38 ms`** | **`-40.98% / -48.22%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `359.0 / 360.0 ms` | **`251.0 / 344.0 ms`** | **`-30.28% / -8.27%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.40 / 13.49 MB` | **`13.76 / 13.79 MB`** | **`-76.09% / -73.45%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.83 / 8.83 MB` | **`8.83 / 8.81 MB`** | **`-44.67% / -45.17%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | `25.38 / 27.38 ms` | **`27.38 / 31.38 ms`** | **`-36.33% / -40.66%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | `251.0 / 344.0 ms` | **`345.0 / 376.0 ms`** | **`-4.17% / +0.27%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | `13.76 / 13.79 MB` | **`13.54 / 13.81 MB`** | **`-76.45% / -73.42%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | `8.83 / 8.81 MB` | **`8.82 / 8.83 MB`** | **`-44.76% / -45.07%`** | PASS |
 
-- **All Verification Gates (`8a14dfa`)**: Native **353 / 353** (`NODE_ENV=development`) ✅ | `wire-compat-oracle` **75 / 75** (Suites `9bn` & `9bo`, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Quiet solo `perf-gate.js` **13 / 13 PASS** ✅.
-- **Next Steps**: Pop stashed `INTERACTIVE-15` WIP (`stash@{0}`) to continue forward perf optimization once ready.
+- **All Verification Gates (`d5d72db`)**: Native **353 / 353** (`NODE_ENV=development`) ✅ | `wire-compat-oracle` **76 / 76** (Suites `9bn`/`9bo`/`9bp`, `10/10` SHA-256) ✅ | `undo-gc-fuzzer` **4 / 4** ✅ | `idset-blockset-algebra-fuzzer` **16 / 16** ✅ | `standard` / `tsc --noEmit` / `dpdm` (0 cycles) ✅ | Quiet solo `perf-gate.js` **13 / 13 PASS** ✅.
+- **Next Steps**: Optionally audit earliest pre-151 commits (`#1–#36`, `e6126fd..82e4fe3`) or pop stashed `INTERACTIVE-15` WIP (`stash@{0}`) to resume forward optimization.
 - **Open Upstream Policy Items** (unchanged): `BUG-RT-2` (`#830`, `D-009`), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.
