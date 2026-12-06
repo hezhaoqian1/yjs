@@ -6673,8 +6673,9 @@ const renderFormattedPlainChange = (node, d, opts, optsAll, itemsToRender, split
  * @param {Map<YNode, Set<string | null>> | null} modified
  * @param {StructStore?} [_prevStore]
  * @param {boolean} [_itemsSubsetOfAttributed]
+ * @param {Set<YNode> | null} [_modifiedParents]
  */
-const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore = null, _itemsSubsetOfAttributed = false) => {
+const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore = null, _itemsSubsetOfAttributed = false, _modifiedParents = null) => {
   const getOptsAll = () => optsAll ?? (optsAll = object.assign({}, opts, { renderer, modified }))
   // Pre-extract fast lookup metadata for `itemsToRender` so change renders skip per-item
   // `IdSet.slice` allocations (and early-exit once all changed IDs & format diffs settle).
@@ -6811,14 +6812,22 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
     }
   }
   let remainingModifiedChildren = canEarlyExit
-    ? collectModifiedChildren(node, modified, itemsToRender, fastSingleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd)
+    ? collectModifiedChildren(node, modified, itemsToRender, fastSingleClient, singleRanges, singleMin, singleMax, singleStart, singleEnd, _modifiedParents)
     : (plainRendererEarlyExit
-        ? collectModifiedChildren(node, modified, earlyExitSet, eeFastSingleClient, eeSingleRanges, eeSingleMin, eeSingleMax, eeSingleMin, eeSingleMax)
+        ? collectModifiedChildren(node, modified, earlyExitSet, eeFastSingleClient, eeSingleRanges, eeSingleMin, eeSingleMax, eeSingleMin, eeSingleMax, _modifiedParents)
         : 0)
   if (canEarlyExit && remainingRenderIds === 0 && remainingModifiedChildren === 0) {
     _cmcItems.length = 0
     return
   }
+  let singleCovIdx = 0
+  let multiCovClient = -1
+  /** @type {Array<import('./utils/ids.js').IdRange> | null} */
+  let multiCovRanges = null
+  let multiCovMin = 0
+  let multiCovMax = 0
+  let multiCovSingle = false
+  let multiCovIdx = 0
   /**
    * Classify overlap of `[clock, clock + len)` with `itemsToRender`:
    * - `0`: disjoint
@@ -6832,26 +6841,86 @@ const renderFormattedChildren = (node, d, opts, optsAll, renderer, itemsToRender
    */
   const itemCoverage = (client, clock, len) => {
     if (renderSetEmpty) return 0
+    const end = clock + len
     if (singleClient !== -1) {
-      if (client !== singleClient || clock >= singleMax || clock + len <= singleMin) return 0
+      if (client !== singleClient || clock >= singleMax || end <= singleMin) return 0
       const sr = /** @type {Array<import('./utils/ids.js').IdRange>} */ (singleRanges)
-      if (sr.length === 1) {
-        return (clock >= singleStart && clock + len <= singleEnd) ? 1 : 2
+      const rLen = sr.length
+      if (rLen === 1) {
+        return (clock >= singleStart && end <= singleEnd) ? 1 : 2
       }
-      const idx = findRangeStartInIdRanges(sr, clock)
-      if (idx === null) return 0
-      const r = sr[idx]
-      if (r.clock >= clock + len) return 0
-      return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
+      let idx = singleCovIdx
+      let r = sr[idx]
+      if (r.clock + r.len <= clock) {
+        if (idx + 1 < rLen) {
+          idx++
+          r = sr[idx]
+          if (r.clock + r.len <= clock && idx + 1 < rLen) {
+            idx++
+            r = sr[idx]
+          }
+        }
+      }
+      if (r.clock + r.len > clock && (idx === 0 || sr[idx - 1].clock + sr[idx - 1].len <= clock)) {
+        singleCovIdx = idx
+        if (r.clock >= end) return 0
+        return (r.clock <= clock && end <= r.clock + r.len) ? 1 : 2
+      }
+      const found = findRangeStartInIdRanges(sr, clock)
+      if (found === null) return 0
+      singleCovIdx = found
+      const rr = sr[found]
+      if (rr.clock >= end) return 0
+      return (rr.clock <= clock && end <= rr.clock + rr.len) ? 1 : 2
     }
-    const dr = /** @type {IdSet} */ (itemsToRender).clients.get(client)
-    if (dr === undefined) return 0
-    const sr = dr.getIds()
-    const idx = findRangeStartInIdRanges(sr, clock)
-    if (idx === null) return 0
-    const r = sr[idx]
-    if (r.clock >= clock + len) return 0
-    return (r.clock <= clock && clock + len <= r.clock + r.len) ? 1 : 2
+    if (client !== multiCovClient) {
+      multiCovClient = client
+      multiCovIdx = 0
+      const dr = /** @type {IdSet} */ (itemsToRender).clients.get(client)
+      if (dr === undefined) {
+        multiCovRanges = null
+      } else {
+        const sr = dr.getIds()
+        if (sr.length === 0) {
+          multiCovRanges = null
+        } else {
+          multiCovRanges = sr
+          multiCovMin = sr[0].clock
+          const lastR = sr[sr.length - 1]
+          multiCovMax = lastR.clock + lastR.len
+          multiCovSingle = sr.length === 1
+        }
+      }
+    }
+    if (multiCovRanges === null || clock >= multiCovMax || end <= multiCovMin) return 0
+    if (multiCovSingle) {
+      return (clock >= multiCovMin && end <= multiCovMax) ? 1 : 2
+    }
+    const sr = multiCovRanges
+    const rLen = sr.length
+    let idx = multiCovIdx
+    let r = sr[idx]
+    if (r.clock + r.len <= clock) {
+      if (idx + 1 < rLen) {
+        idx++
+        r = sr[idx]
+        if (r.clock + r.len <= clock && idx + 1 < rLen) {
+          idx++
+          r = sr[idx]
+        }
+      }
+    }
+    if (r.clock + r.len > clock && (idx === 0 || sr[idx - 1].clock + sr[idx - 1].len <= clock)) {
+      multiCovIdx = idx
+      if (r.clock >= end) return 0
+      return (r.clock <= clock && end <= r.clock + r.len) ? 1 : 2
+    }
+    const found = findRangeStartInIdRanges(sr, clock)
+    if (found === null) return 0
+    multiCovIdx = found
+    const rr = sr[found]
+    if (rr.clock >= end) return 0
+    return (rr.clock <= clock && end <= rr.clock + rr.len) ? 1 : 2
   }
   /**
    * Active format map for inserts, materialized lazily into immutable `currentFmtObj`.
@@ -9036,7 +9105,7 @@ export class YNode extends ObservableV2 {
           renderFormattedPlainChange(this, d, opts, optsAll, itemsToRender, _splitRender, _liveSet, _delSet, deep, modified, _modifiedParents)
         }
       } else {
-        renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore, _itemsSubsetOfAttributed)
+        renderFormattedChildren(this, d, opts, optsAll, renderer, itemsToRender, retainInserts, retainDeletes, insertedItems, deep, modified, _prevStore, _itemsSubsetOfAttributed, _modifiedParents)
       }
     }
     return /** @type {any} */ (d.done(false))
