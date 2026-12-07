@@ -4519,7 +4519,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null, i
       }
       const tMap = type._map
       if (tMap !== EMPTY_YMAP) {
-        if (tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW) {
+        if (isDefaultFilter && tMap.constructor === SmallYMap && /** @type {SmallYMap} */ (tMap)._k0 !== SMALL_MAP_OVERFLOW) {
           const sm = /** @type {SmallYMap} */ (tMap)
           let si = 0
           for (;;) {
@@ -4542,7 +4542,7 @@ const hasProtectedDescendant = (tr, rootType, gcFilter, protectedTypes = null, i
             }
             si++
             while (mItem !== null) {
-              if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, isDefaultFilter)) {
+              if (inspectDescendantForGc(tr, mItem, type, rootType, gcFilter, protectedTypes, true)) {
                 hasProtected = true
               }
               mItem = mItem.left

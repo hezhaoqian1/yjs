@@ -31297,6 +31297,143 @@ const runCold6DecodeHotpathOracle = () => {
 }
 
 /**
+ * Suite 9cb: Audit R64b (`143fb465` P1) `hasProtectedDescendant` `SmallYMap` `4->5` promotion
+ * handoff during re-entrant `doc.gcFilter` callbacks:
+ * - 9cb.1: `4->5` promotion on slot 0 (`k0`) must NOT skip slots `1..3` (`k3` protected; parent
+ *          `ContentType` preserved identically to a `5->6` native `Map` control doc).
+ * - 9cb.2: `4->5` promotion on final slot 3 (`k3`) adding a protected 5th key (`extra`) must
+ *          still inspect `extra` before exiting, and `1->2` / `0->1` re-entrant growth must
+ *          inspect newly added protected attributes.
+ */
+const runAuditR64bHasProtectedDescendantOracle = () => {
+  // 9cb.1: 4->5 promotion on k0 protecting k3 vs 5->6 native Map baseline
+  for (const initKeys of [4, 5]) {
+    const d = new Y.Doc({ gc: true })
+    const root = d.get('r')
+    const child = new Y.Node('p')
+    root.insert(0, [child])
+    for (let i = 0; i < initKeys; i++) {
+      child.setAttr('k' + i, i)
+    }
+    const peer = new Y.Doc()
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(d))
+    peer.get('r').get(0).setAttr('extra', 99)
+    const uExtra = Y.encodeStateAsUpdate(peer, Y.encodeStateVector(d))
+    let applied = false
+    /** @type {Array<string | null>} */
+    const visited = []
+    d.gcFilter = item => {
+      visited.push(item.parentSub)
+      if (!applied && item.parentSub === 'k0') {
+        applied = true
+        Y.applyUpdate(d, uExtra)
+      }
+      return item.parentSub !== 'k3'
+    }
+    root.delete(0, 1)
+    assertInvariant(visited.includes('k3') && visited.includes('extra'), `9cb.1(init=${initKeys}): expected k3 and extra visited, got ${visited.join(',')}`)
+    assertInvariant(child._item !== null && child._item.content instanceof Y.ContentType, `9cb.1(init=${initKeys}): protected descendant must keep parent ContentType alive`)
+    const k3Item = child._map.get('k3')
+    assertInvariant(k3Item !== undefined && k3Item.isItem && k3Item.deleted, `9cb.1(init=${initKeys}): k3 must remain protected Item (not GC)`)
+    d.destroy(); peer.destroy()
+  }
+
+  // 9cb.2a: 4->5 promotion triggered on final inline slot 3 (k3), protecting newly added 5th key (extra)
+  {
+    const d = new Y.Doc({ gc: true })
+    const root = d.get('r')
+    const child = new Y.Node('p')
+    root.insert(0, [child])
+    for (let i = 0; i < 4; i++) {
+      child.setAttr('k' + i, i)
+    }
+    const peer = new Y.Doc()
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(d))
+    peer.get('r').get(0).setAttr('extra', 77)
+    const uExtra = Y.encodeStateAsUpdate(peer, Y.encodeStateVector(d))
+    let applied = false
+    /** @type {Array<string | null>} */
+    const visited = []
+    d.gcFilter = item => {
+      visited.push(item.parentSub)
+      if (!applied && item.parentSub === 'k3') {
+        applied = true
+        Y.applyUpdate(d, uExtra)
+      }
+      return item.parentSub !== 'extra'
+    }
+    root.delete(0, 1)
+    assertInvariant(visited.includes('extra'), `9cb.2a: promotion on slot 3 must inspect newly added extra (visited=${visited.join(',')})`)
+    assertInvariant(child._item !== null && child._item.content instanceof Y.ContentType, '9cb.2a: protected 5th key must preserve parent ContentType')
+    d.destroy(); peer.destroy()
+  }
+
+  // 9cb.2b: 1->2 SmallYMap growth during gcFilter & 0->1 growth during type._start child gcFilter
+  {
+    const d = new Y.Doc({ gc: true })
+    const root = d.get('r')
+    const child = new Y.Node('p')
+    root.insert(0, [child])
+    child.insert(0, 'abc')
+    const peer = new Y.Doc()
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(d))
+    peer.get('r').get(0).setAttr('late0', 1)
+    const u0 = Y.encodeStateAsUpdate(peer, Y.encodeStateVector(d))
+    peer.get('r').get(0).setAttr('late1', 2)
+    const u1 = Y.encodeStateAsUpdate(peer, Y.encodeStateVector(d))
+    let stage = 0
+    d.gcFilter = item => {
+      if (stage === 0 && item.parentSub === null) {
+        stage = 1
+        Y.applyUpdate(d, u0) // 0 -> 1 SmallYMap during type._start scan
+      } else if (stage === 1 && item.parentSub === 'late0') {
+        stage = 2
+        Y.applyUpdate(d, u1) // 1 -> 2 SmallYMap during slot 0 scan
+      }
+      return item.parentSub !== 'late1'
+    }
+    root.delete(0, 1)
+    assertInvariant(child._item !== null && child._item.content instanceof Y.ContentType, '9cb.2b: 0->1 and 1->2 re-entrant protected attr must preserve parent ContentType')
+    d.destroy(); peer.destroy()
+  }
+
+  // 9cb.3: Direct SmallYMap#delete on k0 + 4->5 promotion during custom gcFilter must still visit k1..k3 & extra
+  {
+    const d = new Y.Doc({ gc: true })
+    const root = d.get('r')
+    const child = new Y.Node('p')
+    root.insert(0, [child])
+    for (let i = 0; i < 4; i++) {
+      child.setAttr('k' + i, i)
+    }
+    const peer = new Y.Doc()
+    Y.applyUpdate(peer, Y.encodeStateAsUpdate(d))
+    peer.get('r').get(0).setAttr('extra1', 10)
+    peer.get('r').get(0).setAttr('extra2', 20)
+    const uExtra = Y.encodeStateAsUpdate(peer, Y.encodeStateVector(d))
+    let mutated = false
+    /** @type {Array<string | null>} */
+    const visited = []
+    d.gcFilter = item => {
+      visited.push(item.parentSub)
+      if (!mutated && item.parentSub === 'k0') {
+        mutated = true
+        child._map.delete('k0')
+        Y.applyUpdate(d, uExtra) // 3 -> 4 -> 5 promotion after deleting k0
+      }
+      return item.parentSub !== 'k1'
+    }
+    root.delete(0, 1)
+    assertInvariant(
+      visited.includes('k1') && visited.includes('k2') && visited.includes('k3') && visited.includes('extra2'),
+      `9cb.3: delete(k0)+promotion must still visit k1..k3 and extra2 (visited=${visited.join(',')})`
+    )
+    assertInvariant(child._item !== null && child._item.content instanceof Y.ContentType, '9cb.3: protected k1 after delete(k0)+promotion must preserve parent ContentType')
+    d.destroy(); peer.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -31414,7 +31551,8 @@ if (isMain) {
     { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() },
     { name: 'mem-str-2-extended-ascii-intern-oracle', fn: () => runMemStr2ExtendedAsciiInternOracle() },
     { name: 'audit-r63-smallmap-leak-reentrancy-and-decoder-oracle', fn: () => runAuditR63FindingsOracle() },
-    { name: 'cold-6-decode-hotpath-oracle', fn: () => runCold6DecodeHotpathOracle() }
+    { name: 'cold-6-decode-hotpath-oracle', fn: () => runCold6DecodeHotpathOracle() },
+    { name: 'audit-r64b-hasProtectedDescendant-smallmap-promotion-oracle', fn: () => runAuditR64bHasProtectedDescendantOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
