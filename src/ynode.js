@@ -12278,18 +12278,33 @@ export const readItemContent = (decoder, info) => {
  * @return {import('./structs/Item.js').AbstractContent | string}
  */
 export const readItemContentRaw = (decoder, info) => {
-  const ref = info & binary.BITS5
-  if (ref === 4) {
-    const str = decoder.readString()
-    if (str.length === 0) {
-      throw error.unexpectedCase()
+  switch (info & binary.BITS5) {
+    case 4: {
+      const str = decoder.readString()
+      if (str.length === 0) {
+        throw error.unexpectedCase()
+      }
+      return str
     }
-    return str
+    case 1:
+      return readContentDeleted(decoder)
+    case 6:
+      return readContentFormat(decoder)
+    case 7:
+      return readContentType(decoder)
+    case 8:
+      return readContentAny(decoder)
+    case 2:
+      return readContentJSON(decoder)
+    case 3:
+      return readContentBinary(decoder)
+    case 5:
+      return readContentEmbed(decoder)
+    case 9:
+      return readContentDoc(decoder)
+    default:
+      throw error.unexpectedCase()
   }
-  if (ref >= contentRefs.length) {
-    throw error.unexpectedCase()
-  }
-  return contentRefs[ref](decoder)
 }
 
 /**

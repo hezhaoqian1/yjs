@@ -26,7 +26,7 @@ import {
 } from './updates.js'
 import { createGCRaw } from '../structs/GC.js'
 import { writeStructs } from './encoding-helpers.js'
-import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder, hasStandardLeftIdSubDecodersV2, hasStandardRightIdSubDecodersV2, hasStandardStringSubDecoderV2, isDefaultReadStringV1, isDefaultReadStringV2, readInternedStringV1, readInternedStringV2, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
+import { UpdateDecoderV1, UpdateDecoderV2, isStandardRestDecoder, isDefaultReadInfoV2, hasStandardInfoSubDecoderV2, hasStandardLeftIdSubDecodersV2, hasStandardRightIdSubDecodersV2, hasStandardStringSubDecoderV2, isDefaultReadStringV1, isDefaultReadStringV2, readContentStringV2, readInternedStringV1, readInternedStringV2, readRleUint8, readSafeVarUint, readUintOptRle, readIntDiffOptRle } from './UpdateDecoder.js'
 
 /**
  * Strip leading and trailing `Skip` blocks from `blockRange.refs`; delete `client` from `clients`
@@ -68,7 +68,12 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
   const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
   const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
   const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
-  let fastStrMode = -1
+  const isExactV1 = isV1 && decoder.constructor === UpdateDecoderV1
+  const isExactV2 = isV2 && decoder.constructor === UpdateDecoderV2
+  const fastInfoV2 = isExactV2 && isDefaultReadInfoV2(decoder) && hasStandardInfoSubDecoderV2(decoder)
+  const fastStrMode = (isExactV1 && stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
+    ? 1
+    : ((isExactV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
   /** @type {Map<number, number> | null} */
   let clientCache = null
   /** @param {number} c */
@@ -120,7 +125,7 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
       : []
     clientRefs.clients.set(client, new BlockRange(refs))
     for (let j = 0; j < numberOfBlocks; j++) {
-      const info = decoder.readInfo()
+      const info = fastInfoV2 ? readRleUint8(/** @type {UpdateDecoderV2} */ (decoder).infoDecoder) : decoder.readInfo()
       const ref = binary.BITS5 & info
       if (enforceV2Limit) {
         decodedBlocks++
@@ -202,17 +207,21 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
           let parent = null
           let parentSub = null
           if (cantCopyParentInfo) {
-            if (fastStrMode === -1) {
-              fastStrMode = (stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
-                ? 1
-                : ((isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
-            }
             parent = decoder.readParentInfo()
               ? (fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
               : decoder.readLeftID()
             if ((info & binary.BIT6) === binary.BIT6) {
               parentSub = fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString())
             }
+          }
+          let content
+          if (ref === 4 && fastStrMode === 2) {
+            content = readContentStringV2(/** @type {UpdateDecoderV2} */ (decoder))
+            if (content.length === 0) {
+              throw error.unexpectedCase()
+            }
+          } else {
+            content = readItemContentRaw(decoder, info)
           }
           block = createItemRaw(
             client,
@@ -227,7 +236,7 @@ const readBlockSetBody = (decoder, numOfStateUpdates) => {
             hasRightOrigin,
             parent, // parent
             parentSub, // parentSub
-            readItemContentRaw(decoder, info) // item content
+            content // item content
           )
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
             throw error.unexpectedCase()
@@ -600,7 +609,12 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
   const fastLeftV2 = isV2 && decoder.readLeftID === UpdateDecoderV2.prototype.readLeftID && hasStandardLeftIdSubDecodersV2(decoder)
   const fastRightV1 = stdRest && decoder.readRightID === UpdateDecoderV1.prototype.readRightID
   const fastRightV2 = isV2 && decoder.readRightID === UpdateDecoderV2.prototype.readRightID && hasStandardRightIdSubDecodersV2(decoder)
-  let fastStrMode = -1
+  const isExactV1 = isV1 && decoder.constructor === UpdateDecoderV1
+  const isExactV2 = isV2 && decoder.constructor === UpdateDecoderV2
+  const fastInfoV2 = isExactV2 && isDefaultReadInfoV2(decoder) && hasStandardInfoSubDecoderV2(decoder)
+  const fastStrMode = (isExactV1 && stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
+    ? 1
+    : ((isExactV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
   const enforceV2Limit = !isV1 && !isTrustedV2Decoder(decoder)
   const remainingBytes = enforceV2Limit ? getDecoderRemainingBytes(decoder) : 0
   const maxBlocks = enforceV2Limit
@@ -669,7 +683,7 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
     let preSized = false
     let lastNonSkipLen = 0
     for (let j = 0; j < numberOfBlocks; j++) {
-      const info = decoder.readInfo()
+      const info = fastInfoV2 ? readRleUint8(/** @type {UpdateDecoderV2} */ (decoder).infoDecoder) : decoder.readInfo()
       const ref = binary.BITS5 & info
       if (enforceV2Limit) {
         decodedBlocks++
@@ -777,17 +791,21 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
           let parent = null
           let parentSub = null
           if (cantCopyParentInfo) {
-            if (fastStrMode === -1) {
-              fastStrMode = (stdRest && isDefaultReadStringV1(/** @type {UpdateDecoderV1} */ (decoder)))
-                ? 1
-                : ((isV2 && isDefaultReadStringV2(/** @type {UpdateDecoderV2} */ (decoder)) && hasStandardStringSubDecoderV2(/** @type {UpdateDecoderV2} */ (decoder))) ? 2 : 0)
-            }
             parent = decoder.readParentInfo()
               ? (fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString()))
               : decoder.readLeftID()
             if ((info & binary.BIT6) === binary.BIT6) {
               parentSub = fastStrMode === 1 ? readInternedStringV1(/** @type {UpdateDecoderV1} */ (decoder)) : (fastStrMode === 2 ? readInternedStringV2(/** @type {UpdateDecoderV2} */ (decoder)) : decoder.readString())
             }
+          }
+          let content
+          if (ref === 4 && fastStrMode === 2) {
+            content = readContentStringV2(/** @type {UpdateDecoderV2} */ (decoder))
+            if (content.length === 0) {
+              throw error.unexpectedCase()
+            }
+          } else {
+            content = readItemContentRaw(decoder, info)
           }
           block = createItemRaw(
             client,
@@ -802,7 +820,7 @@ export const readBlockSetIntoRuns = (decoder, runsByClient, seenClients, clientC
             hasRightOrigin,
             parent, // parent
             parentSub, // parentSub
-            readItemContentRaw(decoder, info) // item content
+            content // item content
           )
           if (block.length <= 0 || block.length > number.MAX_SAFE_INTEGER - clock) {
             if (useSeenSet) seenClients.clear()

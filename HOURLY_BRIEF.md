@@ -1,8 +1,8 @@
-# Yjs Hardening Lab — Milestone Brief (269 Commits | PR #5 Submit-Ready + Retained Memory -52%~-60% vs Upstream)
+# Yjs Hardening Lab — Milestone Brief (271 Commits | COLD-6 Decode -13.2% doc3 CPU + PR #5 Submit-Ready)
 
-- **Updated**: 2026-12-07 07:55 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`269` commits; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30` — **0 new upstream commits / 0 conflicts**)
-- **Upstream PR Drafts**: **9 local drafts** under [pr-drafts/README.md](pr-drafts/README.md) (`01`–`09`, local-only, not pushed to upstream); **PR #5 (`MEM-ANY-1`) polished to directly upstream-submittable package** ([05-mem-any-1.md](pr-drafts/05-mem-any-1.md) + [05-mem-any-1.patch](pr-drafts/patches/05-mem-any-1.patch), `3 files`, `+237/-19`, `353/353 PASS` on clean `15b0a62`).
-- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..053` (Cold/Sync/GC/Typing/Interactive) | `D-054..069` (**Audits `9bn`–`9bz`, `MEM` wave, `D-058` Option B closed, `COLD-5` `StructStore` ablations honestly dropped, PR #5 submit-ready**)
+- **Updated**: 2026-12-07 10:20 (+08:00) | **Branch**: `ai-lab/yjs-hardening` (`271` commits; synced to `github/ai-lab/yjs-hardening`; base `15b0a62` = upstream `origin/main` `14.0.0-rc.30` — **0 new upstream commits / 0 conflicts**)
+- **Upstream PR Drafts**: **9 local drafts** under [pr-drafts/README.md](pr-drafts/README.md) (`01`–`09`, local-only, not pushed to upstream); **PR #5 (`MEM-ANY-1`) polished to directly upstream-submittable package** ([05-mem-any-1.md](pr-drafts/05-mem-any-1.md) + [05-mem-any-1.patch](pr-drafts/patches/05-mem-any-1.patch), `3 files`, `+237/-19`, exact upstream `lint`/`dist`/`test 353/353 PASS` on clean `15b0a62`).
+- **Active Decisions**: `D-001` (≤1 heavy process) | `D-015` (15-min silent heartbeat) | `D-030..053` (Cold/Sync/GC/Typing/Interactive) | `D-054..070` (**Audits `9bn`–`9ca`, `MEM` wave, `D-058` Option B closed, PR #5 submit-ready, `COLD-6` landed w/ R64 APPROVE**)
 
 ---
 
@@ -35,6 +35,7 @@
 
 | Cut & Commit (Audit) | Workload / Fixture | Latency: Before → After | Speedup | Memory / Alloc Delta |
 |---|---|---:|---:|---:|
+| **`COLD-6`** (R64 `APPROVE`, Suite `9ca`) | `doc3.v2` / `realistic.v2` / `doc1-2` decode | `doc3` wall `-8.9%` / CPU `-13.2%` (5/5); `real` CPU `-8.5%` | **0 regr. (`3× 13/13`)** | **`v2.alloc 12.49→12.27MB`, 0 heap regr.** |
 | **`MEM-STR-2`** `84668c1` (R62 sub) | ASCII `32/48` + `16K/32K` (`_u16` dropped) | `doc3` V2 CPU `-4.0%` / V1 `-7.9%`; wall `+2.9%` | **0 regr. (`3× 13/13`)** | **`-2.95MB` doc1 / `-1.44MB` doc3 / `-0.38MB` doc2** |
 | **`MEM-ID-1`** `83f788e` (R61) | `Item#info` 12-bit `clientIdx` (`<=4096`) + `8/22` | `v2.encodeCpu 27.25→25.50ms`; `coldLoad 0%` med | **0 regr. (`5-run 13/13`)** | **`-2.40MB` doc2 / `-2.23MB` doc1 (`ID=0`)** |
 | **`MEM-STR-1`** `5931f98` (R60b) | Per-decoder bounded `SLRU-2` ASCII interning | `tiny V1/V2 -4/-3.5%`, `v2.coldLoad -15ms` | **0 regr. (`3× 13/13`)** | **`-9.23MB` doc1 / `-8.18MB` doc2 / `-3.35MB` doc3** |
@@ -50,18 +51,18 @@
 
 ---
 
-## 4. Quiet Solo `perf-gate.js` & Quality Gates (`854ff5f` — 3-Run Median, 15 Samples)
+## 4. Quiet Solo `perf-gate.js` & Quality Gates (`COLD-6` — 3-PASS Median, 15 Samples)
 
-| Metric | Upstream (`15b0a62`) | **`HEAD` (`854ff5f`)** | Delta vs Upstream | Status |
+| Metric | Upstream (`15b0a62`) | **`HEAD` (`COLD-6`)** | Delta vs Upstream | Status |
 |---|---:|---:|---:|:---:|
 | **Wire V1 / V2 / Delta SHA-256** | exact | **exact (`3/3`)** | **`0%`** | PASS |
-| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | **`23.50 / 29.25 ms`** | **`-45.35% / -44.69%`** | PASS |
-| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | **`359.0 / 343.0 ms`** | **`-0.28% / -8.53%`** | PASS |
-| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | **`12.53 / 12.49 MB`** | **`-78.21% / -75.95%`** | PASS |
-| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | **`7.71 / 7.70 MB`** | **`-51.70% / -52.07%`** | PASS |
+| **`v1 / v2.encodeCpuMs`** | `43.00 / 52.88 ms` | **`23.38 / 23.50 ms`** | **`-45.63% / -55.56%`** | PASS |
+| **`v1 / v2.coldLoadCpuMs`** | `360.0 / 375.0 ms` | **`343.0 / 329.0 ms`** | **`-4.72% / -12.27%`** | PASS |
+| **`v1 / v2.coldLoadAlloc`** | `57.52 / 51.94 MB` | **`12.31 / 12.27 MB`** | **`-78.60% / -76.38%`** | PASS |
+| **`v1 / v2.coldLoadRetainedHeap`** | `15.96 / 16.07 MB` | **`7.71 / 7.70 MB`** | **`-51.73% / -52.07%`** | PASS |
 
-- **Total Retained Memory (`heapUsed + external`, Upstream `15b0a62` → `854ff5f`)**: `doc1.v2` `177.07 → 71.91 MB` (**`-59.4%`**) | `doc2.v2` `226.84 → 90.65 MB` (**`-60.0%`**) | `doc3.v2` `105.49 → 65.20 MB` (**`-38.2%`**, eliminating upstream's `33.48 MB` pinned `TextDecoder` `external` leak) | `realistic` `15.96/16.07 → 7.71/7.70 MB` (**`-52.07%`**) | `--tree` `3.57 → 2.68 MB` (**`-25.0%`**).
-- **All Verification Gates (`854ff5f`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream — `D-058` Option B) ✅ | `wire-compat-oracle` **86 / 86** (`10/10` SHA-256) ✅ | `doc1`/`doc2`/`doc3` V1/V2 SHA-256 exact ✅ | fuzzers **4/4 + 16/16** ✅ | `standard`/`tsc`/`dpdm` (0 cycles) ✅ | **3-run solo `perf-gate.js` median 13/13 PASS** ✅.
+- **Total Retained Memory (`heapUsed + external`, Upstream `15b0a62` → `HEAD`)**: `doc1.v2` `177.07 → 71.91 MB` (**`-59.4%`**) | `doc2.v2` `226.84 → 90.65 MB` (**`-60.0%`**) | `doc3.v2` `105.49 → 65.20 MB` (**`-38.2%`**, eliminating upstream's `33.48 MB` pinned `TextDecoder` `external` leak) | `realistic` `15.96/16.07 → 7.71/7.70 MB` (**`-52.07%`**) | `--tree` `3.57 → 2.68 MB` (**`-25.0%`**).
+- **All Verification Gates (`COLD-6`)**: Native **353 / 353** (`NODE_ENV=development`, unmodified upstream `9.2s` — `D-058` Option B) ✅ | `wire-compat-oracle` **87 / 87** (`10/10` SHA-256, Suite `9ca`) ✅ | `doc1`/`doc2`/`doc3` V1/V2 SHA-256 exact ✅ | fuzzers **4/4 + 16/16** ✅ | `standard`/`tsc`/`dpdm` (0 cycles) ✅ | **solo `perf-gate.js` 3× 13/13 PASS** ✅ | **R64 `APPROVE`** ✅.
 - **D-058 (`gc:true`) 正式结案 — 方案 B（保持上游契约不动）**: 经拍板选定**方案 B**：不改 `tests/y-xml.tests.js:210/220/244` 断言、不引入偏离上游的 `gc:true` 语义改动（`r51_with_finding2a.patch` 仅归档参考）；**原因**：保持未修改官方套件 `353/353` 的 100% 契约兼容与上游 PR 零冲突基线，避免破坏现有下游对 `gc:true` 的预期。
-- **`COLD-5` (`StructStore` 消融结论 — 如实回退, `D-069`)**: 4 轮交叉 A/B 实测表明：增加 `_lastRight`/`_lastAddIdx`/`encoding.js` 缓存触发 V8 TurboFan 反优化（`not a Smi` + 4× `Insufficient type feedback`）；纯 stride-1 `anchors` 虽让 `doc1.v2` 墙钟快 `-13.6%`，但 `3.16 MB` 堆外 `Uint32Array` 引发并发 GC 使 `doc2.v2` CPU 退步 `+6.1% (0/5)`；纯 stride-4 收益落在噪声里（`doc2` `-0.2%` 墙钟 / `realistic` `+12%` CPU）。已完整回退至干净 `294b73c` 并复验无修改上游套件 **`353/353 PASS` (`40.17s`)**；下一刀（`COLD-6`）将转向 `doc3`（`58.7%`）/`realistic`（`35.3%`）的解码热路径（`readBlockSetBody` / `readItemContentRaw` / `readRawStringSlice`）。
+- **`COLD-6` 落地与下一提交**: `COLD-6`（单遍 RFC 3629 UTF-8 静态 `Buffer` 解码 + `readInternedVarString`/`_readSafeAny` 去回退直解 + `BlockSet.js` 提升 `fastInfoV2`/`readContentStringV2` + `readItemContentRaw` 直接 `switch(ref)`）实测 `doc3.v2` 墙钟 `-8.85%`/CPU `-13.23%`（5/5）、`realistic.v2` 墙钟 `-3.85%`/CPU `-8.53%`；紧接下一独立提交将修复跨提交只读审计（`143fb465`）在 `Item.js:4520-4550` 发现的历史 P1 `hasProtectedDescendant` `SmallYMap` `4→5` 升级 GC 保护绕过。
 - **Open Upstream Policy Items**: `BUG-RT-2` (`#830`, `D-009`), `Date → {}`, out-of-`int64` `BigInt` wrap, V2 vs V1 `ContentFormat`/`ContentEmbed`.

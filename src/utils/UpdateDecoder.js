@@ -9,6 +9,30 @@ import { ID, createID } from './ID.js'
 
 const _defaultStringDecoderRead = decoding.StringDecoder.prototype.read
 const _defaultUintOptRleDecoderRead = decoding.UintOptRleDecoder.prototype.read
+const _defaultRleDecoderRead = decoding.RleDecoder.prototype.read
+
+/**
+ * Little-endian Node `Buffer` capability check (zero-dep, browser/Deno/big-endian safe).
+ * Provides a single reusable 8 KiB (4,096 UTF-16 code unit) scratch buffer for single-pass
+ * RFC 3629 UTF-8 decoding in `readRawStringSlice`, avoiding double-scanning, `Uint8Array#subarray`
+ * allocations, and per-slice WebIDL `TextDecoder` crossings while producing flat, unpinned V8
+ * strings with zero `SlicedString` retention.
+ */
+const _isLittleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
+/** @type {Buffer | null} */
+const _nodeUcs2Buf = (
+  _isLittleEndian &&
+  typeof Buffer !== 'undefined' &&
+  typeof Buffer.allocUnsafeSlow === 'function' &&
+  typeof Buffer.from === 'function' &&
+  typeof Buffer.prototype.toString === 'function'
+)
+  ? Buffer.allocUnsafeSlow(8192)
+  : null
+/** @type {Uint16Array | null} */
+const _nodeUcs2View = _nodeUcs2Buf !== null
+  ? new Uint16Array(_nodeUcs2Buf.buffer, _nodeUcs2Buf.byteOffset, 4096)
+  : null
 
 /**
  * Read a varUint in `[0, MAX_SAFE_INTEGER]` with an inline single-byte fast path,
@@ -448,7 +472,6 @@ const copyFlatStringSlice = (str, spos, len) => {
  * @private
  */
 export const readFastVarString = decoder => {
-  const startPos = decoder.pos
   const len = readSafeVarUint(decoder)
   if (len === 0) {
     return ''
@@ -508,8 +531,9 @@ export const readFastVarString = decoder => {
       return String.fromCharCode.apply(null, buf)
     }
   }
-  decoder.pos = startPos
-  return decoding.readVarString(decoder)
+  const str = string.decodeUtf8(arr.subarray(pos, pos + len))
+  decoder.pos = pos + len
+  return str
 }
 
 /**
@@ -553,7 +577,6 @@ const readInternedVarKey = (decoder, owner) => {
   if (decoder.arr.length < 256) {
     return readFastVarString(decoder)
   }
-  const startPos = decoder.pos
   const len = readSafeVarUint(decoder)
   if (len === 0) {
     return ''
@@ -601,8 +624,9 @@ const readInternedVarKey = (decoder, owner) => {
       return str
     }
   }
-  decoder.pos = startPos
-  return decoding.readVarString(decoder)
+  const str = string.decodeUtf8(arr.subarray(pos, pos + len))
+  decoder.pos = pos + len
+  return str
 }
 
 /**
@@ -1134,7 +1158,6 @@ const tryInternAsciiStr = (owner, str, spos, len) => {
  * @return {string}
  */
 const readInternedVarString = (decoder, owner, maxLen) => {
-  const startPos = decoder.pos
   const len = readSafeVarUint(decoder)
   if (len === 0) {
     return ''
@@ -1167,8 +1190,9 @@ const readInternedVarString = (decoder, owner, maxLen) => {
       return res
     }
   }
-  decoder.pos = startPos
-  return decoding.readVarString(decoder)
+  const str = string.decodeUtf8(arr.subarray(pos, pos + len))
+  decoder.pos = pos + len
+  return str
 }
 
 /**
@@ -1182,10 +1206,13 @@ const readInternedVarString = (decoder, owner, maxLen) => {
  * @return {any}
  */
 const _readSafeAny = (decoder, maxDepth, depth, owner) => {
-  if (decoder.pos >= decoder.arr.length) {
+  const pos = decoder.pos
+  const arr = decoder.arr
+  if (pos >= arr.length) {
     throw error.create('Unexpected end of array')
   }
-  const tag = decoding.readUint8(decoder)
+  const tag = arr[pos]
+  decoder.pos = pos + 1
   switch (tag) {
     case 127:
       return undefined
@@ -1987,7 +2014,174 @@ const readFastStringDecoder = decoder => {
  * @param {number} len
  * @return {string}
  */
+/**
+ * Single-pass RFC 3629 UTF-8 validator & decoder for `readRawStringSlice` on little-endian Node
+ * runtimes (`_nodeUcs2Buf !== null`), writing UTF-16 code units into the static 4,096-unit
+ * scratch buffer and materializing flat, unpinned strings via `toString('utf16le', ...)` (or
+ * `toString('latin1', ...)` on verified pure-ASCII chunks).
+ *
+ * Maintains strong exception safety (`dec._rawStrPos` and `dec._rawPendingLowSurr` are updated
+ * only after all bytes in the slice are validated) and exact surrogate-split / BOM / fatal
+ * `TypeError` parity with `TextDecoder('utf-8', { fatal: true, ignoreBOM: true })`.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @param {number} len
+ * @return {string}
+ */
+const readRawStringSliceNode = (dec, len) => {
+  if (len === 0) {
+    return ''
+  }
+  if (!(len > 0)) {
+    throw error.create('Unexpected end of array')
+  }
+  const arr = dec._rawStrArr
+  const bEnd = dec._rawStrEnd
+  const rawBuf = dec._rawStrBuf
+  const u16Buf = /** @type {Buffer} */ (_nodeUcs2Buf)
+  const u16 = /** @type {Uint16Array} */ (_nodeUcs2View)
+  let prefix = ''
+  let rem = len
+  if (dec._rawPendingLowSurr !== 0) {
+    prefix = String.fromCharCode(dec._rawPendingLowSurr)
+    rem--
+    if (rem === 0) {
+      dec._rawPendingLowSurr = 0
+      return prefix
+    }
+  }
+  const bStart = dec._rawStrPos
+  let bPos = bStart
+  let nextPendingLowSurr = 0
+  let out = ''
+  while (rem > 0) {
+    const chunk = rem > 4096 ? 4096 : rem
+    const chunkP0 = bPos
+    let o = 0
+    while (o < chunk) {
+      if (bPos >= bEnd) {
+        throw error.create('Unexpected end of array')
+      }
+      let b0 = arr[bPos]
+      if (b0 < 0x80) {
+        let lim = bPos + (chunk - o)
+        if (lim > bEnd) lim = bEnd
+        while (bPos < lim) {
+          const c = arr[bPos]
+          if (c >= 0x80) break
+          u16[o++] = c
+          bPos++
+        }
+      } else if (b0 >= 0xE1 && b0 <= 0xEF && b0 !== 0xED) {
+        if (bPos + 2 >= bEnd) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        do {
+          const b1 = arr[bPos + 1]
+          const b2 = arr[bPos + 2]
+          if ((((b1 ^ 0x80) | (b2 ^ 0x80)) & 0xC0) !== 0) {
+            string.decodeUtf8(arr.subarray(bStart, bEnd))
+            throw new TypeError('The encoded data was not valid for encoding utf-8')
+          }
+          u16[o++] = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+          bPos += 3
+          if (o >= chunk || bPos + 2 >= bEnd) break
+          b0 = arr[bPos]
+        } while (b0 >= 0xE1 && b0 <= 0xEF && b0 !== 0xED)
+      } else if (b0 === 0xE0 || b0 === 0xED) {
+        if (bPos + 2 >= bEnd) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        const b1 = arr[bPos + 1]
+        const b2 = arr[bPos + 2]
+        if (
+          (((b1 ^ 0x80) | (b2 ^ 0x80)) & 0xC0) !== 0 ||
+          (b0 === 0xE0 ? b1 < 0xA0 : b1 > 0x9F)
+        ) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        u16[o++] = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        bPos += 3
+      } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (bPos + 1 >= bEnd) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        const b1 = arr[bPos + 1]
+        if ((b1 & 0xC0) !== 0x80) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        u16[o++] = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        bPos += 2
+      } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if (bPos + 3 >= bEnd) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        const b1 = arr[bPos + 1]
+        const b2 = arr[bPos + 2]
+        const b3 = arr[bPos + 3]
+        if (
+          (((b2 ^ 0x80) | (b3 ^ 0x80)) & 0xC0) !== 0 ||
+          (b0 === 0xF0 ? (b1 < 0x90 || b1 > 0xBF) : (b0 === 0xF4 ? (b1 < 0x80 || b1 > 0x8F) : (b1 & 0xC0) !== 0x80))
+        ) {
+          string.decodeUtf8(arr.subarray(bStart, bEnd))
+          throw new TypeError('The encoded data was not valid for encoding utf-8')
+        }
+        if (o + 1 === chunk && rem > chunk) {
+          // Astral code point straddles internal 4,096-unit chunk boundary; flush now and decode
+          // both surrogates cleanly at the start of the next chunk.
+          break
+        }
+        const adj = (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)) - 0x10000
+        u16[o++] = 0xD800 + (adj >> 10)
+        if (o < chunk) {
+          u16[o++] = 0xDC00 + (adj & 0x3FF)
+        } else {
+          nextPendingLowSurr = 0xDC00 + (adj & 0x3FF)
+        }
+        bPos += 4
+      } else {
+        string.decodeUtf8(arr.subarray(bStart, bEnd))
+        throw new TypeError('The encoded data was not valid for encoding utf-8')
+      }
+    }
+    const piece = (bPos - chunkP0 === o)
+      ? (o <= 16
+          ? decodeAsciiSlice(arr, chunkP0, o)
+          : (rawBuf !== null ? rawBuf.toString('latin1', chunkP0, bPos) : string.decodeUtf8(arr.subarray(chunkP0, bPos))))
+      : u16Buf.toString('utf16le', 0, o << 1)
+    out = out.length === 0 ? piece : (out + piece)
+    rem -= o
+  }
+  dec._rawPendingLowSurr = nextPendingLowSurr
+  dec._rawStrPos = bPos
+  return prefix.length === 0 ? out : (prefix + out)
+}
+
+/**
+ * Decode `len` UTF-16 code units (`len > 0`) directly from `dec`'s raw V2 UTF-8 string table,
+ * dispatching to the single-pass little-endian Node scratch-buffer decoder when available and
+ * falling back to `TextDecoder` on other runtimes.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @param {number} len
+ * @return {string}
+ */
 export const readRawStringSlice = (dec, len) => {
+  if (len === 0) {
+    return ''
+  }
+  if (!(len > 0)) {
+    throw error.create('Unexpected end of array')
+  }
+  if (_nodeUcs2Buf !== null) {
+    return readRawStringSliceNode(dec, len)
+  }
   const arr = dec._rawStrArr
   const bEnd = dec._rawStrEnd
   let prefix = ''
@@ -2417,6 +2611,8 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
     this._rawStrAscii = false
     /** @type {Uint8Array} */
     this._rawStrArr = EMPTY_UINT8ARRAY
+    /** @type {Buffer | null} */
+    this._rawStrBuf = null
     this._rawStrPos = 0
     this._rawStrEnd = 0
     this._rawPendingLowSurr = 0
@@ -2477,7 +2673,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {number} info An unsigned 8-bit integer
    */
   readInfo () {
-    return (this.infoDecoder.read === decoding.RleDecoder.prototype.read && this.infoDecoder.reader === decoding.readUint8)
+    return (this.infoDecoder.read === _defaultRleDecoderRead && this.infoDecoder.reader === decoding.readUint8)
       ? readRleUint8(this.infoDecoder)
       : this.infoDecoder.read()
   }
@@ -2510,7 +2706,7 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
    * @return {boolean}
    */
   readParentInfo () {
-    const info = (this.parentInfoDecoder.read === decoding.RleDecoder.prototype.read && this.parentInfoDecoder.reader === decoding.readUint8)
+    const info = (this.parentInfoDecoder.read === _defaultRleDecoderRead && this.parentInfoDecoder.reader === decoding.readUint8)
       ? readRleUint8(this.parentInfoDecoder)
       : this.parentInfoDecoder.read()
     if (info !== 0 && info !== 1) {
@@ -2694,6 +2890,16 @@ export class UpdateDecoderV2 extends IdSetDecoderV2 {
 }
 
 const _defaultReadStringV2 = UpdateDecoderV2.prototype.readString
+const _defaultReadInfoV2 = UpdateDecoderV2.prototype.readInfo
+
+/**
+ * Whether `d.readInfo` is the unmodified module-load-time `UpdateDecoderV2.prototype.readInfo`.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ * @private
+ */
+export const isDefaultReadInfoV2 = d => d.readInfo === _defaultReadInfoV2
 
 /**
  * Whether `d.readString` is the unmodified module-load-time `UpdateDecoderV1.prototype.readString`.
@@ -2770,6 +2976,33 @@ export const hasStandardStringSubDecoderV2 = d =>
 export const readInternedStringV1 = dec => readInternedVarString(dec.restDecoder, dec, PARENT_SUB_INTERN_MAX)
 
 /**
+ * Whether `d`'s V2 info sub-decoder (`infoDecoder`) is an un-subclassed `lib0/decoding.RleDecoder`
+ * with unmodified module-load-time `.read` and `decoding.readUint8` reader.
+ *
+ * @param {UpdateDecoderV2} d
+ * @return {boolean}
+ */
+export const hasStandardInfoSubDecoderV2 = d =>
+  d.infoDecoder instanceof decoding.RleDecoder &&
+  d.infoDecoder.constructor === decoding.RleDecoder &&
+  d.infoDecoder.read === _defaultRleDecoderRead &&
+  d.infoDecoder.reader === decoding.readUint8
+
+/**
+ * Fast override-guarded content string read (`<= 32 B` pure ASCII interned) for `UpdateDecoderV2`.
+ * Caller MUST verify `isDefaultReadStringV2(dec) && hasStandardStringSubDecoderV2(dec)`.
+ *
+ * @param {UpdateDecoderV2} dec
+ * @return {string}
+ * @private
+ */
+export const readContentStringV2 = dec => {
+  const strDec = dec.stringDecoder
+  const len = readUintOptRle(strDec.decoder)
+  return readV2StringSlice(dec, strDec, len, CONTENT_STR_INTERN_MAX)
+}
+
+/**
  * Fast override-guarded interned string read (`<= 64 B` pure ASCII) for `UpdateDecoderV2`
  * structural identifiers (`parentSub`, root `parent` key). Caller MUST verify
  * `isDefaultReadStringV2(dec) && hasStandardStringSubDecoderV2(dec)`.
@@ -2796,11 +3029,11 @@ export const hasStandardSubDecodersV2 = d =>
   d.clientDecoder.read === _defaultUintOptRleDecoderRead &&
   d.leftClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
   d.rightClockDecoder.read === decoding.IntDiffOptRleDecoder.prototype.read &&
-  d.infoDecoder.read === decoding.RleDecoder.prototype.read &&
+  d.infoDecoder.read === _defaultRleDecoderRead &&
   d.infoDecoder.reader === decoding.readUint8 &&
   d.stringDecoder.read === _defaultStringDecoderRead &&
   d.stringDecoder.decoder.read === _defaultUintOptRleDecoderRead &&
-  d.parentInfoDecoder.read === decoding.RleDecoder.prototype.read &&
+  d.parentInfoDecoder.read === _defaultRleDecoderRead &&
   d.parentInfoDecoder.reader === decoding.readUint8 &&
   d.typeRefDecoder.read === _defaultUintOptRleDecoderRead &&
   d.lenDecoder.read === _defaultUintOptRleDecoderRead
@@ -2975,6 +3208,7 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null, allowRawStr = 
   dec._rawStrMode = false
   dec._rawStrAscii = false
   dec._rawStrArr = EMPTY_UINT8ARRAY
+  dec._rawStrBuf = null
   dec._rawStrPos = 0
   dec._rawStrEnd = 0
   dec._rawPendingLowSurr = 0
@@ -3019,6 +3253,7 @@ export const resetUpdateDecoderV2 = (dec, update, subPool = null, allowRawStr = 
         sdec.pos = bEnd
         dec._rawStrMode = true
         dec._rawStrArr = sub
+        dec._rawStrBuf = _nodeUcs2Buf !== null ? Buffer.from(sub.buffer, sub.byteOffset, sub.byteLength) : null
         dec._rawStrPos = bStart
         dec._rawStrEnd = bEnd
         dec._rawPendingLowSurr = 0
@@ -3075,6 +3310,7 @@ export const scrubUpdateDecoderV2 = dec => {
   dec._rawStrMode = false
   dec._rawStrAscii = false
   dec._rawStrArr = EMPTY_UINT8ARRAY
+  dec._rawStrBuf = null
   dec._rawStrPos = 0
   dec._rawStrEnd = 0
   dec._rawPendingLowSurr = 0

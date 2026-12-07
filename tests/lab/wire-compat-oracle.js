@@ -23,9 +23,9 @@ import {
   YXmlHookRefID,
   YXmlTextRefID
 } from '../../src/structs/Item.js'
-import { readBlockSet, writeBlockSet } from '../../src/utils/BlockSet.js'
+import { readBlockSet, readBlockSetIntoRuns, writeBlockSet } from '../../src/utils/BlockSet.js'
 import { LazyStructReader, sliceStruct, convertUpdateFormat } from '../../src/utils/updates.js'
-import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, readInternedStringV1, readInternedStringV2, resetUpdateDecoderV1, scrubUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
+import { IdSetDecoderV1, IdSetDecoderV2, UpdateDecoderV1, UpdateDecoderV2, readUintOptRle, readIntDiffOptRle, readRleUint8, enableV2KeyDiscard, readInternedStringV1, readInternedStringV2, readFastVarString, readRawStringSlice, resetUpdateDecoderV1, scrubUpdateDecoderV1, resetUpdateDecoderV2, scrubUpdateDecoderV2, skipJSONV1 } from '../../src/utils/UpdateDecoder.js'
 import {
   IdSetEncoderV1,
   IdSetEncoderV2,
@@ -52,7 +52,7 @@ import { IdRange, IdRanges, AttrRange, AttrRanges, readIdSet, writeIdSet, writeI
 import { AttributedContent, rendererContentLength, rendererMode } from '../../src/utils/renderer-helpers.js'
 import { preparePlainRendererCursorContext, createRelativePosition } from '../../src/utils/RelativePosition.js'
 import * as dpos from 'lib0/delta/position'
-import { ArraySearchMarker, readContentJSON, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete, createMapIterator } from '../../src/ynode.js'
+import { ArraySearchMarker, readContentJSON, readItemContentRaw, EMPTY_OBSERVERS_MAP, typeListInsertGenerics, typeListDelete, createMapIterator } from '../../src/ynode.js'
 import { ObservableV2 } from 'lib0/observable'
 import * as prng from 'lib0/prng'
 import * as math from 'lib0/math'
@@ -30894,6 +30894,409 @@ const runAuditR63FindingsOracle = () => {
 }
 
 /**
+ * Suite 9ca: COLD-6 applyUpdateV2/V1 decode hot-path invariants:
+ * - 9ca.1: Single-pass RFC 3629 UTF-8 validation & exact TextDecoder parity in `readRawStringSlice`
+ *          across all valid/invalid lead & continuation byte classes, BOM, U+FFFD, truncated tails,
+ *          clean EOF, and strong exception safety (`_rawStrPos` / `_rawPendingLowSurr` unchanged).
+ * - 9ca.2: Surrogate-pair splits across V2 slices and across the internal 4,096-unit chunk boundary,
+ *          plus ASCII <=16 / 17..64 / >64 / >4096 parity with `_rawStrBuf` both present and null.
+ * - 9ca.3: Subclass override guards (`readInfo`, `readString`, `infoDecoder.read`, `stringDecoder.read`,
+ *          `stringDecoder.decoder.read`) in `readBlockSet` & `readBlockSetIntoRuns`, plus `_rawStrBuf`
+ *          scrubbing in `scrubUpdateDecoderV2`.
+ * - 9ca.4: `readFastVarString`/`readInternedVarString`/`_readSafeAny` fatal UTF-8 & strong exception
+ *          safety, `readItemContentRaw` switch(ref) parity + invalid/empty rejection, and multi-client
+ *          V1/V2 + `mergeUpdatesV2` + Undo/GC convergence across mixed ASCII/CJK/emoji/BOM/U+FFFD.
+ */
+const runCold6DecodeHotpathOracle = () => {
+  const emptyV2 = Y.encodeStateAsUpdateV2(new Y.Doc())
+  const tdFatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+  /**
+   * @param {Uint8Array} bytes
+   * @param {boolean} [withRawBuf=true]
+   */
+  const makeRawDec = (bytes, withRawBuf = true) => {
+    const dec = new UpdateDecoderV2(decoding.createDecoder(emptyV2))
+    dec._rawStrMode = true
+    dec._rawStrArr = bytes
+    dec._rawStrBuf = (withRawBuf && typeof Buffer !== 'undefined')
+      ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : null
+    dec._rawStrPos = 0
+    dec._rawStrEnd = bytes.length
+    dec._rawPendingLowSurr = 0
+    return dec
+  }
+
+  // 9ca.1: Valid RFC 3629 boundary sequences + every malformed UTF-8 class
+  {
+    const validCases = [
+      // Pure ASCII: <= 16, 17..64, > 64
+      'hello world',
+      '0123456789abcdef0123456789ABCDEF',
+      'A'.repeat(120),
+      // 2-byte boundaries: U+0080 (C2 80), U+07FF (DF BF), accented & Cyrillic
+      '\u0080\u00FF\u07FFcaféПривет',
+      // 3-byte boundaries: U+0800 (E0 A0 80), U+D7FF (ED 9F BF), U+E000 (EE 80 80),
+      // BOM U+FEFF (EF BB BF), U+FFFD (EF BF BD), U+FFFF (EF BF BF), CJK runs
+      '\uFEFF\u0800\uD7FF\uE000\uFFFD\uFFFF你好世界中文长段测试混合ASCII123结束',
+      // 4-byte boundaries: U+10000 (F0 90 80 80), emoji, U+10FFFF (F4 8F BF BF)
+      String.fromCodePoint(0x10000, 0x1F600, 0x1F680, 0x10FFFF) + 'mix中a' + String.fromCodePoint(0x10FFFF)
+    ]
+    for (const s of validCases) {
+      const bytes = new TextEncoder().encode(s)
+      for (const withBuf of [true, false]) {
+        const dec = makeRawDec(bytes, withBuf)
+        const got = readRawStringSlice(dec, s.length)
+        assertInvariant(got === s, `9ca.1: valid mismatch (withBuf=${withBuf}, len=${s.length})`)
+        assertInvariant(got === tdFatal.decode(bytes), '9ca.1: must match fatal ignoreBOM TextDecoder')
+        assertInvariant(dec._rawStrPos === bytes.length && dec._rawPendingLowSurr === 0, '9ca.1: final cursor mismatch')
+      }
+    }
+
+    /** @type {Array<{ label: string, bytes: Array<number>, len: number }>} */
+    const invalidUtf8Cases = [
+      { label: 'overlong-2b-C0', bytes: [0xC0, 0xAF], len: 1 },
+      { label: 'overlong-2b-C1', bytes: [0xC1, 0xBF], len: 1 },
+      { label: 'overlong-3b-E0-80', bytes: [0xE0, 0x80, 0x80], len: 1 },
+      { label: 'overlong-3b-E0-9F', bytes: [0xE0, 0x9F, 0xBF], len: 1 },
+      { label: 'surrogate-ED-A0', bytes: [0xED, 0xA0, 0x80], len: 1 },
+      { label: 'surrogate-ED-BF', bytes: [0xED, 0xBF, 0xBF], len: 1 },
+      { label: 'overlong-4b-F0-80', bytes: [0xF0, 0x80, 0x80, 0x80], len: 2 },
+      { label: 'overlong-4b-F0-8F', bytes: [0xF0, 0x8F, 0xBF, 0xBF], len: 2 },
+      { label: 'above-max-F4-90', bytes: [0xF4, 0x90, 0x80, 0x80], len: 2 },
+      { label: 'invalid-lead-F5', bytes: [0xF5, 0x80, 0x80, 0x80], len: 2 },
+      { label: 'invalid-lead-FF', bytes: [0xFF], len: 1 },
+      { label: 'stray-cont-80', bytes: [0x80], len: 1 },
+      { label: 'stray-cont-BF', bytes: [0xBF], len: 1 },
+      { label: 'bad-cont-2b', bytes: [0xC2, 0x20], len: 1 },
+      { label: 'bad-cont-3b-b1', bytes: [0xE4, 0x20, 0xAD], len: 1 },
+      { label: 'bad-cont-3b-b2', bytes: [0xE4, 0xB8, 0x20], len: 1 },
+      { label: 'bad-cont-cjk-midrun', bytes: [0xE4, 0xB8, 0xAD, 0xE6, 0x20, 0x87], len: 2 },
+      { label: 'bad-cont-E0-b2', bytes: [0xE0, 0xA0, 0x20], len: 1 },
+      { label: 'bad-cont-ED-b2', bytes: [0xED, 0x80, 0x20], len: 1 },
+      { label: 'bad-cont-4b-b1', bytes: [0xF1, 0x20, 0x80, 0x80], len: 2 },
+      { label: 'bad-cont-4b-b2', bytes: [0xF0, 0x9F, 0x20, 0x80], len: 2 },
+      { label: 'bad-cont-4b-b3', bytes: [0xF0, 0x9F, 0x98, 0x20], len: 2 },
+      { label: 'trunc-2b', bytes: [0xC2], len: 1 },
+      { label: 'trunc-3b-1', bytes: [0xE4], len: 1 },
+      { label: 'trunc-3b-2', bytes: [0xE4, 0xB8], len: 1 },
+      { label: 'trunc-cjk-after-valid', bytes: [0xE4, 0xB8, 0xAD, 0xE4, 0xB8], len: 2 },
+      { label: 'trunc-E0', bytes: [0xE0, 0xA0], len: 1 },
+      { label: 'trunc-ED', bytes: [0xED, 0x80], len: 1 },
+      { label: 'trunc-4b-3', bytes: [0xF0, 0x9F, 0x98], len: 2 },
+      { label: 'ascii-then-bad', bytes: [0x41, 0x42, 0xED, 0xA0, 0x80], len: 3 }
+    ]
+    for (const tc of invalidUtf8Cases) {
+      const dec = makeRawDec(new Uint8Array(tc.bytes))
+      let caught = null
+      try {
+        readRawStringSlice(dec, tc.len)
+      } catch (e) {
+        caught = e
+      }
+      assertInvariant(caught instanceof TypeError, `9ca.1(${tc.label}): expected TypeError, got ${caught}`)
+      assertInvariant(dec._rawStrPos === 0 && dec._rawPendingLowSurr === 0, `9ca.1(${tc.label}): strong exception safety violated`)
+    }
+
+    // Clean EOF must throw Error('Unexpected end of array'), not TypeError
+    {
+      const dec = makeRawDec(new TextEncoder().encode('ab中'))
+      let caught = null
+      try {
+        readRawStringSlice(dec, 5)
+      } catch (e) {
+        caught = e
+      }
+      assertInvariant(caught instanceof Error && !(caught instanceof TypeError) && /Unexpected end of array/.test(caught.message), `9ca.1(eof): unexpected error ${caught}`)
+      assertInvariant(dec._rawStrPos === 0 && dec._rawPendingLowSurr === 0, '9ca.1(eof): strong exception safety violated')
+    }
+  }
+
+  // 9ca.2: Surrogate splits across slices + exact 4,096-unit internal chunk boundary straddle + multi-chunk ASCII
+  {
+    const emoji = String.fromCodePoint(0x1F600)
+    const maxCp = String.fromCodePoint(0x10FFFF)
+    const splitStr = emoji + '中A' + maxCp + 'end'
+    const splitBytes = new TextEncoder().encode(splitStr)
+    const dec = makeRawDec(splitBytes)
+    const p1 = readRawStringSlice(dec, 1) // high surrogate of emoji
+    assertInvariant(p1 === emoji[0] && dec._rawPendingLowSurr === emoji.charCodeAt(1) && dec._rawStrPos === 4, '9ca.2: split high surrogate state')
+    // R64 Finding #3: len === 0 with pending low surrogate must return '' without clearing _rawPendingLowSurr, and len < 0 must throw
+    assertInvariant(readRawStringSlice(dec, 0) === '' && dec._rawPendingLowSurr === emoji.charCodeAt(1) && dec._rawStrPos === 4, '9ca.2: len=0 must preserve pending low surrogate')
+    let threwNeg = false
+    try { readRawStringSlice(dec, -1) } catch (e) { threwNeg = true }
+    assertInvariant(threwNeg && dec._rawPendingLowSurr === emoji.charCodeAt(1), '9ca.2: len<0 must throw without mutating state')
+    const p2 = readRawStringSlice(dec, 1) // low surrogate only
+    assertInvariant(p2 === emoji[1] && dec._rawPendingLowSurr === 0 && dec._rawStrPos === 4, '9ca.2: split low surrogate only')
+    const p3 = readRawStringSlice(dec, 3) // '中', 'A', high surrogate of maxCp
+    assertInvariant(p3 === ('中A' + maxCp[0]) && dec._rawPendingLowSurr === maxCp.charCodeAt(1), '9ca.2: mixed prefix + split high surrogate')
+    const p4 = readRawStringSlice(dec, 4) // low surrogate of maxCp + 'end'
+    assertInvariant(p4 === (maxCp[1] + 'end') && dec._rawPendingLowSurr === 0 && dec._rawStrPos === splitBytes.length, '9ca.2: low surrogate + suffix')
+    assertInvariant(p1 + p2 + p3 + p4 === splitStr, '9ca.2: reassembled split slices exact')
+
+    // Strong exception safety while _rawPendingLowSurr !== 0
+    {
+      const badAfterEmoji = new Uint8Array([0xF0, 0x9F, 0x98, 0x80, 0xED, 0xA0, 0x80])
+      const decPend = makeRawDec(badAfterEmoji)
+      const hi = readRawStringSlice(decPend, 1)
+      assertInvariant(hi === emoji[0] && decPend._rawPendingLowSurr === emoji.charCodeAt(1) && decPend._rawStrPos === 4, '9ca.2(pend-err): setup')
+      let caught = null
+      try {
+        readRawStringSlice(decPend, 2)
+      } catch (e) {
+        caught = e
+      }
+      assertInvariant(caught instanceof TypeError, '9ca.2(pend-err): expected TypeError')
+      assertInvariant(decPend._rawPendingLowSurr === emoji.charCodeAt(1) && decPend._rawStrPos === 4, '9ca.2(pend-err): _rawPendingLowSurr must remain intact on throw')
+    }
+
+    // Internal 4,096-unit chunk boundary straddle: emoji at exact UTF-16 index 4095, 4097, and final split
+    {
+      const longMixed = '中'.repeat(2047) + 'a'.repeat(2048) + emoji + 'b' + maxCp + '尾'.repeat(100) + emoji
+      // Indices: 0..2046 CJK (2047) + 2047..4094 'a' (2048) => index 4095 is emoji[0], 4096 is emoji[1]!
+      assertInvariant(longMixed.charCodeAt(4095) === emoji.charCodeAt(0) && longMixed.charCodeAt(4096) === emoji.charCodeAt(1), '9ca.2: setup index 4095')
+      const longBytes = new TextEncoder().encode(longMixed)
+      const decLong = makeRawDec(longBytes)
+      // Read everything EXCEPT the very last low surrogate (tests BOTH 4095 chunk-boundary straddle AND final slice split!)
+      const head = readRawStringSlice(decLong, longMixed.length - 1)
+      const tail = readRawStringSlice(decLong, 1)
+      assertInvariant(head + tail === longMixed, '9ca.2: 4096-chunk boundary straddle + trailing split exact')
+      assertInvariant(decLong._rawStrPos === longBytes.length && decLong._rawPendingLowSurr === 0, '9ca.2: 4096-chunk final cursor')
+
+      // Pure ASCII > 4096 (multi-chunk pure-ASCII latin1 path, both with and without _rawStrBuf)
+      const longAscii = 'x'.repeat(5000) + 'Y'
+      const asciiBytes = new TextEncoder().encode(longAscii)
+      for (const withBuf of [true, false]) {
+        const decA = makeRawDec(asciiBytes, withBuf)
+        assertInvariant(readRawStringSlice(decA, longAscii.length) === longAscii, `9ca.2: multi-chunk ASCII exact (withBuf=${withBuf})`)
+      }
+    }
+  }
+
+  // 9ca.3: Subclass override guards in readBlockSet & readBlockSetIntoRuns + _rawStrBuf scrubbing
+  {
+    const src = new Y.Doc({ gc: true })
+    src.get('t').insert(0, 'Hello世界' + 'z'.repeat(300))
+    const v2 = Y.encodeStateAsUpdateV2(src)
+    src.destroy()
+
+    // (a) Scrubbing releases _rawStrBuf
+    {
+      const dec = new UpdateDecoderV2(decoding.createDecoder(emptyV2))
+      resetUpdateDecoderV2(dec, v2, null, true)
+      assertInvariant(dec._rawStrMode === true, '9ca.3: raw mode active on >=256B string table')
+      if (typeof Buffer !== 'undefined') {
+        assertInvariant(dec._rawStrBuf !== null, '9ca.3: _rawStrBuf populated on Node')
+      }
+      scrubUpdateDecoderV2(dec)
+      assertInvariant(dec._rawStrBuf === null && dec._rawStrMode === false, '9ca.3: scrubUpdateDecoderV2 must clear _rawStrBuf')
+    }
+
+    // (b) Subclass overriding readInfo & readString must be invoked by BOTH readBlockSet and readBlockSetIntoRuns
+    {
+      let infoCalls = 0
+      let strCalls = 0
+      class SpyDecoderV2 extends UpdateDecoderV2 {
+        readInfo () {
+          infoCalls++
+          return super.readInfo()
+        }
+
+        readString () {
+          strCalls++
+          return super.readString()
+        }
+      }
+      const spy1 = new SpyDecoderV2(decoding.createDecoder(v2))
+      readBlockSet(spy1)
+      assertInvariant(infoCalls > 0 && strCalls > 0, `9ca.3(readBlockSet): spy overrides bypassed (info=${infoCalls}, str=${strCalls})`)
+
+      infoCalls = 0
+      strCalls = 0
+      const spy2 = new SpyDecoderV2(decoding.createDecoder(v2))
+      readBlockSetIntoRuns(spy2, new Map(), new Set(), null)
+      assertInvariant(infoCalls > 0 && strCalls > 0, `9ca.3(readBlockSetIntoRuns): spy overrides bypassed (info=${infoCalls}, str=${strCalls})`)
+    }
+
+    // (c) Mutated sub-decoder `.read` on plain UpdateDecoderV2 must bypass fastInfoV2 & fastStrMode
+    {
+      let subInfoCalls = 0
+      let subStrCalls = 0
+      const dec = new UpdateDecoderV2(decoding.createDecoder(v2))
+      const origInfoRead = dec.infoDecoder.read.bind(dec.infoDecoder)
+      const origStrRead = dec.stringDecoder.read.bind(dec.stringDecoder)
+      dec.infoDecoder.read = () => { subInfoCalls++; return origInfoRead() }
+      dec.stringDecoder.read = () => { subStrCalls++; return origStrRead() }
+      readBlockSet(dec)
+      assertInvariant(subInfoCalls > 0 && subStrCalls > 0, `9ca.3(sub-override): sub-decoder override bypassed (info=${subInfoCalls}, str=${subStrCalls})`)
+    }
+
+    // (d) R64 Finding #1 & #4: prototype monkey-patches on UpdateDecoderV2.prototype.readInfo &
+    // decoding.RleDecoder.prototype.read, plus subclass mid-loop mutation of this.readString
+    {
+      const origProtoInfo = UpdateDecoderV2.prototype.readInfo
+      let protoInfoCalls = 0
+      try {
+        UpdateDecoderV2.prototype.readInfo = function () {
+          protoInfoCalls++
+          return origProtoInfo.call(this)
+        }
+        readBlockSet(new UpdateDecoderV2(decoding.createDecoder(v2)))
+        assertInvariant(protoInfoCalls > 0, '9ca.3(proto-info): prototype.readInfo monkey-patch bypassed')
+      } finally {
+        UpdateDecoderV2.prototype.readInfo = origProtoInfo
+      }
+
+      const origRleRead = decoding.RleDecoder.prototype.read
+      let protoRleCalls = 0
+      try {
+        decoding.RleDecoder.prototype.read = function () {
+          protoRleCalls++
+          return origRleRead.call(this)
+        }
+        readBlockSet(new UpdateDecoderV2(decoding.createDecoder(v2)))
+        assertInvariant(protoRleCalls > 0, '9ca.3(proto-rle): RleDecoder.prototype.read monkey-patch bypassed')
+      } finally {
+        decoding.RleDecoder.prototype.read = origRleRead
+      }
+
+      let lateStrCalls = 0
+      class LateHookDecV2 extends UpdateDecoderV2 {
+        readParentInfo () {
+          const origRS = this.readString
+          this.readString = () => {
+            lateStrCalls++
+            return origRS.call(this)
+          }
+          return super.readParentInfo()
+        }
+      }
+      readBlockSet(new LateHookDecV2(decoding.createDecoder(v2)))
+      assertInvariant(lateStrCalls > 0, '9ca.3(late-hook): subclass mid-loop readString mutation bypassed')
+    }
+  }
+
+  // 9ca.4: readFastVarString / _readSafeAny strong exception safety, readItemContentRaw switch(ref), & multi-client convergence
+  {
+    // Malformed UTF-8 in readFastVarString & UpdateDecoderV1.readAny (tag 119 string & tag 118 key)
+    const enc = encoding.createEncoder()
+    encoding.writeVarUint(enc, 3)
+    encoding.writeUint8(enc, 0xED)
+    encoding.writeUint8(enc, 0xA0)
+    encoding.writeUint8(enc, 0x80)
+    const badStrBuf = encoding.toUint8Array(enc)
+    const d = decoding.createDecoder(badStrBuf)
+    let caught = null
+    try {
+      readFastVarString(d)
+    } catch (e) {
+      caught = e
+    }
+    assertInvariant(caught instanceof TypeError, '9ca.4(readFastVarString): expected TypeError on UTF-8 surrogate')
+    assertInvariant(d.pos === 1, `9ca.4(readFastVarString): pos must not advance past unvalidated bytes (got ${d.pos})`)
+
+    // _readSafeAny tag 119 (string) and tag 118 (object key)
+    const encAny = encoding.createEncoder()
+    encoding.writeUint8(encAny, 119)
+    encoding.writeVarUint(encAny, 3)
+    encoding.writeUint8(encAny, 0xE4)
+    encoding.writeUint8(encAny, 0xB8)
+    encoding.writeUint8(encAny, 0x20)
+    const d1 = new UpdateDecoderV1(decoding.createDecoder(encoding.toUint8Array(encAny)))
+    let caughtAny = null
+    try {
+      d1.readAny()
+    } catch (e) {
+      caughtAny = e
+    }
+    assertInvariant(caughtAny instanceof TypeError, '9ca.4(_readSafeAny tag 119): expected TypeError')
+    assertInvariant(d1.restDecoder.pos === 2, '9ca.4(_readSafeAny tag 119): pos must stay before invalid bytes')
+
+    // readItemContentRaw invalid refs & empty ref=4 rejection
+    const decEmpty = new UpdateDecoderV1(decoding.createDecoder(new Uint8Array([0])))
+    for (const badRef of [0, 10, 11, 15, 31]) {
+      let threw = false
+      try {
+        readItemContentRaw(decEmpty, badRef)
+      } catch (e) {
+        threw = true
+      }
+      assertInvariant(threw, `9ca.4: readItemContentRaw must reject invalid ref=${badRef}`)
+    }
+    let threwEmpty = false
+    try {
+      readItemContentRaw(new UpdateDecoderV1(decoding.createDecoder(new Uint8Array([0]))), 4)
+    } catch (e) {
+      threwEmpty = true
+    }
+    assertInvariant(threwEmpty, '9ca.4: readItemContentRaw must reject empty ContentString')
+
+    // Multi-client V1/V2 + mergeUpdatesV2 + UndoManager + GC convergence across all content types & UTF-8 classes
+    const emoji = String.fromCodePoint(0x1F680)
+    const dA = new Y.Doc({ gc: true })
+    const dB = new Y.Doc({ gc: true })
+    dA.clientID = 101
+    dB.clientID = 202
+    const tA = dA.get('t')
+    const mA = dA.get('m')
+    const aA = dA.get('a')
+    tA.insert(0, '\uFEFF中文长段测试' + 'x'.repeat(300) + emoji + '\uFFFD' + 'end', { bold: true })
+    tA.insert(5, [{ widget: '图' + emoji }])
+    mA.setAttr('k_utf8_键', { msg: '评论内容' + 'y'.repeat(120) + emoji, n: 42, flag: true, bin: new Uint8Array([1, 2, 3]) })
+    mA.setAttr('bin', new Uint8Array([9, 8, 7, 6]))
+    aA.insert(0, ['scalar', 123, { nested: '中文' }])
+    const uA1 = Y.encodeStateAsUpdateV2(dA)
+
+    Y.applyUpdateV2(dB, uA1)
+    const tB = dB.get('t')
+    tB.delete(3, 6)
+    tB.insert(3, '并发修改' + String.fromCodePoint(0x10FFFF))
+    const uB1 = Y.encodeStateAsUpdateV2(dB)
+
+    // Merge updates via mergeUpdatesV2 (exercises readBlockSetIntoRuns fast path!)
+    const mergedV2 = Y.mergeUpdatesV2([uA1, uB1])
+    const dM = new Y.Doc({ gc: true })
+    Y.applyUpdateV2(dM, mergedV2)
+    Y.applyUpdateV2(dA, uB1)
+
+    const shaA = sha256Hex(Y.encodeStateAsUpdateV2(dA))
+    const shaB = sha256Hex(Y.encodeStateAsUpdateV2(dB))
+    const shaM = sha256Hex(Y.encodeStateAsUpdateV2(dM))
+    assertInvariant(shaA === shaB && shaA === shaM, '9ca.4: V2 & mergeUpdatesV2 convergence mismatch')
+
+    // V1 roundtrip parity
+    const dV1 = new Y.Doc({ gc: true })
+    Y.applyUpdate(dV1, Y.encodeStateAsUpdate(dA))
+    assertInvariant(sha256Hex(Y.encodeStateAsUpdateV2(dV1)) === shaA, '9ca.4: V1 roundtrip SHA mismatch')
+
+    // Undo + Redo parity across V2 sync (`gc: false` checks exact wire SHA against `keep=true` UndoManager doc;
+    // `gc: true` checks exact visible delta parity across GC peers)
+    const umA = new Y.UndoManager([tA, mA, aA])
+    tA.insert(0, '撤销测试' + emoji)
+    mA.setAttr('undo_key', '值' + 'z'.repeat(100))
+    umA.stopCapturing()
+    tA.delete(0, 4)
+    umA.undo()
+    const uUndo = Y.encodeStateAsUpdateV2(dA)
+    const dU = new Y.Doc({ gc: false })
+    Y.applyUpdateV2(dU, uUndo)
+    assertInvariant(sha256Hex(Y.encodeStateAsUpdateV2(dU)) === sha256Hex(uUndo), '9ca.4: post-undo V2 wire parity')
+    const eqUndo = deepEqualValues(dU.get('t').toDelta().toJSON(), tA.toDelta().toJSON())
+    assertInvariant(eqUndo.equal, `9ca.4: post-undo delta parity (${eqUndo.reason})`)
+    umA.redo()
+    const uRedo = Y.encodeStateAsUpdateV2(dA)
+    const dR = new Y.Doc({ gc: false })
+    Y.applyUpdateV2(dR, uRedo)
+    assertInvariant(sha256Hex(Y.encodeStateAsUpdateV2(dR)) === sha256Hex(uRedo), '9ca.4: post-redo V2 wire parity')
+    const eqRedo = deepEqualValues(dR.get('t').toDelta().toJSON(), tA.toDelta().toJSON())
+    assertInvariant(eqRedo.equal, `9ca.4: post-redo delta parity (${eqRedo.reason})`)
+
+    umA.destroy(); dA.destroy(); dB.destroy(); dM.destroy(); dV1.destroy(); dU.destroy(); dR.destroy()
+  }
+}
+
+/**
  * Parse CLI arguments.
  *
  * @param {Array<string>} argv
@@ -31010,7 +31413,8 @@ if (isMain) {
     { name: 'mem-str-1-decoder-ascii-intern-oracle', fn: () => runMemStr1DecoderInternOracle() },
     { name: 'mem-id-1-origin-client-idx-and-boundaries-oracle', fn: () => runMemId1OriginClientIdxOracle() },
     { name: 'mem-str-2-extended-ascii-intern-oracle', fn: () => runMemStr2ExtendedAsciiInternOracle() },
-    { name: 'audit-r63-smallmap-leak-reentrancy-and-decoder-oracle', fn: () => runAuditR63FindingsOracle() }
+    { name: 'audit-r63-smallmap-leak-reentrancy-and-decoder-oracle', fn: () => runAuditR63FindingsOracle() },
+    { name: 'cold-6-decode-hotpath-oracle', fn: () => runCold6DecodeHotpathOracle() }
   ]
 
   /** @type {Array<{ name: string, passed: boolean, ms: number, error: string | null }>} */
