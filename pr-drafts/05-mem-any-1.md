@@ -2,7 +2,7 @@
 
 > **Submission Status**: **Ready for Upstream Submission (`yjs/yjs` `main` @ `15b0a62` / `@y/y` `14.0.0-rc.30`)**
 > **Standalone Patch**: [`pr-drafts/patches/05-mem-any-1.patch`](patches/05-mem-any-1.patch) (`3 files`, `+237 / -19` lines, `11.0 KB`, zero dependencies, zero wire-format changes)
-> **Independent Verification on Clean `15b0a62`**: `git apply --check` `0` | `standard` `0` | `tsc --noEmit` `0` | `dpdm --circular` `0` | `NODE_ENV=development ./tests/index.js` **`353 / 353 PASS` (`33.39s`)** | V1 & V2 SHA-256 **100% bit-exact**
+> **Independent Verification on Clean `15b0a62`**: `git apply --check` `0` | `markdownlint` `0` | `standard` `0` | `tsc` `0` | `PRODUCTION=1 tsc --noEmit false` (`dist/src/index.d.ts`) `0` | `dpdm --circular` `0` | `NODE_ENV=development ./tests/index.js --repetition-time 50` **`353 / 353 PASS` (`1m14s`, default `33.39s`)** | V1 & V2 SHA-256 **100% bit-exact**
 
 ---
 
@@ -44,6 +44,13 @@ Storing length-1 values directly in a monomorphic 2-slot `ContentAny` (`_d`, `_f
 
 ## Benchmarks (Standalone Directly on Clean `main` `15b0a62`)
 
+### Tested Scenarios
+
+1. **`maps50k` (self-contained, reproducible below)**: A single `Y.Node` populated with `50,000` scalar attributes (numbers, short strings, booleans), encoded to V2 and cold-loaded into a fresh `Y.Doc({ gc: true })`. Models large key-value / JSON / spreadsheet metadata maps.
+2. **`tree2k` (self-contained, reproducible below)**: `2,000` attributed `<p>` `Y.Node` children authored across `18` clients, each carrying `4` scalar attributes (`align`, `style`, `author`, `checked`) plus text content (`8,000` len-1 `ContentAny` items), cold-loaded from V2. Models structured block editors (ProseMirror / Notion-like documents).
+3. **`doc2` (real-scale corpus)**: `45,000` nested paragraphs with map attributes + rich text (`790,917` structs, `12.71 MB` V2).
+4. **`doc3` (real-scale corpus)**: Large CJK document + `30,000` JSON comments (`222,035` structs, `29.74 MB` V2).
+
 Measured in isolated subprocesses (`Node.js v24.19.0`, `win32-x64`, `--expose-gc`, `NODE_ENV` unset), **5 balanced interleaved rounds** (alternating `vanilla -> patch` / `patch -> vanilla` per round), reporting medians after double GC (`global.gc(); global.gc()`):
 
 | Fixture | Vanilla `15b0a62` Retained Heap | `+ PR #5` Retained Heap | Retained Heap Delta | Post-Read Retained Heap | V2 Apply Wall (5-rd med) | V2 Apply CPU (5-rd med) | V1 / V2 Wire SHA-256 |
@@ -59,22 +66,23 @@ Measured in isolated subprocesses (`Node.js v24.19.0`, `win32-x64`, `--expose-gc
 
 ## Verification & Reproducibility
 
-### 1. Apply Patch & Run Official Gates on Clean `15b0a62`
+### 1. Apply Patch & Run All Upstream Gates on Clean `15b0a62`
+
+All unmodified upstream checks from `package.json` pass with zero test modifications (`353 / 353` unaffected):
 
 ```bash
 # On a clean checkout of upstream yjs/yjs main (15b0a62 / @y/y 14.0.0-rc.30)
 git apply --check pr-drafts/patches/05-mem-any-1.patch
 git apply pr-drafts/patches/05-mem-any-1.patch
 
-npm run lint                                               # standard: 0 errors
-npx tsc --noEmit --preserveSymlinks --skipLibCheck         # TypeScript: 0 errors
-npx dpdm --circular --exit-code circular:1 src/index.js    # Circular deps: 0
-NODE_ENV=development node --max-old-space-size=1024 ./tests/index.js  # 353 / 353 PASS (33.39s)
+npm run lint   # markdownlint + standard + tsc + dpdm --exit-code circular:1 (all 0)
+npm run dist   # PRODUCTION=1 tsc --noEmit false && test -e dist/src/index.d.ts (0)
+npm test       # NODE_ENV=development node ./tests/index.js --repetition-time 50 (353 / 353 PASS)
 ```
 
 ### 2. Self-Contained Zero-Dependency Benchmark & Wire-Parity Script
 
-Run the script below on vanilla `15b0a62` and again after applying `05-mem-any-1.patch` (takes ~3 seconds, requires zero external fixtures):
+Run the script below on vanilla `15b0a62` and again after applying `05-mem-any-1.patch` (takes ~3 seconds, requires zero external fixtures; measures exact retained bytes freed on `doc.destroy()`):
 
 ```bash
 node --expose-gc --input-type=module -e "
@@ -119,31 +127,56 @@ const buildTree2k = () => {
   return v2
 }
 
-for (const [name, build] of [['maps50k', buildMaps50k], ['tree2k', buildTree2k]]) {
-  const buf = build()
-  { const dw = new Y.Doc({ gc: true }); Y.applyUpdateV2(dw, buf); dw.destroy(); gc() }
+const warmup = buf => {
+  const dw = new Y.Doc({ gc: true })
+  Y.applyUpdateV2(dw, buf)
+  dw.destroy()
+}
+
+const measure = (name, buf) => {
+  warmup(buf)
   gc()
-  const h0 = process.memoryUsage().heapUsed
-  const d = new Y.Doc({ gc: true })
+  let d = new Y.Doc({ gc: true })
   const c0 = process.cpuUsage()
   const t0 = performance.now()
   Y.applyUpdateV2(d, buf)
   const wallMs = performance.now() - t0
   const cd = process.cpuUsage(c0)
   gc()
-  const heapMB = (process.memoryUsage().heapUsed - h0) / 1048576
+  const hLive = process.memoryUsage().heapUsed
+  const v1 = sha(Y.encodeStateAsUpdate(d))
+  const v2 = sha(Y.encodeStateAsUpdateV2(d))
+  d.destroy()
+  d = null
+  gc()
+  const hFreed = process.memoryUsage().heapUsed
+  const heapMB = (hLive - hFreed) / 1048576
   console.log(
     name.padEnd(8),
-    'heap=' + heapMB.toFixed(2) + ' MB',
-    'wall=' + wallMs.toFixed(1) + ' ms',
-    'cpu=' + ((cd.user + cd.system) / 1000).toFixed(1) + ' ms',
-    'v1=' + sha(Y.encodeStateAsUpdate(d)),
-    'v2=' + sha(Y.encodeStateAsUpdateV2(d))
+    'retained=' + heapMB.toFixed(2).padStart(5) + ' MB',
+    'wall=' + wallMs.toFixed(1).padStart(5) + ' ms',
+    'cpu=' + ((cd.user + cd.system) / 1000).toFixed(1).padStart(5) + ' ms',
+    'v1=' + v1,
+    'v2=' + v2
   )
-  d.destroy()
-  gc()
+}
+
+for (const [name, build] of [['maps50k', buildMaps50k], ['tree2k', buildTree2k]]) {
+  measure(name, build())
 }
 "
+```
+
+Observed output from the exact script above on clean `15b0a62` (Node `v24.19.0`):
+
+```text
+# Vanilla 15b0a62
+maps50k  retained=21.23 MB wall=115.4 ms cpu=219.0 ms v1=6f75854f2bd364ab v2=ab625669bdae1235
+tree2k   retained= 5.78 MB wall= 30.6 ms cpu= 77.0 ms v1=3a6f855d41d6f90c v2=b131a0e1bc927db7
+
+# 15b0a62 + 05-mem-any-1.patch
+maps50k  retained=12.84 MB wall=106.4 ms cpu=140.0 ms v1=6f75854f2bd364ab v2=ab625669bdae1235
+tree2k   retained= 4.47 MB wall= 29.7 ms cpu= 47.0 ms v1=3a6f855d41d6f90c v2=b131a0e1bc927db7
 ```
 
 ### 3. Edge-Case Parity Checklist (Verified Under Both `NODE_ENV=development` and Production)
